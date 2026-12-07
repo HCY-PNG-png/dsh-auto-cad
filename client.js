@@ -711,9 +711,13 @@ window.__ModuleLoader__.load({
       const meta = plotMeta(plot)
       const image = isImagePlot(plot)
       const pdf = isPdfPlot(plot)
+      const [imageBroken, setImageBroken] = React.useState(false)
       const [pdfThumbBroken, setPdfThumbBroken] = React.useState(false)
-      React.useEffect(() => { setPdfThumbBroken(false) }, [plot?.id])
-      const canPreviewInline = image || (pdf && !pdfThumbBroken)
+      React.useEffect(() => {
+        setImageBroken(false)
+        setPdfThumbBroken(false)
+      }, [plot?.id])
+      const canPreviewInline = (image && !imageBroken) || (pdf && !pdfThumbBroken)
       return h('button', {
         type: 'button',
         className: image ? 'cadp-card' : 'cadp-card cadp-card-doc',
@@ -721,13 +725,13 @@ window.__ModuleLoader__.load({
         'aria-label': `查看 ${plot.name}`,
         onClick: () => onOpen(plot),
       },
-      image
+      image && !imageBroken
         ? h('img', {
           className: 'cadp-thumb',
           src: fileUrl(plot.id),
           alt: plot.name,
           loading: 'lazy',
-          onError: event => { event.currentTarget.style.visibility = 'hidden' },
+          onError: () => setImageBroken(true),
         })
         : pdf && !pdfThumbBroken
           ? h('img', {
@@ -739,7 +743,7 @@ window.__ModuleLoader__.load({
           })
           : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
             h(DocGlyph, null),
-            h('span', null, KIND_LABEL[plot.kind] || 'PDF')),
+            h('span', null, imageBroken ? '文件已删除' : (KIND_LABEL[plot.kind] || 'PDF'))),
       h('div', { className: 'cadp-card-body' },
         h('div', { className: 'cadp-card-name' }, plot.name),
         h('div', { className: 'cadp-card-meta' },
@@ -1177,7 +1181,7 @@ window.__ModuleLoader__.load({
                       return h(React.Fragment, { key: group.task || '__none__' },
                         h('div', { className: 'cadp-group-head' },
                           h('div', { className: 'cadp-group-left' },
-                            thumb ? h('img', { className: 'cadp-group-thumb', src: fileUrl(thumb.id), alt: '' }) : null,
+                            thumb ? h('img', { className: 'cadp-group-thumb', src: fileUrl(thumb.id), alt: '', onError: event => { event.currentTarget.style.visibility = 'hidden' } }) : null,
                             h('span', { className: 'cadp-group-name' }, group.task ? `任务：${group.task}` : '未分组')),
                           h('span', { className: 'cadp-group-count' }, `${group.plots.length} 条`)),
                         h('div', { className: 'cadp-grid' }, group.plots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview }))))

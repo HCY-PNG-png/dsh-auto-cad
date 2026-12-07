@@ -1539,7 +1539,18 @@ async function panelTaskDeleteResponse(taskName, deleteFiles) {
   }
 }
 
+/** Drop plot records whose file no longer exists (deleted task/temp cleanup). */
+function pruneMissingPanelPlots() {
+  const kept = panelState.plots.filter((plot) => {
+    try { return typeof plot?.path === 'string' && plot.path && existsSync(plot.path) } catch { return false }
+  })
+  if (kept.length === panelState.plots.length) return
+  panelState.plots = kept
+  savePanelState()
+}
+
 function panelPayload() {
+  pruneMissingPanelPlots()
   maybeRefreshThumb()
   return {
     ok: true,
