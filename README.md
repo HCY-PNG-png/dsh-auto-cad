@@ -853,18 +853,18 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 ## DSH 版本要求
 
-本插件兼容 **DSH 0.2.x**，验证版本为 **0.2.2-rc.5**。
+本插件兼容 **DSH 0.2.2**，rc 版本不限（验证版本为 0.2.2-rc.5）。
 
-- 同一个 0.2 版本线内，rc/补丁差异不阻止使用（例如 0.2.2-rc.6、0.2.2、0.2.9 都可以）；0.1.x、0.3.x、1.x 视为不兼容。
-- `package.json` 里的 `engines.dsh` 是 **`0.2.x`**：DSH 插件管理器在安装/启用时用 semver 检查（prerelease 参与比较），不满足会以 `incompatible-version` 拒绝；不要用版本豁免绕过，除非你确认能承担崩溃/数据损失风险。
+- 兼容 `0.2.2-rc.5`、`0.2.2-rc.6`、`0.2.2-0`、`0.2.2` 等核心版本为 0.2.2 的版本；`0.2.1`、`0.2.3`、`0.2.9`、`0.3.x`、`1.x` 均视为不兼容。
+- `package.json` 里的 `engines.dsh` 是 `">=0.2.2-0 <0.2.3-0"`：DSH 插件管理器在安装/启用时做 semver 检查（prerelease 参与比较），不满足会以 `incompatible-version` 拒绝；不要用版本豁免绕过，除非你确认能承担崩溃/数据损失风险。
 - 运行时再检测一次（依次读 `DSH_INSTALL_DIR`、Desktop 的 `app.asar`、常见 npm 布局里的 `@deepseek-ai/dsh/package.json`）：
-  - 不在 0.2.x 时面板顶部显示红色横幅「DSH 版本检查：…」；
-  - `cad_status.environment.dsh` 返回 `{status, relation, runtimeVersion, expectedVersion, compatibleRange, message}`（`status` 为 `ok`/`mismatch`/`unknown`，`relation` 为 `same`/`same-line`/`newer`/`older`/`unknown`）；
+  - 核心版本不是 0.2.2 时面板顶部显示红色横幅「DSH 版本检查：…」；
+  - `cad_status.environment.dsh` 返回 `{status, relation, runtimeVersion, expectedVersion, compatibleVersion, compatibleRange, message}`（`status` 为 `ok`/`mismatch`/`unknown`，`relation` 为 `same`/`same-base`/`newer`/`older`/`unknown`）；
   - `environment.issues` 增加 `dsh-version` 或 `dsh-version-unknown` 警告，并给出升级/回退建议。
 - 升级/回退 DSH 后，在插件页点「重载插件」重新检测；本地目录链接安装可能绕过包管理器校验，此时以面板横幅/`cad_status` 为准。
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`dsh-version.js`、`parts/`、`cad-worker.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.x（验证版本 0.2.2-rc.5，见上一节）。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`dsh-version.js`、`parts/`、`cad-worker.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.2（rc 版本不限，见上一节）。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

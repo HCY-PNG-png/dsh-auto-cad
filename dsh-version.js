@@ -11,10 +11,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
 export const VERIFIED_DSH_VERSION = '0.2.2-rc.5'
-// Same compatibility line as `engines.dsh` in package.json: one minor line
-// (0.2.x). Release candidates and patch releases inside that line are accepted;
-// 0.3.x/1.x are not.
-export const COMPATIBLE_DSH_RANGE = '0.2.x'
+// The compatibility unit is the core version (0.2.2): any release candidate of
+// it is accepted; 0.2.1/0.2.3/0.2.9 are not. `engines.dsh` expresses this same
+// rule as a semver range so the plugin manager can enforce it.
+export const COMPATIBLE_DSH_VERSION = '0.2.2'
+export const COMPATIBLE_DSH_RANGE = '>=0.2.2-0 <0.2.3-0'
 
 function parseVersion(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value ?? '').trim())
@@ -63,16 +64,17 @@ export function compareVersions(left, right) {
 }
 
 /**
- * Compare the running DSH version with the plugin's verified compatibility line.
+ * Compare the running DSH version with the plugin's verified core version.
  * @param {string | null | undefined} runtimeVersion - detected DSH version.
  * @param {string} expectedVersion - version the plugin was verified against.
  */
 export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_VERSION) {
   const expected = String(expectedVersion ?? '').trim()
   const expectedParsed = parseVersion(expected)
-  const compatibleRange = expectedParsed
-    ? `${expectedParsed.numbers[0]}.${expectedParsed.numbers[1]}.x`
-    : COMPATIBLE_DSH_RANGE
+  const compatibleVersion = expectedParsed
+    ? `${expectedParsed.numbers[0]}.${expectedParsed.numbers[1]}.${expectedParsed.numbers[2]}`
+    : COMPATIBLE_DSH_VERSION
+  const compatibleRange = COMPATIBLE_DSH_RANGE
   const runtime = runtimeVersion === null || runtimeVersion === undefined
     ? ''
     : String(runtimeVersion).trim()
@@ -82,8 +84,9 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
       relation: 'unknown',
       runtimeVersion: null,
       expectedVersion: expected,
+      compatibleVersion,
       compatibleRange,
-      message: `无法检测当前 DSH 版本；本插件兼容 DSH ${compatibleRange}（验证版本 ${expected}）。`,
+      message: `无法检测当前 DSH 版本；本插件兼容 DSH ${compatibleVersion}（rc 版本不限）。`,
     }
   }
   const runtimeParsed = parseVersion(runtime)
@@ -93,23 +96,24 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
       relation: 'unknown',
       runtimeVersion: runtime,
       expectedVersion: expected,
+      compatibleVersion,
       compatibleRange,
-      message: `无法解析当前 DSH 版本「${runtime}」；本插件兼容 DSH ${compatibleRange}（验证版本 ${expected}）。`,
+      message: `无法解析当前 DSH 版本「${runtime}」；本插件兼容 DSH ${compatibleVersion}（rc 版本不限）。`,
     }
   }
-  const sameLine = runtimeParsed.numbers[0] === expectedParsed.numbers[0]
-    && runtimeParsed.numbers[1] === expectedParsed.numbers[1]
-  if (sameLine) {
+  const sameBase = runtimeParsed.numbers.every((value, index) => value === expectedParsed.numbers[index])
+  if (sameBase) {
     const exact = compareVersions(runtime, expected) === 0
     return {
       status: 'ok',
-      relation: exact ? 'same' : 'same-line',
+      relation: exact ? 'same' : 'same-base',
       runtimeVersion: runtime,
       expectedVersion: expected,
+      compatibleVersion,
       compatibleRange,
       message: exact
         ? `DSH ${runtime} 与本插件验证版本一致。`
-        : `DSH ${runtime} 与验证版本 ${expected} 同属 ${compatibleRange} 兼容线（rc/补丁差异不阻止使用）。`,
+        : `DSH ${runtime} 与验证版本 ${expected} 同为核心版本 ${compatibleVersion}（rc 差异不阻止使用）。`,
     }
   }
   const newer = compareVersions(runtime, expected) > 0
@@ -118,11 +122,12 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
     relation: newer ? 'newer' : 'older',
     runtimeVersion: runtime,
     expectedVersion: expected,
+    compatibleVersion,
     compatibleRange,
-    message: `当前 DSH ${runtime} 不在本插件兼容线 ${compatibleRange} 内（验证版本 ${expected}）；`
+    message: `当前 DSH ${runtime} 不是兼容的 ${compatibleVersion}（rc 可以不同，但不能是 ${runtime} 这类其他版本）；`
       + (newer
-        ? `请升级 dsh-auto-cad 以匹配 ${runtime}，或把 DSH 回退到 ${compatibleRange}，否则部分接口可能不兼容。`
-        : `请把 DSH 升级到 ${compatibleRange}，否则插件可能运行失败。`),
+        ? `请升级 dsh-auto-cad 以匹配 ${runtime}，或把 DSH 换回 ${compatibleVersion} 的 rc 版本。`
+        : `请把 DSH 换回 ${compatibleVersion}（rc 版本不限）。`),
   }
 }
 

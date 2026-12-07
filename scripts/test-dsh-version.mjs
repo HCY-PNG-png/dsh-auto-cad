@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   COMPATIBLE_DSH_RANGE,
+  COMPATIBLE_DSH_VERSION,
   VERIFIED_DSH_VERSION,
   checkDshVersion,
   compareVersions,
@@ -17,7 +18,8 @@ function check(label, actual, expected) {
 }
 
 check('verified version is the release used for testing', VERIFIED_DSH_VERSION, '0.2.2-rc.5')
-check('compatible range matches engines.dsh', COMPATIBLE_DSH_RANGE, '0.2.x')
+check('compatible core version', COMPATIBLE_DSH_VERSION, '0.2.2')
+check('compatible range matches engines.dsh', COMPATIBLE_DSH_RANGE, '>=0.2.2-0 <0.2.3-0')
 
 check('equal versions compare 0', compareVersions('0.2.2-rc.5', '0.2.2-rc.5'), 0)
 check('patch is newer', compareVersions('0.2.3', '0.2.2'), 1)
@@ -32,20 +34,30 @@ check('invalid version returns null', compareVersions('not-a-version', '0.2.2-rc
 const same = checkDshVersion('0.2.2-rc.5')
 check('verified runtime is ok', same.status, 'ok')
 check('verified runtime relation', same.relation, 'same')
-check('verified runtime range', same.compatibleRange, '0.2.x')
+check('verified runtime core version', same.compatibleVersion, '0.2.2')
 
 const rc6 = checkDshVersion('0.2.2-rc.6')
 check('different rc is still ok', rc6.status, 'ok')
-check('different rc relation', rc6.relation, 'same-line')
-check('different rc message mentions the line', rc6.message.includes('0.2.x'), true)
+check('different rc relation', rc6.relation, 'same-base')
+check('different rc message mentions the core version', rc6.message.includes('0.2.2'), true)
 
 const release = checkDshVersion('0.2.2')
 check('release without rc is ok', release.status, 'ok')
-check('release relation', release.relation, 'same-line')
+check('release relation', release.relation, 'same-base')
 
-const patch = checkDshVersion('0.2.9')
-check('newer patch on the same line is ok', patch.status, 'ok')
-check('older patch on the same line is ok', checkDshVersion('0.2.1').status, 'ok')
+const rc0 = checkDshVersion('0.2.2-0')
+check('lowest rc is ok', rc0.status, 'ok')
+
+const patch9 = checkDshVersion('0.2.9')
+check('0.2.9 is mismatch', patch9.status, 'mismatch')
+check('0.2.9 relation', patch9.relation, 'newer')
+
+const patch3 = checkDshVersion('0.2.3-rc.1')
+check('0.2.3-rc.1 is mismatch', patch3.status, 'mismatch')
+
+const patch1 = checkDshVersion('0.2.1')
+check('0.2.1 is mismatch', patch1.status, 'mismatch')
+check('0.2.1 relation', patch1.relation, 'older')
 
 const newer = checkDshVersion('0.3.0-rc.1')
 check('0.3 line is mismatch', newer.status, 'mismatch')
@@ -61,7 +73,7 @@ check('1.x relation', major.relation, 'newer')
 
 const unknown = checkDshVersion(null)
 check('missing runtime is unknown', unknown.status, 'unknown')
-check('unknown runtime range', unknown.compatibleRange, '0.2.x')
+check('unknown runtime core version', unknown.compatibleVersion, '0.2.2')
 const invalid = checkDshVersion('foo')
 check('invalid runtime is unknown', invalid.status, 'unknown')
 
