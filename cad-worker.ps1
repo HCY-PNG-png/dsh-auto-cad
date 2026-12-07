@@ -5031,6 +5031,21 @@ function Op-Selftest {
 function Op-Frame {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
+    # The title block uses Chinese labels; make sure the GB SHX style exists
+    # (the bundled templates already carry it, but cad_frame can run on a blank
+    # drawing that only has Standard / txt.shx).
+    try {
+        $gbStyle = (Com { $doc.TextStyles.Item('GB') }).Value
+    } catch {
+        $gbStyle = $null
+    }
+    if ($null -eq $gbStyle) {
+        try {
+            $gbStyle = (Com { $doc.TextStyles.Add('GB') }).Value
+            try { (Com { $gbStyle.FontFile = 'gbenor.shx' }).Value } catch { }
+            try { (Com { $gbStyle.BigFontFile = 'gbcbig.shx' }).Value } catch { }
+        } catch { Warn ('could not create GB text style: ' + $_.Exception.Message) }
+    }
     $paperKey = ([string]$a.paper).Trim().ToUpperInvariant()
     if (-not $paperKey) { $paperKey = 'A3' }
     $sizes = @{
@@ -5123,10 +5138,10 @@ function Op-Frame {
     $innerBottom = $marginBottom
     $innerTop = $paperHeight - $marginTop
 
-    & $addLine 0 0 $paperWidth 0 70
-    & $addLine $paperWidth 0 $paperWidth $paperHeight 70
-    & $addLine $paperWidth $paperHeight 0 $paperHeight 70
-    & $addLine 0 $paperHeight 0 0 70
+    & $addLine 0 0 $paperWidth 0 25
+    & $addLine $paperWidth 0 $paperWidth $paperHeight 25
+    & $addLine $paperWidth $paperHeight 0 $paperHeight 25
+    & $addLine 0 $paperHeight 0 0 25
     & $addLine $innerLeft $innerBottom $innerRight $innerBottom 50
     & $addLine $innerRight $innerBottom $innerRight $innerTop 50
     & $addLine $innerRight $innerTop $innerLeft $innerTop 50
@@ -5141,38 +5156,77 @@ function Op-Frame {
         $blockY = $innerBottom
         if ($blockX -lt $innerLeft) { throw ("paper $paperKey is too narrow for a 180 mm title block") }
 
-        & $addLine $blockX $blockY ($blockX + $blockWidth) $blockY 35
-        & $addLine ($blockX + $blockWidth) $blockY ($blockX + $blockWidth) ($blockY + $blockHeight) 35
-        & $addLine ($blockX + $blockWidth) ($blockY + $blockHeight) $blockX ($blockY + $blockHeight) 35
-        & $addLine $blockX ($blockY + $blockHeight) $blockX $blockY 35
-        foreach ($offset in @(14.0, 28.0, 42.0)) {
-            & $addLine $blockX ($blockY + $offset) ($blockX + $blockWidth) ($blockY + $offset) 25
+        # Same grid as the bundled GB-A1..A4 templates (GB/T 10609.1, 180x56).
+        & $addLine $blockX $blockY ($blockX + $blockWidth) $blockY 50
+        & $addLine ($blockX + $blockWidth) $blockY ($blockX + $blockWidth) ($blockY + $blockHeight) 50
+        & $addLine ($blockX + $blockWidth) ($blockY + $blockHeight) $blockX ($blockY + $blockHeight) 50
+        & $addLine $blockX ($blockY + $blockHeight) $blockX $blockY 50
+        & $addLine ($blockX + 80) $blockY ($blockX + 80) ($blockY + 56) 25
+        foreach ($offset in @(8.0, 16.0, 24.0, 32.0, 40.0, 48.0)) {
+            & $addLine $blockX ($blockY + $offset) ($blockX + 80) ($blockY + $offset) 25
         }
-        & $addLine ($blockX + 60) $blockY ($blockX + 60) ($blockY + 42) 25
-        & $addLine ($blockX + 120) $blockY ($blockX + 120) ($blockY + 56) 25
+        foreach ($offset in @(10.0, 20.0, 36.0, 52.0, 64.0)) {
+            & $addLine ($blockX + $offset) ($blockY + 48) ($blockX + $offset) ($blockY + 56) 25
+        }
+        & $addLine ($blockX + 16) $blockY ($blockX + 16) ($blockY + 40) 25
+        & $addLine ($blockX + 48) $blockY ($blockX + 48) ($blockY + 40) 25
+        foreach ($offset in @(8.0, 16.0, 24.0, 40.0)) {
+            & $addLine ($blockX + 80) ($blockY + $offset) ($blockX + 180) ($blockY + $offset) 25
+        }
+        & $addLine ($blockX + 140) ($blockY + 16) ($blockX + 140) ($blockY + 24) 25
+        & $addLine ($blockX + 120) ($blockY + 8) ($blockX + 120) ($blockY + 16) 25
+        & $addLine ($blockX + 150) ($blockY + 8) ($blockX + 150) ($blockY + 16) 25
+        & $addLine ($blockX + 150) $blockY ($blockX + 150) ($blockY + 8) 25
 
-        # Top row: drawing title and drawing number.
-        & $addText ($blockX + 2) ($blockY + 51) 2.5 $labels.title
-        & $addText ($blockX + 2) ($blockY + 45) 3.5 (& $value 'title')
-        & $addText ($blockX + 122) ($blockY + 51) 2.5 $labels.drawingNo
-        & $addText ($blockX + 122) ($blockY + 45) 3.5 (& $value 'drawingNo')
-        # Row 2.
-        & $addText ($blockX + 2) ($blockY + 37) 2.5 $labels.designer
-        & $addText ($blockX + 2) ($blockY + 31) 3.0 (& $value 'designer')
-        & $addText ($blockX + 62) ($blockY + 37) 2.5 $labels.date
-        & $addText ($blockX + 62) ($blockY + 31) 3.0 (& $value 'date')
-        & $addText ($blockX + 122) ($blockY + 37) 2.5 $labels.scale
-        & $addText ($blockX + 122) ($blockY + 31) 3.0 (& $value 'scaleText')
-        # Row 3.
-        & $addText ($blockX + 2) ($blockY + 23) 2.5 $labels.reviewer
-        & $addText ($blockX + 2) ($blockY + 17) 3.0 (& $value 'reviewer')
-        & $addText ($blockX + 62) ($blockY + 23) 2.5 $labels.material
-        & $addText ($blockX + 62) ($blockY + 17) 3.0 (& $value 'material')
-        & $addText ($blockX + 122) ($blockY + 23) 2.5 $labels.sheet
-        & $addText ($blockX + 122) ($blockY + 17) 3.0 (& $value 'sheetCount')
-        # Bottom row: school / unit.
-        & $addText ($blockX + 2) ($blockY + 9) 2.5 $labels.school
-        & $addText ($blockX + 2) ($blockY + 3) 3.0 (& $value 'school')
+        # Standard GB title-block labels.
+        $lbl = @{
+            mark = (Get-CjkText @(0x6807, 0x8BB0)); count = (Get-CjkText @(0x5904, 0x6570))
+            zone = (Get-CjkText @(0x5206, 0x533A)); fileNo = (Get-CjkText @(0x66F4, 0x6539, 0x6587, 0x4EF6, 0x53F7))
+            sign = (Get-CjkText @(0x7B7E, 0x540D)); ymd = (Get-CjkText @(0x5E74, 0x6708, 0x65E5))
+            design = (Get-CjkText @(0x8BBE, 0x8BA1)); review = (Get-CjkText @(0x5BA1, 0x6838))
+            process = (Get-CjkText @(0x5DE5, 0x827A)); standard = (Get-CjkText @(0x6807, 0x51C6, 0x5316))
+            approve = (Get-CjkText @(0x6279, 0x51C6)); unit = (Get-CjkText @(0x5355, 0x4F4D, 0x540D, 0x79F0))
+            title = (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)); dwgNo = (Get-CjkText @(0x56FE, 0x6837, 0x4EE3, 0x53F7))
+            material = (Get-CjkText @(0x6750, 0x6599, 0x6807, 0x8BB0)); stage = (Get-CjkText @(0x9636, 0x6BB5, 0x6807, 0x8BB0))
+            weight = (Get-CjkText @(0x91CD, 0x91CF)); scale = (Get-CjkText @(0x6BD4, 0x4F8B))
+            sheets = (Get-CjkText @(0x5171, 0x0020, 0x5F20, 0x0020, 0x7B2C, 0x0020, 0x5F20))
+            projection = (Get-CjkText @(0x6295, 0x5F71, 0x7B26, 0x53F7))
+        }
+        & $addText ($blockX + 5) ($blockY + 52) 2.5 $lbl.mark
+        & $addText ($blockX + 15) ($blockY + 52) 2.5 $lbl.count
+        & $addText ($blockX + 28) ($blockY + 52) 2.5 $lbl.zone
+        & $addText ($blockX + 44) ($blockY + 52) 2.5 $lbl.fileNo
+        & $addText ($blockX + 58) ($blockY + 52) 2.5 $lbl.sign
+        & $addText ($blockX + 72) ($blockY + 52) 2.5 $lbl.ymd
+        & $addText ($blockX + 8) ($blockY + 36) 2.5 $lbl.design
+        & $addText ($blockX + 8) ($blockY + 28) 2.5 $lbl.review
+        & $addText ($blockX + 8) ($blockY + 20) 2.5 $lbl.process
+        & $addText ($blockX + 8) ($blockY + 12) 2.5 $lbl.standard
+        & $addText ($blockX + 8) ($blockY + 4) 2.5 $lbl.approve
+        & $addText ($blockX + 130) ($blockY + 50) 2.5 $lbl.unit
+        & $addText ($blockX + 130) ($blockY + 35) 2.5 $lbl.title
+        $vDwgNo = & $value 'drawingNo'
+        $vMaterial = & $value 'material'
+        $vScale = & $value 'scaleText'
+        $vSheets = & $value 'sheetCount'
+        if (-not $vDwgNo) { & $addText ($blockX + 110) ($blockY + 20) 2.5 $lbl.dwgNo }
+        if (-not $vMaterial) { & $addText ($blockX + 160) ($blockY + 20) 2.5 $lbl.material }
+        & $addText ($blockX + 100) ($blockY + 12) 2.5 $lbl.stage
+        & $addText ($blockX + 135) ($blockY + 12) 2.5 $lbl.weight
+        if (-not $vScale) { & $addText ($blockX + 165) ($blockY + 12) 2.5 $lbl.scale }
+        if (-not $vSheets) { & $addText ($blockX + 115) ($blockY + 4) 2.5 $lbl.sheets }
+        & $addText ($blockX + 165) ($blockY + 4) 2.5 $lbl.projection
+
+        # Optional field values, positioned inside the standard cells.
+        & $addText ($blockX + 130) ($blockY + 44) 4.0 (& $value 'school')
+        & $addText ($blockX + 130) ($blockY + 28) 3.5 (& $value 'title')
+        & $addText ($blockX + 110) ($blockY + 18.5) 3.5 $vDwgNo
+        & $addText ($blockX + 160) ($blockY + 18.5) 3.2 $vMaterial
+        & $addText ($blockX + 165) ($blockY + 10.5) 3.5 $vScale
+        & $addText ($blockX + 115) ($blockY + 2.5) 3.0 $vSheets
+        & $addText ($blockX + 22) ($blockY + 36) 2.5 (& $value 'designer')
+        & $addText ($blockX + 54) ($blockY + 36) 2.5 (& $value 'date')
+        & $addText ($blockX + 22) ($blockY + 28) 2.5 (& $value 'reviewer')
     }
 
     $created = 0
@@ -5184,6 +5238,45 @@ function Op-Frame {
         catch { Warn ('backup before frame: ' + $_.Exception.Message) }
     }
     $space = $doc.ModelSpace
+    # A drawing created from one of the bundled GB templates already has this
+    # frame/title block. Do not stack a second one unless explicitly forced.
+    if ($titleBlock -and -not [bool]$a.force) {
+        $titleChecks = @(
+            (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),
+            (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0))
+        )
+        $existingTitle = $false
+        try {
+            $spaceCount = [int](Com { $space.Count }).Value
+            for ($i = 0; $i -lt $spaceCount -and -not $existingTitle; $i++) {
+                $entity = (Com { $space.Item($i) }).Value
+                $objectName = [string](Com { $entity.ObjectName }).Value
+                if ($objectName -notmatch 'Text$' -and $objectName -notmatch 'MText$') { continue }
+                $text = [string](Com { $entity.TextString }).Value
+                foreach ($check in $titleChecks) {
+                    if ($text.Contains($check)) { $existingTitle = $true; break }
+                }
+            }
+        } catch { Warn ('existing title block detection: ' + $_.Exception.Message) }
+        if ($existingTitle) {
+            return [ordered]@{
+                paper      = $paperKey
+                landscape  = $landscape
+                widthMm    = [math]::Round($paperWidth * $factor, 3)
+                heightMm   = [math]::Round($paperHeight * $factor, 3)
+                scale      = $scaleText
+                factor     = $factor
+                insertion  = @($x0, $y0)
+                created    = 0
+                failed     = 0
+                titleBlock = $titleBlock
+                skipped    = $true
+                reason     = 'existing-title-block'
+                hint       = 'an existing title block was detected; the frame was not drawn again. Pass force=true to add another copy.'
+                backup     = $backup
+            }
+        }
+    }
     foreach ($line in $lines) {
         try {
             $lx1 = [double]$line.x1
@@ -5222,6 +5315,7 @@ function Op-Frame {
                 position = @([double]$px, [double]$py)
                 height   = [double]($th * [double]$factor)
                 layer    = 'TEXT'
+                style    = 'GB'
             }
             $null = New-Entity -Document $doc -Space $space -Spec $spec
             $created += 1

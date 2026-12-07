@@ -6534,9 +6534,15 @@ const tools = [
     name: 'cad_frame',
     description:
       '在当前图纸的模型空间生成 GB 图框和标题栏（A0–A4，横向/纵向），按 scale 自动换算模型尺寸，文字高度也按比例缩放。'
+      + '图框和标题栏几何已与插件内置的 GB-A1–A4 模板统一（GB/T 14689 边距、GB/T 10609.1 180×56 标题栏）。'
       + '默认插入点在 (0,0)，线框放在 FRAME 层、文字放在 TEXT 层；标题栏可填图名、图号、设计、日期、比例、审核、材料、学校、张次。\n'
+      + '如果当前图纸已经有标题栏（例如从 GB 模板新建的图纸），默认跳过不重复绘制；确实需要再画一层时传 force=true。'
       + '例如 A3 图幅、1:2 比例会在模型空间画 840×594 的框（打印时正好是 A3）。不修改已有图元，只新增；可以先在空白图纸或副本上试。',
     parameters: {
+      force: {
+        type: 'boolean',
+        description: '为 true 时即使检测到已有标题栏也强制再画一层（默认 false）。',
+      },
       paper: {
         type: 'string',
         enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
@@ -6608,6 +6614,7 @@ const tools = [
         insertion: args.insertion ?? [0, 0],
         landscape: args.landscape !== false,
         titleBlock: args.titleBlock !== false,
+        force: args.force === true,
         labels,
         fields,
         marginLeft: args.marginLeft,

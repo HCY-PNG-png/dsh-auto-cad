@@ -22,7 +22,7 @@
 | `cad_inspect` | 一次调用返回图纸概览：文件状态、布局、图元/图层统计、图形范围/图幅、体检问题、下一步建议（复用 review 缓存，适合开工前/改图后快速核对） |
 | `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；`titles`/`titleMap` 可指定书签图名；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局、按比例建视口、从图纸空间出 PDF |
-| `cad_frame` | 生成 GB 图框和标题栏（A0–A4），按打印比例自动缩放 |
+| `cad_frame` | 生成与内置 GB-A1–A4 模板一致的图框/标题栏（A0–A4，按比例缩放）；检测到已有标题栏默认跳过，`force=true` 强制叠加 |
 | `cad_diff` | 对比两版 DWG 的几何/文字差异（Model/任意布局/all），支持文件夹成对比较、HTML 报告与差异标记 DWG |
 | `cad_xref` | 外部参照：列表 / 绑定 / 路径修复 / 打包（把参照复制到 DWG 同目录并改相对路径） |
 | `cad_bench` | 只读性能基准：文档信息、逐图元扫描 per-100、query 100/500 计时，定位大图瓶颈 |
@@ -744,7 +744,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 - **幅面与图框（GB/T 14689-2008）**：A1 841×594、A2 594×420、A3 420×297、A4 210×297；均采用留装订边格式，左侧装订边 25 mm，A1 其余三边 10 mm，A2–A4 其余三边 5 mm。外框细实线 0.25 mm，内框粗实线 0.50 mm；A4 为竖放，其余横放。
 - **标题栏（GB/T 10609.1-2008）**：180×56 mm，位于内框右下角；包含更改区（标记/处数/分区/更改文件号/签名/年月日）、签字区（设计/审核/工艺/标准化/批准）、其他区（材料标记/阶段标记/重量/比例/共张第张/投影符号）和名称及代号区（单位名称/图样名称/图样代号）。标题栏外框粗实线、分格线细实线，文字用 GB 样式（gbenor.shx + gbcbig.shx）。
-- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。
+- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。`cad_frame` 也已改用同一套 GB 图框/标题栏几何，并会在检测到已有标题栏时默认跳过，避免从模板新建的图纸被重复叠框。
 
 **安装位置**：优先 AutoCAD 当前配置的官方模板目录（`HKCU\...\AutoCAD\R25.1\...\Profiles\...\General\TemplatePath`，通常为 `%LOCALAPPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Template`）；AutoCAD 未启动时按标准用户目录兜底。插件加载、`cad_status`、`cad_connect` 都会自动补齐缺失模板。
 
