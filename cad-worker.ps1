@@ -3075,6 +3075,162 @@ function Get-SafeFileBase([string]$Name) {
     return $base
 }
 
+# ------------------------------------------------------- title block reading
+# Batch plot can hand the title-block text of every plotted drawing to the host,
+# which puts it into the merged PDF bookmarks and cover page. The host opts in
+# with readTitle=true, so the default plot path never scans attributes. INSERT
+# attributes are read in model space and in every paper layout's block, reusing
+# the same ActiveX getattributes path as the BOM / batch-attr ops.
+
+function Get-CjkText {
+    # This worker is ASCII-only on purpose (Windows PowerShell 5.1 reads a
+    # BOM-less script as ANSI), so Chinese tag names are built from code points
+    # instead of being written literally.
+    param([int[]]$CodePoints)
+    $text = ''
+    foreach ($code in $CodePoints) { $text = $text + [string][char]$code }
+    return $text
+}
+
+function Get-TitleTagPriority {
+    # Tag names from most to least title-like. The caller turns the order into
+    # weights; unknown tags score 0 but remain usable candidates.
+    return @(
+        'TITLE',
+        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),  # drawing name
+        (Get-CjkText @(0x56FE, 0x540D)),                  # drawing title
+        'DWGNAME',
+        'DWGNO',
+        (Get-CjkText @(0x540D, 0x79F0)),                  # name
+        'NAME'
+    )
+}
+
+function Get-TitleBlockHints {
+    # A block whose name looks like a title block / drawing frame is a likelier
+    # title carrier. Matching is case-insensitive for the ASCII hints.
+    return @(
+        'TITLE',
+        (Get-CjkText @(0x6807, 0x9898)),                  # title
+        (Get-CjkText @(0x56FE, 0x6846)),                  # drawing frame
+        'FRAME',
+        (Get-CjkText @(0x8FB9, 0x6846))                   # border
+    )
+}
+
+function Get-TitleScanCode {
+    return @'
+(progn
+  (defun dsh-bt-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
+  (setq *dsh-bt-d* (vla-get-activedocument (vlax-get-acad-object)))
+  (setq *dsh-bt-out* "")
+  (defun dsh-bt-scan (blk lname / o on bn at lst a)
+    (vlax-for o blk
+      (setq on (vl-catch-all-apply (quote vla-get-objectname) (list o)))
+      (if (and (not (vl-catch-all-error-p on))
+               (or (= (strcase on) "ACDBBLOCKREFERENCE") (= (strcase on) "ACDBMINSERTBLOCK")))
+        (progn
+          (setq bn (vl-catch-all-apply (quote vla-get-name) (list o)))
+          (if (not (vl-catch-all-error-p bn))
+            (progn
+              (setq at (vl-catch-all-apply (quote vla-getattributes) (list o)))
+              (if (not (vl-catch-all-error-p at))
+                (progn
+                  (setq lst (vl-catch-all-apply '(lambda () (vlax-safearray->list (vlax-variant-value at)))))
+                  (if (not (vl-catch-all-error-p lst))
+                    (foreach a lst
+                      (setq *dsh-bt-out* (strcat *dsh-bt-out* "A\t" (dsh-bt-esc lname) "\t" (dsh-bt-esc bn) "\t" (dsh-bt-esc (vla-get-tagstring a)) "\t" (dsh-bt-esc (vla-get-textstring a)) "\n"))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+  (setq *dsh-bt-lays* (vla-get-layouts *dsh-bt-d*))
+  (vlax-for *dsh-bt-lay* *dsh-bt-lays*
+    (setq *dsh-bt-ln* (vla-get-name *dsh-bt-lay*))
+    (setq *dsh-bt-blk* (vl-catch-all-apply (quote vla-get-block) (list *dsh-bt-lay*)))
+    (if (not (vl-catch-all-error-p *dsh-bt-blk*))
+      (dsh-bt-scan *dsh-bt-blk* *dsh-bt-ln*)
+    )
+  )
+  *dsh-bt-out*)
+'@
+}
+
+function Get-BatchPlotTitleInfo {
+    # Returns title/titleSource/titleTag/titleBlock/titleCandidates for one open
+    # drawing. Never throws for an empty drawing: the caller treats a scan
+    # failure as "no title" and keeps the PDF.
+    param($Document, [string]$WantedTag)
+    $info = [ordered]@{
+        title           = ''
+        titleSource     = ''
+        titleTag        = ''
+        titleBlock      = ''
+        titleCandidates = @()
+    }
+    $scan = Invoke-LispCode -Document $Document -Code (Get-TitleScanCode) -TimeoutMs 30000
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($line in ([string]$scan.result -split "`n")) {
+        $entry = $line.TrimEnd("`r")
+        if (-not $entry) { continue }
+        $parts = $entry.Split("`t")
+        if ($parts.Count -lt 5 -or $parts[0] -ne 'A') { continue }
+        $value = [string]$parts[4]
+        # An empty attribute value is not a title: the host falls back to the
+        # file name instead.
+        if (-not $value.Trim()) { continue }
+        $rows.Add([ordered]@{ layout = [string]$parts[1]; block = [string]$parts[2]; tag = [string]$parts[3]; value = $value })
+    }
+    if ($rows.Count -eq 0) { return $info }
+
+    $priority = Get-TitleTagPriority
+    $weightByTag = @{}
+    for ($i = 0; $i -lt $priority.Count; $i++) {
+        $key = ([string]$priority[$i]).Trim().ToUpperInvariant()
+        if (-not $weightByTag.ContainsKey($key)) { $weightByTag[$key] = ($priority.Count - $i) * 10 }
+    }
+    $hints = @(Get-TitleBlockHints | ForEach-Object { ([string]$_).Trim().ToUpperInvariant() })
+    $wanted = ([string]$WantedTag).Trim().ToUpperInvariant()
+
+    $ranked = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $rows) {
+        $tagUpper = ([string]$row.tag).Trim().ToUpperInvariant()
+        # An explicit titleTag restricts the pick to that tag; when it does not
+        # exist (or is empty) the result is an empty title, never a fallback.
+        if ($wanted -and $tagUpper -ne $wanted) { continue }
+        $score = 0
+        if ($weightByTag.ContainsKey($tagUpper)) { $score = [int]$weightByTag[$tagUpper] }
+        $blockUpper = ([string]$row.block).ToUpperInvariant()
+        foreach ($hint in $hints) {
+            if ($blockUpper.Contains($hint)) { $score += 5; break }
+        }
+        $ranked.Add([ordered]@{ block = [string]$row.block; tag = [string]$row.tag; value = [string]$row.value; score = $score; order = $ranked.Count })
+    }
+    if ($ranked.Count -eq 0) { return $info }
+
+    # Highest score first, discovery order as the tie-break so repeated runs on
+    # the same drawing report the same title.
+    $sorted = @($ranked | Sort-Object -Property @{ Expression = { [int]$_.score }; Descending = $true }, @{ Expression = { [int]$_.order }; Descending = $false })
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $sorted) {
+        if ($candidates.Count -ge 5) { break }
+        $candidates.Add([ordered]@{ block = [string]$item.block; tag = [string]$item.tag; value = [string]$item.value })
+    }
+    $best = $sorted[0]
+    $info['title'] = [string]$best.value
+    $info['titleSource'] = 'block-attr'
+    $info['titleTag'] = [string]$best.tag
+    $info['titleBlock'] = [string]$best.block
+    $info['titleCandidates'] = $candidates.ToArray()
+    return $info
+}
+
 function Op-BatchPlot {
     param($App, $a)
     $outputDir = [string]$a.outputDir
@@ -3088,6 +3244,12 @@ function Op-BatchPlot {
     if ($null -ne $a.previewPng) { $wantPreviewPng = [bool]$a.previewPng }
     $previewSize = 'fhd'
     if ($null -ne $a.previewSize -and ([string]$a.previewSize).Trim()) { $previewSize = ([string]$a.previewSize).Trim().ToLowerInvariant() }
+    # Title-block text for the merged PDF bookmarks/cover is opt-in: the default
+    # batch plot does no attribute scan at all.
+    $wantReadTitle = $false
+    if ($null -ne $a.readTitle) { $wantReadTitle = [bool]$a.readTitle }
+    $titleTagFilter = ''
+    if ($null -ne $a.titleTag) { $titleTagFilter = ([string]$a.titleTag).Trim() }
     # The layouts batch workflow is driven by the host (one export_pdf per paper
     # layout); this worker op only plots Model space, so previewPng cannot apply
     # there. Say so instead of silently ignoring it.
@@ -3299,6 +3461,18 @@ function Op-BatchPlot {
                     $pngSize = $null
                 }
             }
+            # Optional title-block read, after the plot and before the temporary
+            # copy is closed. A scan failure only warns: the PDF item is already
+            # good and the host falls back to the file name.
+            $titleInfo = $null
+            if ($wantReadTitle) {
+                try {
+                    $titleInfo = Get-BatchPlotTitleInfo -Document $doc -WantedTag $titleTagFilter
+                } catch {
+                    Warn ('reading the title block of ' + $drawingName + ' failed: ' + $_.Exception.Message)
+                    $titleInfo = [ordered]@{ title = ''; titleSource = ''; titleTag = ''; titleBlock = ''; titleCandidates = @() }
+                }
+            }
             $savedAfter = $true
             try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }
             $resultEntry = [ordered]@{
@@ -3325,6 +3499,15 @@ function Op-BatchPlot {
                 $resultEntry['pngPath'] = $pngPath
                 $resultEntry['pngBytes'] = $pngBytes
                 $resultEntry['pngSize'] = $pngSize
+            }
+            # The title fields only exist when the host asked for them, so the
+            # default batch-plot result keeps its old shape.
+            if ($wantReadTitle) {
+                $resultEntry['title'] = [string]$titleInfo.title
+                $resultEntry['titleSource'] = [string]$titleInfo.titleSource
+                $resultEntry['titleTag'] = [string]$titleInfo.titleTag
+                $resultEntry['titleBlock'] = [string]$titleInfo.titleBlock
+                $resultEntry['titleCandidates'] = @($titleInfo.titleCandidates)
             }
             $results.Add($resultEntry)
             $fileOk = 1

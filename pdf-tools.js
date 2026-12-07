@@ -399,10 +399,12 @@ function serializeObjects(objects, { rootId, infoId = null } = {}) {
  * every page gets a bookmark.
  *
  * @param inputs - array of Buffers.
- * @param options.titles - one bookmark title per page (same order as the inputs).
+ * @param options.titles - one bookmark title per input (a multi-page input gets a
+ *   ` (n)` suffix); when omitted, `pageTitles` is used instead.
+ * @param options.pageTitles - one bookmark title per merged page, in page order.
  * @returns the merged PDF as a Buffer.
  */
-export function mergePdfs(inputs, { titles = [] } = {}) {
+export function mergePdfs(inputs, { titles = [], pageTitles = [] } = {}) {
   if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('mergePdfs needs at least one PDF')
   const sources = inputs.map(parsePdf)
   const copied = []
@@ -444,11 +446,15 @@ export function mergePdfs(inputs, { titles = [] } = {}) {
     source.pageOrder.forEach((oldPageId, pageIndex) => {
       const mapped = idMap.get(oldPageId)
       if (mapped === undefined) throw new Error(`page object ${oldPageId} was not copied`)
+      const mergedPageIndex = pageRefs.length
+      const explicitPageTitle = pageTitles[mergedPageIndex]
       pageRefs.push({
         id: mapped,
-        title: titles[sourceIndex] !== undefined
-          ? titles[sourceIndex] + (source.pageOrder.length > 1 ? ` (${pageIndex + 1})` : '')
-          : `Page ${pageRefs.length + 1}`,
+        title: explicitPageTitle !== undefined
+          ? String(explicitPageTitle)
+          : titles[sourceIndex] !== undefined
+            ? titles[sourceIndex] + (source.pageOrder.length > 1 ? ` (${pageIndex + 1})` : '')
+            : `Page ${pageRefs.length + 1}`,
       })
     })
   }

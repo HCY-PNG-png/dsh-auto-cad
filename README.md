@@ -16,7 +16,7 @@
 | `cad_edit` | 按句柄或按图层/类型筛选修改属性、移动、复制、旋转、缩放、镜像、删除；一次调用合并成一个撤销步 |
 | `cad_undo` | 撤销最近的编辑（`_.UNDO`） |
 | `cad_review` | 只读图纸体检，返回按严重程度排序、带示例句柄的问题清单（含文字压线、同半径圆重叠的近似检测；info 提示默认折叠） |
-| `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；面板显示实时进度、可取消 |
+| `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；`titles`/`titleMap` 可指定书签图名；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局、按比例建视口、从图纸空间出 PDF |
 | `cad_frame` | 生成 GB 图框和标题栏（A0–A4），按打印比例自动缩放 |
 | `cad_diff` | 对比两版 DWG 的几何/文字差异（Model/任意布局/all），支持文件夹成对比较、HTML 报告与差异标记 DWG |
@@ -31,11 +31,11 @@
 | `cad_symbol` | 插入 GB 常用符号：表面粗糙度、基准、向视图箭头、剖切符号、中心线标记、形位公差框格、中心孔标记 |
 | `cad_part` | 参数化零件：齿轮、阶梯轴、螺栓/螺母/垫圈/键/销、滚动轴承、弹簧（GB 简化画法，一次出图） |
 | `cad_text` | 批量查找/替换文字（TEXT/MTEXT/块属性），支持正则、统一字高/样式、跨图纸 |
-| `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写 |
+| `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写；xlsx 自动识别表头行、展开合并单元格、选工作表 |
 | `cad_standard` | GB 图层/线型/标注样式/文字样式模板：检查或一键套用 |
 | `cad_pdf` | PDF 工具（纯 JS）：info / merge / extract / split / rotate（旋转）/ reorder（重排）/ stamp（水印页码）/ cover（封面目录页） |
 | `cad_plot_style` | 打印样式与页面设置：列出/检查/套用 CTB/STB（monochrome 出黑白），可批量处理多张 DWG |
-| `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip |
+| `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip；`titleMap`/`titles` 可把标题栏图名写进目录 |
 | `cad_selftest` | 在临时图纸里自测新建/绘图/查询/编辑/撤销/LISP/预览/另存，不碰你的图纸 |
 | `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选）；可传 `file` 直接加载 .lsp，返回真实执行耗时 `acadMs` |
 | `cad_command` | 发送命令行命令并等待执行完成（轮询 CMDACTIVE；只读命令不产生 DWG 备份） |
@@ -312,6 +312,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 
 - **最近出图**：`cad_preview`、`cad_batch_plot`、`cad_file export_pdf` / `cad_layout export` 产生的文件。PNG 显示缩略图，**点击卡片在面板内打开大图预览**（`Esc`、点遮罩或「关闭」退出，预览里可下载）；PDF 显示占位卡，点开提供下载（浏览器页面里还能在新窗口打开，桌面端不提供——被桌面壳拦截）。
 - **操作时间线**：最近 50 条 CAD 调用，含工具名、摘要、耗时、成功/失败；每条带任务名，顶部**任务筛选**按钮可以只看某个任务（如「减速器装配图」）的操作和出图，默认「全部」。
+- **任务常用命令一键重跑**：选中任务后，筛选条下方出现「常用命令」chips（该任务最常用的可重放命令，使用最近一次参数），点一下直接重跑；时间线里可重放的行尾也有 ↻。重跑只对读/出图类工具开放（预览、查询、体检、批量出图、交付包、BOM 导出、字体检查等），绘图/编辑/命令/LISP 不开放；有长任务进行中时按钮禁用。
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
 - PDF 出图（`cad_pdf` / `cad_package` / `cad_batch_plot`）在浏览器里点开时**内嵌预览**（iframe），桌面壳可能不支持内嵌，仍可用「下载 / 在浏览器中打开」；带封面/目录的 PDF 会标注「含封面/目录（N 页前置）」。
 - **刷新**：重新拉数据，按钮左侧显示「更新于 时:分:秒」，手动刷新成功后短暂显示「已刷新」；面板空闲时每 5 秒自动刷新一次，有长任务在跑时每 1 秒刷新（看进度）。
@@ -708,6 +709,41 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## v0.21 新功能：BOM xlsx 智能解析、图名进目录、任务重跑
+
+### BOM 回写更懂 Excel
+
+`cad_bom {action:"writeback", csv:"明细表.xlsx"}` 现在：
+
+- **自动选工作表**：工作簿第一个 sheet 常是说明/封面页；未传 `sheet`/`sheetIndex` 时会比较各 sheet 的表头得分，自动选真正的明细表（返回 `inputMeta.sheetAuto`）。
+- **自动找表头**：跳过合并的标题行、空行，在前 15 行里按「句柄/handle、块名/block、图号/DWGNO、名称、数量、材料…」打分选表头行；可用 `headerRow`（1 起）强制指定。返回 `inputMeta.headerRow/headerRowAuto`。
+- **展开合并单元格**：合并标题/表头/纵向合并的材料列会把左上值填满整个区域（`fillMerged:false` 可关闭），表头不再因为合并空列被跳过。
+- 返回 `inputMeta`（sheet/sheetNames/headerRow/mergedCells/header），dry-run 预览里可直接核对选表、表头行和数据。
+
+```json
+{"action":"writeback","csv":"明细表.xlsx","dryRun":true}
+{"action":"writeback","csv":"明细表.xlsx","sheet":"明细表","headerRow":3,"fillMerged":true}
+```
+
+### 交付包/批量出图：标题栏图名进目录
+
+`cad_batch_plot` 和 `cad_package` 新增 `titles`（按顺序数组）/ `titleMap`（文件名或去扩展名 → 图名）/ `titleFromTitleBlock`（默认：批量出图 false、交付包 true）/ `titleTag`。标题优先级：**显式 titles/titleMap > 标题栏块属性图名 > 文件名**；合并 PDF 书签和交付包封面目录使用同一套标题。
+
+```json
+{"cad_batch_plot":{"paths":["01_输入轴.dwg","07_低速级大齿轮.dwg"],"titleMap":{"01_输入轴":"输入轴","07_低速级大齿轮":"低速级大齿轮"}}}
+{"cad_package":{"paths":["10_减速器装配图.dwg"],"titleMap":{"10_减速器装配图":"减速器装配图"}}}
+```
+
+- 自动读取只认**带属性的 INSERT 块**（TITLE/图纸名称/图名/DWGNAME/DWGNO/名称，Model 和纸布局都扫）；标题栏由“线 + 文字”拼成时读不到，请用 `titleMap` 显式映射（你的 `10_减速器装配图.dwg` 就属于这种）。
+- 文件 `清单.txt` 会为每张图记录「图名」。
+
+### 面板任务一键重跑
+
+- 选中任务后出现「常用命令」chips（该任务最常用的可重放命令，最多 4 个），点击按**最近一次参数**直接重跑；时间线中可重放的行尾有 ↻ 按钮。
+- 只开放读/出图类命令：预览、查询、状态、体检、性能基准、对比、批量出图、交付包、BOM 导出、字体检查（不修）、文件导出 PDF/列表、布局/快照/标准/打印样式/外部参照的 list/check、dry-run 类清理；绘图、编辑、撤销、命令行、LISP、文件写操作不开放。
+- 实现：host 在操作记录里保存参数快照（≤12KB），`POST /dsh-auto-cad/rerun {operationId}` 执行并返回摘要；长任务进行中返回 409。
+- 旧操作记录没有参数快照，不会出现重跑按钮；刷新面板后新产生的操作即可重跑。
+
 ## 问题修复与体验增强（v0.20）
 
 针对旧版《dsh-auto-cad 使用问题总结》P1–P10 与复核发现逐项修复：
@@ -800,10 +836,14 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - `cad_plot_style` 的 `style` 只改布局页面设置，不改图层/图元的打印样式名；`PSTYLEMODE` 不匹配（CTB 图套 STB）时 COM 会逐布局拒绝，需先 `CONVERTPSTYLES`；`paper` 需要布局的打印设备支持对应 ISO 图幅，否则只在结果里 warning。
 - `cad_snapshot` 的快照是磁盘上最后一次保存的版本：未保存修改进不了快照；`restore` 会关闭已打开的目标图纸并丢弃其未保存修改（有 warning）；打开中的目标可能留下两份内容相同的 `restore-before`；旧版无 `.json` 的备份需要显式 `target` 才能恢复；`prune` 只清理当前任务的 `中间/备份`。
 - `cad_batch_plot` 的进度与取消只在面板（Web GUI）里可见/可点；取消在“当前这张图完成后”生效，不是强杀 AutoCAD 打印任务；一次性 worker 模式没有进度帧。
+- `cad_bom` 的 xlsx 解析只支持 OOXML（`.xlsx/.xlsm`），不支持老式 `.xls`、ZIP64、加密工作簿、公式计算（只取缓存值）、日期/百分比格式转换；表头识别是启发式，识别错时用 `headerRow`/`sheet` 强制指定；`fillMerged` 会把纵向合并的文件值复制到每一行。
+- `cad_batch_plot` / `cad_package` 的图名自动读取只认带属性的 INSERT 块；标题栏是线+文字时读不到，请用 `titles`/`titleMap` 显式映射。`titleMap` 的键按文件名或去扩展名匹配（大小写不敏感），同名不同目录时请用数组 `titles`。
+- 面板「常用命令」重跑只对 v0.21 之后记录的操作生效（旧记录没有参数快照）；白名单外的工具不出现按钮/接口返回 409；单次参数快照上限 12KB，超限不可重跑；有长任务进行中时重跑被拒绝。
+- 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
 
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`parts/`、`cad-worker.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`parts/`、`cad-worker.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

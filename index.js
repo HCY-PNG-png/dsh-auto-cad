@@ -29,6 +29,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
+import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell } from './bom-tools.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 
@@ -913,6 +914,7 @@ const PANEL_ROUTES = {
   cancel: '/dsh-auto-cad/cancel',
   thumb: '/dsh-auto-cad/thumb',
   report: '/dsh-auto-cad/report',
+  rerun: '/dsh-auto-cad/rerun',
 }
 
 let pluginVersion = '0.12.0'
@@ -1223,8 +1225,54 @@ function panelSummary(op, args) {
   return summary.length > 160 ? `${summary.slice(0, 157)}…` : summary
 }
 
-function collectPanelPlot(op, args, value) {
-  if (!value || value.ok !== true) return null
+// ---------------------------------------------------------- panel rerun rules
+// Only read-mostly tools may be replayed from the panel: replaying a drawing
+// edit without the user asking again would be dangerous, so those stay out.
+const RERUN_POLICIES = {
+  cad_preview: () => true,
+  cad_status: () => true,
+  cad_query: () => true,
+  cad_review: () => true,
+  cad_bench: () => true,
+  cad_diff: () => true,
+  cad_batch_plot: () => true,
+  cad_package: () => true,
+  cad_pdf: () => true,
+  cad_bom: args => (args?.action ?? 'extract') === 'extract',
+  cad_fonts: args => args?.fix !== true,
+  cad_workspace: args => ['current', 'list'].includes(String(args?.action ?? 'current')),
+  cad_layout: args => String(args?.action ?? 'list') === 'list',
+  cad_snapshot: args => String(args?.action ?? 'list') === 'list',
+  cad_standard: args => String(args?.action ?? 'check') === 'check',
+  cad_plot_style: args => ['list', 'check'].includes(String(args?.action ?? 'check')),
+  cad_xref: args => String(args?.action ?? 'list') === 'list',
+  cad_file: args => ['export_pdf', 'list'].includes(String(args?.action)),
+  cad_clean: args => args?.dryRun === true,
+  cad_text: args => args?.dryRun === true,
+  cad_batch_attr: args => args?.dryRun === true,
+  cad_rename: args => args?.dryRun === true,
+}
+const PANEL_RERUN_ARGS_LIMIT = 12000
+
+function isRerunAllowed(tool, args) {
+  const policy = RERUN_POLICIES[String(tool ?? '')]
+  if (!policy) return false
+  try { return policy(args ?? {}) === true } catch { return false }
+}
+
+/** Keep a JSON-safe args snapshot when it is small enough to replay later. */
+function compactRerunArgs(args) {
+  if (!args || typeof args !== 'object') return null
+  try {
+    const text = JSON.stringify(args)
+    if (text.length > PANEL_RERUN_ARGS_LIMIT) return null
+    const cloned = JSON.parse(text)
+    if (!cloned || typeof cloned !== 'object' || Array.isArray(cloned)) return null
+    return cloned
+  } catch { return null }
+}
+
+function collectPanelPlot(op, args, value) {  if (!value || value.ok !== true) return null
   const a = args ?? {}
   let plot = null
   if (op === 'preview' && value.path) {
@@ -1296,6 +1344,7 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
     const task = panelTaskName(exec)
     if (task) panelState.currentTask = task
     const tool = OP_TOOL_NAME[op] ?? `cad_${op}`
+    const rerunArgs = isRerunAllowed(tool, args) ? compactRerunArgs(args) : null
     const operation = {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       at: new Date().toISOString(),
@@ -1306,6 +1355,8 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
       summary: ok ? panelSummary(op, args) : String(error?.message ?? '调用失败').slice(0, 200),
       action: args?.action ?? null,
       layout: args?.layout ?? null,
+      rerunable: Boolean(rerunArgs),
+      ...(rerunArgs ? { args: rerunArgs } : {}),
     }
     panelState.operations.unshift(operation)
     panelState.operations = panelState.operations.slice(0, PANEL_OPERATION_LIMIT)
@@ -1346,6 +1397,88 @@ function panelTaskList() {
   return names
 }
 
+/** Up to four replayable commands per task, most frequent first. */
+function panelTaskCommands() {
+  const byTask = new Map()
+  for (const operation of panelState.operations) {
+    if (!operation.task || operation.ok !== true || operation.rerunable !== true || !operation.args) continue
+    let group = byTask.get(operation.task)
+    if (!group) { group = new Map(); byTask.set(operation.task, group) }
+    const entry = group.get(operation.tool)
+    if (entry) entry.count += 1
+    else {
+      group.set(operation.tool, {
+        tool: operation.tool,
+        operationId: operation.id,
+        summary: operation.summary,
+        count: 1,
+        at: operation.at,
+      })
+    }
+  }
+  const result = {}
+  for (const [task, group] of byTask.entries()) {
+    result[task] = [...group.values()]
+      .sort((a, b) => b.count - a.count || String(b.at).localeCompare(String(a.at)))
+      .slice(0, 4)
+  }
+  return result
+}
+
+/** Read a small JSON request body; the panel rerun route uses this. */
+function readRequestJson(request, limit = 20000) {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    request.setEncoding?.('utf8')
+    request.on('data', (chunk) => {
+      body += chunk
+      if (body.length > limit) {
+        reject(new Error('请求体过大'))
+        request.destroy()
+      }
+    })
+    request.on('end', () => {
+      try { resolve(body ? JSON.parse(body) : {}) } catch { reject(new Error('请求体不是合法 JSON')) }
+    })
+    request.on('error', reject)
+  })
+}
+
+async function panelRerunResponse(operationId) {
+  const operation = panelState.operations.find(item => item.id === operationId)
+  if (!operation) {
+    return { status: 404, payload: { ok: false, error: '找不到这条操作记录（面板历史可能已刷新）' } }
+  }
+  if (operation.rerunable !== true || !operation.args) {
+    return { status: 409, payload: { ok: false, error: '这条操作没有保存可重放参数，不能直接重跑' } }
+  }
+  if (!isRerunAllowed(operation.tool, operation.args)) {
+    return { status: 409, payload: { ok: false, error: `工具 ${operation.tool} 不在可重跑白名单里` } }
+  }
+  if (activeJob) {
+    return { status: 409, payload: { ok: false, error: '有长任务进行中，等它完成后再重跑' } }
+  }
+  const tool = tools.find(item => item.name === operation.tool)
+  if (!tool || typeof tool.execute !== 'function') {
+    return { status: 501, payload: { ok: false, error: `工具 ${operation.tool} 不存在或不可调用` } }
+  }
+  const started = Date.now()
+  try {
+    await tool.execute(operation.args, { signal: undefined })
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        tool: operation.tool,
+        summary: operation.summary,
+        elapsedMs: Date.now() - started,
+      },
+    }
+  } catch (error) {
+    return { status: 500, payload: { ok: false, error: String(error?.message ?? error) } }
+  }
+}
+
 function panelPayload() {
   maybeRefreshThumb()
   return {
@@ -1357,10 +1490,13 @@ function panelPayload() {
     activeJob: panelActiveJob(),
     drawingThumb: panelThumbPayload(),
     reportEndpoint: PANEL_ROUTES.report,
+    rerunEndpoint: PANEL_ROUTES.rerun,
+    taskCommands: panelTaskCommands(),
     tasks: panelTaskList(),
-    operations: panelState.operations.slice(0, 50).map(operation => ({
+    operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
       ...operation,
       task: operation.task ?? null,
+      rerunable: operation.rerunable === true,
     })),
     plots: panelState.plots.slice(0, 24).map(plot => ({
       id: plot.id,
@@ -1564,6 +1700,46 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板报告路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.rerun,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => {
+            response.writeHead(status, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            response.end(JSON.stringify(value))
+          }
+          if (request.method !== 'POST') {
+            writeJson(405, { ok: false, error: 'POST required' })
+            return
+          }
+          const origin = request.headers.origin
+          if (origin) {
+            let sameOrigin = false
+            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
+            if (!sameOrigin) {
+              writeJson(403, { ok: false, error: 'cross-origin rerun refused' })
+              return
+            }
+          }
+          try {
+            const body = await readRequestJson(request)
+            const operationId = typeof body?.operationId === 'string' ? body.operationId.trim() : ''
+            if (!operationId) {
+              writeJson(400, { ok: false, error: 'operationId is required' })
+              return
+            }
+            const result = await panelRerunResponse(operationId)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板重跑路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -2894,7 +3070,7 @@ function buildCoverPdf(buffer, { title = '', subtitle = '', author = '', date = 
     const match = mainOutlines.find(entry => entry.pageIndex === index)
     return match ? match.title : `Page ${index + 1}`
   })
-  const mergedBuffer = mergePdfs([...frontPages, buffer], { titles: [...frontTitles, ...mainTitles] })
+  const mergedBuffer = mergePdfs([...frontPages, buffer], { pageTitles: [...frontTitles, ...mainTitles] })
   return {
     buffer: mergedBuffer,
     pages: pageCount + frontPages.length,
@@ -3159,6 +3335,55 @@ async function runPdfTool(args, exec) {
   throw new Error('action 必须是 info、merge、extract、split、stamp、cover、rotate 或 reorder')
 }
 
+// ------------------------------------------------------------ package titles
+/** Normalize `titles` (array or {file/stem: title}) for the PDF bookmarks. */
+function normalizeTitleOverrides(value) {
+  if (Array.isArray(value)) {
+    return { list: value.map(item => String(item ?? '').trim()), map: null }
+  }
+  if (value && typeof value === 'object') {
+    const map = new Map()
+    for (const [key, title] of Object.entries(value)) {
+      const name = String(title ?? '').trim()
+      if (!name) continue
+      map.set(titleKey(key), name)
+      map.set(String(key).toLowerCase(), name)
+    }
+    return { list: null, map: map.size > 0 ? map : null }
+  }
+  return null
+}
+
+/** Combine the `titles` array and `titleMap` object tool parameters. */
+function combineTitleOverrides(titlesArray, titleMap) {
+  const fromArray = Array.isArray(titlesArray) ? titlesArray.map(item => String(item ?? '').trim()) : null
+  const fromMap = normalizeTitleOverrides(titleMap)
+  if (!fromArray && !fromMap) return null
+  return {
+    list: fromArray,
+    map: fromMap?.map ?? null,
+  }
+}
+
+function titleKey(value) {
+  const base = path.basename(String(value ?? '').trim())
+  return base.replace(/\.(dwg|dxf|dwt)$/i, '').toLowerCase()
+}
+
+function resolveTitleOverride(overrides, name, index) {
+  if (!overrides) return ''
+  if (overrides.map) {
+    const key = titleKey(name)
+    if (overrides.map.has(key)) return overrides.map.get(key)
+    return overrides.map.get(String(name ?? '').toLowerCase()) ?? ''
+  }
+  if (overrides.list) {
+    const value = overrides.list[index]
+    return value ? String(value).trim() : ''
+  }
+  return ''
+}
+
 /** One-click deliverable package: merged PDF + lower-version DWGs (+DXF) + report + zip. */
 async function runPackage(args, exec) {
   const started = Date.now()
@@ -3200,12 +3425,27 @@ async function runPackage(args, exec) {
     try {
       const batchTool = tools.find(tool => tool.name === 'cad_batch_plot')
       if (!batchTool) throw new Error('cad_batch_plot 工具不可用')
-      const plot = await batchTool.execute({ paths, name: path.join(packageDir, `${safeName}.pdf`), merge: true }, exec)
+      const plot = await batchTool.execute({
+        paths,
+        name: path.join(packageDir, `${safeName}.pdf`),
+        merge: true,
+        ...(args.titles !== undefined ? { titles: args.titles } : {}),
+        ...(args.titleMap !== undefined ? { titleMap: args.titleMap } : {}),
+        ...(args.titleTag ? { titleTag: args.titleTag } : {}),
+        ...(args.titleFromTitleBlock === false ? {} : { titleFromTitleBlock: true }),
+      }, exec)
       pdf = {
         path: plot.merged?.path ?? null,
         pages: plot.merged?.pages ?? null,
         bytes: plot.merged?.bytes ?? null,
         drawings: Array.isArray(plot.items) ? plot.items.length : 0,
+        titles: Array.isArray(plot.items) ? plot.items.map(item => item.title ?? '') : [],
+        items: Array.isArray(plot.items)
+          ? plot.items.map(item => ({ drawing: item.drawing, title: item.title ?? '', titleSource: item.titleSource ?? '' }))
+          : [],
+      }
+      if (Array.isArray(plot.warnings)) {
+        for (const warning of plot.warnings) failures.push({ stage: 'pdf-warning', error: warning })
       }
       plotIntermediate = plot.workspace?.outputDir ?? null
       if (wantCover && pdf?.path && existsSync(pdf.path)) {
@@ -3328,6 +3568,10 @@ async function runPackage(args, exec) {
   } catch { }
 
   const created = new Date()
+  const pdfTitleByName = new Map()
+  for (const item of Array.isArray(pdf?.items) ? pdf.items : []) {
+    if (item?.drawing && item?.title) pdfTitleByName.set(titleKey(item.drawing), item.title)
+  }
   const reportLines = [
     `交付包：${safeName}`,
     `生成时间：${created.toLocaleString('zh-CN', { hour12: false })}`,
@@ -3345,6 +3589,8 @@ async function runPackage(args, exec) {
   for (const item of dwgs) {
     reportLines.push(`- ${item.name}`)
     reportLines.push(`    源文件：${item.source}`)
+    const reportTitle = pdfTitleByName.get(titleKey(item.source))
+    if (reportTitle) reportLines.push(`    图名：${reportTitle}`)
     reportLines.push(`    DWG：${item.dwgPath ?? '未生成'}`)
     if (item.fonts) {
       if (item.fonts.error) reportLines.push(`    字体检查：失败（${item.fonts.error}）`)
@@ -3878,9 +4124,47 @@ async function runBomWriteback(args, exec) {
   if (!existsSync(csvPath)) throw new Error(`文件不存在：${csvPath}`)
   const isXlsx = /\.(xlsx|xlsm)$/i.test(csvPath)
   let rows
+  let inputMeta = { format: isXlsx ? 'xlsx' : 'csv' }
+  const keyTagForDetect = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : ''
   if (isXlsx) {
     try {
-      rows = readXlsxSheetRows(readFileSync(csvPath))
+      const buffer = readFileSync(csvPath)
+      const sheetName = typeof args.sheet === 'string' && args.sheet.trim() ? args.sheet.trim() : undefined
+      const sheetIndex = Number.isFinite(Number(args.sheetIndex)) && Number(args.sheetIndex) >= 1
+        ? Math.trunc(Number(args.sheetIndex))
+        : undefined
+      const fillMerged = args.fillMerged !== false
+      let parsed
+      if (sheetName || sheetIndex) {
+        parsed = readXlsxSheet(buffer, { sheet: sheetName ?? sheetIndex, fillMerged })
+      } else {
+        // No sheet given: pick the sheet whose header row scores best (a BOM
+        // workbook often starts with a 说明/封面 sheet and the table is on the
+        // second one). Ties go to the longer sheet.
+        parsed = readXlsxSheet(buffer, { fillMerged })
+        let best = parsed
+        let bestScore = detectHeaderRow(parsed.rows, { keyTag: keyTagForDetect }).score ?? 0
+        for (const name of parsed.sheetNames ?? []) {
+          if (name === parsed.sheetName) continue
+          let candidate
+          try { candidate = readXlsxSheet(buffer, { sheet: name, fillMerged }) } catch { continue }
+          if (!Array.isArray(candidate.rows) || candidate.rows.length < 2) continue
+          const score = detectHeaderRow(candidate.rows, { keyTag: keyTagForDetect }).score ?? 0
+          if (score > bestScore || (score === bestScore && candidate.rows.length > best.rows.length)) {
+            best = candidate
+            bestScore = score
+          }
+        }
+        if (best !== parsed) inputMeta.sheetAuto = true
+        parsed = best
+      }
+      rows = parsed.rows
+      inputMeta = {
+        ...inputMeta,
+        sheet: parsed.sheetName,
+        sheetNames: parsed.sheetNames,
+        mergedCells: Array.isArray(parsed.merges) ? parsed.merges.length : 0,
+      }
     } catch (error) {
       throw new Error(`无法读取 Excel 文件：${error.message}`)
     }
@@ -3888,25 +4172,47 @@ async function runBomWriteback(args, exec) {
     rows = parseCsvText(readFileSync(csvPath, 'utf8'))
   }
   if (rows.length < 2) throw new Error(isXlsx ? 'Excel 明细表里没有数据行' : 'CSV 里没有数据行')
-  const header = rows[0].map(cell => String(cell).trim())
-  const handleIndex = header.findIndex(cell => cell === '句柄' || cell.toLowerCase() === 'handle')
-  const blockIndex = header.findIndex(cell => cell === '块名' || cell.toLowerCase() === 'block')
+  let headerRowIndex = 0
+  let headerRowAuto = false
+  if (Number.isFinite(Number(args.headerRow)) && Number(args.headerRow) >= 1) {
+    headerRowIndex = Math.min(rows.length - 1, Math.trunc(Number(args.headerRow)) - 1)
+  } else {
+    const detected = detectHeaderRow(rows, { keyTag: keyTagForDetect })
+    headerRowIndex = detected.index >= 0 ? detected.index : 0
+    headerRowAuto = true
+  }
+  const headerRow = Array.isArray(rows[headerRowIndex]) ? rows[headerRowIndex] : []
+  const header = headerRow.map(cell => String(cell).trim())
+  const normalizedHeader = header.map(cell => normalizeHeaderCell(cell))
+  inputMeta = {
+    ...inputMeta,
+    headerRow: headerRowIndex + 1,
+    headerRowAuto,
+    header: header.filter(Boolean),
+  }
+  const handleIndex = normalizedHeader.findIndex(cell => cell === '句柄' || cell === 'handle')
+  const blockIndex = normalizedHeader.findIndex(cell => cell === '块名' || cell === 'block')
   const keyTag = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : ''
-  const keyIndex = keyTag ? header.findIndex(cell => cell.toLowerCase() === keyTag.toLowerCase()) : -1
-  if (keyTag && keyIndex < 0) throw new Error(`表格缺少「${keyTag}」列；无法按该属性匹配`)
+  const normalizedKey = normalizeHeaderCell(keyTag)
+  const keyIndex = keyTag ? normalizedHeader.findIndex(cell => cell === normalizedKey) : -1
+  if (keyTag && keyIndex < 0) throw new Error(`表格缺少「${keyTag}」列；无法按该属性匹配（表头：${header.filter(Boolean).join('、')}）`)
   if (!keyTag && handleIndex < 0) {
     throw new Error('表格缺少“句柄”列；没有句柄时请传 key:"DWGNO" 之类的属性名，按属性值匹配')
   }
   const blockFilter = typeof args.block === 'string' && args.block.trim() ? args.block.trim() : ''
-  const tagColumns = header
-    .map((name, index) => ({ name, index }))
-    .filter(column => column.name
-      && column.index !== handleIndex
-      && column.index !== blockIndex
-      && column.index !== keyIndex)
+  const tagColumns = []
+  const seenColumns = new Set()
+  header.forEach((name, index) => {
+    if (!name || index === handleIndex || index === blockIndex || index === keyIndex) return
+    const columnKey = normalizeHeaderCell(name)
+    if (!columnKey || seenColumns.has(columnKey)) return
+    if (columnKey === '句柄' || columnKey === 'handle' || columnKey === '块名' || columnKey === 'block') return
+    seenColumns.add(columnKey)
+    tagColumns.push({ name, index })
+  })
   if (tagColumns.length === 0) throw new Error('表格没有可写回的属性列')
   const planRows = []
-  for (const row of rows.slice(1)) {
+  for (const row of rows.slice(headerRowIndex + 1)) {
     const attributes = {}
     for (const column of tagColumns) attributes[column.name] = String(row[column.index] ?? '')
     if (keyTag) {
@@ -3940,6 +4246,7 @@ async function runBomWriteback(args, exec) {
       dryRun: true,
       mode,
       inputFormat: isXlsx ? 'xlsx' : 'csv',
+      inputMeta,
       input: csvPath,
       csv: csvPath,
       columns: tagColumns.map(column => column.name),
@@ -3964,6 +4271,7 @@ async function runBomWriteback(args, exec) {
     dryRun: false,
     mode,
     inputFormat: isXlsx ? 'xlsx' : 'csv',
+    inputMeta,
     input: csvPath,
     csv: csvPath,
     columns: tagColumns.map(column => column.name),
@@ -4929,6 +5237,7 @@ const tools = [
       + 'merge=false 时只出单张裁切 PDF 到 交付/。marginMm 可在裁切时额外留边（默认 0）。\n'
       + 'previewPng=true 时每张图在出 PDF 后再出一张 PNG（默认 fhd），放在 中间/出图-*/预览/ 下并在结果里返回预览路径，用于目视核对交付件。\n'
       + 'layouts 模式忽略 previewPng（布局页要 PNG 请用 cad_file export_pdf previewPng 单张出）。\n'
+      + 'titles（数组按顺序）或 titleMap（{文件名或去扩展名: 图名}）可按图纸指定书签/目录标题；titleFromTitleBlock=true 时自动读标题栏块属性图名。\n'
       + '只支持模型空间；出图过程不会保存或修改原图纸（临时副本 + 命令行 -PLOT 不保存页面设置）。',
     parameters: {
       drawings: {
@@ -4978,6 +5287,23 @@ const tools = [
         type: 'string',
         description: 'previewPng 的 PNG 分辨率档位，默认 fhd（也可 hd/qhd/4k）。',
       },
+      titles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '按图纸顺序指定 PDF 书签标题（与 drawings+paths 顺序一致）；缺项回退标题栏/文件名。',
+      },
+      titleMap: {
+        type: 'object',
+        description: '按文件名/去扩展名映射图名，例如 {"10_减速器装配图":"减速器装配图"}；优先于标题栏自动读取。',
+      },
+      titleFromTitleBlock: {
+        type: 'boolean',
+        description: '是否从临时副本的标题栏块属性读图名（默认 false；读不到回退文件名）。',
+      },
+      titleTag: {
+        type: 'string',
+        description: 'titleFromTitleBlock=true 时指定属性 tag（如 TITLE、DWGNO）；省略自动识别。',
+      },
     },
     output,
     timeoutMs: 600000,
@@ -4995,6 +5321,8 @@ const tools = [
       if (layout !== 'Model') {
         throw new Error('cad_batch_plot 目前只支持 Model（模型空间）；图纸空间请用 cad_file export_pdf。')
       }
+      const titleOverrides = combineTitleOverrides(args.titles, args.titleMap)
+      const readTitle = args.titleFromTitleBlock === true
       const job = startActiveJob('batch_plot', drawings.length + paths.length, '')
       try {
       const marginMm = Number.isFinite(args.marginMm) ? Math.min(Math.max(Number(args.marginMm), 0), 20) : 0
@@ -5016,6 +5344,7 @@ const tools = [
         layout,
         cancelFile: job.cancelFile,
         ...(args.previewPng === true ? { previewPng: true, previewSize: args.previewSize ?? 'fhd' } : {}),
+        ...(readTitle ? { readTitle: true, ...(args.titleTag ? { titleTag: String(args.titleTag) } : {}) } : {}),
       }, exec)
       const cancelled = raw.cancelled === true
       if (cancelled) {
@@ -5027,7 +5356,9 @@ const tools = [
       const failures = [...workerFailures]
       const items = []
       const mergeInputs = []
-      for (const result of Array.isArray(raw.results) ? raw.results : []) {
+      const rawResults = Array.isArray(raw.results) ? raw.results : []
+      for (let resultIndex = 0; resultIndex < rawResults.length; resultIndex += 1) {
+        const result = rawResults[resultIndex]
         const item = { ...result }
         try {
           const source = readFileSync(result.pdfPath)
@@ -5041,7 +5372,13 @@ const tools = [
           item.croppedPath = croppedPath
           item.pageSizeMm = [Math.round(cropped.widthMm * 100) / 100, Math.round(cropped.heightMm * 100) / 100]
           item.cropped = cropped.cropped
-          const title = String(result.name ?? '').replace(/\.(dwg|dxf|dwt)$/i, '')
+          const fallbackTitle = String(result.name ?? '').replace(/\.(dwg|dxf|dwt)$/i, '')
+          const overrideTitle = resolveTitleOverride(titleOverrides, result.name, resultIndex)
+          const blockTitle = typeof result.title === 'string' ? result.title.trim() : ''
+          const title = overrideTitle || blockTitle || fallbackTitle
+          item.title = title
+          item.titleSource = overrideTitle ? 'titles' : blockTitle ? 'title-block' : 'filename'
+          item.titleBlock = result.titleBlock ?? ''
           mergeInputs.push({ buffer: cropped.buffer, title })
           items.push(item)
         } catch (error) {
@@ -5078,6 +5415,9 @@ const tools = [
         merged: mergedResult,
         items: items.map(item => ({
           drawing: item.name,
+          title: item.title ?? null,
+          titleSource: item.titleSource ?? null,
+          titleBlock: item.titleBlock ?? null,
           sheet: item.sheet,
           plotSheet: item.plotSheet,
           media: item.media,
@@ -5095,6 +5435,7 @@ const tools = [
         previews: items
           .filter(item => item.pngPath)
           .map(item => ({ drawing: item.name, path: item.pngPath, bytes: item.pngBytes ?? null })),
+        titles: items.map(item => item.title ?? null),
         failures,
         ...(cancelled
           ? { warnings: [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] }
@@ -6499,6 +6840,7 @@ const tools = [
       + '  format="csv"（默认，Excel 可直接打开）或 "xlsx"（直接生成 Excel 工作簿：明细表 sheet + 每个 AutoCAD 表格一个 sheet）。\n'
       + 'action="writeback"：读回 cad_bom 导出的 CSV 或 XLSX（Excel 里改完直接写回），把每行的属性列写回块参照；默认按「句柄」列匹配，'
       + '也可以传 key="DWGNO" 按某个属性的值反向匹配（表格里要有该列，不必带句柄）；\n'
+      + '  xlsx 会自动识别表头行（可跳过合并的标题行/空行）并展开合并单元格，可用 sheet/sheetIndex 选工作表、headerRow 指定表头行；\n'
       + '  默认 dryRun=true 只预览，dryRun=false 才写入（会先备份并保存）。\n'
       + 'CSV 用 UTF-8 BOM + CRLF 写入，Excel 双击打开中文不乱码；默认落到当前任务的 交付/。' + SERIAL_RULE,
     parameters: {
@@ -6531,7 +6873,23 @@ const tools = [
       },
       csv: {
         type: 'string',
-        description: 'writeback：要写回的 CSV 或 XLSX 路径（相对路径按会话工作区解析）；xlsx 读取第一个工作表。',
+        description: 'writeback：要写回的 CSV 或 XLSX 路径（相对路径按会话工作区解析）。',
+      },
+      sheet: {
+        type: 'string',
+        description: 'writeback：xlsx 的工作表名（默认第一个工作表；大小写不敏感）。',
+      },
+      sheetIndex: {
+        type: 'integer',
+        description: 'writeback：xlsx 的工作表序号（1 起）；与 sheet 二选一，sheet 优先。',
+      },
+      headerRow: {
+        type: 'integer',
+        description: 'writeback：表头所在行（1 起）；省略时自动识别（可跳过合并标题行/空行）。',
+      },
+      fillMerged: {
+        type: 'boolean',
+        description: 'writeback：是否把合并单元格的左上值填满整个合并区域（默认 true，适合表头/纵向合并的材料列）。',
       },
       key: {
         type: 'string',
@@ -6720,6 +7078,23 @@ const tools = [
       toc: {
         type: 'boolean',
         description: '封面是否带目录页，默认 true。',
+      },
+      titles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '按 paths 顺序指定目录图名；缺项回退标题栏/文件名。',
+      },
+      titleMap: {
+        type: 'object',
+        description: '按文件名/去扩展名映射目录图名，例如 {"10_减速器装配图":"减速器装配图"}；最可靠（标题栏是线+文字的图纸用这个）。',
+      },
+      titleFromTitleBlock: {
+        type: 'boolean',
+        description: '是否尝试从图纸标题栏块属性读图名进目录，默认 true；读不到回退显式 titles/titleMap 或文件名。',
+      },
+      titleTag: {
+        type: 'string',
+        description: 'titleFromTitleBlock 时指定属性 tag（如 TITLE、DWGNO）；省略自动识别。',
       },
       watermark: {
         type: 'string',

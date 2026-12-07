@@ -86,6 +86,15 @@ window.__ModuleLoader__.load({
 .cadp-taskchip:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-taskchip:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-taskchip-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 14%,var(--dsw-alias-bg-layer-1,#fff));border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 45%,var(--dsw-alias-border-l2,#d1d5db));color:var(--dsw-alias-label-primary,#111827);font-weight:600}
+/* Frequent commands of the selected task: same row width as the task bar. */
+.cadp-commands{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 12px}
+.cadp-commands-label{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-cmdchip{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;padding:3px 9px;border-radius:999px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 7%,var(--dsw-alias-bg-layer-1,#fff));color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:11px;line-height:1.5;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,opacity .15s ease}
+.cadp-cmdchip:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 15%,var(--dsw-alias-bg-layer-1,#fff));border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 45%,var(--dsw-alias-border-l2,#d1d5db));color:var(--dsw-alias-label-primary,#111827)}
+.cadp-cmdchip:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-cmdchip[disabled]{opacity:.58;cursor:default}
+.cadp-cmdchip[disabled]:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 7%,var(--dsw-alias-bg-layer-1,#fff));border-color:var(--dsw-alias-border-l2,#d1d5db);color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-cmdchip-text{min-width:0;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cadp-row-task{font-size:10px;padding:1px 7px;border-radius:999px;background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;max-width:130px;overflow:hidden;text-overflow:ellipsis}
 .cadp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
 .cadp-card{appearance:none;-webkit-appearance:none;display:flex;flex-direction:column;min-width:0;margin:0;padding:0;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;text-align:left;overflow:hidden;cursor:zoom-in;transition:border-color .16s ease,box-shadow .16s ease,transform .16s ease}
@@ -109,6 +118,12 @@ window.__ModuleLoader__.load({
 .cadp-row-summary{font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .cadp-row-ms{font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-row-ms-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
+/* Right end of a timeline row: elapsed time plus the optional rerun button. */
+.cadp-row-end{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0}
+.cadp-row-rerun{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:0 0 auto;padding:0;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,opacity .15s ease}
+.cadp-row-rerun:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l2,#d1d5db);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-row-rerun:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-row-rerun[disabled]{opacity:.5;cursor:default;background:transparent;border-color:transparent}
 .cadp-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(6,9,20,.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
 .cadp-dialog{display:flex;flex-direction:column;width:min(1120px,94vw);max-height:90vh;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#e5e7eb));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#fff));color:var(--dsw-alias-label-primary,#111827);box-shadow:0 28px 70px rgba(3,7,18,.5)}
 .cadp-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
@@ -231,9 +246,15 @@ window.__ModuleLoader__.load({
       const [confirming, setConfirming] = React.useState(false)
       const [cancelling, setCancelling] = React.useState(false)
       const [exporting, setExporting] = React.useState(false)
+      // The id of the operation whose rerun request is in flight (null when
+      // idle); one at a time, so every rerun control can be disabled.
+      const [rerunning, setRerunning] = React.useState(null)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
+      // State alone cannot stop two clicks dispatched before the next render;
+      // the ref makes the "only one rerun at a time" rule hold within a tick.
+      const rerunBusy = React.useRef(false)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -354,6 +375,58 @@ window.__ModuleLoader__.load({
         }
       }, [data])
 
+      // Re-run a recorded operation with the parameters the host logged for it.
+      // The panel sends only the operation id; the host decides what may be
+      // replayed (`rerunable`) and what a rerun means for each tool. Accepts
+      // both a timeline operation (`id`) and a task-command entry
+      // (`operationId`) so chips and rows share one callback.
+      const rerunOperation = React.useCallback(async (operation) => {
+        const operationId = typeof operation?.operationId === 'string' && operation.operationId
+          ? operation.operationId
+          : (typeof operation?.id === 'string' ? operation.id : '')
+        // `rerunEndpoint` is advertised by newer hosts only; the chips row and
+        // the row buttons are not rendered when it is missing, so this is a
+        // guard for a stale click rather than a normal path.
+        const endpoint = typeof data?.rerunEndpoint === 'string' ? data.rerunEndpoint : ''
+        if (!operationId) return
+        if (!endpoint) {
+          setNotice('重跑失败：当前插件版本不支持重跑')
+          return
+        }
+        if (rerunBusy.current) return
+        rerunBusy.current = true
+        setRerunning(operationId)
+        try {
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ operationId }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) {
+            const reason = payload?.error
+              || (response.status === 404 ? '当前插件版本不支持重跑' : `HTTP ${response.status}`)
+            throw new Error(reason)
+          }
+          const summary = typeof payload?.summary === 'string' && payload.summary.trim()
+            ? payload.summary.trim()
+            : (typeof operation?.summary === 'string' ? operation.summary : '')
+          setNotice(summary ? `已重跑：${summary}` : '已重跑')
+          // Refresh so the new operation and its plots show up in the lists;
+          // the refresh result is what the notice refers to.
+          load(true)
+        } catch (rerunError) {
+          setNotice(`重跑失败：${rerunError?.message || '无法连接插件面板接口'}`)
+        } finally {
+          // Always re-arm the controls, including on network failure, so the
+          // user can retry instead of being left with a dead button.
+          rerunBusy.current = false
+          setRerunning(null)
+        }
+      }, [data, load])
+
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
@@ -392,7 +465,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, notice, load, requestReload, cancelJob, exportReport }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, notice, load, requestReload, cancelJob, exportReport, rerunOperation }
     }
 
     function RefreshIcon({ spinning }) {
@@ -695,8 +768,17 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'cadp-btn', onClick: onClose }, '关闭'))))
     }
 
-    function TimelineRow({ operation }) {
+    // A row stays presentational: the rerun callback is passed down from
+    // CadPanel, and the button exists only when the host marks the operation
+    // replayable and advertises a rerun endpoint.
+    function TimelineRow({ operation, rerunning, onRerun }) {
       const status = operation.ok ? '成功' : '失败'
+      const canRerun = operation.rerunable === true && typeof onRerun === 'function'
+      const isRerunning = canRerun && rerunning === operation.id
+      const busy = Boolean(rerunning)
+      const rerunTitle = isRerunning
+        ? '正在重跑…'
+        : busy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
       return h('div', { className: 'cadp-row', title: `${status} · ${operation.tool} · ${operation.ms} ms` },
         h('span', { className: 'cadp-row-time' }, formatTime(operation.at).split(' ').pop()),
         h('div', { className: 'cadp-row-main' },
@@ -709,9 +791,21 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cadp-row-tool' }, operation.tool),
           operation.task ? h('span', { className: 'cadp-row-task', title: `任务：${operation.task}` }, operation.task) : null,
           h('span', { className: 'cadp-row-summary', title: operation.summary }, operation.summary)),
-        h('span', {
-          className: operation.ok ? 'cadp-row-ms' : 'cadp-row-ms cadp-row-ms-bad',
-        }, `${operation.ms} ms`))
+        h('div', { className: 'cadp-row-end' },
+          h('span', {
+            className: operation.ok ? 'cadp-row-ms' : 'cadp-row-ms cadp-row-ms-bad',
+          }, `${operation.ms} ms`),
+          canRerun ? h('button', {
+            type: 'button',
+            className: 'cadp-row-rerun',
+            onClick: () => onRerun(operation),
+            disabled: busy,
+            title: rerunTitle,
+            'aria-label': isRerunning ? `正在重跑 ${operation.tool}` : `重跑 ${operation.tool}，用上次记录的参数`,
+            'aria-busy': isRerunning ? 'true' : undefined,
+          }, isRerunning
+            ? h(RefreshIcon, { spinning: true })
+            : h('span', { 'aria-hidden': 'true' }, '↻')) : null))
     }
 
     function EmptyState({ text }) {
@@ -719,7 +813,7 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, notice, load, requestReload, cancelJob, exportReport } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, notice, load, requestReload, cancelJob, exportReport, rerunOperation } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
       const closePreview = React.useCallback(() => setPreview(null), [])
@@ -741,6 +835,24 @@ window.__ModuleLoader__.load({
       }, [taskFilter])
       const visiblePlots = React.useMemo(() => plots.filter(matchesTask), [plots, matchesTask])
       const visibleOperations = React.useMemo(() => operations.filter(matchesTask), [operations, matchesTask])
+      // Rerun is a host-advertised extra: both `rerunEndpoint` (the POST route)
+      // and `taskCommands` (the per-task frequent commands) are new fields, and
+      // without them the whole rerun UI stays hidden on older hosts.
+      const rerunEndpoint = typeof data?.rerunEndpoint === 'string' ? data.rerunEndpoint : ''
+      const canRerun = Boolean(rerunEndpoint)
+      const taskCommands = data && typeof data.taskCommands === 'object' && !Array.isArray(data.taskCommands)
+        ? data.taskCommands
+        : null
+      const taskCommandList = React.useMemo(() => {
+        if (!canRerun || !taskCommands || taskFilter === 'all') return []
+        const list = taskCommands[taskFilter]
+        if (!Array.isArray(list)) return []
+        return list.filter(command => command && typeof command.operationId === 'string' && command.operationId)
+      }, [canRerun, taskCommands, taskFilter])
+      // Chips are disabled while a long job runs: a rerun queues another worker
+      // call, and stacking it behind a batch would only fight for AutoCAD.
+      const commandsLocked = Boolean(data?.activeJob)
+      const rerunBusy = Boolean(rerunning)
       const plotGroups = React.useMemo(() => {
         const groups = []
         const byTask = new Map()
@@ -843,6 +955,38 @@ window.__ModuleLoader__.load({
                 onClick: () => setTaskFilter(task),
                 title: `只看任务「${task}」的操作和出图`,
               }, `${task} ${taskCounts.get(task) || 0}`))) : null,
+            taskCommandList.length > 0 ? h('div', {
+              className: 'cadp-commands',
+              role: 'group',
+              'aria-label': `任务「${taskFilter}」的常用命令`,
+            },
+            h('span', { className: 'cadp-commands-label' }, '常用命令'),
+            taskCommandList.map(command => {
+              const commandId = command.operationId
+              const runningThis = rerunning === commandId
+              const disabled = rerunBusy || commandsLocked
+              const toolLabel = String(command.tool ?? '').replace(/^cad_/, '') || '命令'
+              const summaryText = typeof command.summary === 'string' ? command.summary : ''
+              const label = summaryText ? `${toolLabel} · ${summaryText}` : toolLabel
+              const text = runningThis ? `${toolLabel} · 重跑中…` : label
+              const title = runningThis
+                ? '正在重跑…'
+                : commandsLocked
+                  ? '有长任务进行中，暂不能重跑'
+                  : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
+              return h('button', {
+                key: commandId,
+                type: 'button',
+                className: 'cadp-cmdchip',
+                onClick: () => rerunOperation(command),
+                disabled,
+                title,
+                'aria-label': `${label}，用上次记录的参数重跑`,
+                'aria-busy': runningThis ? 'true' : undefined,
+              },
+              runningThis ? h(RefreshIcon, { spinning: true }) : null,
+              h('span', { className: 'cadp-cmdchip-text' }, text))
+            })) : null,
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
                 h('h2', { className: 'cadp-h2' }, '最近出图'),
@@ -875,7 +1019,7 @@ window.__ModuleLoader__.load({
                   text: error ? '暂时读不到调用记录，点「刷新」重试。'
                     : taskFilter === 'all' ? '还没有 CAD 调用记录。' : `任务「${taskFilter}」下还没有调用记录。`,
                 })
-                  : h('div', { className: 'cadp-timeline' }, visibleOperations.map(operation => h(TimelineRow, { key: operation.id, operation })))))),
+                  : h('div', { className: 'cadp-timeline' }, visibleOperations.map(operation => h(TimelineRow, { key: operation.id, operation, rerunning, onRerun: canRerun ? rerunOperation : null })))))),
         h(PreviewDialog, { plot: preview, onClose: closePreview }))
     }
 
