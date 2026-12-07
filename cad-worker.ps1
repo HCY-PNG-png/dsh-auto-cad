@@ -2000,14 +2000,12 @@ function Op-File($app, $a) {
             $oldBg = $null
             try { $oldBg = (Com { $doc.GetVariable('BACKGROUNDPLOT') }).Value } catch { }
             try {
-                # Paper-space plots must run synchronously: a background plot job can
-                # finish after ConfigName is restored and then produce a blank page.
-                # An optional preview PNG is plotted right after this PDF, so a
-                # background job here would collide with that -PLOT command (AutoCAD
-                # answers with an "already processing a print job" dialog): force the
-                # PDF plot synchronous whenever a preview is requested.
-                $backgroundValue = 1
-                if ($layoutNative -ne 'Model' -or $wantPreviewPng) { $backgroundValue = 0 }
+                # Always plot synchronously. A background plot job that outlives
+                # this call makes the next -PLOT (preview/batch/another export)
+                # hit AutoCAD's "already processing a print/publish job" dialog.
+                # The few extra seconds of a synchronous plot are worth avoiding
+                # a modal dialog that blocks every automation call.
+                $backgroundValue = 0
                 try { $null = $doc.SetVariable('BACKGROUNDPLOT', $backgroundValue) } catch { }
                 $layout.ConfigName = $configName
                 try { $null = $layout.RefreshPlotDeviceInfo() } catch { }

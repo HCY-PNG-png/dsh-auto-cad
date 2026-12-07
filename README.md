@@ -143,7 +143,7 @@
 - 支持 `1:1、1:2、1:4、1:5、1:8、1:10、1:16、1:20、1:30、1:40、1:50、1:100、2:1、4:1、8:1、10:1、16:1、20:1、30:1、40:1、50:1、100:1`；若本机构建的比例枚举与标准值不同，用 `scaleEnum` 直接传数字。
 - 显式设置 `rotation`（0/90/180/270）、`center`（默认 true）、`plotArea`（extents/display/limits/layout）、`PaperUnits=mm`。
 - 结果里带回实际生效的 `standardScale / rotation / centered / media / plotArea`，便于核对。
-- 出图是后台打印，脚本会等 PDF 写完（大小稳定）再返回；`PlotToFile` 偶发 E_FAIL 会自动重试 3 次。
+- 出图统一是同步打印（不再使用后台打印作业），脚本会等 PDF 写完（大小稳定）再返回；`PlotToFile` 偶发 E_FAIL 会自动重试 3 次。
 - **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox。
 
 ## 批量出图与合并（`cad_batch_plot`）
@@ -258,7 +258,7 @@ cad_layout {action:"export", layout:"装配图-A3", path:"装配图-A3.pdf"}
 
 - `create`：新建布局，自动设 `DWG To PDF.pc3`、A0–A4 图纸尺寸、`PaperUnits=mm`、布局打印类型，并把新布局设为当前。
 - `viewport`：默认在可打印区（距纸边 `margin=10mm`）建一个矩形视口，目标点为模型范围中心，按 `scale=1:2` 设置视口比例并锁定。可用 `bounds=[x0,y0,x1,y1]` 指定图纸范围，或用 `viewCenter=[x,y]` 指定模型目标点。默认会先清掉布局里已有的视口（`clear=false` 可保留）。
-- `export`：从指定布局按 1:1 出 PDF。纸空间出图会同步打印（不会出现后台打印空白的 PDF），结果里的 `layout`/`media` 可核对。
+- `export`：从指定布局按 1:1 出 PDF。统一同步打印，不会留下后台作业与后续预览冲突，结果里的 `layout`/`media` 可核对。
 
 > 预览 `cad_preview` 仍只支持模型空间；布局请用 `export`。视口的自动居中/比例已按模型范围计算，若你的图不在原点或希望留特定边距，用 `viewCenter`/`bounds` 微调；也可以在 AutoCAD 的布局里直接拖动视口。
 
@@ -782,7 +782,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 - bbox/window 需要逐实体 `GetBoundingBox`（1495 图元约 1 秒级），只在传参时启用；`what:"bbox"` 最多 500 个句柄。
 - `cad_command` 只读白名单只认已知只读命令；不确定时不要传 `noBackup`，保留备份更安全。
-- 后台打印与 `-PLOT` 预览会冲突：v0.20 在 `export_pdf previewPng` 时改同步打印，并在预览失败时自动重试/清理消息框；极端情况下 AutoCAD 仍可能弹框，按提示点一次「确定」或 `cad_connect {recover:true}`。
+- 从 v0.21.5 起所有 `cad_file export_pdf` 都用同步打印，不会再留下后台打印作业去撞后续的 `-PLOT`（预览/批量出图）。若你手动在 AutoCAD 里发起打印，仍可能弹「已经在处理作业」，点一次「确定」或 `cad_connect {recover:true}` 即可。
 - `cad_file clear` 清空纸布局时，若该布局从未激活过，AutoCAD 可能自动补一个默认视口并被一起清掉；Model 清空不受影响。
 
 ## 已知限制

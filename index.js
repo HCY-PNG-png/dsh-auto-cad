@@ -7394,7 +7394,7 @@ const tools = [
       + 'ISO_A3_(420.00_x_297.00_MM)）、scale（"fit" 或 "1:1"、"1:2" 等；1:1 用 StandardScale 枚举 16，需传 scale）、'
       + 'rotation（0/90/180/270）、center（默认 true）、plotArea（extents/display/limits/layout）、plotConfig（默认 DWG To PDF.pc3）、'
       + 'previewPng（默认 false：出 PDF 后再出一张同布局 PNG 便于目视核对）。'
-      + '出图时模型空间用后台打印，图纸空间布局改用同步打印以避免空白 PDF；脚本都会等文件写完再返回；结果里会带回实际使用的 standardScale、rotation、media，便于核对。\n'
+      + '出图统一用同步打印（BACKGROUNDPLOT=0），不会留下后台打印作业与后续预览/批量出图冲突；脚本会等文件写完再返回；结果里会带回实际使用的 standardScale、rotation、media，便于核对。\n'
       + 'clear 用 layout 指定要清空的空间（默认 Model），默认只改内存不保存（save=true 才存盘；清空前自动备份）。\n'
       + 'save_as / export_dxf 支持 version=2018/2013/2000/native，并回传 fileVersion 与 validDxf（DXF 完整性检查）。\n'
       + 'close 默认关闭当前图纸；传 path 关闭指定图纸（按完整路径或文件名匹配），传 all=true 关闭除当前外的所有图纸。'
