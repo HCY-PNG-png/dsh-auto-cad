@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell } from './bom-tools.js'
+import { EXPECTED_DSH_VERSION, checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 
@@ -38,6 +39,11 @@ export const name = 'dsh-auto-cad'
 export const inject = ['tools']
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
+// Runtime compatibility: the bundle's package.json `engines.dsh` blocks
+// install/activation on a different DSH, but a linked checkout, an existing
+// install, or a version exemption can still load the module. Keep the verdict
+// for the panel, cad_status and the Host log.
+const DSH_CHECK = checkDshVersion(detectDshVersion())
 const workerPath = path.join(packageDir, 'cad-worker.ps1')
 
 /** Non-PowerShell values ignored for DSH_AUTO_CAD_SHELL, kept for diagnostics. */
@@ -443,9 +449,15 @@ function probeHostEnvironment() {
   const host = {
     platform: `${process.platform} ${process.arch}`,
     node: process.versions.node,
+    dsh: DSH_CHECK,
     powershell: { engine: shell.engine, label: shell.label, path: powershellPath, exists: false, pwshAvailable: shell.pwshAvailable },
     worker: { path: workerPath, exists: false },
     temp: { dir: tmpdir(), writable: false },
+  }
+  if (DSH_CHECK.status === 'mismatch') {
+    issues.push({ level: 'warning', code: 'dsh-version', message: DSH_CHECK.message })
+  } else if (DSH_CHECK.status === 'unknown') {
+    issues.push({ level: 'warning', code: 'dsh-version-unknown', message: DSH_CHECK.message })
   }
   if (process.platform !== 'win32') {
     issues.push({
@@ -541,6 +553,7 @@ function mergeEnvironment(workerEnv, host) {
     ok: issues.every(issue => issue.level !== 'error'),
     issues,
     host: host.host,
+    dsh: host.dsh ?? host.host?.dsh ?? null,
     os: worker.os ?? null,
     autocad: worker.autocad ?? null,
   }
@@ -1555,6 +1568,7 @@ function panelPayload() {
   return {
     ok: true,
     version: currentPluginVersion(),
+    dsh: DSH_CHECK,
     generatedAt: new Date().toISOString(),
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
@@ -4901,6 +4915,7 @@ const tools = [
       '读取 AutoCAD 当前状态并做环境自检，只读不改图。已连接时返回：版本、活动图纸的名称/路径/是否已保存、'
       + '模型空间与图纸空间图元数、图层/块/样式数量、布局列表、所有已打开的图纸、常用系统变量和图形范围。'
       + 'environment 字段给出运行环境结论：ok、issues（每项含 level/code/message）、host（系统/PowerShell/插件文件/临时目录）、'
+      + 'dsh（当前 DSH 版本、本插件验证版本、是否兼容）、'
       + 'os、autocad（是否安装、安装记录、ProgID、是否在运行）。'
       + 'AutoCAD 没运行或没安装时本工具不报错，而是返回 connected=false 以及具体问题与处理建议——排查环境先调它。',
     parameters: {},
@@ -7801,6 +7816,9 @@ export function apply(ctx) {
   const environment = probeHostEnvironment()
   if (!environment.ok) {
     console.warn(`[dsh-auto-cad] 运行环境不满足要求，cad_* 工具会直接报错：\n${describeBlockingIssues(environment.issues)}`)
+  }
+  if (DSH_CHECK.status !== 'ok') {
+    console.warn(`[dsh-auto-cad] DSH 版本检查：${DSH_CHECK.message}`)
   }
   // Only Windows PowerShell 5.1 present: offer the official PowerShell 7 page.
   if (shouldShowPwsh7Notice()) {

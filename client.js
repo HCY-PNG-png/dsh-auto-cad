@@ -953,6 +953,7 @@ window.__ModuleLoader__.load({
       const closePreview = React.useCallback(() => setPreview(null), [])
       const rootRef = React.useRef(null)
       const drawingThumb = data?.drawingThumb ?? null
+      const dshCheck = data?.dsh && typeof data.dsh === 'object' ? data.dsh : null
       const plots = data?.plots ?? []
       const operations = data?.operations ?? []
       const tasks = React.useMemo(() => {
@@ -1083,6 +1084,9 @@ window.__ModuleLoader__.load({
               h('span', null, notice)) : null,
             error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null,
+            dshCheck && dshCheck.status !== 'ok' ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
+              h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-error-primary,#dc2626)', marginTop: '5px' } }),
+              h('span', null, `DSH 版本检查：${dshCheck.message || '当前 DSH 版本与本插件验证版本不匹配'}`)) : null,
             h(CurrentDrawingCard, { thumb: drawingThumb }),
             tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
               h('button', {
