@@ -1056,8 +1056,17 @@ function Match-Type {
 
 function Get-SpaceForQuery {
     param($Document, [string]$Layout)
-    if (-not $Layout -or $Layout -eq 'Model') { return $Document.ModelSpace }
-    return (Com { $Document.Layouts.Item($Layout).Block }).Value
+    if (-not $Layout -or $Layout -eq 'Model') {
+        # The unary comma stops the pipeline from enumerating a COM block object
+        # into its entities; without it a one-entity model space turns into that
+        # single entity (and any space turns into an array), which breaks Item().
+        return ,$Document.ModelSpace
+    }
+    $layoutObject = $null
+    try { $layoutObject = $Document.Layouts.Item($Layout) } catch { $layoutObject = $null }
+    if ($null -eq $layoutObject) { throw ("layout not found: " + $Layout) }
+    $block = $layoutObject.Block
+    return ,$block
 }
 
 # ----------------------------------------------------------------- operations
@@ -6981,6 +6990,518 @@ function Op-BomApply {
     }
 }
 
+# ---------------------------------------------------------------------- xref
+# AutoCAD's ActiveX API has no Bind/Path method for external references, so the
+# mutating actions drive the command-line -XREF command inside AutoLISP. Listing
+# reads the block table directly (block flags bit 4 = external reference).
+#
+# Probed on AutoCAD 2026 (25.1s): the prompt sequences below run synchronously
+# inside (command ...) and finish with CMDACTIVE=0.
+#   Attach : handled by AutoCAD itself, not exposed as an action here.
+#   Bind   : (command "_.-XREF" "_B" "<name>")     - flags drop to 0 afterwards
+#   Path   : (command "_.-XREF" "_P" "<name>" "<new path>")
+# The path may be absolute or relative (a relative ".\\<subdir>\\file.dwg" form
+# was verified on this build).
+
+function Get-XrefEntries {
+    param($Document)
+    $code = @'
+(progn
+  (setq *dsh-x-out* "")
+  (setq *dsh-x-b* (tblnext "BLOCK" T))
+  (while *dsh-x-b*
+    (setq *dsh-x-fl* (cdr (assoc 70 *dsh-x-b*)))
+    (if (= 4 (logand 4 *dsh-x-fl*))
+      (progn
+        (setq *dsh-x-nm* (cdr (assoc 2 *dsh-x-b*)))
+        (setq *dsh-x-p* (cdr (assoc 1 *dsh-x-b*)))
+        (if (null *dsh-x-p*) (setq *dsh-x-p* ""))
+        (setq *dsh-x-ss* (ssget "X" (list (cons 0 "INSERT") (cons 2 *dsh-x-nm*))))
+        (setq *dsh-x-out* (strcat *dsh-x-out* *dsh-x-nm* "\t" *dsh-x-p* "\t" (itoa *dsh-x-fl*) "\t" (itoa (if *dsh-x-ss* (sslength *dsh-x-ss*) 0)) "\n"))))
+    (setq *dsh-x-b* (tblnext "BLOCK")))
+  *dsh-x-out*)
+'@
+    $invoke = Invoke-LispCode -Document $Document -Code $code -TimeoutMs 30000
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($line in ([string]$invoke.result -split "`n")) {
+        $entry = $line.TrimEnd("`r")
+        if (-not $entry) { continue }
+        $parts = $entry.Split("`t")
+        if ($parts.Count -lt 4) { continue }
+        $flags = 0
+        try { $flags = [int]$parts[2] } catch { }
+        $count = 0
+        try { $count = [int]$parts[3] } catch { }
+        $entries.Add([ordered]@{
+            name  = [string]$parts[0]
+            path  = [string]$parts[1]
+            flags = $flags
+            count = $count
+        })
+    }
+    return $entries.ToArray()
+}
+
+# Turns the stored xref path (absolute, or relative to the drawing folder) into
+# an existing absolute file path, or $null when the reference is unresolved.
+function Resolve-XrefPath {
+    param($Document, [string]$Path)
+    if (-not $Path) { return $null }
+    $candidate = $Path.Replace('/', '\').Trim()
+    if (-not $candidate) { return $null }
+    if (-not ([System.IO.Path]::IsPathRooted($candidate))) {
+        $baseDir = ''
+        try { $baseDir = [System.IO.Path]::GetDirectoryName([string](Com { $Document.FullName }).Value) } catch { $baseDir = '' }
+        if (-not $baseDir) { return $null }
+        $candidate = Join-Path $baseDir $candidate
+    }
+    try { $candidate = [System.IO.Path]::GetFullPath($candidate) } catch { return $null }
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    return $null
+}
+
+function Get-RelativeSubPath {
+    param([string]$BaseDir, [string]$TargetDir)
+    if (-not $BaseDir -or -not $TargetDir) { return $null }
+    $base = $BaseDir.TrimEnd('\')
+    $target = $TargetDir.TrimEnd('\')
+    if ($target.Equals($base, [System.StringComparison]::OrdinalIgnoreCase)) { return '.' }
+    $prefix = $base + '\'
+    if ($target.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $target.Substring($prefix.Length)
+    }
+    return $null
+}
+
+function Invoke-XrefLisp {
+    param($Document, [string]$Code, [int]$TimeoutMs = 120000)
+    try {
+        $invoke = Invoke-LispCode -Document $Document -Code $Code -TimeoutMs $TimeoutMs
+    } catch {
+        # A prompt mismatch can leave AutoCAD waiting; press Esc so later calls work.
+        try {
+            $state = (Com -TimeoutMs 2000 -Block { $Document.GetVariable('CMDACTIVE') }).Value
+            if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 }
+        } catch { }
+        throw
+    }
+    $text = [string]$invoke.result
+    if ($text.StartsWith('ERR ')) { throw ($text.Substring(4).Trim()) }
+    return $text
+}
+
+function Invoke-XrefBind {
+    param($Document, [string]$Name, [int]$TimeoutMs = 120000)
+    $nameLiteral = Format-LispString $Name
+    $code = '(progn (setq *dsh-x-r* (vl-catch-all-apply (quote (lambda () (command "_.-XREF" "_B" ' + $nameLiteral + '))))) (if (vl-catch-all-error-p *dsh-x-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-x-r*)) "OK"))'
+    return Invoke-XrefLisp -Document $Document -Code $code -TimeoutMs $TimeoutMs
+}
+
+function Invoke-XrefRepair {
+    param($Document, [string]$Name, [string]$NewPath, [int]$TimeoutMs = 60000)
+    $nameLiteral = Format-LispString $Name
+    $pathLiteral = Format-LispString $NewPath
+    $code = '(progn (setq *dsh-x-r* (vl-catch-all-apply (quote (lambda () (command "_.-XREF" "_P" ' + $nameLiteral + ' ' + $pathLiteral + '))))) (if (vl-catch-all-error-p *dsh-x-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-x-r*)) "OK"))'
+    return Invoke-XrefLisp -Document $Document -Code $code -TimeoutMs $TimeoutMs
+}
+
+function Save-XrefDocument {
+    param($Document, [bool]$Save)
+    if (-not $Save) { return $false }
+    $full = ''
+    try { $full = [string](Com { $Document.FullName }).Value } catch { $full = '' }
+    if (-not $full -or -not (Test-Path -LiteralPath $full)) {
+        Warn 'the drawing has never been saved, so the xref changes stay in memory only'
+        return $false
+    }
+    try {
+        $null = (Com -TimeoutMs 120000 -Block { $Document.Save() }).Value
+        return $true
+    } catch {
+        Warn ('saving ' + $full + ' failed: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Op-Xref {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $action = 'list'
+    if ($null -ne $a.action -and ([string]$a.action).Trim()) { $action = ([string]$a.action).Trim().ToLowerInvariant() }
+    if (@('list', 'bind', 'repair', 'pack') -notcontains $action) {
+        throw ("unknown xref action '" + [string]$a.action + "' (use list|bind|repair|pack)")
+    }
+    $doc = Get-AcadDocument -App $App
+    $docName = ''
+    try { $docName = [string](Com { $doc.Name }).Value } catch { }
+    $docPath = ''
+    try { $docPath = [string](Com { $doc.FullName }).Value } catch { }
+
+    $xrefs = @(Get-XrefEntries -Document $doc)
+
+    if ($action -eq 'list') {
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($xref in $xrefs) {
+            $items.Add([ordered]@{
+                    name     = [string]$xref.name
+                    path     = [string]$xref.path
+                    resolved = ($null -ne (Resolve-XrefPath -Document $doc -Path ([string]$xref.path)))
+                    count    = [int]$xref.count
+                })
+        }
+        return [ordered]@{
+            action    = 'list'
+            count     = $items.Count
+            xrefs     = $items
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    }
+
+    if ($xrefs.Count -eq 0) {
+        throw ('this drawing has no external references: ' + $docName + ' (attach an xref first, then retry)')
+    }
+
+    $save = $true
+    if ($null -ne $a.save) { $save = [bool]$a.save }
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { Warn ('backup before xref ' + $action + ': ' + $_.Exception.Message) }
+    }
+    $failures = New-Object System.Collections.Generic.List[object]
+
+    $currentXrefPath = {
+        param([string]$Name)
+        $now = @(Get-XrefEntries -Document $doc)
+        foreach ($entry in $now) {
+            if ([string]$entry.name -eq $Name) { return [string]$entry.path }
+        }
+        return $null
+    }
+
+    if ($action -eq 'bind') {
+        $requested = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $a.names) {
+            foreach ($value in @($a.names)) {
+                $name = ([string]$value).Trim()
+                if ($name) { $requested.Add($name) }
+            }
+        }
+        if ($requested.Count -eq 0) {
+            foreach ($xref in $xrefs) { $requested.Add([string]$xref.name) }
+        }
+        $bound = New-Object System.Collections.Generic.List[string]
+        foreach ($name in $requested) {
+            $match = $null
+            foreach ($xref in $xrefs) { if ([string]$xref.name -eq $name) { $match = $xref; break } }
+            if ($null -eq $match) {
+                $failures.Add([ordered]@{ name = $name; error = 'no external reference with that name' })
+                continue
+            }
+            try {
+                $null = Invoke-XrefBind -Document $doc -Name $name
+                $stillXref = $false
+                foreach ($entry in @(Get-XrefEntries -Document $doc)) {
+                    if ([string]$entry.name -eq $name) { $stillXref = $true; break }
+                }
+                if ($stillXref) { throw 'AutoCAD accepted the bind command but the reference is still an xref' }
+                $bound.Add($name)
+            } catch {
+                $failures.Add([ordered]@{ name = $name; error = $_.Exception.Message })
+            }
+        }
+        $saved = $false
+        if ($bound.Count -gt 0) { $saved = Save-XrefDocument -Document $doc -Save $save }
+        $remaining = @(Get-XrefEntries -Document $doc).Count
+        return [ordered]@{
+            action    = 'bind'
+            bound     = $bound
+            failures  = $failures
+            remaining = $remaining
+            saved     = $saved
+            backup    = $backup
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    }
+
+    if ($action -eq 'repair') {
+        if ($null -eq $a.mapping) {
+            throw 'mapping is required for repair: an object of { "xref name": "new path" } pairs'
+        }
+        $pairs = New-Object System.Collections.Generic.List[object]
+        if ($a.mapping -is [System.Collections.IDictionary]) {
+            foreach ($key in $a.mapping.Keys) {
+                $pairs.Add([ordered]@{ name = ([string]$key).Trim(); path = [string]$a.mapping[$key] })
+            }
+        } else {
+            foreach ($property in $a.mapping.PSObject.Properties) {
+                $pairs.Add([ordered]@{ name = ([string]$property.Name).Trim(); path = [string]$property.Value })
+            }
+        }
+        if ($pairs.Count -eq 0) { throw 'mapping must contain at least one "xref name": "new path" entry' }
+        $repaired = New-Object System.Collections.Generic.List[object]
+        foreach ($pair in $pairs) {
+            $name = [string]$pair.name
+            $newPath = ([string]$pair.path).Trim()
+            if (-not $newPath) {
+                $failures.Add([ordered]@{ name = $name; error = 'the new path is empty' })
+                continue
+            }
+            $match = $null
+            foreach ($xref in $xrefs) { if ([string]$xref.name -eq $name) { $match = $xref; break } }
+            if ($null -eq $match) {
+                $failures.Add([ordered]@{ name = $name; error = 'no external reference with that name' })
+                continue
+            }
+            $oldPath = [string]$match.path
+            try {
+                $null = Invoke-XrefRepair -Document $doc -Name $name -NewPath $newPath
+                $stored = & $currentXrefPath $name
+                $want = $newPath.Replace('/', '\').ToLowerInvariant()
+                $got = ([string]$stored).Replace('/', '\').ToLowerInvariant()
+                if ($null -ne $stored -and $got -ne $want) {
+                    throw ('AutoCAD reported success but the stored path is still ' + [string]$stored)
+                }
+                $repaired.Add([ordered]@{
+                        name     = $name
+                        oldPath  = $oldPath
+                        newPath  = $newPath
+                        resolved = ($null -ne (Resolve-XrefPath -Document $doc -Path $newPath))
+                    })
+            } catch {
+                $failures.Add([ordered]@{ name = $name; error = $_.Exception.Message })
+            }
+        }
+        $saved = $false
+        if ($repaired.Count -gt 0) { $saved = Save-XrefDocument -Document $doc -Save $save }
+        return [ordered]@{
+            action    = 'repair'
+            repaired  = $repaired
+            failures  = $failures
+            saved     = $saved
+            backup    = $backup
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    }
+
+    # pack: copy every resolved xref file next to the drawing (default folder is
+    # <drawing folder>\<reference folder>, whose name is built from char codes so
+    # this file stays ASCII) and repoint the reference at the copy.
+    $baseDir = ''
+    if ($docPath) { try { $baseDir = [System.IO.Path]::GetDirectoryName($docPath) } catch { $baseDir = '' } }
+    $targetDir = ''
+    if ($null -ne $a.targetDir -and ([string]$a.targetDir).Trim()) {
+        $targetDir = ([string]$a.targetDir).Trim()
+        try { $targetDir = [System.IO.Path]::GetFullPath($targetDir) } catch { $targetDir = '' }
+    }
+    if (-not $targetDir) {
+        if (-not $baseDir) { throw 'targetDir is required when the drawing has never been saved (there is no drawing folder to pack next to)' }
+        $targetDir = Join-Path $baseDir ([string][char]0x53C2 + [string][char]0x7167)
+    }
+    if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Force -Path $targetDir | Out-Null }
+    $packed = New-Object System.Collections.Generic.List[object]
+    $usedNames = @{}
+    foreach ($xref in $xrefs) {
+        $name = [string]$xref.name
+        $fromPath = Resolve-XrefPath -Document $doc -Path ([string]$xref.path)
+        if ($null -eq $fromPath) {
+            $failures.Add([ordered]@{ name = $name; error = ('the referenced file was not found: ' + [string]$xref.path) })
+            continue
+        }
+        try {
+            $fileName = [System.IO.Path]::GetFileName($fromPath)
+            if (-not $fileName) { $fileName = $name + '.dwg' }
+            if ($usedNames.ContainsKey($fileName.ToLowerInvariant())) {
+                $fileName = $name + '-' + $fileName
+            }
+            $usedNames[$fileName.ToLowerInvariant()] = $true
+            $toPath = Join-Path $targetDir $fileName
+            Copy-Item -LiteralPath $fromPath -Destination $toPath -Force -ErrorAction Stop
+            $relativeDir = Get-RelativeSubPath -BaseDir $baseDir -TargetDir $targetDir
+            $storedPath = $toPath
+            if ($null -ne $relativeDir) {
+                if ($relativeDir -eq '.') { $storedPath = '.\' + $fileName }
+                else { $storedPath = '.\' + $relativeDir + '\' + $fileName }
+            }
+            $null = Invoke-XrefRepair -Document $doc -Name $name -NewPath $storedPath
+            $packed.Add([ordered]@{ name = $name; from = $fromPath; to = $toPath })
+        } catch {
+            $failures.Add([ordered]@{ name = $name; error = $_.Exception.Message })
+        }
+    }
+    $saved = $false
+    if ($packed.Count -gt 0) { $saved = Save-XrefDocument -Document $doc -Save $save }
+    return [ordered]@{
+        action    = 'pack'
+        targetDir = $targetDir
+        packed    = $packed
+        failures  = $failures
+        saved     = $saved
+        backup    = $backup
+        elapsedMs = [int]$clock.ElapsedMilliseconds
+    }
+}
+
+# --------------------------------------------------------------------- bench
+# Read-only timing probe: the per-entity COM cost is what makes whole-drawing
+# PowerShell loops slow, so it is measured separately from the bulk queries.
+
+function Op-Bench {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $doc = Get-AcadDocument -App $App
+    $sample = 500
+    if ($null -ne $a.sample) { $sample = [int]$a.sample }
+    if ($sample -lt 1) { $sample = 1 }
+    if ($sample -gt 20000) { $sample = 20000 }
+
+    $timings = [ordered]@{}
+    $name = ''
+    try { $name = [string](Com { $doc.Name }).Value } catch { }
+    $path = ''
+    try { $path = [string](Com { $doc.FullName }).Value } catch { }
+    $count = 0
+    try { $count = [int](Com { $doc.ModelSpace.Count }).Value } catch { }
+    $layers = 0
+    try { $layers = [int](Com { $doc.Layers.Count }).Value } catch { }
+    $blocks = 0
+    try { $blocks = [int](Com { $doc.Blocks.Count }).Value } catch { }
+    $layouts = 0
+    try { $layouts = [int](Com { $doc.Layouts.Count }).Value } catch { }
+    $timings.docInfoMs = [int]$clock.ElapsedMilliseconds
+
+    $clock.Restart()
+    $space = $doc.ModelSpace
+    $scan = [Math]::Min($count, $sample)
+    $scanned = 0
+    for ($i = 0; $i -lt $scan; $i++) {
+        try {
+            $entity = $space.Item($i)
+            $null = $entity.ObjectName
+            $null = $entity.Handle
+            $scanned++
+        } catch { }
+    }
+    $timings.scanSampleMs = [int]$clock.ElapsedMilliseconds
+    $per100 = 0.0
+    if ($scanned -gt 0) { $per100 = [math]::Round(([double]$timings.scanSampleMs / [double]$scanned) * 100.0, 1) }
+    $timings.per100EntityMs = $per100
+
+    $clock.Restart()
+    $null = Op-Query -App $App -a ([pscustomobject]@{ what = 'entities'; limit = 100 })
+    $timings.query100Ms = [int]$clock.ElapsedMilliseconds
+    $clock.Restart()
+    $null = Op-Query -App $App -a ([pscustomobject]@{ what = 'entities'; limit = 500 })
+    $timings.query500Ms = [int]$clock.ElapsedMilliseconds
+
+    $hint = 'per-entity COM reads cost ' + $per100 + ' ms per 100 entities on this drawing; the LISP-based dumps (review/bom) avoid one COM round-trip per entity, so prefer those for whole-drawing scans'
+    if ($per100 -le 25) {
+        $hint = 'per-entity COM reads are fast here (' + $per100 + ' ms per 100 entities); a PowerShell loop over the whole drawing is acceptable'
+    }
+    return [ordered]@{
+        action    = 'bench'
+        document  = [ordered]@{
+            name            = $name
+            path            = $path
+            modelSpaceCount = $count
+            layers          = $layers
+            blocks          = $blocks
+            layouts         = $layouts
+        }
+        sample    = $scan
+        timings   = $timings
+        hint      = $hint
+        elapsedMs = [int]$clock.ElapsedMilliseconds
+    }
+}
+
+# --------------------------------------------------------------------- thumb
+# PNG thumbnail of the active drawing or of any DWG file. A file is copied to a
+# temporary drawing first, so a drawing the user has open (or is editing) is
+# never opened, saved, or even activated by this op.
+
+function Op-Thumb {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $output = ''
+    if ($null -ne $a.output -and ([string]$a.output).Trim()) { $output = ([string]$a.output).Trim() }
+    if (-not $output) { throw 'output is required: the full path of the PNG file to write' }
+    $output = [System.IO.Path]::GetFullPath($output)
+    $outDir = [System.IO.Path]::GetDirectoryName($output)
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+
+    $size = 'hd'
+    if ($null -ne $a.size -and ([string]$a.size).Trim()) { $size = ([string]$a.size).Trim().ToLowerInvariant() }
+
+    $sourceKind = 'active'
+    $sourcePath = ''
+    $sourceName = ''
+    $tempRoot = ''
+    $openedDoc = $null
+    $previous = $null
+    try { $previous = $App.ActiveDocument } catch { }
+
+    try {
+        $pathArg = ''
+        if ($null -ne $a.path -and ([string]$a.path).Trim()) { $pathArg = ([string]$a.path).Trim() }
+        if ($pathArg) {
+            $sourceFull = [System.IO.Path]::GetFullPath($pathArg)
+            if (-not (Test-Path -LiteralPath $sourceFull -PathType Leaf)) { throw ('file not found: ' + $sourceFull) }
+            $sourceKind = 'file'
+            $sourcePath = $sourceFull
+            $sourceName = [System.IO.Path]::GetFileName($sourceFull)
+            $tempRoot = Join-Path $env:TEMP ('dsh-cad-thumb-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+            $copyPath = Join-Path $tempRoot ([System.IO.Path]::GetFileName($sourceFull))
+            Copy-Item -LiteralPath $sourceFull -Destination $copyPath -Force
+            $opened = Open-DocumentByPath -App $App -Path $copyPath
+            $openedDoc = $opened.Document
+            if ($null -eq $openedDoc) { throw ('could not activate the temporary copy of ' + $sourceFull) }
+            $null = Com { $App.ActiveDocument = $openedDoc }
+            $null = Wait-ModelSpace -Document $openedDoc -TimeoutMs 5000
+        } else {
+            $doc = Get-AcadDocument -App $App
+            try { $sourcePath = [string](Com { $doc.FullName }).Value } catch { }
+            try { $sourceName = [string](Com { $doc.Name }).Value } catch { }
+        }
+
+        $previewArgs = [ordered]@{
+            path = $output
+            size = $size
+            view = 'extents'
+        }
+        if ($null -ne $a.media -and ([string]$a.media).Trim()) { $previewArgs['media'] = ([string]$a.media).Trim() }
+        $preview = Op-Preview -App $App -a ([pscustomobject]$previewArgs)
+
+        return [ordered]@{
+            action    = 'thumb'
+            output    = [string]$preview.path
+            bytes     = [int]$preview.bytes
+            width     = [int]$preview.width
+            height    = [int]$preview.height
+            source    = $sourceKind
+            sourcePath = $sourcePath
+            sourceName = $sourceName
+            size      = $size
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    } finally {
+        if ($null -ne $openedDoc) {
+            if ($null -ne $previous) {
+                try { $null = Com { $App.ActiveDocument = $previous } } catch { }
+            }
+            Start-Sleep -Milliseconds 200
+            try { $null = (Com -TimeoutMs 15000 -Block { $openedDoc.Close($false) }).Value }
+            catch { Warn ('thumb: could not close the temporary drawing: ' + $_.Exception.Message) }
+            Start-Sleep -Milliseconds 300
+        }
+        if ($tempRoot -and (Test-Path -LiteralPath $tempRoot)) {
+            try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction Stop }
+            catch { Warn ('thumb: could not remove the temporary folder ' + $tempRoot + ': ' + $_.Exception.Message) }
+        }
+    }
+}
+
 # --------------------------------------------------------------------- driver
 function Invoke-CadRequest {
     param($request)
@@ -7078,7 +7599,7 @@ function Invoke-CadRequest {
     # run the operation against it, then restore the previously active drawing.
     $route = $null
     $drawingArg = [string]$a.drawing
-    $routableOps = @('query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'standard', 'layouts', 'bom_apply')
+    $routableOps = @('query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
     $allowRoute = [bool]($drawingArg -and ($routableOps -contains $op))
     if ($allowRoute -and $op -eq 'file') {
         $fileAction = ([string]$a.action).ToLowerInvariant()
@@ -7133,6 +7654,9 @@ function Invoke-CadRequest {
             'standard' { $data = Op-Standard $app $a }
             'layouts' { $data = Op-Layouts $app $a }
             'plot_style' { $data = Op-PlotStyle $app $a }
+            'xref' { $data = Op-Xref $app $a }
+            'bench' { $data = Op-Bench $app $a }
+            'thumb' { $data = Op-Thumb $app $a }
             'snapshot_capture' { $data = Op-SnapshotCapture $app $a }
             'snapshot_restore' { $data = Op-SnapshotRestore $app $a }
             'bom_apply' { $data = Op-BomApply $app $a }

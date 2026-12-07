@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、版本快照（自动备份与回滚）、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、参数化零件（齿轮/阶梯轴/标准件/轴承/弹簧）、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、版本快照（自动备份与回滚）、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、参数化零件（齿轮/阶梯轴/标准件/轴承/弹簧）、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、外部参照管理、性能基准、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -20,6 +20,8 @@
 | `cad_layout` | 新建 A0–A4 布局、按比例建视口、从图纸空间出 PDF |
 | `cad_frame` | 生成 GB 图框和标题栏（A0–A4），按打印比例自动缩放 |
 | `cad_diff` | 对比两版 DWG 的几何/文字差异（Model/任意布局/all），支持文件夹成对比较、HTML 报告与差异标记 DWG |
+| `cad_xref` | 外部参照：列表 / 绑定 / 路径修复 / 打包（把参照复制到 DWG 同目录并改相对路径） |
+| `cad_bench` | 只读性能基准：文档信息、逐图元扫描 per-100、query 100/500 计时，定位大图瓶颈 |
 | `cad_rename` | 批量重命名图层/块/文字样式/标注样式/布局，或磁盘上的 DWG/DXF/PDF 文件；默认先预览 |
 | `cad_clean` | 清理模型空间：删重复图元、零长度线、空文字，再 PURGE + AUDIT；默认自动备份、执行并保存 |
 | `cad_snapshot` | 版本快照：自动快照带元数据，可列历史、按时间点回滚、按数量清理 |
@@ -311,6 +313,8 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
 - PDF 出图（`cad_pdf` / `cad_package` / `cad_batch_plot`）在浏览器里点开时**内嵌预览**（iframe），桌面壳可能不支持内嵌，仍可用「下载 / 在浏览器中打开」；带封面/目录的 PDF 会标注「含封面/目录（N 页前置）」。
 - **刷新**：重新拉数据，按钮左侧显示「更新于 时:分:秒」，手动刷新成功后短暂显示「已刷新」；面板空闲时每 5 秒自动刷新一次，有长任务在跑时每 1 秒刷新（看进度）。
+- **当前图纸缩略图**：面板顶部显示当前 AutoCAD 活动图纸的 PNG 缩略图（后台用临时副本生成并缓存 5 分钟，不打开/保存你的图纸；图纸名和生成时间一并显示，生成中显示占位）。
+- **导出操作报告**：点「导出操作报告」把最近 100 条操作和 40 条出图记录写成 Markdown，落到当前任务 `交付/操作报告-<时间>.md`，页面用 notice 显示保存路径。
 - **长任务进度**：`cad_batch_plot` 运行期间面板顶部出现进度卡片——进度条、`done/total`、百分比、当前图名、已用时间，旁边是「取消」按钮；取消在当前这张图出完后生效，已完成的 PDF 仍会裁切合并。
 - **重载插件**：第一次点会变成「确认重载？」，5 秒内再点一次才执行——它会短暂停用 `dsh-auto-cad`（正在执行的 CAD 调用会中断），随后停用再启用并自动刷新页面，用来让改过的 `client.js` 或脚本生效；如果页面没有自动刷新，按 `Ctrl+R` 手动刷新。
 - 面板颜色全部取自 DSH 主题 token（`--dsw-alias-*`），跟随皮肤与明暗主题；文字不再压在品牌色实心上，不会出现白底白字。
@@ -674,6 +678,34 @@ cad_part {type:"gear", params:{module:1.5, teeth:40, bore:16}, position:[80,260]
 - 返回 `meta` 里有关键尺寸（分度圆/齿顶圆/齿根圆直径、总长、最大直径、球径/球数等），方便程序化核对；图元超过 3000 会拒绝，避免一次调用把图纸撑爆。
 - 实机自检：9 类零件在一张空白图上各画一次，`cad_preview` 人工核对，齿轮/轴/标准件/轴承/弹簧轮廓都符合 GB 简化画法。
 
+## 外部参照、性能基准与面板增强（v0.19）
+
+### 外部参照（`cad_xref`）
+```text
+cad_xref {action:"list"}
+cad_xref {action:"repair", mapping:{"A":"D:/图纸/参照/A.dwg"}}
+cad_xref {action:"pack"}                        # 复制到 <DWG目录>/参照/ 并改相对路径
+cad_xref {action:"bind", names:["A"]}           # 省略 names 绑定全部
+```
+- `list`：名称、图内路径、解析后文件是否存在（`resolved`）、INSERT 引用数；`drawing` 可指定另一张已打开图纸。
+- `bind` / `repair` / `pack` 修改前自动备份，成功后默认保存；绑定用 AutoCAD `-XREF` 命令，失败项逐项返回，不会中断整批。
+- `pack` 缺省目标目录是 DWG 同目录下的 `参照/`，把参照文件复制进去并把图纸里的路径改成副本，解决“拷到别人电脑丢参照”。
+- 实测：附着 → list 读到路径/引用数 → repair 改路径 → pack 复制并改相对路径 → bind 后 list 为 0、xref 标志消失。
+
+### 性能基准（`cad_bench`）
+```text
+cad_bench {sample:500}
+cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
+```
+- 返回 `document`（图名/模型空间图元数/图层/块/布局）、`timings`（docInfoMs、scanSampleMs、per100EntityMs、query100Ms、query500Ms）、`bottleneck` 与中文 hint；只读、不保存。
+- 典型结论：`cad_query entities` 与 `cad_review` 的逐图元 COM 读取是大图主要开销（本机 1495 图元：per100 ≈ 190–260 ms，query500 ≈ 4.4 s），批量操作应优先 `cad_lisp` 一次取回。
+- 顺手修复：`query entities` 在“只有 1 个图元”或纸空间布局上会报 `does not contain a method named 'Item'` 的既存 bug（`Get-SpaceForQuery` 返回块对象被 PowerShell 枚举）。
+
+### 面板：DWG 缩略图与操作报告
+- `/panel` 新增 `drawingThumb`（当前活动图纸 PNG 缩略图）与 `reportEndpoint`；缩略图由后台 worker 用临时副本生成、缓存 5 分钟，`/dsh-auto-cad/thumb` 直接返回 PNG。
+- 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
+- 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
@@ -699,6 +731,10 @@ cad_part {type:"gear", params:{module:1.5, teeth:40, bore:16}, position:[80,260]
 - `cad_batch_attr` 只处理模型空间的块属性；多个候选块必须显式传 `block`；同一文件里的同名块实例会写成相同的值；已打开且有未保存修改的文件会被连同那些修改一起保存（有 warning）。
 - `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
 - `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
+- `cad_xref` 的 bind/repair 依赖 AutoCAD `-XREF` 命令提示序列，不同语言/版本若改变提示会失败（实现会超时按 Esc 恢复并报错，不会卡死）；bind 遇到符号冲突时 AutoCAD 可能把块改名（如 `name$0$xxx`）；`pack` 会覆盖目标目录里的同名参照文件。
+- `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`query500` 是逐实体 COM 往返，比 `query100` 慢属于正常；基准只读、不保存图纸。
+- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 3–6 秒、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
+- 已知未修：`cad_draw` 的 `layout` 参数指向纸空间布局时，在这版 AutoCAD 上会因 COM 取块对象被枚举而失败（`cad_lisp`/`cad_part` 不受影响，模型空间绘图正常）。
 - `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
 - `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
 - `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。

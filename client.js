@@ -9,6 +9,11 @@ window.__ModuleLoader__.load({
     const FILE_ENDPOINT = '/dsh-auto-cad/file'
     const RELOAD_ENDPOINT = '/dsh-auto-cad/reload'
     const CANCEL_ENDPOINT = '/dsh-auto-cad/cancel'
+    // Optional host extras: the auto-generated preview of the drawing being
+    // worked on, and the Markdown export of the operation log. Both stay
+    // fallbacks so an older host without the routes still renders the panel.
+    const THUMB_ENDPOINT = '/dsh-auto-cad/thumb'
+    const REPORT_ENDPOINT = '/dsh-auto-cad/report'
 
     const KIND_LABEL = {
       preview: '预览 PNG',
@@ -135,6 +140,18 @@ window.__ModuleLoader__.load({
 .cadp-job-meta{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-job-detail{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
 .cadp-job-meta-item{white-space:nowrap}
+/* Current drawing: one host-generated preview. Rendered even while the payload
+   is null/absent, because the host fills the thumbnail in on a later poll. */
+.cadp-thumb-section{margin-top:20px;margin-bottom:18px}
+.cadp-thumb-card{display:flex;flex-direction:column;align-items:flex-start;gap:9px;min-width:0;padding:10px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-thumb-img{display:block;width:100%;max-width:360px;height:auto;border-radius:6px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-thumb-empty{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:100%;max-width:360px;min-height:128px;padding:18px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;text-align:center}
+.cadp-thumb-meta{display:flex;align-items:baseline;gap:3px 12px;flex-wrap:wrap;min-width:0;max-width:100%;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-thumb-name{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-thumb-at{white-space:nowrap}
+/* A saved report path can be long; let the notice wrap instead of widening
+   the panel. Applies to every banner, not only the report result. */
+.cadp-banner > span:last-child{min-width:0;overflow-wrap:anywhere}
 `
 
     function formatTime(value) {
@@ -179,6 +196,14 @@ window.__ModuleLoader__.load({
       return `${FILE_ENDPOINT}?id=${encodeURIComponent(id)}`
     }
 
+    // The host regenerates the current-drawing preview in the background, so a
+    // new `at` timestamp changes the URL and busts the image cache. A missing
+    // `at` (older host) still yields a usable URL without the query suffix.
+    function drawingThumbUrl(thumb) {
+      const at = typeof thumb?.at === 'string' ? thumb.at : ''
+      return at ? `${THUMB_ENDPOINT}?t=${encodeURIComponent(at)}` : THUMB_ENDPOINT
+    }
+
     function isImagePlot(plot) {
       return Boolean(plot?.thumbnail)
     }
@@ -205,6 +230,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState('')
       const [confirming, setConfirming] = React.useState(false)
       const [cancelling, setCancelling] = React.useState(false)
+      const [exporting, setExporting] = React.useState(false)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -292,6 +318,42 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // Export the operation log as a Markdown report. The host owns the output
+      // path and the operation count; the panel only relays what it returns.
+      // Allowed while a long job runs: the host writes the operations that had
+      // already finished at request time.
+      const exportReport = React.useCallback(async () => {
+        setExporting(true)
+        try {
+          // `reportEndpoint` is advertised by newer hosts; the constant keeps
+          // the button working when the payload does not carry it yet.
+          const endpoint = typeof data?.reportEndpoint === 'string' && data.reportEndpoint
+            ? data.reportEndpoint
+            : REPORT_ENDPOINT
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) {
+            // A host without the report route answers 404 or HTML; a bare
+            // "HTTP 404" would be a confusing thing to show here.
+            const reason = payload?.error
+              || (response.status === 404 ? '当前插件版本不支持导出报告' : `HTTP ${response.status}`)
+            throw new Error(reason)
+          }
+          const reportPath = typeof payload?.path === 'string' ? payload.path : ''
+          const count = Number(payload?.count)
+          const countText = Number.isFinite(count) ? `（${count} 条操作）` : ''
+          setNotice(reportPath ? `报告已保存：${reportPath}${countText}` : `报告已保存${countText}`)
+        } catch (exportError) {
+          setNotice(`导出失败：${exportError?.message || '无法连接插件面板接口'}`)
+        } finally {
+          setExporting(false)
+        }
+      }, [data])
+
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
@@ -330,7 +392,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, notice, load, requestReload, cancelJob }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, notice, load, requestReload, cancelJob, exportReport }
     }
 
     function RefreshIcon({ spinning }) {
@@ -365,6 +427,24 @@ window.__ModuleLoader__.load({
       },
       h('path', { d: 'M21 12a9 9 0 1 1-2.6-6.4' }),
       h('path', { d: 'M21 3v6h-6' }))
+    }
+
+    function ExportIcon({ spinning }) {
+      return h('svg', {
+        width: 13,
+        height: 13,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        className: spinning ? 'cadp-spin' : undefined,
+      },
+      h('path', { d: 'M12 3v11' }),
+      h('path', { d: 'M7.5 9.5 12 14l4.5-4.5' }),
+      h('path', { d: 'M4.5 17.5V19a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-1.5' }))
     }
 
     function DocGlyph({ size }) {
@@ -438,6 +518,46 @@ window.__ModuleLoader__.load({
         h('div', { className: 'cadp-job-meta' },
           detail ? h('span', { className: 'cadp-job-detail', title: detail }, detail) : null,
           metaItems))
+    }
+
+    // The host generates one preview of the drawing currently being worked on
+    // and refreshes it in the background, so `drawingThumb` can be null on the
+    // first poll. The card is rendered regardless and shows a placeholder that
+    // the next poll replaces with the image — no extra request from the panel.
+    function CurrentDrawingCard({ thumb }) {
+      const name = typeof thumb?.name === 'string' ? thumb.name : ''
+      const at = typeof thumb?.at === 'string' ? thumb.at : ''
+      const src = drawingThumbUrl(thumb)
+      const [broken, setBroken] = React.useState(false)
+      // A new generation (`at`) or drawing gets a fresh attempt; a stale broken
+      // flag must not hide a preview that has since been regenerated.
+      React.useEffect(() => { setBroken(false) }, [src])
+      const hasThumb = Boolean(name || at)
+      const showImage = hasThumb && !broken
+      const atText = at ? formatTime(at) : ''
+      // A missing payload and a 404 image are different situations: the host is
+      // still generating, versus the cached file is gone.
+      const placeholder = hasThumb ? '缩略图暂时不可用' : '缩略图生成中…'
+      return h('section', { className: 'cadp-section cadp-thumb-section', 'aria-label': '当前图纸' },
+        h('div', { className: 'cadp-section-head' },
+          h('h2', { className: 'cadp-h2' }, '当前图纸'),
+          h('span', { className: 'cadp-count' }, hasThumb ? '自动缩略图' : '')),
+        h('div', { className: 'cadp-thumb-card' },
+          showImage
+            ? h('img', {
+              className: 'cadp-thumb-img',
+              src,
+              alt: name || '当前图纸缩略图',
+              loading: 'lazy',
+              decoding: 'async',
+              onError: () => setBroken(true),
+            })
+            : h('div', { className: 'cadp-thumb-empty', role: 'status' }, placeholder),
+          name
+            ? h('div', { className: 'cadp-thumb-meta' },
+              h('span', { className: 'cadp-thumb-name', title: name }, name),
+              atText ? h('span', { className: 'cadp-thumb-at' }, `生成于 ${atText}`) : null)
+            : null))
     }
 
     function PlotCard({ plot, onOpen }) {
@@ -599,11 +719,12 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, notice, load, requestReload, cancelJob } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, notice, load, requestReload, cancelJob, exportReport } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
       const closePreview = React.useCallback(() => setPreview(null), [])
       const rootRef = React.useRef(null)
+      const drawingThumb = data?.drawingThumb ?? null
       const plots = data?.plots ?? []
       const operations = data?.operations ?? []
       const tasks = React.useMemo(() => {
@@ -687,6 +808,13 @@ window.__ModuleLoader__.load({
                 }, h(RefreshIcon, { spinning: manual }), h('span', null, manual ? '刷新中…' : '刷新')),
                 h('button', {
                   type: 'button',
+                  className: 'cadp-btn',
+                  onClick: exportReport,
+                  disabled: exporting,
+                  title: '把面板里的 CAD 调用记录导出成 Markdown 报告（长任务进行中也可以导出已完成的记录）',
+                }, h(ExportIcon, { spinning: exporting }), h('span', null, exporting ? '导出中…' : '导出操作报告')),
+                h('button', {
+                  type: 'button',
                   className: 'cadp-btn cadp-btn-accent',
                   onClick: requestReload,
                   disabled: reloading,
@@ -700,6 +828,7 @@ window.__ModuleLoader__.load({
               h('span', null, notice)) : null,
             error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null,
+            h(CurrentDrawingCard, { thumb: drawingThumb }),
             tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
               h('button', {
                 type: 'button',
