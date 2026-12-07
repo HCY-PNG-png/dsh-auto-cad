@@ -340,7 +340,7 @@ public class DshCadFocus {
 }
 
 function Invoke-AcadEsc {
-    param([int]$Presses = 2)
+    param([int]$Presses = 2, [switch]$Enter)
     if (-not (Ensure-UiHelpers)) {
         return [ordered]@{ attempted = $false; reason = 'UI automation helpers are unavailable on this system' }
     }
@@ -355,7 +355,13 @@ function Invoke-AcadEsc {
         try { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') } catch { }
         Start-Sleep -Milliseconds 350
     }
-    return [ordered]@{ attempted = $true; focused = $focused }
+    # A modal message box needs its OK button pressed; Enter after Esc is harmless
+    # when no dialog is open.
+    if ($Enter) {
+        try { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') } catch { }
+        Start-Sleep -Milliseconds 350
+    }
+    return [ordered]@{ attempted = $true; focused = $focused; enter = [bool]$Enter }
 }
 
 function Op-Recover {
@@ -365,7 +371,11 @@ function Op-Recover {
     if ($null -ne $before -and $before -eq 0) {
         return [ordered]@{ recovered = $true; needed = $false; cmdActive = 0; note = 'AutoCAD was already idle; nothing was pressed.' }
     }
-    $esc = Invoke-AcadEsc -Presses 2
+    # A modal message box (for example "already processing a print job") does not
+    # always react to Esc, so Esc twice is followed by one Enter to press its OK
+    # button. Enter on an idle command line just repeats the empty command, so it
+    # is harmless when no dialog is open.
+    $esc = Invoke-AcadEsc -Presses 2 -Enter
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 15000) {
         try {
@@ -463,7 +473,8 @@ function Invoke-AutoRecovery {
         Clear-RecoverMarker
         return [ordered]@{ attempted = $false; recovered = $true; note = 'AutoCAD was already idle; recover marker cleared.' }
     }
-    $esc = Invoke-AcadEsc -Presses 2
+    # A message box left over from the aborted call also gets one Enter (OK).
+    $esc = Invoke-AcadEsc -Presses 2 -Enter
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 12000) {
         try {
@@ -787,10 +798,29 @@ function Invoke-LispCode {
 function Op-Lisp {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
-    $code = [string]$a.code
-    if (-not $code -or -not $code.Trim()) { throw 'code must contain at least one LISP form' }
     $timeout = 30000
     if ($null -ne $a.timeoutMs) { $timeout = [int]$a.timeoutMs }
+    $filePath = ''
+    if ($null -ne $a.file -and ([string]$a.file).Trim()) { $filePath = ([string]$a.file).Trim() }
+    if ($filePath) {
+        $inline = [string]$a.code
+        if ($inline -and $inline.Trim()) { Warn 'both code and file were passed; the file is used' }
+        $full = ''
+        try { $full = [System.IO.Path]::GetFullPath($filePath) } catch { throw ('invalid LISP file path: ' + $filePath) }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw ('LISP file not found: ' + $full) }
+        $extension = [System.IO.Path]::GetExtension($full).ToLowerInvariant()
+        if ($extension -ne '.lsp' -and $extension -ne '.lisp') {
+            throw ("the LISP file must end with .lsp or .lisp (got '" + $extension + "')")
+        }
+        # Invoke-LispCode lowers SECURELOAD for exactly this load, so the same
+        # sandbox escape hatch used for inline code also allows (load ...).
+        $code = '(load ' + (Format-LispString $full) + ')'
+        $result = Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
+        $result['file'] = $full
+        return $result
+    }
+    $code = [string]$a.code
+    if (-not $code -or -not $code.Trim()) { throw 'code must contain at least one LISP form (or pass file)' }
     return Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
 }
 
@@ -1061,6 +1091,28 @@ function Describe-Entity {
         }
     }
     return $info
+}
+
+function Get-EntityBoundingBox {
+    param($Entity)
+    # COM GetBoundingBox takes two out parameters; a failed call means the entity
+    # has no meaningful box (empty text, unsupported object) and reports null.
+    $minPoint = $null
+    $maxPoint = $null
+    try { $null = (Com -TimeoutMs 5000 -Block { $Entity.GetBoundingBox([ref]$minPoint, [ref]$maxPoint) }).Value }
+    catch { return $null }
+    if ($null -eq $minPoint -or $null -eq $maxPoint) { return $null }
+    try {
+        $minArray = @($minPoint)
+        $maxArray = @($maxPoint)
+        if ($minArray.Count -lt 2 -or $maxArray.Count -lt 2) { return $null }
+        return @(
+            [math]::Round([double]$minArray[0], 4),
+            [math]::Round([double]$minArray[1], 4),
+            [math]::Round([double]$maxArray[0], 4),
+            [math]::Round([double]$maxArray[1], 4)
+        )
+    } catch { return $null }
 }
 
 function Match-Type {
@@ -1432,6 +1484,18 @@ function Op-Query($app, $a) {
             if ($limit -gt 1000) { $limit = 1000 }
             $offset = 0
             if ($null -ne $a.offset) { $offset = [int]$a.offset }
+            $wantBbox = $false
+            if ($null -ne $a.bbox -and [bool]$a.bbox) { $wantBbox = $true }
+            $window = $null
+            if ($null -ne $a.window) {
+                $windowValues = @($a.window)
+                if ($windowValues.Count -lt 4) { throw 'window must be [x0, y0, x1, y1]' }
+                $window = @([double]$windowValues[0], [double]$windowValues[1], [double]$windowValues[2], [double]$windowValues[3])
+                if ($window[2] -lt $window[0]) { $swap = $window[0]; $window[0] = $window[2]; $window[2] = $swap }
+                if ($window[3] -lt $window[1]) { $swap = $window[1]; $window[1] = $window[3]; $window[3] = $swap }
+                $wantBbox = $true
+                $data.window = $window
+            }
             $list = @()
             $scanned = $offset
             for ($i = $offset; $i -lt $count; $i++) {
@@ -1443,8 +1507,16 @@ function Op-Query($app, $a) {
                     $lyr = [string](Com { $e.Layer }).Value
                     if ($lyr -ne [string]$a.layer) { continue }
                 }
+                # Only candidates that already passed the cheap filters pay for a box.
+                $bbox = $null
+                if ($wantBbox) { $bbox = Get-EntityBoundingBox -Entity $e }
+                if ($null -ne $window) {
+                    if ($null -eq $bbox) { continue }
+                    if ($bbox[2] -lt $window[0] -or $bbox[0] -gt $window[2] -or $bbox[3] -lt $window[1] -or $bbox[1] -gt $window[3]) { continue }
+                }
                 $rec = Describe-Entity -Entity $e
                 $rec.index = $i
+                if ($wantBbox) { $rec.bbox = $bbox }
                 $list += $rec
                 $scanned = $i + 1
             }
@@ -1455,6 +1527,88 @@ function Op-Query($app, $a) {
             # Truncation depends on how far the scan reached, not on how many rows a
             # filter matched, otherwise a layer filter always looks truncated.
             if ($scanned -lt $count) { $data.truncated = $true; $data.nextOffset = $scanned }
+        }
+        'bbox' {
+            $handles = New-Object System.Collections.Generic.List[string]
+            if ($null -ne $a.handles) {
+                foreach ($value in @($a.handles)) {
+                    $text = ([string]$value).Trim()
+                    if ($text) { $handles.Add($text) }
+                }
+            }
+            if ($handles.Count -eq 0) { throw 'handles must contain at least one entity handle' }
+            if ($handles.Count -gt 500) { throw ('handles accepts at most 500 entries (got ' + $handles.Count + ')') }
+            $handleLiterals = New-Object System.Collections.Generic.List[string]
+            foreach ($handle in $handles) { $handleLiterals.Add((Format-LispString $handle)) }
+            $code = @'
+(progn
+  (defun dsh-qb-one (h / e o mn mx r)
+    (setq e (handent h))
+    (if (null e)
+      (strcat "MISSING" "\t" h)
+      (progn
+        (setq o (vlax-ename->vla-object e))
+        (setq mn nil mx nil)
+        (setq r (vl-catch-all-apply (quote vla-getboundingbox) (list o (quote mn) (quote mx))))
+        (if (vl-catch-all-error-p r)
+          (strcat "FAIL" "\t" h)
+          (progn
+            (if (= (type mn) (quote variant)) (setq mn (vlax-variant-value mn)))
+            (if (= (type mx) (quote variant)) (setq mx (vlax-variant-value mx)))
+            (if (= (type mn) (quote safearray)) (setq mn (vlax-safearray->list mn)))
+            (if (= (type mx) (quote safearray)) (setq mx (vlax-safearray->list mx)))
+            (if (or (null mn) (null mx) (/= (type mn) (quote LIST)) (/= (type mx) (quote LIST)))
+              (strcat "FAIL" "\t" h)
+              (strcat "OK"
+                      "\t" h
+                      "\t" (cdr (assoc 0 (entget e)))
+                      "\t" (cdr (assoc 8 (entget e)))
+                      "\t" (rtos (car mn) 2 6)
+                      "\t" (rtos (cadr mn) 2 6)
+                      "\t" (rtos (car mx) 2 6)
+                      "\t" (rtos (cadr mx) 2 6))))))))
+  (setq *dsh-qb-out* "")
+  (foreach *dsh-qb-h* (list __HANDLES__)
+    (setq *dsh-qb-out* (strcat *dsh-qb-out* (dsh-qb-one *dsh-qb-h*) "\n")))
+  *dsh-qb-out*)
+'@
+            $code = $code.Replace('__HANDLES__', ($handleLiterals -join ' '))
+            $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
+            $bboxes = New-Object System.Collections.Generic.List[object]
+            $missing = New-Object System.Collections.Generic.List[string]
+            foreach ($line in ([string]$invoke.result -split "`n")) {
+                $entry = $line.TrimEnd("`r")
+                if (-not $entry) { continue }
+                $parts = $entry.Split("`t")
+                if ($parts.Count -lt 2) { continue }
+                if ($parts[0] -eq 'MISSING') { $missing.Add([string]$parts[1]); continue }
+                if ($parts[0] -eq 'FAIL') {
+                    $bboxes.Add([ordered]@{ handle = [string]$parts[1]; type = ''; layer = ''; bbox = $null })
+                    continue
+                }
+                if ($parts[0] -eq 'OK' -and $parts.Count -ge 8) {
+                    $box = @(
+                        (Convert-ToDoubleOrNull $parts[4]),
+                        (Convert-ToDoubleOrNull $parts[5]),
+                        (Convert-ToDoubleOrNull $parts[6]),
+                        (Convert-ToDoubleOrNull $parts[7])
+                    )
+                    $rounded = New-Object System.Collections.Generic.List[object]
+                    foreach ($value in $box) {
+                        if ($null -eq $value) { $rounded.Add($null) }
+                        else { $rounded.Add([math]::Round([double]$value, 4)) }
+                    }
+                    $bboxes.Add([ordered]@{
+                            handle = [string]$parts[1]
+                            type   = [string]$parts[2]
+                            layer  = [string]$parts[3]
+                            bbox   = $rounded.ToArray()
+                        })
+                }
+            }
+            $data.bboxes = $bboxes
+            $data.missing = $missing
+            $data.count = $bboxes.Count
         }
         'count' {
             $space = Get-SpaceForQuery -Document $doc -Layout $a.layout
@@ -1472,48 +1626,120 @@ function Op-Query($app, $a) {
             $data.byType = $byType
             $data.byLayer = $byLayer
         }
-        default { throw "unknown query: $what (layers|blocks|styles|variables|extents|text|entities|count)" }
+        default { throw "unknown query: $what (layers|blocks|styles|variables|extents|text|entities|count|bbox)" }
     }
     return $data
 }
 
-function Op-Draw($app, $a) {
-    $doc = Get-AcadDocument -App $app
-    $space = $doc.ModelSpace
-    if ($a.layout -and [string]$a.layout -ne 'Model') {
-        $space = (Com { $doc.Layouts.Item([string]$a.layout).Block }).Value
-        if ($null -eq $space) { throw "layout not found: $($a.layout)" }
-    }
-    $specs = @($a.entities)
-    if ($specs.Count -eq 0) { throw 'entities must contain at least one entity specification' }
-    # Snapshot the saved DWG before adding anything; the sidecar dedupe keeps a
-    # long draw sequence at one snapshot per saved state.
-    $backup = $null
-    if ($a.backupDir) {
-        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-        catch { Warn ('backup before draw: ' + $_.Exception.Message) }
-    }
-    $created = @()
-    $failed = @()
-    foreach ($spec in $specs) {
-        try {
-            $ent = New-Entity -Document $doc -Space $space -Spec $spec
-            $created += [ordered]@{
-                type   = [string]$spec.type
-                handle = [string](Com { $ent.Handle }).Value
-            }
-        } catch {
-            $failed += [ordered]@{
-                type  = [string]$spec.type
-                error = $_.Exception.Message
-            }
+# Writable space for drawing. Model space needs no switching; a paper layout is
+# addressed through the layout's own Block object. Taking that Block as a plain
+# property is safe (wrapping it in Com { } would enumerate it into its entities),
+# and it avoids the side effect of making the layout current: activating a paper
+# layout for the first time makes AutoCAD add its default viewport(s) to the
+# drawing. If a build ever returns no Block, the helper falls back to the
+# ActiveLayout + PaperSpace route and reports that the layout/space has to be
+# restored afterwards.
+function Get-DrawSpace {
+    param($Document, [string]$LayoutName)
+    $requested = ''
+    if ($null -ne $LayoutName) { $requested = $LayoutName.Trim() }
+    if (-not $requested -or $requested -ieq 'Model') {
+        return [pscustomobject]@{
+            Space          = $Document.ModelSpace
+            LayoutName     = 'Model'
+            PreviousLayout = $null
+            PreviousMSpace = $null
+            Changed        = $false
+            Via            = 'model'
         }
     }
-    return [ordered]@{
-        created = $created
-        failed  = $failed
-        count   = [int](Com { $space.Count }).Value
-        backup  = $backup
+    $layoutObject = Get-DocumentLayoutObject -Document $Document -Name $requested
+    if ($null -eq $layoutObject) {
+        $knownNames = @(Get-DocumentLayoutNames -Document $Document)
+        throw ("layout not found: '" + $requested + "'; available layouts: " + ($knownNames -join ', '))
+    }
+    $resolvedName = [string](Com { $layoutObject.Name }).Value
+    $block = $null
+    try { $block = $layoutObject.Block } catch { $block = $null }
+    if ($null -ne $block) {
+        return [pscustomobject]@{
+            Space          = $block
+            LayoutName     = $resolvedName
+            PreviousLayout = $null
+            PreviousMSpace = $null
+            Changed        = $false
+            Via            = 'block'
+        }
+    }
+    # Fallback: make the layout current, write through PaperSpace, restore after.
+    $previousLayout = $null
+    try { $previousLayout = $Document.ActiveLayout } catch { }
+    $previousSpace = $false
+    try { $previousSpace = [bool](Com { $Document.MSpace }).Value } catch { }
+    $null = Com { $Document.ActiveLayout = $layoutObject }
+    try { $null = Com { $Document.MSpace = $false } } catch { }
+    $space = $Document.PaperSpace
+    if ($null -eq $space) { throw ('could not open the paper space of layout ' + $resolvedName) }
+    return [pscustomobject]@{
+        Space          = $space
+        LayoutName     = $resolvedName
+        PreviousLayout = $previousLayout
+        PreviousMSpace = $previousSpace
+        Changed        = $true
+        Via            = 'paperspace'
+    }
+}
+
+function Restore-DrawSpace {
+    param($Document, $State)
+    if ($null -eq $State -or -not $State.Changed) { return }
+    if ($null -ne $State.PreviousLayout) {
+        try { $null = Com { $Document.ActiveLayout = $State.PreviousLayout } } catch { }
+    }
+    try { $null = Com { $Document.MSpace = [bool]$State.PreviousMSpace } } catch { }
+}
+
+function Op-Draw($app, $a) {
+    $doc = Get-AcadDocument -App $app
+    $requestedLayout = ''
+    if ($null -ne $a.layout -and ([string]$a.layout).Trim()) { $requestedLayout = ([string]$a.layout).Trim() }
+    $spaceState = Get-DrawSpace -Document $doc -LayoutName $requestedLayout
+    try {
+        $space = $spaceState.Space
+        $specs = @($a.entities)
+        if ($specs.Count -eq 0) { throw 'entities must contain at least one entity specification' }
+        # Snapshot the saved DWG before adding anything; the sidecar dedupe keeps a
+        # long draw sequence at one snapshot per saved state.
+        $backup = $null
+        if ($a.backupDir) {
+            try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+            catch { Warn ('backup before draw: ' + $_.Exception.Message) }
+        }
+        $created = @()
+        $failed = @()
+        foreach ($spec in $specs) {
+            try {
+                $ent = New-Entity -Document $doc -Space $space -Spec $spec
+                $created += [ordered]@{
+                    type   = [string]$spec.type
+                    handle = [string](Com { $ent.Handle }).Value
+                }
+            } catch {
+                $failed += [ordered]@{
+                    type  = [string]$spec.type
+                    error = $_.Exception.Message
+                }
+            }
+        }
+        return [ordered]@{
+            created = $created
+            failed  = $failed
+            count   = [int](Com { $space.Count }).Value
+            layout  = $spaceState.LayoutName
+            backup  = $backup
+        }
+    } finally {
+        Restore-DrawSpace -Document $doc -State $spaceState
     }
 }
 
@@ -1631,7 +1857,20 @@ function Op-File($app, $a) {
     switch ($action) {
         'new' {
             $doc = New-AcadDocument -App $app -Template ([string]$a.path)
-            return [ordered]@{ action = 'new'; name = [string](Com { $doc.Name }).Value }
+            # How many documents would lose changes if AutoCAD asked "save?" now.
+            # A freshly created empty drawing reports Saved=true, so a clean session
+            # gives 0 even though this one was just created.
+            $openUnsaved = 0
+            try {
+                $docCount = [int](Com { $app.Documents.Count }).Value
+                for ($i = 0; $i -lt $docCount; $i++) {
+                    $candidate = (Com { $app.Documents.Item($i) }).Value
+                    $saved = $true
+                    try { $saved = [bool](Com { $candidate.Saved }).Value } catch { }
+                    if (-not $saved) { $openUnsaved++ }
+                }
+            } catch { Warn ('counting unsaved drawings failed: ' + $_.Exception.Message) }
+            return [ordered]@{ action = 'new'; name = [string](Com { $doc.Name }).Value; openUnsaved = $openUnsaved }
         }
         'open' {
             $path = [string]$a.path
@@ -1746,6 +1985,10 @@ function Op-File($app, $a) {
             $dir = [System.IO.Path]::GetDirectoryName($path)
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+            $wantPreviewPng = $false
+            if ($null -ne $a.previewPng) { $wantPreviewPng = [bool]$a.previewPng }
+            $previewSize = ''
+            if ($null -ne $a.previewSize -and ([string]$a.previewSize).Trim()) { $previewSize = ([string]$a.previewSize).Trim().ToLowerInvariant() }
             $layoutName = [string]$a.layout
             if ($layoutName) { $doc.ActiveLayout = (Com { $doc.Layouts.Item($layoutName) }).Value }
             $layout = $doc.ActiveLayout
@@ -1759,8 +2002,12 @@ function Op-File($app, $a) {
             try {
                 # Paper-space plots must run synchronously: a background plot job can
                 # finish after ConfigName is restored and then produce a blank page.
+                # An optional preview PNG is plotted right after this PDF, so a
+                # background job here would collide with that -PLOT command (AutoCAD
+                # answers with an "already processing a print job" dialog): force the
+                # PDF plot synchronous whenever a preview is requested.
                 $backgroundValue = 1
-                if ($layoutNative -ne 'Model') { $backgroundValue = 0 }
+                if ($layoutNative -ne 'Model' -or $wantPreviewPng) { $backgroundValue = 0 }
                 try { $null = $doc.SetVariable('BACKGROUNDPLOT', $backgroundValue) } catch { }
                 $layout.ConfigName = $configName
                 try { $null = $layout.RefreshPlotDeviceInfo() } catch { }
@@ -1846,7 +2093,23 @@ function Op-File($app, $a) {
                 $n = $fs.Read($buf, 0, 4)
                 if ($n -gt 0) { $header = -join ($buf[0..($n - 1)] | ForEach-Object { [char]$_ }) }
             } finally { $fs.Close() }
-            return [ordered]@{
+            $previewPngPath = $null
+            if ($wantPreviewPng) {
+                if ($layoutNative -ne 'Model') {
+                    Warn ('preview PNG skipped: the preview supports the Model layout only (layout ' + $layoutNative + '); export the PDF and use cad_preview on the Model layout instead')
+                } else {
+                    $pngPath = [System.IO.Path]::ChangeExtension($path, '.png')
+                    try {
+                        $previewArguments = [ordered]@{ path = $pngPath; view = 'extents' }
+                        if ($previewSize) { $previewArguments['size'] = $previewSize }
+                        # Give AutoCAD a moment to finish the (now synchronous) PDF job.
+                        Start-Sleep -Milliseconds 400
+                        $preview = Invoke-PreviewWithRetry -App $app -Arguments ([pscustomobject]$previewArguments)
+                        $previewPngPath = [string]$preview.path
+                    } catch { Warn ('preview PNG failed: ' + $_.Exception.Message) }
+                }
+            }
+            $result = [ordered]@{
                 action        = 'export_pdf'
                 path          = $path
                 exists        = $exists
@@ -1860,6 +2123,8 @@ function Op-File($app, $a) {
                 centered      = $centerValue
                 plotArea      = $plotArea
             }
+            if ($wantPreviewPng) { $result['previewPng'] = $previewPngPath }
+            return $result
         }
         'export_dxf' {
             $doc = Get-AcadDocument -App $app
@@ -1955,6 +2220,86 @@ function Op-File($app, $a) {
             $result = & $closeOne $doc $name
             return [ordered]@{ action = 'close'; name = $name; discarded = $discard; backup = $result.backup }
         }
+        'clear' {
+            $doc = Get-AcadDocument -App $app
+            $save = $false
+            if ($null -ne $a.save) { $save = [bool]$a.save }
+            $requestedLayout = 'Model'
+            if ($null -ne $a.layout -and ([string]$a.layout).Trim()) { $requestedLayout = ([string]$a.layout).Trim() }
+            $layoutObject = $null
+            try { $layoutObject = (Com { $doc.Layouts.Item($requestedLayout) }).Value } catch { $layoutObject = $null }
+            if ($null -eq $layoutObject) {
+                $knownNames = @()
+                $layoutCount = [int](Com { $doc.Layouts.Count }).Value
+                for ($i = 0; $i -lt $layoutCount; $i++) { $knownNames += [string](Com { $doc.Layouts.Item($i).Name }).Value }
+                throw ("layout not found: '" + $requestedLayout + "'; available layouts: " + ($knownNames -join ', '))
+            }
+            $layoutName = [string](Com { $layoutObject.Name }).Value
+            $previousLayout = $null
+            try { $previousLayout = $doc.ActiveLayout } catch { }
+            $previousSpace = $false
+            try { $previousSpace = [bool](Com { $doc.MSpace }).Value } catch { }
+            $backup = $null
+            try {
+                # The block object is read directly: passing it through Com would
+                # enumerate it into its entities.
+                if ($layoutName -ieq 'Model') {
+                    try { $null = Com { $doc.ActiveLayout = $layoutObject } } catch { }
+                    try { $null = Com { $doc.MSpace = $true } } catch { }
+                    $space = $doc.ModelSpace
+                } else {
+                    try { $null = Com { $doc.ActiveLayout = $layoutObject } } catch { }
+                    try { $null = Com { $doc.MSpace = $false } } catch { }
+                    $space = $doc.PaperSpace
+                }
+                if ($null -eq $space) { throw ('could not open the ' + $layoutName + ' space') }
+                if ($a.backupDir) {
+                    try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+                    catch { Warn ('backup before clear: ' + $_.Exception.Message) }
+                }
+                $erased = 0
+                $failed = 0
+                $entityCount = [int](Com { $space.Count }).Value
+                for ($i = $entityCount - 1; $i -ge 0; $i--) {
+                    try {
+                        $entity = (Com -TimeoutMs 5000 -Block { $space.Item($i) }).Value
+                        if ($null -eq $entity) { throw 'the entity did not resolve' }
+                        $null = (Com -TimeoutMs 5000 -Block { $entity.Delete() }).Value
+                        $erased++
+                    } catch {
+                        $failed++
+                        Warn ('clear: could not delete entity index ' + $i + ' in ' + $layoutName + ': ' + $_.Exception.Message)
+                    }
+                }
+                $remaining = 0
+                try { $remaining = [int](Com { $space.Count }).Value } catch { }
+                $saved = $false
+                if ($save) {
+                    $full = ''
+                    try { $full = [string](Com { $doc.FullName }).Value } catch { }
+                    if (-not $full -or -not (Test-Path -LiteralPath $full)) {
+                        Warn 'the drawing has never been saved, so the cleared state stays in memory only'
+                    } else {
+                        try { $null = (Com -TimeoutMs 120000 -Block { $doc.Save() }).Value; $saved = $true }
+                        catch { Warn ('saving after clear failed: ' + $_.Exception.Message) }
+                    }
+                }
+                return [ordered]@{
+                    action    = 'clear'
+                    layout    = $layoutName
+                    erased    = $erased
+                    failed    = $failed
+                    remaining = $remaining
+                    saved     = $saved
+                    backup    = $backup
+                }
+            } finally {
+                if ($null -ne $previousLayout) {
+                    try { $null = Com { $doc.ActiveLayout = $previousLayout } } catch { }
+                }
+                try { $null = Com { $doc.MSpace = $previousSpace } } catch { }
+            }
+        }
         'list' {
             $docs = @()
             $dc = [int](Com { $app.Documents.Count }).Value
@@ -1968,7 +2313,7 @@ function Op-File($app, $a) {
             }
             return [ordered]@{ action = 'list'; documents = $docs; count = $docs.Count }
         }
-        default { throw "unknown file action: $action (new|open|save|save_as|export_pdf|export_dxf|close|list)" }
+        default { throw "unknown file action: $action (new|open|save|save_as|export_pdf|export_dxf|clear|close|list)" }
     }
 }
 
@@ -2006,12 +2351,13 @@ function Op-Preview {
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
 
     # Refuse to run while AutoCAD sits at a prompt: SendCommand and every other
-    # COM call are rejected in that state.
+    # COM call are rejected in that state. A print/publish job message box blocks
+    # the same way, so name that possibility in the error.
     $active = $null
     try { $active = (Com -TimeoutMs 4000 -Block { $doc.GetVariable('CMDACTIVE') }).Value }
-    catch { throw 'AutoCAD is not accepting automation calls right now (it is probably sitting at a command prompt or showing a dialog). Call cad_connect with recover=true, then retry.' }
+    catch { throw 'AutoCAD is not accepting automation calls right now (it is probably sitting at a command prompt or showing a dialog, for example a print/publish job message box). Call cad_connect with recover=true, then retry.' }
     if ([int]$active -ne 0) {
-        throw ("AutoCAD is busy with an active command (CMDACTIVE={0}). Call cad_connect with recover=true, then retry." -f [int]$active)
+        throw ("AutoCAD is busy with an active command (CMDACTIVE={0}); a running print/publish job can also cause this. Call cad_connect with recover=true, then retry." -f [int]$active)
     }
 
     $layoutName = [string]$a.layout
@@ -2119,39 +2465,65 @@ function Op-Preview {
 (if (vl-catch-all-error-p *dsh-p-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*)) "OK")
 "@
 
+    # "already processing a print or publish job" dialogs are localized; match both
+    # English and Chinese wording (the Chinese characters are written as \u escapes
+    # because this file stays ASCII).
+    $printJobPattern = '(?i)(already\s+processing|print\s+job|\u5df2\u7ecf\u5728\u5904\u7406|\u6253\u5370|\u53d1\u5e03)'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try {
-        $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 90000
-        if ($invoke.result -and $invoke.result.StartsWith('ERR ')) {
-            throw ('the command-line plot failed: ' + $invoke.result.Substring(4).Trim())
-        }
-    } catch {
-        # A mismatched prompt sequence can leave AutoCAD waiting; press Esc so the
-        # next call is not blocked, then report the original error.
+    $attempt = 0
+    $plotError = $null
+    while ($true) {
+        $attempt += 1
+        $plotError = $null
         try {
-            $state = (Com -TimeoutMs 2000 -Block { $doc.GetVariable('CMDACTIVE') }).Value
-            if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 }
-        } catch { }
-        throw
-    }
-
-    # BACKGROUNDPLOT=0 makes the plot synchronous, so the file is normally
-    # complete already; poll briefly for slow disks or a delayed flush.
-    $prevLength = -1
-    $stable = 0
-    while ($sw.ElapsedMilliseconds -lt 60000) {
-        if (Test-Path -LiteralPath $full) {
-            $len = (Get-Item -LiteralPath $full).Length
-            if ($len -gt 0 -and $len -eq $prevLength) {
-                $stable++
-                if ($stable -ge 2) { break }
-            } else { $stable = 0 }
-            $prevLength = $len
+            $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 90000
+            if ($invoke.result -and $invoke.result.StartsWith('ERR ')) {
+                $detail = $invoke.result.Substring(4).Trim()
+                if ($detail -match $printJobPattern) {
+                    throw ('AutoCAD is still processing a print/publish job (' + $detail + '). Wait until that job finishes, then retry the preview.')
+                }
+                throw ('the command-line plot failed: ' + $detail)
+            }
+        } catch {
+            $plotError = $_.Exception
+            # Never leave a dialog or a prompt behind: press Esc, and Enter as well
+            # when the failure looks like the "already processing" message box.
+            $message = [string]$_.Exception.Message
+            $wasPrintJob = ($message -match $printJobPattern)
+            $busy = $false
+            try {
+                $state = (Com -TimeoutMs 2000 -Block { $doc.GetVariable('CMDACTIVE') }).Value
+                if ($null -ne $state -and [int]$state -ne 0) { $busy = $true }
+            } catch { $busy = $true }
+            if ($wasPrintJob -or $busy) { $null = Invoke-AcadEsc -Presses 2 -Enter }
+            throw
         }
-        Start-Sleep -Milliseconds 250
+
+        # BACKGROUNDPLOT=0 makes the plot synchronous, so the file is normally
+        # complete already; poll briefly for slow disks or a delayed flush.
+        $prevLength = -1
+        $stable = 0
+        $attemptSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($attemptSw.ElapsedMilliseconds -lt 60000) {
+            if (Test-Path -LiteralPath $full) {
+                $len = (Get-Item -LiteralPath $full).Length
+                if ($len -gt 0 -and $len -eq $prevLength) {
+                    $stable++
+                    if ($stable -ge 2) { break }
+                } else { $stable = 0 }
+                $prevLength = $len
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if (Test-Path -LiteralPath $full) { break }
+        # A raster plot started right after another plot job can be swallowed while
+        # AutoCAD is still winding the previous job down; wait and try once more.
+        if ($attempt -ge 2) { break }
+        Start-Sleep -Milliseconds 1200
     }
     if (-not (Test-Path -LiteralPath $full)) {
-        throw ("the command-line plot produced no PNG at '$full'. Check that PublishToWeb PNG.pc3 and media '$media' exist on this machine; try another size or pass media explicitly.")
+        if ($null -ne $plotError) { throw $plotError }
+        throw ("the command-line plot produced no PNG at '$full'. Check that PublishToWeb PNG.pc3 and media '$media' exist on this machine; try another size or pass media explicitly. If AutoCAD shows a print/publish dialog, close it and retry.")
     }
     $bytes = (Get-Item -LiteralPath $full).Length
     $width = 0
@@ -2190,6 +2562,21 @@ function Op-Preview {
         rotation        = $rotation
         drawingModified = $modified
         elapsedMs       = [int]$sw.ElapsedMilliseconds
+    }
+}
+
+# A raster plot started immediately after another plot job can be swallowed while
+# AutoCAD is still winding the previous job down, so previews are retried once.
+function Invoke-PreviewWithRetry {
+    param($App, $Arguments, [int]$Attempts = 2, [int]$DelayMs = 900)
+    $attempt = 0
+    while ($true) {
+        $attempt += 1
+        try { return (Op-Preview -App $App -a $Arguments) }
+        catch {
+            if ($attempt -ge $Attempts) { throw }
+            Start-Sleep -Milliseconds $DelayMs
+        }
     }
 }
 
@@ -2697,6 +3084,16 @@ function Op-BatchPlot {
 
     $layoutName = 'Model'
     if ($a.layout) { $layoutName = [string]$a.layout }
+    $wantPreviewPng = $false
+    if ($null -ne $a.previewPng) { $wantPreviewPng = [bool]$a.previewPng }
+    $previewSize = 'fhd'
+    if ($null -ne $a.previewSize -and ([string]$a.previewSize).Trim()) { $previewSize = ([string]$a.previewSize).Trim().ToLowerInvariant() }
+    # The layouts batch workflow is driven by the host (one export_pdf per paper
+    # layout); this worker op only plots Model space, so previewPng cannot apply
+    # there. Say so instead of silently ignoring it.
+    if ($null -ne $a.layouts -and $wantPreviewPng) {
+        Warn 'previewPng is only supported for the Model batch plot; layouts mode ignores it'
+    }
     if ($layoutName -ne 'Model') {
         throw ("batch plot only supports the Model layout in this version (requested '$layoutName'); use cad_file export_pdf for a paper-space layout.")
     }
@@ -2869,9 +3266,42 @@ function Op-BatchPlot {
                 if ($n -gt 0) { $header = -join ($buf[0..($n - 1)] | ForEach-Object { [char]$_ }) }
             } finally { $fs.Close() }
             if ($header -ne '%PDF') { throw ("the plot wrote '$pdfPath' but it is not a PDF") }
+            # Optional delivery preview: a PNG of the same drawing next to the PDFs
+            # (under outputDir\<preview folder>). A failure only warns; the PDF item
+            # itself stays successful.
+            $pngPath = ''
+            $pngBytes = $null
+            $pngSize = $null
+            if ($wantPreviewPng) {
+                # Op-Preview only supports the Model layout, so make sure the temp
+                # copy is on the Model tab before asking for the raster.
+                try {
+                    $modelLayout = (Com { $doc.Layouts.Item('Model') }).Value
+                    if ($null -ne $modelLayout) { $null = Com { $doc.ActiveLayout = $modelLayout } }
+                } catch { Warn ('preview PNG: could not activate the Model layout: ' + $_.Exception.Message) }
+                $previewDir = Join-Path $outputDir ([string][char]0x9884 + [string][char]0x89C8)
+                try {
+                    if (-not (Test-Path -LiteralPath $previewDir)) { New-Item -ItemType Directory -Force -Path $previewDir | Out-Null }
+                    $pngTarget = Join-Path $previewDir ($base + '.png')
+                    # The PDFs above are plotted synchronously (BACKGROUNDPLOT=0 in the
+                    # LISP); give AutoCAD a short pause before the raster plot and let
+                    # the helper retry once so a lingering plot job cannot wedge it.
+                    Start-Sleep -Milliseconds 500
+                    $previewArguments = [pscustomobject]@{ path = $pngTarget; size = $previewSize; view = 'extents' }
+                    $preview = Invoke-PreviewWithRetry -App $App -Arguments $previewArguments
+                    $pngPath = [string]$preview.path
+                    $pngBytes = [int]$preview.bytes
+                    $pngSize = [string]$preview.size
+                } catch {
+                    Warn ('preview PNG for ' + $drawingName + ' failed: ' + $_.Exception.Message)
+                    $pngPath = ''
+                    $pngBytes = $null
+                    $pngSize = $null
+                }
+            }
             $savedAfter = $true
             try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }
-            $results.Add([ordered]@{
+            $resultEntry = [ordered]@{
                     name            = $drawingName
                     path            = $(if ($sourcePath) { $sourcePath } else { [string](Com { $doc.FullName }).Value })
                     pdfPath         = $pdfPath
@@ -2890,7 +3320,13 @@ function Op-BatchPlot {
                     sourceUntouched = $temporaryCopy
                     openedByTool    = $openedByTool
                     elapsedMs       = [int]$plotSw.ElapsedMilliseconds
-                })
+                }
+            if ($wantPreviewPng) {
+                $resultEntry['pngPath'] = $pngPath
+                $resultEntry['pngBytes'] = $pngBytes
+                $resultEntry['pngSize'] = $pngSize
+            }
+            $results.Add($resultEntry)
             $fileOk = 1
         } catch {
             $failures.Add([ordered]@{ target = $targetName; error = $_.Exception.Message })

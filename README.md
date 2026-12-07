@@ -9,14 +9,14 @@
 | 工具 | 用途 |
 | --- | --- |
 | `cad_connect` | 附着到运行中的 AutoCAD，或在 `start=true` 时启动它；`recover=true` 会按 Esc 解开卡住的命令 |
-| `cad_status` | 读当前图纸状态、布局、打开的图纸、系统变量、图形范围 |
-| `cad_query` | 读图层（含线宽）、图元几何（含句柄）、按关键字查文字、块、样式、系统变量 |
-| `cad_preview` | 把图纸渲染成 PNG 预览图并返回路径（只读，不修改图纸，配合 `read_image` 看效果） |
+| `cad_status` | 读当前图纸状态、布局、打开的图纸、系统变量、图形范围、打印设备可用 media 列表 |
+| `cad_query` | 读图层（含线宽）、图元几何（含句柄）、按句柄查包围盒、按窗口过滤图元、按关键字查文字、块、样式、系统变量 |
+| `cad_preview` | 把图纸渲染成 PNG 预览图并返回路径（只读；支持 window 局部裁切与 scale/origin 坐标换算，配合 `read_image` 看效果） |
 | `cad_draw` | 一次批量画直线、圆、圆弧、多段线、文字、块、标注 |
 | `cad_edit` | 按句柄或按图层/类型筛选修改属性、移动、复制、旋转、缩放、镜像、删除；一次调用合并成一个撤销步 |
 | `cad_undo` | 撤销最近的编辑（`_.UNDO`） |
-| `cad_review` | 只读图纸体检，返回按严重程度排序、带示例句柄的问题清单 |
-| `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；面板显示实时进度、可取消 |
+| `cad_review` | 只读图纸体检，返回按严重程度排序、带示例句柄的问题清单（含文字压线、同半径圆重叠的近似检测；info 提示默认折叠） |
+| `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局、按比例建视口、从图纸空间出 PDF |
 | `cad_frame` | 生成 GB 图框和标题栏（A0–A4），按打印比例自动缩放 |
 | `cad_diff` | 对比两版 DWG 的几何/文字差异（Model/任意布局/all），支持文件夹成对比较、HTML 报告与差异标记 DWG |
@@ -37,9 +37,9 @@
 | `cad_plot_style` | 打印样式与页面设置：列出/检查/套用 CTB/STB（monochrome 出黑白），可批量处理多张 DWG |
 | `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip |
 | `cad_selftest` | 在临时图纸里自测新建/绘图/查询/编辑/撤销/LISP/预览/另存，不碰你的图纸 |
-| `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选） |
-| `cad_command` | 发送命令行命令并等待执行完成（轮询 CMDACTIVE） |
-| `cad_file` | 新建、打开、保存、另存 DWG/DXF（2018/2013/2000）、导出 PDF、关闭（按路径/全部）、列出图纸 |
+| `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选）；可传 `file` 直接加载 .lsp，返回真实执行耗时 `acadMs` |
+| `cad_command` | 发送命令行命令并等待执行完成（轮询 CMDACTIVE；只读命令不产生 DWG 备份） |
+| `cad_file` | 新建、打开、保存、另存 DWG/DXF（2018/2013/2000）、导出 PDF（可顺带 PNG 预览）、清空模型/布局空间、关闭（按路径/全部）、列出图纸 |
 | `cad_workspace` | 管理输出目录：按任务建 `交付/` 与 `中间/`，让 `cad_file` 的相对路径自动落位 |
 
 ## 输出目录（交付 / 中间）
@@ -84,13 +84,15 @@
 
 把图纸渲染成 PNG 并返回文件路径，配合 `read_image` 就能“看”画得对不对。
 
-- 默认 `view="extents"`（图形范围，自动缩放）、`size="preview"`（1600×1280），使用 AutoCAD 自带的 `PublishToWeb PNG.pc3`，不依赖外部工具。
-- 分辨率档位：`hd`(1280×1080)、`fhd`(1920×1080)、`qhd`(2560×1440)、`4k`(3840×2160)、`8k`(7680×4320)；也可用 `media` 直接传 canonical media 名。
+- 默认 `view="extents"`（图形范围，自动缩放）、`size="auto"`：按图形范围最长边自动选 `hd`(1280×1080)→`fhd`(1920×1080)→`4k`(3840×2160)（A2 及以上会直接用 4K，细线更清楚）；也可显式指定 `preview`/`hd`/`fhd`/`qhd`/`4k`/`8k`，或用 `media` 直接传 canonical media 名。
+- **坐标换算**：返回 `extents`、`scale`（px/mm）和 `origin`（图像左上角对应的图纸坐标，`[x, y]`）。像素与图纸坐标互换：
+  `px = (x - origin[0]) * scale`，`py = (origin[1] - y) * scale`。`mappingBasis:"extents-fit"` 表示按“图形范围等比适配整图”计算。
+- **窗口预览**：`window=[x0,y0,x1,y1]`（图纸坐标 mm）只渲染局部；内部先出 extents 图，再按上面的映射裁切，返回裁切后的 `scale`/`origin`/`crop`。A2 图截主视图时无需先 `_.ZOOM` 改视图，也不会因此产生备份。`window` 仅支持 `rotation=0`。
 - 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。
 - 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置**：已保存的图纸预览后仍然是已保存状态（返回里的 `drawingModified:false`）。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
-- 耗时约 3–6 秒（光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现。
-- 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字。
+- 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
+- 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字（`cad_status` 会返回当前打印设备的可用 media 列表）。
 
 ## 编辑与撤销（`cad_edit` / `cad_undo`）
 
@@ -706,13 +708,47 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## 问题修复与体验增强（v0.20）
+
+针对旧版《dsh-auto-cad 使用问题总结》P1–P10 与复核发现逐项修复：
+
+| 旧问题 | v0.20 修复 |
+| --- | --- |
+| P1 预览信箱化、坐标不可换算 | 返回 `extents`/`scale`/`origin`；`window` 局部裁切；A2 默认 4K，细线更清楚 |
+| P2 无窗口预览 | `cad_preview {window:[x0,y0,x1,y1]}`（只读，不用先 ZOOM、不产生备份） |
+| P3 只读命令也备份 | `cad_command` 只读白名单（ZOOM/PAN/REGEN/LIST/DIST/ID/AREA/DBLIST/STATUS/TIME/HELP）跳过备份；另有 `noBackup:true` |
+| P4 交付 PDF 无法回看 | `cad_batch_plot {previewPng:true}` 每张 PNG；`cad_file {action:"export_pdf", previewPng:true}` 同布局 PNG |
+| P5 elapsedMs 失真 | `cad_lisp` 返回 LISP 内真实 `acadMs`；`elapsedMs=acadMs`，另给 `overheadMs` |
+| P6 text 查询截断 | `cad_query {what:"text", offset, limit}` 返回 `truncated`/`nextOffset`，可翻页 |
+| P7 无区域/包围盒查询 | `cad_query {what:"bbox", handles:[...]}`；entities 支持 `bbox:true` 与 `window:[...]` 过滤 |
+| P8 无清空/runLisp | `cad_file {action:"clear", layout, save}`；`cad_lisp {file:"..."}` 直接加载 LSP 文件 |
+| P9 review 太浅 | 新增文字压线、同半径圆部分重叠检测；`verbose:false` 默认折叠 info 提示 |
+| P10 编码/噪声/media/细线 | 编码链路已修；info 折叠；`cad_status.plot.media` 列出可用 media；auto 分辨率；`overlapChecks:false` 可关近似检测 |
+| 额外 | `cad_draw` 纸空间布局修复；`cad_command` 拦截 `(load ...)`（SECURELOAD 静默失败）；`cad_file new` 返回未保存图纸数；`cad_connect recover` 补 Enter 关消息框；`export_pdf previewPng` 改同步打印，避免「已经在处理作业」对话框 |
+
+用法示例：
+
+```json
+{"what":"bbox","handles":["2EBA","2EED"]}
+{"what":"entities","window":[400,0,600,100],"limit":200}
+{"action":"export_pdf","previewPng":true,"layout":"Model"}
+{"action":"clear","layout":"Model","save":false}
+```
+
+说明：
+
+- bbox/window 需要逐实体 `GetBoundingBox`（1495 图元约 1 秒级），只在传参时启用；`what:"bbox"` 最多 500 个句柄。
+- `cad_command` 只读白名单只认已知只读命令；不确定时不要传 `noBackup`，保留备份更安全。
+- 后台打印与 `-PLOT` 预览会冲突：v0.20 在 `export_pdf previewPng` 时改同步打印，并在预览失败时自动重试/清理消息框；极端情况下 AutoCAD 仍可能弹框，按提示点一次「确定」或 `cad_connect {recover:true}`。
+- `cad_file clear` 清空纸布局时，若该布局从未激活过，AutoCAD 可能自动补一个默认视口并被一起清掉；Model 清空不受影响。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
 - 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒，大图查询仍受 COM 逐图元读取限制（747 图元约 1.4 秒）。`cad_preview` 约 3–6 秒（光栅渲染），`cad_review` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
 - 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
 - `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
-- `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称。
+- `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、无打印边距”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
 - `cad_review` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
 - `cad_edit` 的 `filter` 需要逐个读取图元属性，大图会慢；优先用 `cad_query`/`cad_review` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
 - `cad_undo` 只作用于当前图纸的撤销栈；被 `cad_edit` 合并的那一次调用算一步。
@@ -720,7 +756,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 同一时刻只有一个 AutoCAD 自动化调用，工具之间会排队。
 - 工具执行期间不要手动操作 CAD 窗口，否则会和脚本抢输入。
 - `cad_command` 只适合能一次跑完的非交互命令；需要后续输入的命令（不带选项的 `_.ZOOM`、`_.PLINE`、`-HATCH`）会让 AutoCAD 停在提示符上，直到调用被中止。多步逻辑请用 `cad_lisp`。
-- `cad_file new` 会生成 `DrawingN.dwg` 且不会自动清理；批量操作后用 `cad_file {action:"close", all:true, discard:true}` 清理（保留当前图纸）。
+- `cad_file new` 会生成 `DrawingN.dwg` 且不会自动清理；返回值带 `openUnsaved`（当前未保存图纸数）并在大于 0 时 warning；批量操作后用 `cad_file {action:"close", all:true, discard:true}` 清理（保留当前图纸）。`clear` 默认只改内存不保存，`save:true` 才落盘。
 - `save_as` 遇到目标文件已被 AutoCAD 打开时会指出占用它的图纸名；其他占用（只读、被别的程序锁定）也会带上路径与原因。
 - `DIMASSOC=0` 时该构建的尺寸命令会把标注炸开成散件（环境问题，不是插件缺陷）。
 - `cad_layout` 的视口目标点/位置按模型范围和默认边距自动计算，复杂图可能仍需在布局里微调；视口比例用 `CustomScale`，与布局打印比例相互独立。
@@ -733,8 +769,14 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
 - `cad_xref` 的 bind/repair 依赖 AutoCAD `-XREF` 命令提示序列，不同语言/版本若改变提示会失败（实现会超时按 Esc 恢复并报错，不会卡死）；bind 遇到符号冲突时 AutoCAD 可能把块改名（如 `name$0$xxx`）；`pack` 会覆盖目标目录里的同名参照文件。
 - `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`query500` 是逐实体 COM 往返，比 `query100` 慢属于正常；基准只读、不保存图纸。
-- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 3–6 秒、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
-- 已知未修：`cad_draw` 的 `layout` 参数指向纸空间布局时，在这版 AutoCAD 上会因 COM 取块对象被枚举而失败（`cad_lisp`/`cad_part` 不受影响，模型空间绘图正常）。
+- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 4–8 秒（A2 默认 4K 档）、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
+- `cad_draw` 从 v0.20 起支持纸空间布局（直接写布局 Block，不切活动布局）；若某构建取不到 Block，会回退到「切布局」路径，此时 AutoCAD 可能给首次激活的布局自动补默认视口。
+- `cad_query` 的 `bbox:true`/`window` 要逐实体 COM 取包围盒，大图明显变慢；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 深翻页仍从头扫描，只给 `truncated`/`nextOffset`，不返回 total。
+- `cad_review` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
+- `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
+- `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
+- `cad_batch_plot` 的 `previewPng` 只支持模型空间批量；`layouts` 模式会忽略并 warning；开启后每张多约 3–6 秒。
+- AutoCAD 弹「已经在处理作业」时，v0.20 会在“导出 PDF + PNG 预览”路径改同步打印并尝试 Esc+Enter 清理消息框；若是用户手动同时发起打印，仍可能需人工点一次「确定」。
 - `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
 - `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
 - `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。
@@ -762,6 +804,6 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`cad-worker.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`parts/`、`cad-worker.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

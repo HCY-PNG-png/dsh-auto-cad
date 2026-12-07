@@ -3818,6 +3818,9 @@ async function runLayoutBatchPlot(args, exec) {
       })),
       layouts: inventory,
       failures,
+      ...(args.previewPng === true
+        ? { warnings: ['previewPng 只支持模型空间批量出图；layouts 模式会忽略它（布局页可直接用 cad_file export_pdf previewPng 单张验证）。'] }
+        : {}),
       workspace: { outputDir: workingDir, deliverableDir },
       elapsedMs: Date.now() - started,
     })
@@ -4303,7 +4306,7 @@ const tools = [
     description:
       '连接本机 AutoCAD 2026。默认只附着到正在运行的实例；传 start=true 才在找不到实例时启动 AutoCAD（约 20-40 秒）。'
       + '成功时返回应用版本、当前图纸信息、已打开图纸列表和常用系统变量。其他 cad_* 工具都要求已连接。'
-      + '如果其他 cad_* 工具报"不接受自动化调用"（AutoCAD 停在命令提示符上），插件会在下一次调用时自动尝试按 Esc 恢复；recover=true 仍可手动强制解卡。',
+      + '如果其他 cad_* 工具报"不接受自动化调用"（AutoCAD 停在命令提示符上），插件会在下一次调用时自动尝试按 Esc 恢复；recover=true 仍可手动强制解卡（Esc 之外再补一次 Enter，可关掉“已经在处理作业”这类消息框）。',
     parameters: {
       start: {
         type: 'boolean',
@@ -4311,7 +4314,7 @@ const tools = [
       },
       recover: {
         type: 'boolean',
-        description: '为 true 时先把 AutoCAD 窗口切到前台并按 Esc，结束卡住的命令或对话框，再连接。会短暂抢占前台焦点。',
+        description: '为 true 时先把 AutoCAD 窗口切到前台，按 Esc 结束卡住的命令，再补一次 Enter 关掉“已经在处理作业”之类的消息框，然后连接。会短暂抢占前台焦点。',
       },
       acadPath: {
         type: 'string',
@@ -4377,14 +4380,16 @@ const tools = [
     description:
       '读取图纸内容。what 决定返回什么：layers（图层属性，含 ACI 颜色、线型、线宽 lineweight/lineweightMm、冻结/锁定/关闭/打印）、'
       + 'entities（图元及其几何，含 handle 与 index）、count（按类型和图层统计数量）、'
-      + 'text（按关键字查文字，含 handle 和位置）、blocks（块定义）、styles（文字/标注/线型样式）、variables（系统变量）、extents（图形范围）。'
+      + 'text（按关键字查文字，含 handle 和位置）、bbox（按 handles 查包围盒）、blocks（块定义）、styles（文字/标注/线型样式）、variables（系统变量）、extents（图形范围）。'
       + 'entities 默认返回 100 条，用 limit/offset 翻页，结果里 truncated 与 nextOffset 表示还有更多；'
-      + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。',
+      + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。\n'
+      + 'entities 可加 bbox:true 为每个图元附加包围盒 [minX,minY,maxX,maxY]，或用 window=[x0,y0,x1,y1] 只返回包围盒与窗口相交的图元（自动启用 bbox；大图会变慢）；'
+      + 'what="bbox" 必须传 handles（1–500 个句柄），直接返回这些图元的包围盒。',
     parameters: {
       what: {
         type: 'string',
         required: true,
-        enum: ['layers', 'entities', 'count', 'text', 'blocks', 'styles', 'variables', 'extents'],
+        enum: ['layers', 'entities', 'count', 'text', 'bbox', 'blocks', 'styles', 'variables', 'extents'],
         description: '要读取的数据种类。',
       },
       layer: {
@@ -4405,6 +4410,20 @@ const tools = [
         items: { type: 'string' },
         description: 'what=variables 时要读取的系统变量名列表；省略则读一组常用变量。',
       },
+      handles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'what=bbox 时要查包围盒的实体句柄列表（1–500 个）；来自 cad_query entities 或 cad_review samples。',
+      },
+      bbox: {
+        type: 'boolean',
+        description: 'entities 是否为每个图元附加包围盒 [minX,minY,maxX,maxY]，默认 false（大图会慢）。',
+      },
+      window: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'entities 只返回包围盒与此窗口 [x0,y0,x1,y1]（图纸单位 mm）相交的图元；会自动启用 bbox。',
+      },
       layout: {
         type: 'string',
         description: '查询的布局名，默认 Model（模型空间）。',
@@ -4418,13 +4437,28 @@ const tools = [
       },
       offset: {
         type: 'integer',
-        description: 'entities 的起始偏移，用于翻页，默认 0。',
+        description: 'entities/text 的起始偏移，用于翻页，默认 0。',
       },
     },
     output,
-    timeoutMs: 120000,
+    timeoutMs: 180000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => callCad('query', args, exec),
+    execute: (args, exec) => {
+      const what = String(args.what ?? '').toLowerCase()
+      if (what === 'bbox') {
+        const handles = Array.isArray(args.handles) ? args.handles.filter(item => typeof item === 'string' && item.trim()) : []
+        if (handles.length === 0) throw new Error('what="bbox" 需要 handles（1–500 个实体句柄）。')
+        if (handles.length > 500) throw new Error('what="bbox" 一次最多 500 个句柄，请分批查询。')
+      }
+      if (args.window !== undefined) {
+        if (!Array.isArray(args.window) || args.window.length !== 4
+          || !args.window.every(value => Number.isFinite(Number(value)))) {
+          throw new Error('window 必须是 [x0,y0,x1,y1] 四个数字（图纸单位 mm）。')
+        }
+        args = { ...args, window: args.window.map(Number) }
+      }
+      return callCad('query', args, exec)
+    },
   },
   {
     name: 'cad_draw',
@@ -4536,16 +4570,20 @@ const tools = [
   {
     name: 'cad_lisp',
     description:
-      '在当前图纸里执行一段 AutoLISP 并取回结果。比 cad_command 可靠：源码写成临时文件后由 LISP 的 `load` 执行，'
+      '在当前图纸里执行一段 AutoLISP 并取回结果；也可以传 file 直接加载一个 .lsp 文件。比 cad_command 可靠：源码写成临时文件后由 LISP 的 `load` 执行，'
       + '脚本会临时把 SECURELOAD 设为 0 并在执行后立刻还原（AutoCAD 的 Document.SetVariable 改不了这个变量，只有 LISP 的 setvar 可以）；'
       + '整段代码用一个 `vl-catch-all-apply` 包住，语法或运行时错误会作为工具错误返回具体信息和行位置，而不是静默失败。\n'
       + '源码以 GBK(ANSI_936) 写入，中文注释和字符串可以正常使用。多步绘图、批量改属性、遍历实体等一次就能做完，'
-      + '比逐条发命令快得多。注意：代码里不要调用需要用户输入的命令（如不带参数的 `zoom`、`pline`），那会让 AutoCAD 停在提示符上直到调用被中止。' + SERIAL_RULE,
+      + '比逐条发命令快得多。返回里的 acadMs 是 LISP 在 AutoCAD 内的真实执行毫秒（elapsedMs 与它相同，overheadMs 是工具/IO 开销）。\n'
+      + '注意：代码里不要调用需要用户输入的命令（如不带参数的 `zoom`、`pline`），那会让 AutoCAD 停在提示符上直到调用被中止。' + SERIAL_RULE,
     parameters: {
       code: {
         type: 'string',
-        required: true,
-        description: '要执行的 AutoLISP 源码，可以包含多个顶层表达式；最后一个表达式的值会作为 result 返回。',
+        description: '要执行的 AutoLISP 源码，可以包含多个顶层表达式；最后一个表达式的值会作为 result 返回。与 file 二选一。',
+      },
+      file: {
+        type: 'string',
+        description: '要加载的 .lsp 文件路径（相对路径按会话工作区解析）；用 SECURELOAD=0 的包装执行 load，适合跑 build 生成的 LSP。与 code 二选一。',
       },
       timeoutSeconds: {
         type: 'integer',
@@ -4560,7 +4598,19 @@ const tools = [
     isConcurrencySafe: () => false,
     execute: (args, exec) => {
       const seconds = Math.min(Math.max(Number(args.timeoutSeconds) || 30, 5), 120)
-      return callCad('lisp', { code: args.code, drawing: args.drawing, timeoutMs: seconds * 1000 }, exec, seconds * 1000 + 20000)
+      const request = { drawing: args.drawing, timeoutMs: seconds * 1000 }
+      const fileRaw = typeof args.file === 'string' ? args.file.trim() : ''
+      if (fileRaw) {
+        const workspace = resolveWorkspaceDir(exec)
+        const filePath = path.isAbsolute(fileRaw) ? fileRaw : path.resolve(workspace, fileRaw)
+        if (!existsSync(filePath)) throw new Error(`LSP 文件不存在：${filePath}`)
+        request.file = filePath
+      } else {
+        const code = typeof args.code === 'string' ? args.code : ''
+        if (!code.trim()) throw new Error('cad_lisp 需要 code（源码）或 file（.lsp 路径）之一。')
+        request.code = code
+      }
+      return callCad('lisp', request, exec, seconds * 1000 + 20000)
     },
   },
   {
@@ -4877,6 +4927,8 @@ const tools = [
       + '每张图先出到 中间/出图-<时间>/（原始 PDF 与 裁切/ 下的单张裁切 PDF），合并结果写入 交付/<name>（默认 批量出图-<时间>.pdf）。\n'
       + '图幅自动识别：按图形范围匹配 A4–A0（2% 容差），出图时用大一号的图纸；裁切后页面就是图形范围本身。大于 A0 可打印区的图会报错。\n'
       + 'merge=false 时只出单张裁切 PDF 到 交付/。marginMm 可在裁切时额外留边（默认 0）。\n'
+      + 'previewPng=true 时每张图在出 PDF 后再出一张 PNG（默认 fhd），放在 中间/出图-*/预览/ 下并在结果里返回预览路径，用于目视核对交付件。\n'
+      + 'layouts 模式忽略 previewPng（布局页要 PNG 请用 cad_file export_pdf previewPng 单张出）。\n'
       + '只支持模型空间；出图过程不会保存或修改原图纸（临时副本 + 命令行 -PLOT 不保存页面设置）。',
     parameters: {
       drawings: {
@@ -4918,6 +4970,14 @@ const tools = [
         type: 'string',
         description: 'layouts 模式下的布局打印比例，默认 1:1（视口比例已在布局里设好时用 1:1）。',
       },
+      previewPng: {
+        type: 'boolean',
+        description: '是否为每张图顺带生成 PNG 预览（默认 false；出 PDF 后同布局再出图，便于目视核对交付件）。',
+      },
+      previewSize: {
+        type: 'string',
+        description: 'previewPng 的 PNG 分辨率档位，默认 fhd（也可 hd/qhd/4k）。',
+      },
     },
     output,
     timeoutMs: 600000,
@@ -4948,7 +5008,15 @@ const tools = [
       mkdirSync(croppedDir, { recursive: true })
       const merged = await resolveOutputPath(mergedName, 'deliverable', exec)
 
-      const raw = await callCad('batch_plot', { drawings, paths, outputDir, media: args.media, layout, cancelFile: job.cancelFile }, exec)
+      const raw = await callCad('batch_plot', {
+        drawings,
+        paths,
+        outputDir,
+        media: args.media,
+        layout,
+        cancelFile: job.cancelFile,
+        ...(args.previewPng === true ? { previewPng: true, previewSize: args.previewSize ?? 'fhd' } : {}),
+      }, exec)
       const cancelled = raw.cancelled === true
       if (cancelled) {
         updateActiveJob({ phase: 'cancelled' })
@@ -5021,7 +5089,12 @@ const tools = [
           bytes: item.bytes,
           scale: item.scale,
           sourceUntouched: item.sourceUntouched,
+          previewPng: item.pngPath ?? null,
+          previewBytes: item.pngBytes ?? null,
         })),
+        previews: items
+          .filter(item => item.pngPath)
+          .map(item => ({ drawing: item.name, path: item.pngPath, bytes: item.pngBytes ?? null })),
         failures,
         ...(cancelled
           ? { warnings: [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] }
@@ -6704,20 +6777,23 @@ const tools = [
     name: 'cad_file',
     description:
       '图纸文件操作。action：new（新建）、open（打开 path）、save（保存到当前路径）、save_as（另存为 .dwg 或 .dxf）、'
-      + 'export_pdf（按 DWG To PDF 出图）、export_dxf（导出 DXF，默认 2018，可 version=2013/2000）、close（关闭图纸）、list（列出已打开图纸）。\n'
+      + 'export_pdf（按 DWG To PDF 出图）、export_dxf（导出 DXF，默认 2018，可 version=2013/2000）、clear（清空指定布局/模型空间的全部图元）、'
+      + 'close（关闭图纸）、list（列出已打开图纸）。\n'
       + 'export_pdf 可用参数：layout（布局名，默认当前布局）、paperSize（AutoCAD 的图纸名，例如 ISO_A4_(210.00_x_297.00_MM)、'
       + 'ISO_A3_(420.00_x_297.00_MM)）、scale（"fit" 或 "1:1"、"1:2" 等；1:1 用 StandardScale 枚举 16，需传 scale）、'
-      + 'rotation（0/90/180/270）、center（默认 true）、plotArea（extents/display/limits/layout）、plotConfig（默认 DWG To PDF.pc3）。'
+      + 'rotation（0/90/180/270）、center（默认 true）、plotArea（extents/display/limits/layout）、plotConfig（默认 DWG To PDF.pc3）、'
+      + 'previewPng（默认 false：出 PDF 后再出一张同布局 PNG 便于目视核对）。'
       + '出图时模型空间用后台打印，图纸空间布局改用同步打印以避免空白 PDF；脚本都会等文件写完再返回；结果里会带回实际使用的 standardScale、rotation、media，便于核对。\n'
+      + 'clear 用 layout 指定要清空的空间（默认 Model），默认只改内存不保存（save=true 才存盘；清空前自动备份）。\n'
       + 'save_as / export_dxf 支持 version=2018/2013/2000/native，并回传 fileVersion 与 validDxf（DXF 完整性检查）。\n'
       + 'close 默认关闭当前图纸；传 path 关闭指定图纸（按完整路径或文件名匹配），传 all=true 关闭除当前外的所有图纸。'
-      + '遇到未保存的图纸会报错，需要 discard=true 才丢弃修改。save_as 遇到目标文件已在 AutoCAD 中打开时，会明确指出是哪个图纸占用了它。\n'
+      + '遇到未保存的图纸会报错，需要 discard=true 才丢弃修改。save_as 遇到目标文件已在 AutoCAD 中打开时，会明确指出是哪个图纸占用了它。new 会返回 openUnsaved（当前未保存图纸数）并在大于 0 时给清理提示。\n'
       + '相对路径会自动落到当前任务文件夹里：默认进 交付/，传 kind="test" 则进 中间/；绝对路径原样使用。' + SERIAL_RULE,
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'close', 'list'],
+        enum: ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'clear', 'close', 'list'],
         description: '要执行的文件操作。',
       },
       path: {
@@ -6730,7 +6806,15 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: 'export_pdf 要出图的布局名，默认当前布局。',
+        description: 'export_pdf 要出图的布局名（默认当前布局）；clear 时要清空的空间（默认 Model）。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'clear 后是否保存图纸，默认 false（只改内存，之后再 cad_file save）。',
+      },
+      previewPng: {
+        type: 'boolean',
+        description: 'export_pdf 出 PDF 后是否再生成一张同布局的 PNG 预览（默认 false；纸布局预览会跳过并给 warning）。',
       },
       paperSize: {
         type: 'string',
@@ -6789,6 +6873,10 @@ const tools = [
         const backupDir = await resolveBackupDir(exec)
         if (backupDir) request.backupDir = backupDir
       }
+      if (String(args.action) === 'clear') {
+        const backupDir = await resolveBackupDir(exec)
+        if (backupDir) request.backupDir = backupDir
+      }
       const routable = ['open', 'save', 'save_as', 'export_pdf', 'export_dxf'].includes(String(args.action))
       let routed = null
       if (routable && typeof request.path === 'string' && request.path.trim()) {
@@ -6804,7 +6892,17 @@ const tools = [
         }
       }
       const value = await callCad('file', request, exec)
-      return routed ? { ...value, workspace: routed } : value
+      const result = routed ? { ...value, workspace: routed } : value
+      if (String(args.action) === 'new' && Number(value.openUnsaved) > 0) {
+        return {
+          ...result,
+          warnings: [
+            ...(Array.isArray(result.warnings) ? result.warnings : []),
+            `当前 AutoCAD 里还有 ${Number(value.openUnsaved)} 张未保存图纸；测试完可用 cad_file {action:"close", all:true, discard:true} 清理（会丢弃未保存修改）。`,
+          ],
+        }
+      }
+      return result
     },
   },
   {
