@@ -1357,6 +1357,36 @@ function Op-Status($app) {
     return $data
 }
 
+function Op-Fingerprint($app) {
+    # Cheap identity for host-side caching: a drawing whose DB is unchanged has
+    # the same fingerprint, so review/query/preview results can be reused.
+    $doc = Get-AcadDocument -App $app
+    $data = [ordered]@{}
+    $data.name = [string](Com { $doc.Name }).Value
+    $path = ''
+    try { $path = [string](Com { $doc.FullName }).Value } catch { }
+    $data.path = $path
+    $data.saved = [bool](Com { $doc.Saved }).Value
+    $data.readOnly = [bool](Com { $doc.ReadOnly }).Value
+    $data.activeLayout = [string](Com { $doc.ActiveLayout.Name }).Value
+    $data.modelSpaceCount = [int](Com { $doc.ModelSpace.Count }).Value
+    $data.paperSpaceCount = [int](Com { $doc.PaperSpace.Count }).Value
+    $data.dbmod = $null
+    try { $data.dbmod = [int](Com { $doc.GetVariable('DBMOD') }).Value } catch { }
+    $data.fileSize = $null
+    $data.fileMtime = $null
+    if ($path) {
+        try {
+            $item = Get-Item -LiteralPath $path -ErrorAction Stop
+            $data.fileSize = [long]$item.Length
+            $data.fileMtime = [long]($item.LastWriteTimeUtc - [datetime]'1970-01-01T00:00:00Z').TotalMilliseconds
+        } catch { }
+    }
+    try { $data.extmin = (Read-Point (Com { $doc.GetVariable('EXTMIN') }).Value) } catch { }
+    try { $data.extmax = (Read-Point (Com { $doc.GetVariable('EXTMAX') }).Value) } catch { }
+    return $data
+}
+
 function Op-Query($app, $a) {
     $doc = Get-AcadDocument -App $app
     $what = ([string]$a.what).ToLowerInvariant()
@@ -8314,7 +8344,7 @@ function Invoke-CadRequest {
     # run the operation against it, then restore the previously active drawing.
     $route = $null
     $drawingArg = [string]$a.drawing
-    $routableOps = @('query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
+    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
     $allowRoute = [bool]($drawingArg -and ($routableOps -contains $op))
     if ($allowRoute -and $op -eq 'file') {
         $fileAction = ([string]$a.action).ToLowerInvariant()
@@ -8344,6 +8374,7 @@ function Invoke-CadRequest {
         switch ($op) {
             'ping' { $data = Op-Ping $app }
             'status' { $data = Op-Status $app }
+            'fingerprint' { $data = Op-Fingerprint $app }
             'query' { $data = Op-Query $app $a }
             'draw' { $data = Op-Draw $app $a }
             'command' { $data = Op-Command $app $a }

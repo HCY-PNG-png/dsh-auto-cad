@@ -895,6 +895,85 @@ async function callCad(op, args, exec, hardTimeoutMs) {
   }
 }
 
+/** Like callCad but leaves the panel timeline alone (used for cheap probes). */
+async function callCadSilent(op, args, exec, hardTimeoutMs) {
+  const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
+  const value = { ok: true, ...(payload.data ?? {}) }
+  if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+  return value
+}
+
+// ---------------------------------------------------------- drawing caches
+// The worker serializes COM work, so repeated review/query/preview calls on an
+// unchanged drawing should not pay the scan/plot cost again. A cheap worker
+// fingerprint (path + mtime + DBMOD + entity counts) decides whether a cached
+// entry is still valid; any edit changes DBMOD and therefore misses the cache.
+const CACHE_TTL_MS = 10 * 60 * 1000
+const reviewRawCache = new Map()
+const queryResultCache = new Map()
+const previewResultCache = new Map()
+
+function cacheGet(map, key) {
+  if (!key) return null
+  const entry = map.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.at > CACHE_TTL_MS) {
+    map.delete(key)
+    return null
+  }
+  // Refresh recency for the size-bounded maps.
+  map.delete(key)
+  map.set(key, entry)
+  return entry
+}
+
+function cacheSet(map, key, entry, limit) {
+  if (!key) return
+  map.delete(key)
+  map.set(key, entry)
+  while (map.size > limit) map.delete(map.keys().next().value)
+}
+
+function drawingFingerprintKey(fingerprint) {
+  if (!fingerprint || typeof fingerprint !== 'object') return ''
+  return [
+    String(fingerprint.path ?? '').toLowerCase(),
+    String(fingerprint.name ?? '').toLowerCase(),
+    fingerprint.saved ? 1 : 0,
+    fingerprint.dbmod ?? '',
+    fingerprint.modelSpaceCount ?? '',
+    fingerprint.paperSpaceCount ?? '',
+    fingerprint.fileSize ?? '',
+    fingerprint.fileMtime ?? '',
+    String(fingerprint.activeLayout ?? '').toLowerCase(),
+  ].join('|')
+}
+
+async function readDrawingFingerprint(exec, drawing) {
+  const value = await callCadSilent('fingerprint', drawing ? { drawing } : {}, exec, 30000)
+  return value
+}
+
+/** Cached raw review dump; analyzeDrawing() still runs per call because its
+ * thresholds/verbosity are host-side arguments and cheap compared with a scan. */
+async function getReviewSnapshot(args, exec, refresh) {
+  let fingerprint = null
+  try { fingerprint = await readDrawingFingerprint(exec, args.drawing) } catch { fingerprint = null }
+  const key = fingerprint
+    ? `review|${drawingFingerprintKey(fingerprint)}|${String(args.layout ?? '').toLowerCase()}`
+    : ''
+  if (!refresh && key) {
+    const cached = cacheGet(reviewRawCache, key)
+    if (cached) return { raw: cached.raw, hit: true, ageMs: Date.now() - cached.at, fingerprint }
+  }
+  const raw = await callCad('review', { layout: args.layout, drawing: args.drawing }, exec)
+  if (key) {
+    const size = JSON.stringify(raw).length
+    if (size <= 8_000_000) cacheSet(reviewRawCache, key, { raw, at: Date.now(), size }, 8)
+  }
+  return { raw, hit: false, ageMs: 0, fingerprint }
+}
+
 function renderResult(_args, value) {
   let text
   try {
@@ -1206,6 +1285,7 @@ function panelSummary(op, args) {
     case 'edit': summary = `编辑 ${a.action ?? ''} ${a.filter?.type ?? ''}`.trim(); break
     case 'query': summary = `查询 ${a.what ?? ''}${a.type ? ` ${a.type}` : ''}`; break
     case 'review': summary = '图纸体检'; break
+    case 'inspect': summary = '图纸概览'; break
     case 'batch_plot': {
       const targetCount = (Array.isArray(a.drawings) ? a.drawings.length : 0)
         + (Array.isArray(a.paths) ? a.paths.length : 0)
@@ -1249,6 +1329,7 @@ const RERUN_POLICIES = {
   cad_status: () => true,
   cad_query: () => true,
   cad_review: () => true,
+  cad_inspect: () => true,
   cad_bench: () => true,
   cad_diff: () => true,
   cad_batch_plot: () => true,
@@ -2612,8 +2693,49 @@ function analyzeDrawing(raw, args = {}) {
   }
 }
 
-// --------------------------------------------------------------- drawing diff
-// Both sides come from review.lsp, so the fields match; handles are stable for
+/** Build the public cad_review response from one raw review.lsp dump. */
+function buildReviewResult(raw, args, cacheInfo = null) {
+  const analysis = analyzeDrawing(raw, args)
+  const { counts, hiddenInfo } = analysis.summary
+  return {
+    ok: true,
+    layout: analysis.summary.layout,
+    healthy: counts.error === 0,
+    issueCount: analysis.issues.length,
+    counts,
+    hiddenInfo,
+    issues: analysis.issues,
+    summary: analysis.summary,
+    variables: raw.variables,
+    timings: raw.timings,
+    ...(cacheInfo ? { cache: cacheInfo } : {}),
+    hint: analysis.issues.length === 0
+      ? (hiddenInfo > 0
+        ? `没有错误/警告；另有 ${hiddenInfo} 个 info 提示被折叠，传 verbose:true 可查看。`
+        : '没有发现问题。')
+      : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；`
+        + `${hiddenInfo > 0 ? `其中 ${hiddenInfo} 个 info 已折叠，传 verbose:true 可查看；` : ''}`
+        + '用 cad_edit 按 samples 中的句柄修正。',
+  }
+}
+
+/** Short, concrete next actions derived from a review analysis. */
+function suggestInspectActions(analysis) {
+  const codes = new Set((analysis.issues ?? []).map(issue => issue.code))
+  const actions = []
+  if (codes.has('zero-length') || codes.has('duplicate-entity')) {
+    actions.push('清理重复/零长图元：先 cad_clean {dryRun:true} 看清单，再用 cad_edit delete 或 cad_clean 处理。')
+  }
+  if (codes.has('layer-zero')) actions.push('把 0 层图元移到规范图层：cad_edit {filter:{layer:"0"}, props:{layer:"OUTLINE"}}。')
+  if (codes.has('units') || codes.has('measurement')) actions.push('核对图形单位：cad_command variables {INSUNITS:4, MEASUREMENT:1}。')
+  if (codes.has('text-height') || codes.has('text-empty')) actions.push('修正文字：cad_text 统一字高或查找/替换空文字。')
+  if (codes.has('dimassoc-off')) actions.push('先把 DIMASSOC 设为 2，再重建需要关联的标注。')
+  if (!analysis.summary.sheet && analysis.summary.extents) actions.push('图幅与常见 A0–A4 不匹配：检查图框/比例，必要时用 cad_frame 重建图框。')
+  if (analysis.summary.extents) actions.push('查看效果用 cad_preview；出图交付用 cad_batch_plot 或 cad_package。')
+  return actions.slice(0, 5)
+}
+
+// --------------------------------------------------------------- drawing diff// Both sides come from review.lsp, so the fields match; handles are stable for
 // entities that were merely edited between two saved versions.
 
 const DIFF_NUMERIC_FIELDS = new Set(['x1', 'y1', 'x2', 'y2', 'radius', 'height', 'measurement'])
@@ -4954,7 +5076,8 @@ const tools = [
       + 'entities 默认返回 100 条，用 limit/offset 翻页，结果里 truncated 与 nextOffset 表示还有更多；'
       + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。\n'
       + 'entities 可加 bbox:true 为每个图元附加包围盒 [minX,minY,maxX,maxY]，或用 window=[x0,y0,x1,y1] 只返回包围盒与窗口相交的图元（自动启用 bbox；大图会变慢）；'
-      + 'what="bbox" 必须传 handles（1–500 个句柄），直接返回这些图元的包围盒。',
+      + 'what="bbox" 必须传 handles（1–500 个句柄），直接返回这些图元的包围盒。\n'
+      + '同一张图未修改时相同查询会复用缓存（cache.hit=true）；改图后自动失效，refresh=true 可强制重查。',
     parameters: {
       what: {
         type: 'string',
@@ -5009,11 +5132,16 @@ const tools = [
         type: 'integer',
         description: 'entities/text 的起始偏移，用于翻页，默认 0。',
       },
+      refresh: {
+        type: 'boolean',
+        description: '为 true 时跳过缓存，强制重新查询（默认 false）。',
+      },
     },
     output,
     timeoutMs: 180000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => {
+    execute: async (args, exec) => {
+      const started = Date.now()
       const what = String(args.what ?? '').toLowerCase()
       if (what === 'bbox') {
         const handles = Array.isArray(args.handles) ? args.handles.filter(item => typeof item === 'string' && item.trim()) : []
@@ -5027,7 +5155,25 @@ const tools = [
         }
         args = { ...args, window: args.window.map(Number) }
       }
-      return callCad('query', args, exec)
+      const refresh = args.refresh === true
+      const keyArgs = { ...args }
+      delete keyArgs.drawing
+      delete keyArgs.refresh
+      let fingerprint = null
+      try { fingerprint = await readDrawingFingerprint(exec, args.drawing) } catch { fingerprint = null }
+      const cacheKey = fingerprint
+        ? `query|${drawingFingerprintKey(fingerprint)}|${JSON.stringify(keyArgs)}`
+        : ''
+      if (!refresh && cacheKey) {
+        const cached = cacheGet(queryResultCache, cacheKey)
+        if (cached) return { ...cached.value, cache: { hit: true, ageMs: Date.now() - cached.at }, elapsedMs: Date.now() - started }
+      }
+      const value = await callCad('query', args, exec)
+      if (cacheKey) {
+        const size = JSON.stringify(value).length
+        if (size <= 1_500_000) cacheSet(queryResultCache, cacheKey, { value, at: Date.now() }, 24)
+      }
+      return { ...value, cache: { hit: false }, elapsedMs: Date.now() - started }
     },
   },
   {
@@ -5235,6 +5381,10 @@ const tools = [
         enum: ['deliverable', 'test'],
         description: '相对路径的归类：test（默认）进 中间/，deliverable 进 交付/。',
       },
+      refresh: {
+        type: 'boolean',
+        description: '为 true 时跳过缓存，强制重新渲染（默认 false；图纸未修改时相同参数约 0.2 秒返回缓存图）。',
+      },
     },
     output,
     timeoutMs: 150000,
@@ -5256,6 +5406,51 @@ const tools = [
         if (window[2] <= window[0] || window[3] <= window[1]) throw new Error('window 需要 x1>x0 且 y1>y0。')
         if (rotation !== 0) throw new Error('window 裁切只支持 rotation=0；需要旋转预览时请先不传 window。')
       }
+      const workspace = resolved.routed
+        ? { routed: true, root: resolved.root, task: resolved.task, taskDir: resolved.taskDir, folder: kind === 'test' ? '中间' : '交付' }
+        : { routed: false }
+      // display depends on the current zoom, which does not change DBMOD, so it
+      // is deliberately not cached. extents/limits are drawing properties.
+      const cacheable = args.view !== 'display'
+      const refresh = args.refresh === true
+      let fingerprint = null
+      if (cacheable) {
+        try { fingerprint = await readDrawingFingerprint(exec, args.drawing) } catch { fingerprint = null }
+      }
+      const cacheKey = fingerprint
+        ? `preview|${drawingFingerprintKey(fingerprint)}|${JSON.stringify({
+          view: args.view ?? 'extents',
+          layout: args.layout ?? 'Model',
+          size: args.size ?? 'auto',
+          media: args.media ?? '',
+          rotation,
+          window,
+        })}`
+        : ''
+      if (!refresh && cacheKey) {
+        const cached = cacheGet(previewResultCache, cacheKey)
+        if (cached) {
+          if (cached.bytes) writeFileSync(resolved.absolutePath, cached.bytes)
+          return {
+            ...cached.value,
+            path: resolved.absolutePath,
+            bytes: cached.bytes ? cached.bytes.length : cached.value.bytes,
+            workspace,
+            cache: { hit: true, ageMs: Date.now() - cached.at },
+          }
+        }
+      }
+      const finish = (result) => {
+        if (cacheKey) {
+          try {
+            const bytes = readFileSync(resolved.absolutePath)
+            if (bytes.length <= 8_000_000) {
+              cacheSet(previewResultCache, cacheKey, { bytes, value: result, at: Date.now() }, 8)
+            }
+          } catch { /* cache is best effort */ }
+        }
+        return { ...result, cache: { hit: false } }
+      }
       const value = await callCad('preview', {
         path: resolved.absolutePath,
         view: args.view ?? 'extents',
@@ -5265,12 +5460,9 @@ const tools = [
         rotation: args.rotation,
         drawing: args.drawing,
       }, exec)
-      const workspace = resolved.routed
-        ? { routed: true, root: resolved.root, task: resolved.task, taskDir: resolved.taskDir, folder: kind === 'test' ? '中间' : '交付' }
-        : { routed: false }
       const mapping = buildPreviewMapping(value)
       if (!window) {
-        return {
+        return finish({
           ...value,
           workspace,
           ...(mapping
@@ -5282,7 +5474,7 @@ const tools = [
               sourceExtents: value.extents,
             }
             : {}),
-        }
+        })
       }
       if (!mapping) {
         throw new Error('worker 没有返回预览 extents，无法按 window 裁切；请先重载插件（新版 worker 必须返回 extents）后重试。')
@@ -5292,7 +5484,7 @@ const tools = [
       writeFileSync(resolved.absolutePath, cropped)
       const originX = value.extents.min[0] + (crop.x - mapping.offsetX) / mapping.scale
       const originY = value.extents.max[1] - (crop.y - mapping.offsetY) / mapping.scale
-      return {
+      return finish({
         ...value,
         path: resolved.absolutePath,
         bytes: cropped.length,
@@ -5307,7 +5499,7 @@ const tools = [
         sourceExtents: value.extents,
         workspace,
         hint: 'origin 是裁切图左上角的图纸坐标；像素↔图纸换算：px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。',
-      }
+      })
     },
   },
   {
@@ -5430,6 +5622,7 @@ const tools = [
       + '每条问题含 count、samples（示例句柄）和处理建议；拿到句柄后用 cad_edit 修正。不会修改图纸。\n'
       + 'info 级提示（显式颜色/线型/线宽、空图层、图幅等）默认折叠，只给数量；verbose=true 时全部返回。\n'
       + 'overlapChecks=false 可关闭“文字压线 + 同半径圆重叠”的近似检测。\n'
+      + '同一张图未修改时复用上次扫描结果（返回 cache.hit=true，约 0.2 秒）；改图后自动失效，refresh=true 可强制重扫。\n'
       + 'minTextHeight 默认 2.5 mm；minSize 默认 0.01 mm（小于它的线长/半径视为过小）。',
     parameters: {
       layout: {
@@ -5459,33 +5652,114 @@ const tools = [
         type: 'boolean',
         description: '为 true 时同时返回 info 级提示（显式颜色/线型/线宽、空图层、图幅等）；默认 false 折叠。',
       },
+      refresh: {
+        type: 'boolean',
+        description: '为 true 时跳过缓存，强制重新扫描图纸（默认 false）。',
+      },
     },
     output,
     timeoutMs: 150000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      const raw = await callCad('review', { layout: args.layout, drawing: args.drawing }, exec)
-      const analysis = analyzeDrawing(raw, args)
-      const { counts, hiddenInfo } = analysis.summary
+      const started = Date.now()
+      const snapshot = await getReviewSnapshot(args, exec, args.refresh === true)
       return {
-        ok: true,
-        layout: analysis.summary.layout,
-        healthy: counts.error === 0,
-        issueCount: analysis.issues.length,
-        counts,
-        hiddenInfo,
-        issues: analysis.issues,
-        summary: analysis.summary,
-        variables: raw.variables,
-        timings: raw.timings,
-        hint: analysis.issues.length === 0
-          ? (hiddenInfo > 0
-            ? `没有错误/警告；另有 ${hiddenInfo} 个 info 提示被折叠，传 verbose:true 可查看。`
-            : '没有发现问题。')
-          : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；`
-            + `${hiddenInfo > 0 ? `其中 ${hiddenInfo} 个 info 已折叠，传 verbose:true 可查看；` : ''}`
-            + '用 cad_edit 按 samples 中的句柄修正。',
+        ...buildReviewResult(snapshot.raw, args, {
+          hit: snapshot.hit,
+          ...(snapshot.hit ? { ageMs: snapshot.ageMs } : {}),
+        }),
+        elapsedMs: Date.now() - started,
       }
+    },
+  },
+  {
+    name: 'cad_inspect',
+    description:
+      '一次调用返回图纸概览：文件/保存状态、活动布局、图元与图层统计、图形范围/图幅、体检问题（默认复用缓存）和下一步建议。'
+      + '适合“开工前先了解图纸”或改图后快速复核；比分别调 cad_status + cad_review + cad_query 更省往返。\n'
+      + '首次约 1 秒（扫描一次），同一张图未修改时约 0.2 秒返回缓存（cache.hit=true）；改图后自动失效，refresh=true 强制重扫。' + SERIAL_RULE,
+    parameters: {
+      layout: {
+        type: 'string',
+        description: '要检查的布局，默认 Model。',
+      },
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      minTextHeight: {
+        type: 'number',
+        description: '文字最小高度（mm），默认 2.5。',
+      },
+      minSize: {
+        type: 'number',
+        description: '最小线长/半径（mm），默认 0.01。',
+      },
+      maxSamples: {
+        type: 'integer',
+        description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
+      },
+      overlapChecks: {
+        type: 'boolean',
+        description: '是否检查文字压线与同半径圆重叠（近似检测），默认 true。',
+      },
+      verbose: {
+        type: 'boolean',
+        description: '为 true 时同时返回 info 级提示（默认 false 折叠）。',
+      },
+      refresh: {
+        type: 'boolean',
+        description: '为 true 时跳过缓存，强制重新扫描（默认 false）。',
+      },
+    },
+    output,
+    timeoutMs: 150000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const started = Date.now()
+      const snapshot = await getReviewSnapshot(args, exec, args.refresh === true)
+      const analysis = analyzeDrawing(snapshot.raw, args)
+      const summary = analysis.summary
+      const fingerprint = snapshot.fingerprint
+      const result = {
+        ok: true,
+        drawing: {
+          name: fingerprint?.name ?? null,
+          path: fingerprint?.path ?? null,
+          saved: fingerprint?.saved ?? null,
+          activeLayout: fingerprint?.activeLayout ?? summary.layout,
+          modelSpaceCount: fingerprint?.modelSpaceCount ?? summary.entities,
+        },
+        layout: summary.layout,
+        entities: summary.entities,
+        layers: summary.layers,
+        dimensions: summary.dimensions,
+        blocks: summary.blocks,
+        byType: summary.byType,
+        byLayer: summary.byLayer,
+        extents: summary.extents,
+        sheet: summary.sheet,
+        textHeightMin: summary.textHeightMin,
+        blockAttributes: summary.blockAttributes,
+        healthy: summary.counts.error === 0,
+        issueCount: analysis.issues.length,
+        counts: summary.counts,
+        hiddenInfo: summary.hiddenInfo,
+        issues: analysis.issues,
+        suggestions: suggestInspectActions(analysis),
+        variables: snapshot.raw?.variables,
+        summary,
+        cache: {
+          hit: snapshot.hit,
+          ...(snapshot.hit ? { ageMs: snapshot.ageMs } : {}),
+        },
+        elapsedMs: Date.now() - started,
+        hint: analysis.issues.length === 0
+          ? '图纸干净，可直接 cad_preview 看效果或 cad_batch_plot/cad_package 出图。'
+          : `发现 ${summary.counts.error} 个错误、${summary.counts.warning} 个警告；先看 issues/suggestions，修正后再重新 cad_inspect。`,
+      }
+      recordPanelOperation('inspect', args, true, Date.now() - started, result, null, exec)
+      return result
     },
   },
   {
@@ -7839,3 +8113,4 @@ export function apply(ctx) {
   }
   registerPanelRoutes(ctx)
 }
+
