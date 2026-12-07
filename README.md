@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：34 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板。仅支持 Windows，需安装 AutoCAD 2026。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：34 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -711,6 +711,27 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## 国标 A1–A4 图纸模板（v0.23）
+
+插件自带 4 张空白国标模板：`templates/GB-A1.dwt`、`GB-A2.dwt`、`GB-A3.dwt`、`GB-A4.dwt`。
+
+- **幅面与图框（GB/T 14689-2008）**：A1 841×594、A2 594×420、A3 420×297、A4 210×297；均采用留装订边格式，左侧装订边 25 mm，A1 其余三边 10 mm，A2–A4 其余三边 5 mm。外框细实线 0.25 mm，内框粗实线 0.50 mm；A4 为竖放，其余横放。
+- **标题栏（GB/T 10609.1-2008）**：180×56 mm，位于内框右下角；包含更改区（标记/处数/分区/更改文件号/签名/年月日）、签字区（设计/审核/工艺/标准化/批准）、其他区（材料标记/阶段标记/重量/比例/共张第张/投影符号）和名称及代号区（单位名称/图样名称/图样代号）。标题栏外框粗实线、分格线细实线，文字用 GB 样式（gbenor.shx + gbcbig.shx）。
+- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。
+
+**安装位置**：优先 AutoCAD 当前配置的官方模板目录（`HKCU\...\AutoCAD\R25.1\...\Profiles\...\General\TemplatePath`，通常为 `%LOCALAPPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Template`）；AutoCAD 未启动时按标准用户目录兜底。插件加载、`cad_status`、`cad_connect` 都会自动补齐缺失模板。
+
+**不覆盖用户文件**：目标位置已有同名 `GB-A*.dwt` 时直接跳过，不会覆盖、不会改写；只有插件实际复制过去且之后未被修改的文件才记录到 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json`。`cad_status.gbTemplates` 会返回本次安装/跳过的文件、目录和错误。
+
+**卸载提示**：卸载插件时，插件目录消失后会在约 2.5 秒后弹出确认框：
+
+- **是：保留模板（推荐）**——模板继续留在 AutoCAD 模板目录，之后仍可新建图纸使用；
+- **否：删除插件安装的模板**——只删除与本插件记录哈希一致的文件；用户自己建的同名文件或改过的模板会保留。
+
+删除模板不会删除已经画好的 DWG 内容；但之前如果通过“新建 → 选择这些模板”创建过图纸，以后新建同类图纸时需要重新选择模板或手动保留一份。正常重载/停用插件不会弹这个框（插件目录仍在）。
+
+> 说明：GB/T 10609.1 允许按实际需要增加或减少标题栏栏目，不同单位/学校也常有自定义标题栏。这里内置的是字段齐全的通用 GB 格式；如果你们有指定标题栏，把同名 `.dwt` 放到模板目录即可，插件不会覆盖它。
+
 ## 缓存与复合调用（v0.22）
 
 性能优化，工具参数/返回结构保持兼容：
@@ -868,6 +889,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板「最近出图」会在每次刷新时自动剔除文件已不存在的记录（任务/临时目录清理后不再留破图）；图片加载失败时卡片显示「文件已删除」占位，不再出现损坏图标。
 - 面板删除任务不可撤销：默认只清面板历史，选「连同输出文件删除」会递归删除 `CAD输出/<任务>/`（删除前会校验路径在输出根目录内）；正在运行的长任务期间禁止删除。删除后若任务仍是工作区当前任务会清空当前任务标记。
 - 缓存只在当前插件进程内，重载插件即清空；命中缓存仍要花约 0.1–0.3 秒读 fingerprint。`view="display"` 的预览不缓存；`query` 结果超过约 1.5 MB、`review` 原始 dump 超过 8 MB 时不缓存；预览缓存最多 8 张、单张不超过 8 MB；缓存命中不会产生新的面板出图记录。
+- 国标模板只包含 A1–A4（不含 A0/加长幅面），标题栏为通用 GB 格式；如果目标目录中已有同名 `GB-A*.dwt`，插件会跳过而不覆盖。卸载提示只在“插件目录已被删除”时触发；如果先停用插件、之后再移除 bundle，可能不会再弹提示（模板会保留，可在 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json` 查看插件安装记录并手动清理）。
 - 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
 
 
@@ -885,6 +907,6 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`dsh-version.js`、`parts/`、`cad-worker.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.2（rc 版本不限，见上一节）。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`gb-templates.js`、`dsh-version.js`、`parts/`、`templates/`、`cad-worker.ps1`、`gb-uninstall-prompt.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.2（rc 版本不限，见上一节）。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

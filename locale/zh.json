@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-auto-cad",
-    "description": "让 DeepSeek Harness 通过 COM 直接驱动本机 AutoCAD 2026：提供 34 个 cad_* 工具（含 cad_inspect 缓存概览），覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板。仅支持 Windows，需安装 AutoCAD 2026；兼容 DSH 0.2.2（rc 版本不限）。"
+    "description": "让 DeepSeek Harness 通过 COM 直接驱动本机 AutoCAD 2026：提供 34 个 cad_* 工具（含 cad_inspect 缓存概览），覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板。仅支持 Windows，需安装 AutoCAD 2026；内置 GB/T 14689 A1–A4 国标模板；兼容 DSH 0.2.2（rc 版本不限）。"
   }
 }

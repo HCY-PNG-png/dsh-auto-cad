@@ -32,6 +32,7 @@ import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines,
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell } from './bom-tools.js'
 import { checkDshVersion, detectDshVersion } from './dsh-version.js'
+import { detectFilesystemTemplateDirs, installGbTemplates } from './gb-templates.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 
@@ -997,6 +998,113 @@ function jsonSafe(value) {
 
 const panelDir = path.join(process.env.LOCALAPPDATA ?? tmpdir(), 'dsh-auto-cad')
 const panelStatePath = path.join(panelDir, 'panel-state.json')
+const gbManifestPath = path.join(panelDir, 'gb-templates-installed.json')
+let gbTemplatesInfo = null
+let gbUninstallPromptScheduled = false
+
+function installGbTemplatesFromFilesystem() {
+  try {
+    const dirs = detectFilesystemTemplateDirs()
+    const result = installGbTemplates({
+      packageDir,
+      templateDirs: dirs,
+      manifestPath: gbManifestPath,
+    })
+    gbTemplatesInfo = {
+      ...result,
+      source: 'filesystem',
+      checkedAt: new Date().toISOString(),
+    }
+    if (!result.ok) {
+      console.warn(`[dsh-auto-cad] GB 模板安装：${result.errors.join('；')}`)
+    }
+    return gbTemplatesInfo
+  } catch (error) {
+    gbTemplatesInfo = { ok: false, errors: [error.message], installed: [], skipped: [], templateDirs: [] }
+    console.warn(`[dsh-auto-cad] GB 模板安装失败：${error.message}`)
+    return gbTemplatesInfo
+  }
+}
+
+/** Prefer the TemplatePath from AutoCAD's active profile, then add the standard
+ * per-user folders as a fallback (AutoCAD may not be running yet). */
+async function resolveOfficialTemplateDirs(exec) {
+  const dirs = []
+  let source = 'filesystem'
+  try {
+    const probe = await callCadSilent('template_dir', {}, exec, 20000)
+    for (const item of Array.isArray(probe.paths) ? probe.paths : []) {
+      if (typeof item === 'string' && item.trim()) dirs.push(item.trim())
+    }
+    if (typeof probe.primary === 'string' && probe.primary.trim()) dirs.push(probe.primary.trim())
+    if (typeof probe.source === 'string' && probe.source !== 'none') source = probe.source
+  } catch { /* AutoCAD may be closed; fall back to filesystem */ }
+  for (const item of detectFilesystemTemplateDirs()) dirs.push(item)
+  const unique = []
+  const seen = new Set()
+  for (const item of dirs) {
+    const resolved = path.resolve(item)
+    if (seen.has(resolved.toLowerCase())) continue
+    seen.add(resolved.toLowerCase())
+    unique.push(resolved)
+  }
+  return { dirs: unique, source }
+}
+
+async function ensureGbTemplates(exec) {
+  try {
+    const resolved = await resolveOfficialTemplateDirs(exec)
+    const result = installGbTemplates({
+      packageDir,
+      templateDirs: resolved.dirs,
+      manifestPath: gbManifestPath,
+    })
+    gbTemplatesInfo = {
+      ...result,
+      source: resolved.source,
+      checkedAt: new Date().toISOString(),
+    }
+    return gbTemplatesInfo
+  } catch (error) {
+    gbTemplatesInfo = { ok: false, errors: [error.message], installed: [], skipped: [], templateDirs: [] }
+    return gbTemplatesInfo
+  }
+}
+
+function gbTemplatesSummary() {
+  if (!gbTemplatesInfo) return null
+  return {
+    ok: gbTemplatesInfo.ok,
+    source: gbTemplatesInfo.source,
+    templateDirs: gbTemplatesInfo.templateDirs,
+    installed: (gbTemplatesInfo.installed ?? []).map(item => item.name),
+    skipped: (gbTemplatesInfo.skipped ?? []).map(item => item.name),
+    errors: gbTemplatesInfo.errors ?? [],
+    checkedAt: gbTemplatesInfo.checkedAt,
+  }
+}
+
+/** On a real uninstall the plugin directory disappears; on reload/disable it
+ * remains, so the detached prompt can distinguish the two. */
+function scheduleGbUninstallPrompt() {
+  try {
+    if (gbUninstallPromptScheduled) return
+    if (!existsSync(gbManifestPath)) return
+    const script = path.join(packageDir, 'gb-uninstall-prompt.ps1')
+    if (!existsSync(script)) return
+    gbUninstallPromptScheduled = true
+    const child = spawn('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy', 'Bypass',
+      '-File', script,
+      '-PluginDir', packageDir,
+      '-Manifest', gbManifestPath,
+      '-WaitMs', '2500',
+    ], { detached: true, stdio: 'ignore', windowsHide: false })
+    child.unref()
+  } catch { /* best effort only */ }
+}
+
 const PANEL_STATE_VERSION = 1
 const PANEL_OPERATION_LIMIT = 100
 const PANEL_PLOT_LIMIT = 40
@@ -1650,6 +1758,7 @@ function panelPayload() {
     ok: true,
     version: currentPluginVersion(),
     dsh: DSH_CHECK,
+    gbTemplates: gbTemplatesSummary(),
     generatedAt: new Date().toISOString(),
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
@@ -5023,13 +5132,17 @@ const tools = [
     output,
     timeoutMs: 240000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => callCad('connect', {
-      start: args.start === true,
-      recover: args.recover === true,
-      acadPath: args.acadPath,
-      visible: args.visible,
-      timeoutSeconds: args.timeoutSeconds,
-    }, exec),
+    execute: async (args, exec) => {
+      const value = await callCad('connect', {
+        start: args.start === true,
+        recover: args.recover === true,
+        acadPath: args.acadPath,
+        visible: args.visible,
+        timeoutSeconds: args.timeoutSeconds,
+      }, exec)
+      await ensureGbTemplates(exec)
+      return { ...value, gbTemplates: gbTemplatesSummary() }
+    },
   },
   {
     name: 'cad_status',
@@ -5038,7 +5151,7 @@ const tools = [
       + '模型空间与图纸空间图元数、图层/块/样式数量、布局列表、所有已打开的图纸、常用系统变量和图形范围。'
       + 'environment 字段给出运行环境结论：ok、issues（每项含 level/code/message）、host（系统/PowerShell/插件文件/临时目录）、'
       + 'dsh（当前 DSH 版本、本插件验证版本、是否兼容）、'
-      + 'os、autocad（是否安装、安装记录、ProgID、是否在运行）。'
+      + 'os、autocad（是否安装、安装记录、ProgID、是否在运行），以及 gbTemplates（国标 A1–A4 模板的安装/跳过情况）。'
       + 'AutoCAD 没运行或没安装时本工具不报错，而是返回 connected=false 以及具体问题与处理建议——排查环境先调它。',
     parameters: {},
     output,
@@ -5053,17 +5166,23 @@ const tools = [
       const workspace = current
         ? { dir: workspaceDir, ...workspacePaths(workspaceDir, current) }
         : { dir: workspaceDir, root, current: null }
-      const disconnected = { ok: true, connected: false, environment: mergeEnvironment(null, host), workspace }
+      const disconnected = { ok: true, connected: false, environment: mergeEnvironment(null, host), workspace, gbTemplates: gbTemplatesSummary() }
       if (!host.ok) return disconnected
       try {
         const value = await callCad('status', {}, exec)
-        return { ...value, environment: mergeEnvironment(value.environment, host), workspace }
+        await ensureGbTemplates(exec)
+        return {
+          ...value,
+          environment: mergeEnvironment(value.environment, host),
+          workspace,
+          gbTemplates: gbTemplatesSummary(),
+        }
       } catch (error) {
         const environment = mergeEnvironment(
           { issues: [{ level: 'error', code: 'connect', message: error.message }] },
           host,
         )
-        return { ...disconnected, environment }
+        return { ...disconnected, environment, gbTemplates: gbTemplatesSummary() }
       }
     },
   },
@@ -8094,6 +8213,11 @@ export function apply(ctx) {
   if (DSH_CHECK.status !== 'ok') {
     console.warn(`[dsh-auto-cad] DSH 版本检查：${DSH_CHECK.message}`)
   }
+  // Put the bundled GB A1-A4 templates into AutoCAD's official template
+  // folder. Existing files are never overwritten, so a user's own template
+  // always wins. Installing from the filesystem works even before AutoCAD is
+  // started; the profile registry path is added again on cad_status/connect.
+  installGbTemplatesFromFilesystem()
   // Only Windows PowerShell 5.1 present: offer the official PowerShell 7 page.
   if (shouldShowPwsh7Notice()) {
     const timer = setTimeout(() => {
@@ -8103,10 +8227,17 @@ export function apply(ctx) {
   }
   // Stop the warm worker when the plugin is unloaded so a reload does not leave
   // an orphaned PowerShell process behind. Both lifecycle styles are attempted
-  // because older Hosts expose only one of them.
+  // because older Hosts expose only one of them. The same hook starts a delayed
+  // uninstall prompt; if the plugin directory still exists (reload/disable) the
+  // prompt exits silently, while a real removal offers to keep or delete the
+  // GB templates this plugin installed.
   try {
-    if (typeof ctx.effect === 'function') ctx.effect(() => () => stopDaemon())
-    ctx.on?.('dispose', () => stopDaemon())
+    const dispose = () => {
+      stopDaemon()
+      scheduleGbUninstallPrompt()
+    }
+    if (typeof ctx.effect === 'function') ctx.effect(() => dispose)
+    ctx.on?.('dispose', dispose)
   } catch { /* disposal is best-effort */ }
   for (const tool of tools) {
     ctx.tools.register({ ...tool, parameters: toParameterSchema(tool.parameters) })

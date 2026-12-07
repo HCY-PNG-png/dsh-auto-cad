@@ -1387,6 +1387,51 @@ function Op-Fingerprint($app) {
     return $data
 }
 
+function Op-TemplateDir($app) {
+    # Locate AutoCAD's official drawing-template directories. This must work
+    # even when no drawing is open, so it only reads the profile registry and
+    # the per-user AutoCAD folders.
+    $paths = New-Object System.Collections.Generic.List[string]
+    $source = 'none'
+    foreach ($version in @('R25.1', 'R25.0')) {
+        $base = "HKCU:\Software\Autodesk\AutoCAD\$version"
+        if (-not (Test-Path -LiteralPath $base)) { continue }
+        foreach ($product in @(Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)) {
+            $profiles = Join-Path $product.PSPath 'Profiles'
+            if (Test-Path -LiteralPath $profiles) {
+                foreach ($profile in @(Get-ChildItem -LiteralPath $profiles -ErrorAction SilentlyContinue)) {
+                    try {
+                        $value = (Get-ItemProperty -LiteralPath (Join-Path $profile.PSPath 'General') -Name TemplatePath -ErrorAction Stop).TemplatePath
+                        if ($value -and (Test-Path -LiteralPath $value)) { $paths.Add([string]$value); $source = 'registry' }
+                    } catch { }
+                }
+            }
+            try {
+                $fixed = (Get-ItemProperty -LiteralPath (Join-Path $product.PSPath 'FixedProfile\General') -Name TemplatePath -ErrorAction Stop).TemplatePath
+                if ($fixed -and (Test-Path -LiteralPath $fixed)) { $paths.Add([string]$fixed); $source = 'registry' }
+            } catch { }
+        }
+    }
+    if ($paths.Count -eq 0) {
+        $root = Join-Path $env:LOCALAPPDATA 'Autodesk\AutoCAD 2026\R25.1'
+        if (Test-Path -LiteralPath $root) {
+            foreach ($lang in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+                $candidate = Join-Path $lang.FullName 'Template'
+                if (Test-Path -LiteralPath $candidate) { $paths.Add([string]$candidate); $source = 'filesystem' }
+            }
+        }
+    }
+    $unique = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $paths) { if (-not $unique.Contains($p)) { $unique.Add($p) } }
+    $primary = ''
+    if ($unique.Count -gt 0) { $primary = $unique[0] }
+    return [ordered]@{
+        primary = $primary
+        paths   = $unique.ToArray()
+        source  = $source
+    }
+}
+
 function Op-Query($app, $a) {
     $doc = Get-AcadDocument -App $app
     $what = ([string]$a.what).ToLowerInvariant()
@@ -8375,6 +8420,7 @@ function Invoke-CadRequest {
             'ping' { $data = Op-Ping $app }
             'status' { $data = Op-Status $app }
             'fingerprint' { $data = Op-Fingerprint $app }
+            'template_dir' { $data = Op-TemplateDir $app }
             'query' { $data = Op-Query $app $a }
             'draw' { $data = Op-Draw $app $a }
             'command' { $data = Op-Command $app $a }
