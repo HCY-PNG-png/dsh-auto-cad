@@ -28,6 +28,8 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
+import { PART_TYPES, buildPart } from './parts/index.js'
+import { bounds, placeEntities } from './parts/helpers.js'
 
 export const name = 'dsh-auto-cad'
 export const inject = ['tools']
@@ -5300,6 +5302,89 @@ const tools = [
         value.datums = datums
         value.leader = leader
       }
+      return value
+    },
+  },
+  {
+    name: 'cad_part',
+    description:
+      '参数化零件（GB 简化画法，模型空间）：一次调用生成整张零件轮廓，全部是普通可编辑图元。\n'
+      + '- gear：直齿圆柱齿轮端视图——分度圆/齿顶圆/齿根圆、轴孔、轮毂、键槽、中心线、简化梯形齿；params: {module, teeth, pressureAngle, bore, hubDiameter, keyway, keywayWidth, keywayDepth, label}。\n'
+      + '- shaft：阶梯轴侧视图——分段直径/长度、两端倒角、键槽、中心线、可选直径文字；params: {segments:[{diameter,length}], chamfer, centerLine, keyways:[{segment,length,depth,offset}], label}。\n'
+      + '- bolt / nut / washer / key / pin：标准件简化画法；params: {diameter, length, view:"side|top|both"}（washer 用 diameter/thickness/view，key 用 width/height/length，pin 用 diameter/length）。\n'
+      + '- bearing：深沟球轴承简化；params: {bore, outer, width, balls, view:"section|front"}。\n'
+      + '- spring：压缩弹簧简化；params: {wire, meanDiameter, turns, freeLength, endTurns}。\n'
+      + 'position 是零件局部原点在模型空间的插入点（齿轮=中心，阶梯轴=左端面中心，标准件=头部/中心），rotation 逆时针角度，scale 整体比例（默认 1）。\n'
+      + '返回创建数量、句柄和 meta（关键尺寸：分度圆/齿顶圆直径、总长、球数等）。' + SERIAL_RULE,
+    parameters: {
+      type: {
+        type: 'string',
+        required: true,
+        enum: PART_TYPES,
+        description: '零件类型：gear、shaft、bolt、nut、washer、key、pin、bearing、spring。',
+      },
+      params: {
+        type: 'object',
+        description: '类型参数对象，见工具说明；不同 type 用不同字段，省略时用各类型的默认值。',
+      },
+      position: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '插入点 [x,y]，默认 [0,0]（零件局部原点的位置）。',
+      },
+      rotation: {
+        type: 'number',
+        description: '逆时针旋转角度（度），默认 0。',
+      },
+      scale: {
+        type: 'number',
+        description: '整体缩放比例，默认 1，范围 0.01-100。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const type = String(args.type ?? '').trim().toLowerCase()
+      if (!PART_TYPES.includes(type)) throw new Error(`type 必须是 ${PART_TYPES.join('、')} 之一。`)
+      const params = args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {}
+      const position = Array.isArray(args.position) && args.position.length >= 2
+        ? [Number(args.position[0]), Number(args.position[1])]
+        : [0, 0]
+      if (!Number.isFinite(position[0]) || !Number.isFinite(position[1])) throw new Error('position 必须是 [x,y] 数字数组。')
+      const rotation = Number.isFinite(args.rotation) ? Number(args.rotation) : 0
+      const scaleFactor = Number.isFinite(args.scale) ? Number(args.scale) : 1
+      if (scaleFactor < 0.01 || scaleFactor > 100) throw new Error('scale 必须在 0.01-100 之间。')
+      const built = await buildPart(type, params)
+      if (built.entities.length > 3000) {
+        throw new Error(`图元过多（${built.entities.length}），请减少齿数/圈数等参数。`)
+      }
+      const round3 = value => Math.round(value * 1000) / 1000
+      const localBox = bounds(built.entities)
+      const placed = placeEntities(built.entities, { position, rotation, scale: scaleFactor })
+      const backupDir = await resolveBackupDir(exec)
+      const draw = await callCad('draw', {
+        entities: placed,
+        layout: 'Model',
+        ...(backupDir ? { backupDir } : {}),
+      }, exec)
+      const created = Array.isArray(draw.created) ? draw.created : []
+      const failed = Array.isArray(draw.failed) ? draw.failed : []
+      const value = {
+        ok: true,
+        type,
+        params,
+        position,
+        rotation,
+        scale: scaleFactor,
+        entities: created.length,
+        failed,
+        handles: created.map(item => item.handle),
+        meta: built.meta,
+        localBounds: localBox ? { width: round3(localBox.width), height: round3(localBox.height) } : null,
+        backup: draw.backup ?? null,
+      }
+      if (failed.length > 0) value.warnings = [`有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`]
       return value
     },
   },

@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、版本快照（自动备份与回滚）、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、版本快照（自动备份与回滚）、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、参数化零件（齿轮/阶梯轴/标准件/轴承/弹簧）、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -27,6 +27,7 @@
 | `cad_batch_attr` | 批量修改多张 DWG 的标题栏/块属性，支持 `{stem}`、`{index}`、`{date}` 等占位符；默认先预览 |
 | `cad_hatch` | 从内部点或闭合边界创建剖面线/实体填充，图案、比例、角度、图层可设 |
 | `cad_symbol` | 插入 GB 常用符号：表面粗糙度、基准、向视图箭头、剖切符号、中心线标记、形位公差框格、中心孔标记 |
+| `cad_part` | 参数化零件：齿轮、阶梯轴、螺栓/螺母/垫圈/键/销、滚动轴承、弹簧（GB 简化画法，一次出图） |
 | `cad_text` | 批量查找/替换文字（TEXT/MTEXT/块属性），支持正则、统一字高/样式、跨图纸 |
 | `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写 |
 | `cad_standard` | GB 图层/线型/标注样式/文字样式模板：检查或一键套用 |
@@ -655,6 +656,24 @@ cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          
 - 差异标记 DWG（`mark:true`）：在 after 的副本上用红色图层 `DIF_MARK` 画圆标新增/修改、叉标删除，输出到 `中间/差异标记-<时间>/`；坐标取图元的参考点（review.lsp 的 x1/y1），复杂图元是近似位置。
 - 目录模式逐对调用 worker（每对都要打开两份图），文件多时较慢；`layout:"all"` 比单布局多花一次遍历时间。
 
+## 参数化零件（v0.18）
+
+```text
+cad_part {type:"gear", params:{module:2, teeth:20, bore:10}, position:[80,80]}
+cad_part {type:"shaft", params:{segments:[{diameter:20,length:30},{diameter:30,length:40},{diameter:18,length:25}],
+  keyways:[{segment:2, length:16, depth:4}]}, position:[180,40]}
+cad_part {type:"spring", params:{wire:2, meanDiameter:20, turns:6, freeLength:60}, position:[380,40]}
+cad_part {type:"bearing", params:{bore:20, outer:47, width:14, view:"section"}}
+cad_part {type:"bolt", params:{diameter:10, length:40, view:"both", label:true}}
+cad_part {type:"gear", params:{module:1.5, teeth:40, bore:16}, position:[80,260]}
+```
+
+- 9 类零件：`gear`、`shaft`、`bolt`、`nut`、`washer`、`key`、`pin`、`bearing`、`spring`；全部生成普通可编辑图元（line/circle/arc/polyline/text），不建块，按 GB 简化画法。
+- 插入点：齿轮=中心、阶梯轴=左端面中心、标准件=头部/中心、轴承=中心、弹簧=左端中心；`rotation` 逆时针角度、`scale` 整体比例，对整组图元生效（文字保持水平）。
+- 常用参数：齿轮 `{module, teeth, pressureAngle, bore, hubDiameter, keyway, keywayWidth, keywayDepth, label}`（分度圆 d=mz、齿顶圆 da=m(z+2)、齿根圆 df=m(z-2.5)）；阶梯轴 `{segments:[{diameter,length}], chamfer, centerLine, keyways:[{segment,length,depth,offset}], label}`；螺栓/螺母 `{diameter, length|thickness, view:"side|top|both", label}`；垫圈 `{diameter, thickness, view}`；键 `{width,height,length,view}`；销 `{diameter,length,view}`；轴承 `{bore,outer,width,balls,view:"section|front"}`；弹簧 `{wire,meanDiameter,turns,freeLength,endTurns}`。
+- 返回 `meta` 里有关键尺寸（分度圆/齿顶圆/齿根圆直径、总长、最大直径、球径/球数等），方便程序化核对；图元超过 3000 会拒绝，避免一次调用把图纸撑爆。
+- 实机自检：9 类零件在一张空白图上各画一次，`cad_preview` 人工核对，齿轮/轴/标准件/轴承/弹簧轮廓都符合 GB 简化画法。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
@@ -679,6 +698,7 @@ cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          
 - `cad_fonts` 依赖本机支持路径与 Windows 字体注册表；`fix` 只改文字样式的字体引用，不嵌入字体、不改已有文字内容，自动回退字体可能改变字形观感；样式被多少图元引用按 TEXT/MTEXT/ATTRIB 等实体统计，块定义内部的文字不计入。
 - `cad_batch_attr` 只处理模型空间的块属性；多个候选块必须显式传 `block`；同一文件里的同名块实例会写成相同的值；已打开且有未保存修改的文件会被连同那些修改一起保存（有 warning）。
 - `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
+- `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
 - `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
 - `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
 - `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。

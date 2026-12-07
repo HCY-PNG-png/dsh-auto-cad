@@ -1,0 +1,236 @@
+// 参数化零件（直齿圆柱齿轮 / 阶梯轴）离线测试：纯 JS，不连接 AutoCAD。
+// 运行：node scripts/test-parts-drive.mjs
+import assert from 'node:assert/strict'
+import { buildGear } from '../parts/gear.js'
+import { buildShaft } from '../parts/shaft.js'
+import { LAYERS, assertEntities, bounds } from '../parts/helpers.js'
+
+const CHINESE = /[\u4e00-\u9fa5]/
+const failures = []
+
+async function test(name, body) {
+  try {
+    await body()
+    console.log(`ok - ${name}`)
+  } catch (error) {
+    failures.push({ name, error })
+    console.log(`not ok - ${name}\n    ${error.message}`)
+  }
+}
+
+/** 断言某个调用抛出带中文信息的错误。 */
+function assertChineseError(body, label) {
+  let caught = null
+  try {
+    body()
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, `${label}：应抛出错误`)
+  assert.match(String(caught.message), CHINESE, `${label}：错误信息应为中文，实际为 ${caught.message}`)
+}
+
+const entitiesOfType = (entities, type) => entities.filter((entity) => entity.type === type)
+const entitiesOnLayer = (entities, layer) => entities.filter((entity) => entity.layer === layer)
+const outlineLines = (entities) => entitiesOfType(entities, 'line').filter((entity) => entity.layer === LAYERS.outline)
+const withoutCenter = (entities) => entities.filter((entity) => entity.layer !== LAYERS.center)
+
+// ---------------------------------------------------------------- 齿轮
+
+await test('齿轮：默认参数（m=2 z=20）实体数 > 60 且通过 assertEntities', () => {
+  const { entities, meta } = buildGear()
+  assertEntities(entities, 'gear')
+  assert.ok(entities.length > 60, `实体数 ${entities.length} 应 > 60`)
+  assert.equal(meta.entityCount, entities.length)
+  assert.equal(meta.teeth, 20)
+  assert.equal(meta.module, 2)
+  assert.equal(meta.pressureAngle, 20)
+  assert.equal(meta.teethDrawn, true)
+})
+
+await test('齿轮：分度/齿顶/齿根圆半径与公式一致（meta 数值 + 圆图元）', () => {
+  const { entities, meta } = buildGear({ module: 2, teeth: 20 })
+  assert.equal(meta.pitchDiameter, 40)
+  assert.equal(meta.addendumDiameter, 44)
+  assert.equal(meta.dedendumDiameter, 35)
+
+  const radiiOn = (layer) => entitiesOnLayer(entitiesOfType(entities, 'circle'), layer).map((entity) => entity.radius)
+  assert.ok(radiiOn(LAYERS.center).includes(20), '分度圆应在 CENTER 层，半径 = d/2')
+  assert.ok(radiiOn(LAYERS.outline).includes(22), '齿顶圆应在 OUTLINE 层，半径 = da/2')
+  assert.ok(radiiOn(LAYERS.thin).includes(17.5), '齿根圆应在 THIN 层，半径 = df/2')
+
+  // 换一组参数再核一次公式
+  const other = buildGear({ module: 3, teeth: 25 })
+  assert.equal(other.meta.pitchDiameter, 75)
+  assert.equal(other.meta.addendumDiameter, 81)
+  assert.equal(other.meta.dedendumDiameter, 67.5)
+})
+
+await test('齿轮：齿形按每齿 3 段直线绘制（z≤100）', () => {
+  const { entities } = buildGear({ teeth: 20 })
+  assert.ok(outlineLines(entities).length >= 20 * 3, `轮廓直线 ${outlineLines(entities).length} 应 ≥ 3z`)
+})
+
+await test('齿轮：keyway=true 时 OUTLINE 图元比 false 多', () => {
+  const withKeyway = buildGear({ keyway: true })
+  const withoutKeyway = buildGear({ keyway: false })
+  assert.ok(
+    entitiesOnLayer(withKeyway.entities, LAYERS.outline).length
+      > entitiesOnLayer(withoutKeyway.entities, LAYERS.outline).length,
+    '开键槽后 OUTLINE 图元应更多',
+  )
+  assert.equal(withKeyway.meta.keywayWidth, 3) // bore=10 → 3 mm
+  assert.ok(Math.abs(withKeyway.meta.keywayDepth - 1.8) < 1e-9) // 0.6 × 键槽宽
+  assert.equal(withKeyway.meta.hubDiameter, 18) // max(10×1.8, 40×0.35)
+})
+
+await test('齿轮：z=120 时 teethDrawn=false 且不画齿形', () => {
+  const { entities, meta } = buildGear({ teeth: 120 })
+  assert.equal(meta.teethDrawn, false)
+  assert.ok(entities.length < 20, `大齿数只画圆/中心线，实体数 ${entities.length} 应 < 20`)
+  assert.equal(entitiesOfType(entities, 'circle').length, 5) // 分度/齿顶/齿根/轴孔/轮毂
+})
+
+await test('齿轮：label=true 写出参数文字', () => {
+  const { entities } = buildGear({ label: true })
+  const texts = entitiesOfType(entities, 'text').map((entity) => entity.text)
+  assert.ok(texts.some((value) => /m=2\s+z=20/.test(value)), `文字 ${JSON.stringify(texts)} 应含 m=2 z=20`)
+})
+
+await test('齿轮：非法参数抛中文错误', () => {
+  assertChineseError(() => buildGear({ teeth: 0 }), 'teeth=0')
+  assertChineseError(() => buildGear({ teeth: 121 }), 'teeth=121')
+  assertChineseError(() => buildGear({ module: -1 }), 'module=-1')
+  assertChineseError(() => buildGear({ bore: 0 }), 'bore=0')
+})
+
+// ---------------------------------------------------------------- 阶梯轴
+
+const SHAFT_SEGMENTS = [
+  { diameter: 20, length: 30 },
+  { diameter: 30, length: 40 },
+  { diameter: 18, length: 25 },
+]
+
+await test('阶梯轴：默认 3 段实体数 > 20 且通过 assertEntities', () => {
+  const { entities, meta } = buildShaft({ segments: SHAFT_SEGMENTS })
+  assertEntities(entities, 'shaft')
+  assert.ok(entities.length > 20, `实体数 ${entities.length} 应 > 20`)
+  assert.equal(meta.entityCount, entities.length)
+  assert.equal(meta.segmentCount, 3)
+  assert.equal(meta.totalLength, 95)
+  assert.equal(meta.maxDiameter, 30)
+  assert.equal(meta.minDiameter, 18)
+  assert.deepEqual(meta.segmentDiameters, [20, 30, 18])
+  assert.deepEqual(meta.segmentLengths, [30, 40, 25])
+  assert.equal(meta.origin, 'left-end-centre')
+})
+
+await test('阶梯轴：bounds.width ≈ totalLength，最大直径段存在', () => {
+  const { entities, meta } = buildShaft({ segments: SHAFT_SEGMENTS })
+  const box = bounds(withoutCenter(entities))
+  assert.ok(box, '应能算出包围盒')
+  assert.ok(Math.abs(box.width - meta.totalLength) <= 1, `宽度 ${box.width} 应 ≈ 总长 ${meta.totalLength}`)
+  assert.ok(Math.abs(box.height - meta.maxDiameter) < 1e-6, `高度 ${box.height} 应 = 最大直径 ${meta.maxDiameter}`)
+  // 最大直径段（Φ30）顶面母线 y = +15
+  assert.ok(
+    outlineLines(entities).some((entity) => Math.abs(entity.start[1] - 15) < 1e-6 && Math.abs(entity.end[1] - 15) < 1e-6),
+    '应存在 Φ30 段顶面母线（y=15）',
+  )
+})
+
+await test('阶梯轴：中心线两端各伸出 5 mm，centerLine=false 可关闭', () => {
+  const { entities, meta } = buildShaft({ segments: SHAFT_SEGMENTS })
+  const centerLines = entitiesOnLayer(entities, LAYERS.center)
+  assert.ok(centerLines.length > 0, '默认应画中心线')
+  const centerBox = bounds(centerLines)
+  assert.equal(centerBox.minX, -5)
+  assert.equal(centerBox.maxX, meta.totalLength + 5)
+
+  const noCenter = buildShaft({ segments: SHAFT_SEGMENTS, centerLine: false })
+  assert.equal(entitiesOnLayer(noCenter.entities, LAYERS.center).length, 0)
+})
+
+await test('阶梯轴：chamfer 默认 1，超过端部直径/2 时夹到 d×0.3', () => {
+  const { entities, meta } = buildShaft({ segments: SHAFT_SEGMENTS })
+  assert.equal(meta.chamfer.left, 1)
+  assert.equal(meta.chamfer.right, 1)
+  // 左端 45° 倒角斜线：(0, r-c) → (c, r) = (0,9) → (1,10)
+  assert.ok(
+    outlineLines(entities).some((entity) => Math.abs(entity.start[0]) < 1e-9
+      && Math.abs(entity.start[1] - 9) < 1e-6
+      && Math.abs(entity.end[0] - 1) < 1e-6
+      && Math.abs(entity.end[1] - 10) < 1e-6),
+    '应存在左端 45° 倒角斜线',
+  )
+
+  const clamped = buildShaft({ segments: [{ diameter: 10, length: 20 }], chamfer: 100 })
+  assert.equal(clamped.meta.chamfer.left, 3) // d×0.3
+})
+
+await test('阶梯轴：keyways 增加 THIN 图元，默认居中、可指定 offset', () => {
+  const base = buildShaft({ segments: SHAFT_SEGMENTS })
+  const withKeys = buildShaft({ segments: SHAFT_SEGMENTS, keyways: [{ segment: 2, length: 20, depth: 4 }] })
+  const hiddenOrThin = (entities) => entities.filter((entity) => entity.layer === LAYERS.thin || entity.layer === LAYERS.hidden)
+  assert.ok(hiddenOrThin(withKeys.entities).length > hiddenOrThin(base.entities).length, '键槽应增加 THIN/HIDDEN 图元')
+  // 第 2 段 Φ30、长 40，默认居中 → x 40–60，槽底 y = 15-4 = 11
+  assert.ok(
+    entitiesOfType(withKeys.entities, 'line').some((entity) => entity.layer === LAYERS.thin
+      && Math.abs(entity.start[0] - 40) < 1e-6 && Math.abs(entity.start[1] - 11) < 1e-6
+      && Math.abs(entity.end[0] - 60) < 1e-6 && Math.abs(entity.end[1] - 11) < 1e-6),
+    '键槽槽底线应在 x=40–60、y=11',
+  )
+
+  const offsetKeys = buildShaft({ segments: SHAFT_SEGMENTS, keyways: [{ segment: 1, length: 10, depth: 3, offset: 5 }] })
+  assert.ok(
+    entitiesOfType(offsetKeys.entities, 'line').some((entity) => entity.layer === LAYERS.thin
+      && Math.abs(entity.start[0] - 5) < 1e-6 && Math.abs(entity.start[1] - 7) < 1e-6
+      && Math.abs(entity.end[0] - 15) < 1e-6 && Math.abs(entity.end[1] - 7) < 1e-6),
+    '指定 offset 后键槽应从段内 5 mm 处开始',
+  )
+})
+
+await test('阶梯轴：label=true 标注每段直径', () => {
+  const { entities } = buildShaft({ segments: SHAFT_SEGMENTS, label: true })
+  const texts = entitiesOfType(entities, 'text').map((entity) => entity.text).sort()
+  assert.deepEqual(texts, ['Φ18', 'Φ20', 'Φ30'].sort())
+})
+
+await test('阶梯轴：非法参数抛中文错误', () => {
+  assertChineseError(() => buildShaft({}), '缺少 segments')
+  assertChineseError(() => buildShaft({ segments: [] }), '空 segments')
+  assertChineseError(() => buildShaft({ segments: [{ diameter: -5, length: 20 }] }), '负直径')
+  assertChineseError(
+    () => buildShaft({ segments: SHAFT_SEGMENTS, keyways: [{ segment: 9, length: 5, depth: 2 }] }),
+    '键槽段号越界',
+  )
+  assertChineseError(
+    () => buildShaft({ segments: SHAFT_SEGMENTS, keyways: [{ segment: 1, length: 5, depth: 20 }] }),
+    '键槽深度超过轴半径',
+  )
+})
+
+// ------------------------------------------------------- 与分发器的集成
+
+await test('集成：parts/index.js 的 buildPart 能按导出名加载 gear / shaft', async () => {
+  const { buildPart } = await import('../parts/index.js')
+  const gear = await buildPart('gear', {})
+  assert.ok(gear.entities.length > 60)
+  assert.equal(gear.meta.teeth, 20)
+  const shaft = await buildPart('shaft', { segments: SHAFT_SEGMENTS })
+  assert.ok(shaft.entities.length > 20)
+  assert.equal(shaft.meta.segmentCount, 3)
+})
+
+// ---------------------------------------------------------------- 报表
+
+if (failures.length > 0) {
+  console.error(`\n${failures.length} test(s) failed`)
+  for (const failure of failures) {
+    console.error(`\n--- ${failure.name}`)
+    console.error(failure.error?.stack ?? failure.error)
+  }
+  process.exitCode = 1
+} else {
+  console.log('\nALL TESTS PASSED')
+}
