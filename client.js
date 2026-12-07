@@ -14,6 +14,7 @@ window.__ModuleLoader__.load({
     // fallbacks so an older host without the routes still renders the panel.
     const THUMB_ENDPOINT = '/dsh-auto-cad/thumb'
     const REPORT_ENDPOINT = '/dsh-auto-cad/report'
+    const TASK_DELETE_ENDPOINT = '/dsh-auto-cad/task-delete'
 
     const KIND_LABEL = {
       preview: '预览 PNG',
@@ -86,6 +87,18 @@ window.__ModuleLoader__.load({
 .cadp-taskchip:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-taskchip:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-taskchip-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 14%,var(--dsw-alias-bg-layer-1,#fff));border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 45%,var(--dsw-alias-border-l2,#d1d5db));color:var(--dsw-alias-label-primary,#111827);font-weight:600}
+/* Delete the selected task: one button, then an inline two-step confirmation. */
+.cadp-task-delete{appearance:none;margin-left:4px;padding:4px 9px;border-radius:999px;border:1px dashed color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 55%,var(--dsw-alias-border-l2,#d1d5db));background:transparent;color:var(--dsw-alias-state-error-primary,#dc2626);font:inherit;font-size:11px;line-height:1.4;cursor:pointer;transition:background .15s ease,opacity .15s ease}
+.cadp-task-delete:hover{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 10%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-task-delete:focus-visible{outline:2px solid var(--dsw-alias-state-error-primary,#dc2626);outline-offset:2px}
+.cadp-task-delete[disabled]{opacity:.5;cursor:default}
+.cadp-task-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l2,#d1d5db));border-radius:8px;background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 6%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-task-confirm-text{font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-task-confirm button{appearance:none;padding:4px 9px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer}
+.cadp-task-confirm button:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-task-confirm button[disabled]{opacity:.55;cursor:default}
+.cadp-task-confirm .cadp-danger{background:var(--dsw-alias-state-error-primary,#dc2626);border-color:var(--dsw-alias-state-error-primary,#dc2626);color:#fff}
+.cadp-task-confirm .cadp-danger:hover{filter:brightness(1.06)}
 /* Frequent commands of the selected task: same row width as the task bar. */
 .cadp-commands{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 12px}
 .cadp-commands-label{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
@@ -249,12 +262,15 @@ window.__ModuleLoader__.load({
       // The id of the operation whose rerun request is in flight (null when
       // idle); one at a time, so every rerun control can be disabled.
       const [rerunning, setRerunning] = React.useState(null)
+      // Task name whose delete request is in flight, or null.
+      const [deletingTask, setDeletingTask] = React.useState(null)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
       // State alone cannot stop two clicks dispatched before the next render;
       // the ref makes the "only one rerun at a time" rule hold within a tick.
       const rerunBusy = React.useRef(false)
+      const taskDeleteBusy = React.useRef(false)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -427,6 +443,43 @@ window.__ModuleLoader__.load({
         }
       }, [data, load])
 
+      // Delete a task from the panel history. `deleteFiles` also removes the
+      // task folder under CAD输出/<task>; the host enforces the path boundary.
+      const deleteTask = React.useCallback(async (taskName, deleteFiles) => {
+        const task = typeof taskName === 'string' ? taskName.trim() : ''
+        if (!task) return null
+        const endpoint = typeof data?.taskDeleteEndpoint === 'string' && data.taskDeleteEndpoint
+          ? data.taskDeleteEndpoint
+          : TASK_DELETE_ENDPOINT
+        if (taskDeleteBusy.current) return null
+        taskDeleteBusy.current = true
+        setDeletingTask(task)
+        try {
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task, deleteFiles: deleteFiles === true }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) {
+            throw new Error(payload?.error || `HTTP ${response.status}`)
+          }
+          const removed = Number(payload?.removedOperations) || 0
+          const folderText = payload?.folderDeleted ? '，输出文件已删除' : ''
+          setNotice(`已删除任务「${task}」（移除 ${removed} 条记录${folderText}）`)
+          load(true)
+          return payload
+        } catch (deleteError) {
+          setNotice(`删除任务失败：${deleteError?.message || '无法连接插件面板接口'}`)
+          return null
+        } finally {
+          taskDeleteBusy.current = false
+          setDeletingTask(null)
+        }
+      }, [data, load])
+
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
@@ -465,7 +518,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, notice, load, requestReload, cancelJob, exportReport, rerunOperation }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, rerunOperation, deleteTask }
     }
 
     function RefreshIcon({ spinning }) {
@@ -813,9 +866,11 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, notice, load, requestReload, cancelJob, exportReport, rerunOperation } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, rerunOperation, deleteTask } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
+      // Task whose delete confirmation bar is open (null when closed).
+      const [confirmDeleteTask, setConfirmDeleteTask] = React.useState(null)
       const closePreview = React.useCallback(() => setPreview(null), [])
       const rootRef = React.useRef(null)
       const drawingThumb = data?.drawingThumb ?? null
@@ -880,6 +935,15 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (taskFilter !== 'all' && tasks.length > 0 && !tasks.includes(taskFilter)) setTaskFilter('all')
       }, [tasks, taskFilter])
+      // Close an open delete confirmation when the selected task changes or
+      // disappears from the refreshed payload.
+      React.useEffect(() => {
+        if (confirmDeleteTask && (confirmDeleteTask !== taskFilter || !tasks.includes(confirmDeleteTask))) {
+          setConfirmDeleteTask(null)
+        }
+      }, [confirmDeleteTask, taskFilter, tasks])
+      const selectedTask = taskFilter !== 'all' && tasks.includes(taskFilter) ? taskFilter : null
+      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask)
       const updatedText = flash ? '已刷新' : refreshedAt ? `更新于 ${formatClock(refreshedAt)}` : (loading ? '读取中…' : '')
 
       // Keep the list behind the preview from scrolling under the dialog.
@@ -954,7 +1018,41 @@ window.__ModuleLoader__.load({
                 className: taskFilter === task ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
                 onClick: () => setTaskFilter(task),
                 title: `只看任务「${task}」的操作和出图`,
-              }, `${task} ${taskCounts.get(task) || 0}`))) : null,
+              }, `${task} ${taskCounts.get(task) || 0}`)),
+              selectedTask ? h('button', {
+                type: 'button',
+                className: 'cadp-task-delete',
+                disabled: deleteDisabled,
+                onClick: () => setConfirmDeleteTask(selectedTask),
+                title: data?.activeJob
+                  ? '有长任务进行中，暂不能删除任务'
+                  : `删除任务「${selectedTask}」（会先二次确认）`,
+              }, deletingTask === selectedTask ? '删除中…' : '删除任务') : null) : null,
+            confirmDeleteTask ? h('div', { className: 'cadp-task-confirm', role: 'alert' },
+              h('span', { className: 'cadp-task-confirm-text' },
+                `删除任务「${confirmDeleteTask}」？默认只从面板移除记录；也可以连同 CAD输出/${confirmDeleteTask}/ 的输出文件一起删除。`),
+              h('button', {
+                type: 'button',
+                disabled: deleteDisabled,
+                onClick: async () => {
+                  const result = await deleteTask(confirmDeleteTask, false)
+                  if (result) { setConfirmDeleteTask(null); setTaskFilter('all') }
+                },
+              }, deletingTask ? '处理中…' : '仅移除记录'),
+              h('button', {
+                type: 'button',
+                className: 'cadp-danger',
+                disabled: deleteDisabled,
+                onClick: async () => {
+                  const result = await deleteTask(confirmDeleteTask, true)
+                  if (result) { setConfirmDeleteTask(null); setTaskFilter('all') }
+                },
+              }, deletingTask ? '处理中…' : '连同输出文件删除'),
+              h('button', {
+                type: 'button',
+                disabled: deleteDisabled,
+                onClick: () => setConfirmDeleteTask(null),
+              }, '取消')) : null,
             taskCommandList.length > 0 ? h('div', {
               className: 'cadp-commands',
               role: 'group',

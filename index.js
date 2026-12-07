@@ -915,6 +915,7 @@ const PANEL_ROUTES = {
   thumb: '/dsh-auto-cad/thumb',
   report: '/dsh-auto-cad/report',
   rerun: '/dsh-auto-cad/rerun',
+  taskDelete: '/dsh-auto-cad/task-delete',
 }
 
 let pluginVersion = '0.12.0'
@@ -1479,6 +1480,58 @@ async function panelRerunResponse(operationId) {
   }
 }
 
+async function panelTaskDeleteResponse(taskName, deleteFiles) {
+  const task = String(taskName ?? '').trim()
+  if (!task) return { status: 400, payload: { ok: false, error: 'task is required' } }
+  if (!panelTaskList().includes(task)) {
+    return { status: 404, payload: { ok: false, error: `任务「${task}」不在面板历史里（可能已经删除或刷新过）` } }
+  }
+  const removedOperations = panelState.operations.filter(item => item.task === task).length
+  const removedPlots = panelState.plots.filter(item => item.task === task).length
+  panelState.operations = panelState.operations.filter(item => item.task !== task)
+  panelState.plots = panelState.plots.filter(item => item.task !== task)
+  if (panelState.currentTask === task) panelState.currentTask = null
+  savePanelState()
+
+  const warnings = []
+  let folder = null
+  let folderDeleted = false
+  try {
+    const workspaceDir = resolveWorkspaceDir()
+    const root = path.resolve(path.join(workspaceDir, outputRootName()))
+    // Clear the persisted "current task" when it points at the removed task.
+    try {
+      const state = readWorkspaceState(root)
+      if (state && state.current === task) writeWorkspaceState(root, { ...state, current: null })
+    } catch (error) {
+      warnings.push(`工作区当前任务没有清除：${error.message}`)
+    }
+    if (deleteFiles) {
+      const target = path.resolve(path.join(root, taskSlug(task)))
+      if (target !== root && target.startsWith(root + path.sep) && existsSync(target)) {
+        rmSync(target, { recursive: true, force: true })
+        folderDeleted = true
+      }
+      folder = target
+    }
+  } catch (error) {
+    warnings.push(`删除任务目录失败：${error.message}`)
+  }
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      task,
+      removedOperations,
+      removedPlots,
+      deleteFiles: deleteFiles === true,
+      folder,
+      folderDeleted,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    },
+  }
+}
+
 function panelPayload() {
   maybeRefreshThumb()
   return {
@@ -1491,6 +1544,7 @@ function panelPayload() {
     drawingThumb: panelThumbPayload(),
     reportEndpoint: PANEL_ROUTES.report,
     rerunEndpoint: PANEL_ROUTES.rerun,
+    taskDeleteEndpoint: PANEL_ROUTES.taskDelete,
     taskCommands: panelTaskCommands(),
     tasks: panelTaskList(),
     operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
@@ -1740,6 +1794,41 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板重跑路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.taskDelete,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => {
+            response.writeHead(status, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            response.end(JSON.stringify(value))
+          }
+          if (request.method !== 'POST') {
+            writeJson(405, { ok: false, error: 'POST required' })
+            return
+          }
+          const origin = request.headers.origin
+          if (origin) {
+            let sameOrigin = false
+            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
+            if (!sameOrigin) {
+              writeJson(403, { ok: false, error: 'cross-origin task delete refused' })
+              return
+            }
+          }
+          try {
+            const body = await readRequestJson(request)
+            const result = await panelTaskDeleteResponse(body?.task, body?.deleteFiles === true)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板任务删除路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
