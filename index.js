@@ -6048,7 +6048,7 @@ const tools = [
     name: 'cad_title',
     description:
       '识别标题栏里的图名，专门处理“线+文字”标题栏（没有属性块，titleMap 只能手填的情况）：扫描所有布局里的块属性，'
-      + '没有属性时在 TEXT/MTEXT 中按“图名/图纸名称/名称”等标签、标题关键词、字高和位置打分，返回候选及来源。\n'
+      + '没有属性时在 TEXT/MTEXT 中按“图名/图纸名称/图样名称/标题”等专用标签、标题关键词、字高和位置打分，返回候选及来源；通用“名称/数量”等列标题不参与邻近判定，减少 BOM 表干扰。\n'
       + '返回 title（建议图名）、titleSource（block-attr 或 text-heuristic）、titleCandidates（含 value/handle/layer/height/reason）。\n'
       + 'cad_batch_plot/cad_package 的 titleFromTitleBlock=true 已复用这套逻辑，可直接把图名写进 PDF 书签和封面目录。' + SERIAL_RULE,
     parameters: {
@@ -6559,7 +6559,7 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: '是否横向，默认 true。',
+        description: '是否横向；默认 A0–A3 横向、A4 纵向（与内置模板一致）。',
       },
       titleBlock: {
         type: 'boolean',
@@ -6608,11 +6608,13 @@ const tools = [
         date: args.fields?.date ?? `${today.getFullYear()}.${pad(today.getMonth() + 1)}.${pad(today.getDate())}`,
       }
       const backupDir = await resolveBackupDir(exec)
+      const paper = args.paper ?? 'A3'
+      const landscape = args.landscape !== undefined ? args.landscape !== false : paper !== 'A4'
       return callCad('frame', {
-        paper: args.paper ?? 'A3',
+        paper,
         scale: args.scale ?? '1:1',
         insertion: args.insertion ?? [0, 0],
-        landscape: args.landscape !== false,
+        landscape,
         titleBlock: args.titleBlock !== false,
         force: args.force === true,
         labels,
@@ -7860,7 +7862,7 @@ const tools = [
   {
     name: 'cad_bom',
     description:
-      '明细表工具，两种用法：\n'
+      '明细表工具，三种用法：\n'
       + 'action="extract"（默认）：把当前图纸（或 drawing 指定的另一张已打开图纸）里的明细表数据抽成 CSV——\n'
       + '  · 模型空间里所有带属性的块（零件序号、标题栏等）逐实例一行，属性 tag 作为列；\n'
       + '  · 模型空间里的 AutoCAD 表格（TABLE）逐表导出为单独的 CSV。\n'
@@ -7950,19 +7952,19 @@ const tools = [
       },
       sheet: {
         type: 'string',
-        description: 'writeback：xlsx 的工作表名（默认第一个工作表；大小写不敏感）。',
+        description: 'writeback/write-table：xlsx 的工作表名（默认第一个工作表；大小写不敏感）。',
       },
       sheetIndex: {
         type: 'integer',
-        description: 'writeback：xlsx 的工作表序号（1 起）；与 sheet 二选一，sheet 优先。',
+        description: 'writeback/write-table：xlsx 的工作表序号（1 起）；与 sheet 二选一，sheet 优先。',
       },
       headerRow: {
         type: 'integer',
-        description: 'writeback：表头所在行（1 起）；省略时自动识别（可跳过合并标题行/空行）。',
+        description: 'writeback/write-table：表头所在行（1 起）；省略时自动识别（可跳过合并标题行/空行）。',
       },
       fillMerged: {
         type: 'boolean',
-        description: 'writeback：是否把合并单元格的左上值填满整个合并区域（默认 true，适合表头/纵向合并的材料列）。',
+        description: 'writeback/write-table：是否把合并单元格的左上值填满整个合并区域（默认 true，适合表头/纵向合并的材料列）。',
       },
       key: {
         type: 'string',
@@ -7970,7 +7972,7 @@ const tools = [
       },
       dryRun: {
         type: 'boolean',
-        description: 'writeback：默认 true 只预览计划；false 才写入。',
+        description: 'writeback/write-table：默认 true 只预览；传 false 才写入/创建。',
       },
       save: {
         type: 'boolean',
@@ -8094,7 +8096,7 @@ const tools = [
       'GB 机械制图模板：图层、线型、标注样式、文字样式。action=check 只检查（只读）；action=apply 套用并修复（修改前自动备份，默认保存）。\n'
       + '图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色与线宽按 GB 习惯设置，CENTER/DASHED 线型会自动从 acadiso.lin 载入。\n'
       + '标注样式：创建/更新 GB 样式；scale="1:2" 时文字、箭头、间距按模型比例放大（1:2 → 尺寸×2）；文字/箭头 3.5mm、尺寸界线偏移 0、文字在尺寸线上方、颜色随层。\n'
-      + '文字样式：GB（gbenor.shx + gbcbig.shx）、SONG（simsun.ttc），缺失才创建。\n'
+      + '文字样式：GB（gbenor.shx + gbcbig.shx）、SONG（TrueType SimSun，自动映射 simsun.ttc），缺失才创建。\n'
       + 'check 返回每个图层/样式当前值与期望值的对比；apply 返回逐项结果、备份与是否保存。' + SERIAL_RULE,
     parameters: {
       action: {
@@ -8245,7 +8247,7 @@ const tools = [
   {
     name: 'cad_file',
     description:
-      '图纸文件操作。action：new（新建）、open（打开 path）、save（保存到当前路径）、save_as（另存为 .dwg 或 .dxf）、'
+      '图纸文件操作。action：new（新建；可用 template="GB-A3" 从内置国标模板新建）、open（打开 path）、save（保存到当前路径）、save_as（另存为 .dwg 或 .dxf）、'
       + 'export_pdf（按 DWG To PDF 出图）、export_dxf（导出 DXF，默认 2018，可 version=2013/2000）、clear（清空指定布局/模型空间的全部图元）、'
       + 'close（关闭图纸）、list（列出已打开图纸）。\n'
       + 'export_pdf 可用参数：layout（布局名，默认当前布局）、paperSize（AutoCAD 的图纸名，例如 ISO_A4_(210.00_x_297.00_MM)、'
@@ -8327,7 +8329,12 @@ const tools = [
         type: 'string',
         enum: ['deliverable', 'test'],
         description: '相对路径的归类：deliverable（默认）进 交付/，test 进 中间/。仅对相对路径有效。',
-      },      drawing: {
+      },
+      template: {
+        type: 'string',
+        description: 'action=new 时从国标模板新建：可传 "GB-A3"、"A3"、"GB-A3.dwt" 或 .dwt 路径；省略则普通新建。',
+      },
+      drawing: {
         type: 'string',
         description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
@@ -8338,6 +8345,26 @@ const tools = [
     execute: async (args, exec) => {
       const request = { ...args }
       delete request.kind
+      delete request.template
+      if (String(args.action) === 'new' && typeof args.template === 'string' && args.template.trim()) {
+        const wanted = args.template.trim()
+        const direct = /\.dwt$/i.test(wanted) && (path.isAbsolute(wanted) || wanted.includes('\\') || wanted.includes('/'))
+        let templatePath = ''
+        if (direct) {
+          const resolved = path.isAbsolute(wanted) ? wanted : path.resolve(resolveWorkspaceDir(exec), wanted)
+          if (existsSync(resolved)) templatePath = resolved
+        } else {
+          const match = wanted.match(/(?:^|[^A-Z0-9])A([0-4])(?:[^0-9]|$)/i)
+          const fileName = match ? `GB-A${match[1]}.dwt` : wanted
+          const candidates = [
+            ...detectFilesystemTemplateDirs().map(dir => path.join(dir, fileName)),
+            path.join(packageDir, 'templates', fileName),
+          ]
+          templatePath = candidates.find(candidate => existsSync(candidate)) ?? ''
+        }
+        if (!templatePath) throw new Error(`找不到国标模板：${wanted}（可用 GB-A1…GB-A4，或传 .dwt 完整路径）`)
+        request.path = templatePath
+      }
       if (String(args.action) === 'close' && args.discard === true) {
         const backupDir = await resolveBackupDir(exec)
         if (backupDir) request.backupDir = backupDir

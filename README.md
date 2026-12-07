@@ -43,7 +43,7 @@
 | `cad_selftest` | 在临时图纸里自测新建/绘图/查询/编辑/撤销/LISP/预览/另存，不碰你的图纸 |
 | `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选）；可传 `file` 直接加载 .lsp，返回真实执行耗时 `acadMs` |
 | `cad_command` | 发送命令行命令并等待执行完成（轮询 CMDACTIVE；只读命令不产生 DWG 备份） |
-| `cad_file` | 新建、打开、保存、另存 DWG/DXF（2018/2013/2000）、导出 PDF（可顺带 PNG 预览）、清空模型/布局空间、关闭（按路径/全部）、列出图纸 |
+| `cad_file` | 新建（`template="GB-A3"` 可直接从国标模板新建）、打开、保存、另存 DWG/DXF（2018/2013/2000）、导出 PDF（可顺带 PNG 预览）、清空模型/布局空间、关闭（按路径/全部）、列出图纸 |
 | `cad_workspace` | 管理输出目录：按任务建 `交付/` 与 `中间/`，让 `cad_file` 的相对路径自动落位 |
 
 ## 输出目录（交付 / 中间）
@@ -744,7 +744,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 - **幅面与图框（GB/T 14689-2008）**：A1 841×594、A2 594×420、A3 420×297、A4 210×297；均采用留装订边格式，左侧装订边 25 mm，A1 其余三边 10 mm，A2–A4 其余三边 5 mm。外框细实线 0.25 mm，内框粗实线 0.50 mm；A4 为竖放，其余横放。
 - **标题栏（GB/T 10609.1-2008）**：180×56 mm，位于内框右下角；包含更改区（标记/处数/分区/更改文件号/签名/年月日）、签字区（设计/审核/工艺/标准化/批准）、其他区（材料标记/阶段标记/重量/比例/共张第张/投影符号）和名称及代号区（单位名称/图样名称/图样代号）。标题栏外框粗实线、分格线细实线，文字用 GB 样式（gbenor.shx + gbcbig.shx）。
-- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。`cad_frame` 也已改用同一套 GB 图框/标题栏几何，并会在检测到已有标题栏时默认跳过，避免从模板新建的图纸被重复叠框。
+- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。`cad_frame` 也已改用同一套 GB 图框/标题栏几何，并会在检测到已有标题栏时默认跳过，避免从模板新建的图纸被重复叠框；不传 `landscape` 时 A4 默认纵向，A0–A3 默认横向。也可以 `cad_file action=new template="GB-A3"` 直接从模板新建。
 
 **安装位置**：优先 AutoCAD 当前配置的官方模板目录（`HKCU\...\AutoCAD\R25.1\...\Profiles\...\General\TemplatePath`，通常为 `%LOCALAPPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Template`）；AutoCAD 未启动时按标准用户目录兜底。插件加载、`cad_status`、`cad_connect` 都会自动补齐缺失模板。
 
