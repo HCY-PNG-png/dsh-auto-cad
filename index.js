@@ -967,7 +967,7 @@ async function getReviewSnapshot(args, exec, refresh) {
     const cached = cacheGet(reviewRawCache, key)
     if (cached) return { raw: cached.raw, hit: true, ageMs: Date.now() - cached.at, fingerprint }
   }
-  const raw = await callCad('review', { layout: args.layout, drawing: args.drawing }, exec)
+  const raw = await callCadSilent('review', { layout: args.layout, drawing: args.drawing }, exec, 150000)
   if (key) {
     const size = JSON.stringify(raw).length
     if (size <= 8_000_000) cacheSet(reviewRawCache, key, { raw, at: Date.now(), size }, 8)
@@ -1441,7 +1441,6 @@ const RERUN_POLICIES = {
   cad_preview: () => true,
   cad_status: () => true,
   cad_query: () => true,
-  cad_review: () => true,
   cad_inspect: () => true,
   cad_title: () => true,
   cad_layer: args => String(args?.action ?? 'list') === 'list',
@@ -2238,7 +2237,7 @@ function toParameterSchema(spec) {
 }
 
 // --------------------------------------------------------------- review rules
-// cad_review receives a raw entity dump produced by review.lsp inside AutoCAD
+// cad_inspect receives a raw entity dump produced by review.lsp inside AutoCAD
 // and applies the drawing checks below. Keeping the rules here means wording,
 // thresholds and issue codes can change without touching the LISP/PowerShell
 // side, and the model only ever sees the result summary, not the raw dump.
@@ -2651,7 +2650,7 @@ function analyzeDrawing(raw, args = {}) {
       textHits,
       `有 ${textHits.length} 处文字与线段相交（文字压线，按文字插入点与字高估算的包围盒）。建议挪开文字或调整线条。`,
       {
-        note: '近似检测：文字宽度按字高估算，可能误报/漏报；可用 cad_review {overlapChecks:false} 关闭。',
+        note: '近似检测：文字宽度按字高估算，可能误报/漏报；可用 cad_inspect {overlapChecks:false} 关闭。',
         lines: hitLineHandles,
       },
     )
@@ -2667,7 +2666,7 @@ function analyzeDrawing(raw, args = {}) {
       overlapPairs.map(pair => pair.first),
       `有 ${overlapPairs.length} 对同半径圆部分重叠（序号圆或孔位可能压在一起）。建议错开位置或调整标注。`,
       {
-        note: '只报告同半径、部分重叠的圆；同心/包含关系不算；可用 cad_review {overlapChecks:false} 关闭。',
+        note: '只报告同半径、部分重叠的圆；同心/包含关系不算；可用 cad_inspect {overlapChecks:false} 关闭。',
         pairs: overlapPairs.slice(0, 30).map(pair => ({
           a: pair.first.handle,
           b: pair.second.handle,
@@ -2807,32 +2806,6 @@ function analyzeDrawing(raw, args = {}) {
       hiddenInfo: verbose ? 0 : counts.info,
       verbose,
     },
-  }
-}
-
-/** Build the public cad_review response from one raw review.lsp dump. */
-function buildReviewResult(raw, args, cacheInfo = null) {
-  const analysis = analyzeDrawing(raw, args)
-  const { counts, hiddenInfo } = analysis.summary
-  return {
-    ok: true,
-    layout: analysis.summary.layout,
-    healthy: counts.error === 0,
-    issueCount: analysis.issues.length,
-    counts,
-    hiddenInfo,
-    issues: analysis.issues,
-    summary: analysis.summary,
-    variables: raw.variables,
-    timings: raw.timings,
-    ...(cacheInfo ? { cache: cacheInfo } : {}),
-    hint: analysis.issues.length === 0
-      ? (hiddenInfo > 0
-        ? `没有错误/警告；另有 ${hiddenInfo} 个 info 提示被折叠，传 verbose:true 可查看。`
-        : '没有发现问题。')
-      : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；`
-        + `${hiddenInfo > 0 ? `其中 ${hiddenInfo} 个 info 已折叠，传 verbose:true 可查看；` : ''}`
-        + '用 cad_edit 按 samples 中的句柄修正。',
   }
 }
 
@@ -5391,7 +5364,7 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=bbox 时要查包围盒的实体句柄列表（1–500 个）；来自 cad_query entities 或 cad_review samples。',
+        description: 'what=bbox 时要查包围盒的实体句柄列表（1–500 个）；来自 cad_query entities 或 cad_inspect issues 的 samples。',
       },
       bbox: {
         type: 'boolean',
@@ -5790,7 +5763,7 @@ const tools = [
   {
     name: 'cad_edit',
     description:
-      '编辑或删除已有图元（按句柄或按图层/类型筛选）。修改图纸优先用这个工具，而不是重画；句柄来自 cad_query 的 handle 或 cad_review 的 samples。\n'
+      '编辑或删除已有图元（按句柄或按图层/类型筛选）。修改图纸优先用这个工具，而不是重画；句柄来自 cad_query 的 handle 或 cad_inspect 的 samples。\n'
       + 'action：set（改属性）、delete、move、copy、rotate、scale、mirror。\n'
       + '- set：props 可含 layer、color（ACI 颜色；256=ByLayer、0=ByBlock）、linetype、lineweight、text（文字内容）、height、rotation（度）。\n'
       + '- move / copy：displacement=[dx,dy]；copy 会返回新句柄。\n'
@@ -5807,7 +5780,7 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: '要编辑的图元句柄数组（来自 cad_query / cad_review）。与 filter 二选一。',
+        description: '要编辑的图元句柄数组（来自 cad_query / cad_inspect）。与 filter 二选一。',
       },
       filter: {
         type: 'object',
@@ -6100,69 +6073,12 @@ const tools = [
     execute: (args, exec) => callCad('undo', { steps: args.steps, drawing: args.drawing }, exec),
   },
   {
-    name: 'cad_review',
-    description:
-      '只读图纸体检：一次扫描当前布局的全部图元，检查 0 层图元、长度≈0 的线、完全重合的重复图元、文字高度过小/空文字、'
-      + '块属性为空、标注与 DIMASSOC、图形单位、空图层与隐藏图层、图幅范围、文字压线、同半径圆重叠等，返回按严重程度排序的问题清单。\n'
-      + '每条问题含 count、samples（示例句柄）和处理建议；拿到句柄后用 cad_edit 修正。不会修改图纸。\n'
-      + 'info 级提示（显式颜色/线型/线宽、空图层、图幅等）默认折叠，只给数量；verbose=true 时全部返回。\n'
-      + 'overlapChecks=false 可关闭“文字压线 + 同半径圆重叠”的近似检测。\n'
-      + '同一张图未修改时复用上次扫描结果（返回 cache.hit=true，约 0.2 秒）；改图后自动失效，refresh=true 可强制重扫。\n'
-      + 'minTextHeight 默认 2.5 mm；minSize 默认 0.01 mm（小于它的线长/半径视为过小）。',
-    parameters: {
-      layout: {
-        type: 'string',
-        description: '要检查的布局，默认 Model。',
-      },      drawing: {
-        type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
-      },
-      minTextHeight: {
-        type: 'number',
-        description: '文字最小高度（mm），默认 2.5。',
-      },
-      minSize: {
-        type: 'number',
-        description: '最小线长/半径（mm），默认 0.01。',
-      },
-      maxSamples: {
-        type: 'integer',
-        description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
-      },
-      overlapChecks: {
-        type: 'boolean',
-        description: '是否检查文字压线与同半径圆重叠（近似检测），默认 true。',
-      },
-      verbose: {
-        type: 'boolean',
-        description: '为 true 时同时返回 info 级提示（显式颜色/线型/线宽、空图层、图幅等）；默认 false 折叠。',
-      },
-      refresh: {
-        type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新扫描图纸（默认 false）。',
-      },
-    },
-    output,
-    timeoutMs: 150000,
-    isConcurrencySafe: () => false,
-    execute: async (args, exec) => {
-      const started = Date.now()
-      const snapshot = await getReviewSnapshot(args, exec, args.refresh === true)
-      return {
-        ...buildReviewResult(snapshot.raw, args, {
-          hit: snapshot.hit,
-          ...(snapshot.hit ? { ageMs: snapshot.ageMs } : {}),
-        }),
-        elapsedMs: Date.now() - started,
-      }
-    },
-  },
-  {
     name: 'cad_inspect',
     description:
       '一次调用返回图纸概览：文件/保存状态、活动布局、图元与图层统计、图形范围/图幅、体检问题（默认复用缓存）和下一步建议。'
-      + '适合“开工前先了解图纸”或改图后快速复核；比分别调 cad_status + cad_review + cad_query 更省往返。\n'
-      + '首次约 1 秒（扫描一次），同一张图未修改时约 0.2 秒返回缓存（cache.hit=true）；改图后自动失效，refresh=true 强制重扫。' + SERIAL_RULE,
+      + '体检部分等价于原 cad_review：issues 含 count/samples/建议，支持 minTextHeight、minSize、maxSamples、overlapChecks、verbose；改图后缓存自动失效，refresh=true 强制重扫。\n'
+      + '适合“开工前先了解图纸”或改图后快速复核；比分别调 cad_status + cad_query 更省往返。'
+      + '首次约 1 秒（扫描一次），同一张图未修改时约 0.2 秒返回缓存（cache.hit=true）。' + SERIAL_RULE,
     parameters: {
       layout: {
         type: 'string',
@@ -6233,6 +6149,7 @@ const tools = [
         issues: analysis.issues,
         suggestions: suggestInspectActions(analysis),
         variables: snapshot.raw?.variables,
+        timings: snapshot.raw?.timings,
         summary,
         cache: {
           hit: snapshot.hit,

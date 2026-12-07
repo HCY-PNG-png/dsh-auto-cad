@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：37 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：36 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -18,8 +18,7 @@
 | `cad_dim` | 编辑已有标注：改文字覆盖、改样式、改 DIMSCALE、改箭头类型、更新、设 DIMASSOC=2 更新 |
 | `cad_title` | 识别“线+文字”标题栏里的图名：先块属性，再按图名标签/关键词/字高/位置打分返回候选 |
 | `cad_undo` | 撤销最近的编辑（`_.UNDO`） |
-| `cad_review` | 只读图纸体检，返回按严重程度排序、带示例句柄的问题清单（含文字压线、同半径圆重叠的近似检测；info 提示默认折叠；图纸未修改时复用缓存） |
-| `cad_inspect` | 一次调用返回图纸概览：文件状态、布局、图元/图层统计、图形范围/图幅、体检问题、下一步建议（复用 review 缓存，适合开工前/改图后快速核对） |
+| `cad_inspect` | 一次调用返回图纸概览：文件状态、布局、图元/图层统计、图形范围/图幅、体检问题、下一步建议（体检 + 统计合一，复用 review 缓存，支持 verbose/overlapChecks 等参数） |
 | `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；`titles`/`titleMap` 可指定书签图名；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局（A4 默认纵向，其余横向）、按比例建视口、从图纸空间出 PDF |
 | `cad_frame` | 生成与内置 GB-A1–A4 模板一致的图框/标题栏（A0–A4，按比例缩放）；检测到已有标题栏默认跳过，`force=true` 强制叠加 |
@@ -100,7 +99,7 @@
 
 ## 编辑与撤销（`cad_edit` / `cad_undo`）
 
-修改已有图纸优先用 `cad_edit`，而不是重画。句柄来自 `cad_query` 的 `handle` 或 `cad_review` 的 `samples`。
+修改已有图纸优先用 `cad_edit`，而不是重画。句柄来自 `cad_query` 的 `handle` 或 `cad_inspect` 的 `samples`。
 
 | action | 参数 | 说明 |
 | --- | --- | --- |
@@ -115,9 +114,11 @@
 - 一次调用里的所有修改用 `StartUndoMark/EndUndoMark` 合并成**一个撤销步**：`cad_undo {steps:1}` 就能整体回退。单个句柄失败只记录在 `results[].error`，不影响其它句柄。
 - 编辑会改图形；插件不会自动保存。要保存用 `cad_file action=save`。
 
-## 图纸体检（`cad_review`）
+## 图纸体检（`cad_inspect`）
 
 只读扫描当前布局，返回按严重程度排序的问题清单，每条带 `count`、`message`、`samples`（示例句柄）和可选的 `fix` 建议。
+
+`cad_inspect` 同时返回文件状态、布局、图元/图层统计、图形范围/图幅、缓存状态和下一步建议；原来的 `cad_review` 已合并到这里，`verbose`、`overlapChecks`、`minTextHeight` 等参数保持一致。
 
 覆盖的检查：
 
@@ -164,7 +165,7 @@
 
 ## 多图纸路由（`drawing` 参数）
 
-`cad_query`、`cad_draw`、`cad_edit`、`cad_undo`、`cad_preview`、`cad_review`、`cad_lisp`、`cad_command`、`cad_file`（`save`/`save_as`/`export_*`）都支持 `drawing`：传另一张已打开图纸的名字或路径即可操作它，执行完自动切回你原来的活动图纸。
+`cad_query`、`cad_draw`、`cad_edit`、`cad_undo`、`cad_preview`、`cad_inspect`、`cad_lisp`、`cad_command`、`cad_file`（`save`/`save_as`/`export_*`）都支持 `drawing`：传另一张已打开图纸的名字或路径即可操作它，执行完自动切回你原来的活动图纸。
 
 ```
 cad_query {what:"count", drawing:"01_输入轴.dwg"}
@@ -706,7 +707,7 @@ cad_bench {sample:500}
 cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 ```
 - 返回 `document`（图名/模型空间图元数/图层/块/布局）、`timings`（docInfoMs、scanSampleMs、per100EntityMs、query100Ms、query500Ms）、`bottleneck` 与中文 hint；只读、不保存。
-- 典型结论：`cad_query entities` 与 `cad_review` 的逐图元 COM 读取是大图主要开销（本机 1495 图元：per100 ≈ 190–260 ms，query500 ≈ 4.4 s），批量操作应优先 `cad_lisp` 一次取回。
+- 典型结论：`cad_query entities` 与 `cad_inspect` 的逐图元 COM 读取是大图主要开销（本机 1495 图元：per100 ≈ 190–260 ms，query500 ≈ 4.4 s），批量操作应优先 `cad_lisp` 一次取回。
 - 顺手修复：`query entities` 在“只有 1 个图元”或纸空间布局上会报 `does not contain a method named 'Item'` 的既存 bug（`Get-SpaceForQuery` 返回块对象被 PowerShell 枚举）。
 
 ### 面板：DWG 缩略图与操作报告
@@ -764,10 +765,9 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 性能优化，工具参数/返回结构保持兼容：
 
 - **内部 fingerprint**：新增内部 worker op，只读图纸名/路径/保存状态/DBMOD/图元数/文件 mtime，每次缓存查询先花约 0.1–0.3 秒取指纹；图纸或保存状态一变，缓存自动失效。
-- **`cad_review`**：同一图纸同一布局复用上次扫描结果（`cache.hit=true`，约 0.2 秒返回）；改图后自动失效，`refresh:true` 强制重扫。
+- **`cad_inspect`**：一次调用返回图纸概览——文件/保存状态、活动布局、图元/图层统计、图形范围/图幅、体检问题、缓存状态和下一步建议；体检部分复用 review 缓存，适合开工前/改图后快速核对，也适合替代多次往返。在 1495 图元的装配图上实测：首次约 1.63 秒，命中缓存约 0.47 秒；`cad_preview` 命中直接复用 PNG，跳过约 3.5 秒的渲染。
 - **`cad_query`**：相同 `what`/过滤/窗口/布局复用结果（大结果不缓存）；`refresh:true` 强制重查。
 - **`cad_preview`**：同一图纸 + `view/size/media/rotation/window` 复用渲染好的 PNG 并写到本次目标路径；`view="display"` 因依赖当前缩放不缓存；`refresh:true` 强制重渲染。
-- **`cad_inspect`**（新工具）：一次调用返回图纸概览——文件/保存状态、活动布局、图元/图层统计、图形范围/图幅、体检问题、缓存状态和下一步建议；复用 review 缓存，适合开工前/改图后快速核对，也适合替代“先 cad_status 再 cad_review 再 cad_query”的多次往返。在 1495 图元的装配图上实测：首次约 1.63 秒，命中缓存约 0.47 秒；`cad_review` 命中约 0.38 秒；`cad_preview` 命中直接复用 PNG，跳过约 3.5 秒的渲染。
 
 ```json
 {"what":"count"}
@@ -855,12 +855,12 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
-- 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒，大图查询仍受 COM 逐图元读取限制（747 图元约 1.4 秒）。`cad_preview` 约 3–6 秒（光栅渲染），`cad_review` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
+- 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒，大图查询仍受 COM 逐图元读取限制（747 图元约 1.4 秒）。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
 - 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
 - `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
 - `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、无打印边距”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
-- `cad_review` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
-- `cad_edit` 的 `filter` 需要逐个读取图元属性，大图会慢；优先用 `cad_query`/`cad_review` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
+- `cad_inspect` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
+- `cad_edit` 的 `filter` 需要逐个读取图元属性，大图会慢；优先用 `cad_query`/`cad_inspect` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
 - `cad_undo` 只作用于当前图纸的撤销栈；被 `cad_edit` 合并的那一次调用算一步。
 - `cad_batch_plot` 每张图约 4–6 秒（复制 + 打开副本 + 1:1 出图），10 张约 1 分钟；只支持模型空间，大于 A0 可打印区的图会报错；临时副本会短暂占用临时目录空间。
 - 同一时刻只有一个 AutoCAD 自动化调用，工具之间会排队。
@@ -882,7 +882,7 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 4–8 秒（A2 默认 4K 档）、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
 - `cad_draw` 从 v0.20 起支持纸空间布局（直接写布局 Block，不切活动布局）；若某构建取不到 Block，会回退到「切布局」路径，此时 AutoCAD 可能给首次激活的布局自动补默认视口。
 - `cad_query` 的 `bbox:true`/`window` 要逐实体 COM 取包围盒，大图明显变慢；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 深翻页仍从头扫描，只给 `truncated`/`nextOffset`，不返回 total。
-- `cad_review` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
+- `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
 - `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
 - `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
 - `cad_batch_plot` 的 `previewPng` 只支持模型空间批量；`layouts` 模式会忽略并 warning；开启后每张多约 3–6 秒。
