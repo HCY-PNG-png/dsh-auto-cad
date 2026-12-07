@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、版本快照（自动备份与回滚）、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -22,6 +22,7 @@
 | `cad_diff` | 对比两版 DWG 的几何/文字差异（新增、删除、修改、图层增删） |
 | `cad_rename` | 批量重命名图层/块/文字样式/标注样式/布局，或磁盘上的 DWG/DXF/PDF 文件；默认先预览 |
 | `cad_clean` | 清理模型空间：删重复图元、零长度线、空文字，再 PURGE + AUDIT；默认自动备份、执行并保存 |
+| `cad_snapshot` | 版本快照：自动快照带元数据，可列历史、按时间点回滚、按数量清理 |
 | `cad_fonts` | 检查文字样式引用的字体是否缺失（换电脑文字变“问号”的主因），`fix=true` 可替换为可用字体 |
 | `cad_batch_attr` | 批量修改多张 DWG 的标题栏/块属性，支持 `{stem}`、`{index}`、`{date}` 等占位符；默认先预览 |
 | `cad_hatch` | 从内部点或闭合边界创建剖面线/实体填充，图案、比例、角度、图层可设 |
@@ -235,7 +236,7 @@ AutoCAD 没运行或没安装时 `cad_status` **不报错**，而是返回 `conn
 
 - **自动恢复**：Host 在 watchdog 中止或检测到调用“停在提示符”时写入 `%TEMP%\dsh-cad-recover-needed.json`；下一次绘图类调用会先按 Esc 并等待 `CMDACTIVE=0`，恢复后正常执行并给出 warning。恢复失败时标记会保留，需要手动 `cad_connect recover=true`。
 - **交互命令预检**：`cad_command` 发送前拦截已知会卡住的命令——不带参数的 `_.ZOOM`、`_.PLINE`、会弹对话框的 `_.EXPORT`/`_.LAYER`、`_.-HATCH` 等——直接报错并建议 `cad_draw`/`cad_lisp` 或补全参数，不再干等 20 秒。
-- **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
+- **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 等写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
 - **`cad_selftest`**：在临时图纸里跑 新建 → 绘图 → 读取 → 编辑 → 撤销 → LISP → 预览 →（可选）另存，最后关闭临时图纸并切回原图，不碰你的图纸。本版 AutoCAD 新建临时图纸约需 30 秒，所以自检通常 30–40 秒。
 - **常驻 worker**：默认复用同一个 PowerShell server 进程（`-Server` 模式）处理请求，省掉每次启动 PowerShell + 脚本解析；空闲 10 分钟自动退出，插件停用/重载时也会清理。设 `DSH_AUTO_CAD_NO_DAEMON=1` 可强制回到一次性进程；常驻模式启动失败会自动回退。
 - 实测：`_.ZOOM _W` 卡住被 watchdog 中止后，下一次 `cad_query` 自动按 Esc 恢复；`_.-HATCH` 被预检秒拒；`cad_edit` 产生备份且 `close discard` 时再次备份；`cad_selftest` 8/8 通过（含预览和另存）。
@@ -602,6 +603,29 @@ cad_plot_style {action:"apply", paths:["图纸/01.dwg","图纸/02.dwg"],
 - `paths` 批量会逐张备份（`中间/备份`）、打开、设置、保存并关闭自己打开的文档；已经在 AutoCAD 中打开的图纸复用并给 warning；当前图纸默认只改内存（`save=true` 才存盘）。
 - 限制：CTB/STB 必须与图纸的 `PSTYLEMODE` 一致（CTB 图用 STB 样式会 warning，需要先 `CONVERTPSTYLES`）；`paper` 依赖布局现有打印设备支持该 ISO 图幅，不支持时按布局 warning（工程上不会擅自更换打印设备）；样式按打印样式目录里的文件名大小写不敏感匹配。
 
+## 版本快照（v0.14）
+
+### 自动快照与元数据
+- 每个写操作前把当前 DWG 备份到当前任务的 `中间/备份/`，并在 `.dwg` 旁写一份 `.json`：源路径、图纸名、时间、触发工具（label）、源文件大小与 mtime、快照时是否有未保存修改。
+- 覆盖工具：`cad_edit`、`cad_command`、`cad_clean`、`cad_fonts`、`cad_batch_attr`、`cad_text`、`cad_bom` 回写、`cad_standard`、`cad_rename`、`cad_plot_style`、`cad_draw`、`cad_hatch`、`cad_frame`（含 `cad_symbol` 内部的 draw/hatch）。
+- **去重**：同一份未保存状态只留一份快照（源文件大小与 mtime 未变时跳过），所以连续画图不会刷一堆相同的备份；保存后的下一次写操作会再拍一份。
+- 快照只包含**磁盘上最后一次保存**的版本；未保存的修改不在快照里（dirty 时会有 warning）。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭。
+- 旧版本留下的、没有 `.json` 的备份仍然会列出来（label 显示为 `legacy`），但恢复时要显式传 `target`。
+
+### 查看、回滚、清理（`cad_snapshot`）
+```text
+cad_snapshot {action:"list"}
+cad_snapshot {action:"capture", label:"改装配图前"}
+cad_snapshot {action:"restore", snapshot:"装配图-20261207-132054.dwg"}          # 只预览
+cad_snapshot {action:"restore", snapshot:"…", dryRun:false}                     # 真正回滚
+cad_snapshot {action:"prune", keep:20}                                          # 只预览
+cad_snapshot {action:"prune", keep:20, dryRun:false}
+```
+- `list` 按图纸分组，返回每份快照的 id、路径、时间、触发工具、大小、dirty；当前任务的备份目录。
+- `restore` 默认 `dryRun=true` 只预览；执行时先把当前文件再备份一份（label=`restore-before`），若目标图纸在 AutoCAD 中打开会先关闭（未保存修改会丢失并给 warning）、覆盖、重新打开；返回 `closedOpen`、`opened`、`backup`。
+- `prune` 每张图纸保留最近 `keep` 份（默认 20），同时删除 `.json` 元数据；默认只预览。
+- 恢复是**文件级回滚**，不重建 AutoCAD 撤销栈；正在打开的图纸会被重新加载。实测回滚后目标文件 SHA256 与快照完全一致。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
@@ -647,6 +671,7 @@ cad_plot_style {action:"apply", paths:["图纸/01.dwg","图纸/02.dwg"],
 - 面板缩略图只对 `cad_preview` 的 PNG 可直接显示；`cad_batch_plot` / `export_pdf` 的 PDF 不能在面板内渲染，卡片里提供下载（`?download=1` 走 attachment），桌面端不提供新窗口。面板依赖 Web GUI，桌面端 file:// 页面不适用。
 - `cad_pdf` 的 `rotate`/`reorder` 只做页面级变换：页面注释不深拷贝、不支持加密 PDF、重排会重建 `/Info`；书签层级会压平为一级。
 - `cad_plot_style` 的 `style` 只改布局页面设置，不改图层/图元的打印样式名；`PSTYLEMODE` 不匹配（CTB 图套 STB）时 COM 会逐布局拒绝，需先 `CONVERTPSTYLES`；`paper` 需要布局的打印设备支持对应 ISO 图幅，否则只在结果里 warning。
+- `cad_snapshot` 的快照是磁盘上最后一次保存的版本：未保存修改进不了快照；`restore` 会关闭已打开的目标图纸并丢弃其未保存修改（有 warning）；打开中的目标可能留下两份内容相同的 `restore-before`；旧版无 `.json` 的备份需要显式 `target` 才能恢复；`prune` 只清理当前任务的 `中间/备份`。
 
 
 ## 安装与卸载

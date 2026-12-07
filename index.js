@@ -20,6 +20,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -348,6 +349,64 @@ async function resolveBackupDir(exec) {
   if (process.env.DSH_AUTO_CAD_NO_BACKUP === '1') return null
   const probe = await resolveOutputPath(path.join('备份', '_probe.dwg'), 'test', exec)
   return path.dirname(probe.absolutePath)
+}
+
+/** Sidecar metadata path for a backup/snapshot .dwg file. */
+function snapshotSidecarPath(dwgPath) {
+  return `${dwgPath.slice(0, dwgPath.length - path.extname(dwgPath).length)}.json`
+}
+
+/** Read one snapshot record; the sidecar is optional so legacy backups still list. */
+function readSnapshotRecord(file) {
+  let stat = null
+  try { stat = statSync(file) } catch { return null }
+  const sidecar = snapshotSidecarPath(file)
+  let meta = null
+  try { meta = JSON.parse(readFileSync(sidecar, 'utf8')) } catch { meta = null }
+  const fallbackBase = path.basename(file, path.extname(file)).replace(/-\d{8}-\d{6}(-\d+)?$/, '')
+  return {
+    id: path.basename(file),
+    path: file,
+    sidecar: meta ? sidecar : null,
+    drawing: meta?.drawing ?? fallbackBase,
+    source: meta?.source ?? null,
+    label: meta?.label ?? 'legacy',
+    savedAt: meta?.savedAt ?? stat.mtime.toISOString(),
+    bytes: stat.size,
+    dirty: typeof meta?.dirty === 'boolean' ? meta.dirty : null,
+    sourceSize: meta?.sourceSize ?? null,
+    sourceMtimeUtc: meta?.sourceMtimeUtc ?? null,
+    mtimeMs: stat.mtimeMs,
+  }
+}
+
+/** All snapshot records in a backup directory, newest first. */
+function listSnapshotRecords(dir) {
+  let names = []
+  try { names = readdirSync(dir) } catch { return [] }
+  return names
+    .filter(name => name.toLowerCase().endsWith('.dwg'))
+    .map(name => readSnapshotRecord(path.join(dir, name)))
+    .filter(Boolean)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+}
+
+/** Group snapshot records by source drawing (falls back to the derived base name). */
+function snapshotGroupKey(record) {
+  return record.source ?? record.drawing
+}
+
+/** Resolve a snapshot id/relative/absolute path; throws a Chinese error when missing. */
+function resolveSnapshotPath(raw, dir) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (!text) throw new Error('snapshot 需要快照文件名（如 "装配图-20261207-132054.dwg"）或完整路径。')
+  const candidate = path.isAbsolute(text) ? text : path.join(dir, text)
+  if (!existsSync(candidate)) {
+    const hint = listSnapshotRecords(dir).slice(0, 5).map(record => record.id)
+    throw new Error(`快照不存在：${candidate}${hint.length > 0 ? `\n最近的快照：${hint.join('、')}` : ''}`)
+  }
+  if (!candidate.toLowerCase().endsWith('.dwg')) throw new Error('snapshot 必须是 .dwg 快照文件。')
+  return candidate
 }
 
 /**
@@ -3542,7 +3601,15 @@ const tools = [
     output,
     timeoutMs: 180000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => callCad('draw', { entities: args.entities, layout: args.layout, drawing: args.drawing }, exec),
+    execute: async (args, exec) => {
+      const backupDir = await resolveBackupDir(exec)
+      return callCad('draw', {
+        entities: args.entities,
+        layout: args.layout,
+        drawing: args.drawing,
+        ...(backupDir ? { backupDir } : {}),
+      }, exec)
+    },
   },
   {
     name: 'cad_command',
@@ -4133,6 +4200,7 @@ const tools = [
         scaleText: args.fields?.scaleText ?? (args.scale ?? '1:1'),
         date: args.fields?.date ?? `${today.getFullYear()}.${pad(today.getMonth() + 1)}.${pad(today.getDate())}`,
       }
+      const backupDir = await resolveBackupDir(exec)
       return callCad('frame', {
         paper: args.paper ?? 'A3',
         scale: args.scale ?? '1:1',
@@ -4145,6 +4213,7 @@ const tools = [
         marginRight: args.marginRight,
         marginTop: args.marginTop,
         marginBottom: args.marginBottom,
+        ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
@@ -4468,13 +4537,14 @@ const tools = [
     output,
     timeoutMs: 150000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => {
+    execute: async (args, exec) => {
       const point = Array.isArray(args.point) ? args.point : undefined
       const boundary = Array.isArray(args.boundary) ? args.boundary : undefined
       if (!point && (!boundary || boundary.length === 0)) {
         throw new Error('请传 point（内部点）或 boundary（闭合实体句柄）之一。')
       }
       if (point && boundary) throw new Error('point 与 boundary 只能传一个。')
+      const backupDir = await resolveBackupDir(exec)
       return callCad('hatch', {
         point,
         boundary,
@@ -4484,6 +4554,7 @@ const tools = [
         angle: args.angle,
         layer: args.layer,
         color: args.color,
+        ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
@@ -4564,9 +4635,10 @@ const tools = [
       const annotate = args.annotate !== false
       const filled = args.filled === true
       const started = Date.now()
+      const backupDir = await resolveBackupDir(exec)
       const built = buildSymbolGeometry(type, { height, variant, annotate, value: symbolText, label, filled })
       const placed = placeSymbolGeometry(type, { position, rotation, layer: args.layer }, built)
-      const draw = await callCad('draw', { entities: placed.entities, layout: 'Model' }, exec)
+      const draw = await callCad('draw', { entities: placed.entities, layout: 'Model', ...(backupDir ? { backupDir } : {}) }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
       const failed = Array.isArray(draw.failed) ? draw.failed : []
       const warnings = []
@@ -4578,7 +4650,7 @@ const tools = [
           const handle = created[index]?.handle
           if (!handle) continue
           try {
-            const hatched = await callCad('hatch', { boundary: [handle], solid: true, layer: placed.layer }, exec)
+            const hatched = await callCad('hatch', { boundary: [handle], solid: true, layer: placed.layer, ...(backupDir ? { backupDir } : {}) }, exec)
             if (Array.isArray(hatched.handles)) fillHandles.push(...hatched.handles)
           } catch (error) {
             warnings.push(`实心填充失败（${handle}）：${error.message}`)
@@ -5491,6 +5563,178 @@ const tools = [
         current: state?.current ?? null,
         tasks,
         count: tasks.length,
+      }
+    },
+  },
+  {
+    name: 'cad_snapshot',
+    description:
+      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/standard/rename/plot_style/draw/hatch/frame），'
+      + '并在 .dwg 旁写一份 .json 元数据（源路径、时间、是否有未保存修改、触发工具）；同一个未保存状态不会重复拍快照。\n'
+      + 'action="list"：列出当前任务的快照，按图纸分组（含时间、工具、大小）；action="capture"：立即给当前图纸拍一份快照（可带 label）。\n'
+      + 'action="restore"：把某份快照恢复回源 DWG。默认 dryRun=true 只预览；dryRun:false 才执行——会先把当前文件再备份一份（label=restore-before），'
+      + '若目标已在 AutoCAD 中打开会先关闭（未保存修改会丢失并给 warning）再覆盖并重新打开。\n'
+      + 'action="prune"：每张图纸只保留最近 keep 份（默认 20），默认 dryRun=true 只预览。\n'
+      + '快照是磁盘上最后一次保存的版本：从未保存过的图纸没有可恢复的历史，恢复前请确认 AutoCAD 里没有需要保留的未保存修改。'
+      + '目录可用 DSH_AUTO_CAD_NO_BACKUP=1 整体关闭。',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['list', 'restore', 'prune', 'capture'],
+        description: '要执行的操作：list 列历史、restore 回滚、prune 清理、capture 手动拍快照。',
+      },
+      snapshot: {
+        type: 'string',
+        description: 'restore 要恢复的快照：文件名（如 "装配图-20261207-132054.dwg"）或完整路径；list 结果里的 id 可直接用。',
+      },
+      target: {
+        type: 'string',
+        description: 'restore 的覆盖目标 DWG（相对路径按会话工作区解析）；省略则用快照元数据里记录的源路径。',
+      },
+      keep: {
+        type: 'integer',
+        description: 'prune 时每张图纸保留最近几份，默认 20，范围 0–200。',
+      },
+      label: {
+        type: 'string',
+        description: 'capture 时写入元数据的标签（默认 manual）。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: 'restore/prune 默认 true（只预览计划）；要真正执行传 false。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = String(args.action ?? '').toLowerCase()
+      if (!['list', 'restore', 'prune', 'capture'].includes(action)) {
+        throw new Error('action 必须是 list、restore、prune 或 capture。')
+      }
+      const dir = await resolveBackupDir(exec)
+      if (!dir) throw new Error('快照目录不可用：DSH_AUTO_CAD_NO_BACKUP=1 已关闭备份/快照。')
+      if (action === 'capture') {
+        const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'manual'
+        return callCad('snapshot_capture', { backupDir: dir, label }, exec)
+      }
+      if (action === 'list') {
+        const records = listSnapshotRecords(dir)
+        const groups = new Map()
+        for (const record of records) {
+          const key = snapshotGroupKey(record)
+          if (!groups.has(key)) {
+            groups.set(key, {
+              drawing: record.drawing,
+              source: record.source,
+              count: 0,
+              latest: record.savedAt,
+              bytes: 0,
+            })
+          }
+          const group = groups.get(key)
+          group.count += 1
+          group.bytes += record.bytes
+          if (record.mtimeMs > (group.latestMs ?? 0)) {
+            group.latest = record.savedAt
+            group.latestMs = record.mtimeMs
+          }
+        }
+        const drawings = [...groups.values()].map(({ latestMs, ...group }) => group)
+        return {
+          ok: true,
+          action,
+          dir,
+          count: records.length,
+          drawings,
+          snapshots: records.map(({ mtimeMs, ...record }) => record),
+          hint: records.length === 0
+            ? '当前任务还没有快照；先做一次写操作（如 cad_edit）或调用 cad_snapshot {action:"capture"}。'
+            : 'restore 默认只预览，确认后用 dryRun:false 执行。',
+        }
+      }
+      if (action === 'restore') {
+        const snapshotPath = resolveSnapshotPath(args.snapshot, dir)
+        const record = readSnapshotRecord(snapshotPath)
+        if (!record) throw new Error(`无法读取快照：${snapshotPath}`)
+        let target = record.source
+        if (typeof args.target === 'string' && args.target.trim()) {
+          const raw = args.target.trim()
+          target = path.isAbsolute(raw) ? raw : path.resolve(resolveWorkspaceDir(exec), raw)
+        }
+        if (!target) {
+          throw new Error('这份快照没有记录源图纸路径（可能是旧版备份），请传 target 指定要恢复到的 DWG。')
+        }
+        const plan = {
+          snapshot: snapshotPath,
+          id: record.id,
+          drawing: record.drawing,
+          label: record.label,
+          savedAt: record.savedAt,
+          bytes: record.bytes,
+          dirtyAtSnapshot: record.dirty,
+          target,
+        }
+        if (args.dryRun !== false) {
+          return {
+            ok: true,
+            action,
+            dryRun: true,
+            ...plan,
+            hint: '默认只预览：dryRun:false 会先备份当前文件、关闭已打开的该图纸（未保存修改会丢失）、覆盖后重新打开。',
+          }
+        }
+        return callCad('snapshot_restore', { snapshot: snapshotPath, target, backupDir: dir }, exec)
+      }
+      const keep = Math.max(0, Math.min(200, Number.isFinite(Number(args.keep)) ? Math.trunc(Number(args.keep)) : 20))
+      const records = listSnapshotRecords(dir)
+      const groups = new Map()
+      for (const record of records) {
+        const key = snapshotGroupKey(record)
+        if (!groups.has(key)) groups.set(key, [])
+        groups.get(key).push(record)
+      }
+      const removed = []
+      for (const list of groups.values()) {
+        list.sort((a, b) => b.mtimeMs - a.mtimeMs)
+        list.forEach((record, index) => {
+          if (index >= keep) removed.push(record)
+        })
+      }
+      if (args.dryRun !== false) {
+        return {
+          ok: true,
+          action,
+          dryRun: true,
+          dir,
+          keep,
+          total: records.length,
+          kept: records.length - removed.length,
+          wouldRemove: removed.map(record => ({ id: record.id, drawing: record.drawing, savedAt: record.savedAt, bytes: record.bytes })),
+          hint: '默认只预览；传 dryRun:false 才会删除超出 keep 的旧快照（同时删 .json 元数据）。',
+        }
+      }
+      const deleted = []
+      for (const record of removed) {
+        try {
+          rmSync(record.path, { force: true })
+          if (record.sidecar) rmSync(record.sidecar, { force: true })
+          deleted.push(record.id)
+        } catch {
+          // Ignore one unreadable file; the next prune can retry it.
+        }
+      }
+      return {
+        ok: true,
+        action,
+        dryRun: false,
+        dir,
+        keep,
+        total: records.length,
+        kept: records.length - deleted.length,
+        removed: deleted,
+        removedCount: deleted.length,
       }
     },
   },

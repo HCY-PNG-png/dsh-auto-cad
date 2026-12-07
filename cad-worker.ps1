@@ -11,6 +11,9 @@ $ErrorActionPreference = 'Stop'
 $script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:Warnings = New-Object System.Collections.Generic.List[string]
 $script:AutoRecovered = $false
+# Name of the op currently running; snapshot sidecars record it when no explicit
+# label is given.
+$script:CurrentOp = ''
 
 function Write-Result([object]$payload) {
     $json = $payload | ConvertTo-Json -Depth 10 -Compress
@@ -452,14 +455,69 @@ function Invoke-AutoRecovery {
     }
 }
 
-function Backup-Document {
-    param($Document, [string]$BackupDir)
+# ---------------------------------------------------------- version snapshots
+# A snapshot is a full copy of the last saved DWG plus a sidecar .json that
+# records where it came from, when it was taken and which op made it. The
+# sidecar is what makes a snapshot restorable later, and it is also the dedupe
+# key for the frequent one-entity ops: the same saved file is never copied
+# twice, so draw/hatch sequences leave exactly one snapshot per saved state.
+
+function Test-SnapshotExists {
+    param([string]$BackupDir, [string]$Source, [long]$SourceSize, [string]$SourceMtimeUtc)
+    if (-not $BackupDir) { return $false }
+    if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) { return $false }
+    $sidecars = @()
+    try { $sidecars = @(Get-ChildItem -LiteralPath $BackupDir -Filter '*.json' -File -ErrorAction SilentlyContinue) } catch { return $false }
+    foreach ($sidecar in $sidecars) {
+        $meta = $null
+        try { $meta = [System.IO.File]::ReadAllText($sidecar.FullName, $script:Utf8) | ConvertFrom-Json } catch { continue }
+        if ($null -eq $meta) { continue }
+        $metaSource = [string]$meta.source
+        if (-not $metaSource) { continue }
+        if (-not $metaSource.Equals($Source, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $metaSize = $null
+        try { $metaSize = [long]$meta.sourceSize } catch { continue }
+        if ($metaSize -ne $SourceSize) { continue }
+        if ([string]$meta.sourceMtimeUtc -ne $SourceMtimeUtc) { continue }
+        # A sidecar whose DWG is gone is not a usable snapshot.
+        $dwgPath = [System.IO.Path]::ChangeExtension($sidecar.FullName, '.dwg')
+        if (-not (Test-Path -LiteralPath $dwgPath -PathType Leaf)) { continue }
+        return $true
+    }
+    return $false
+}
+
+function New-FileSnapshot {
+    param([string]$Source, [string]$BackupDir, [string]$Label, [bool]$Dirty, [switch]$Force)
     if (-not $BackupDir) { return $null }
-    $source = ''
-    try { $source = [string](Com { $Document.FullName }).Value } catch { $source = '' }
-    if (-not $source -or -not (Test-Path -LiteralPath $source)) { return $null }
-    if (-not (Test-Path -LiteralPath $BackupDir)) { New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null }
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($source)
+    if (-not $Source) { return $null }
+    $full = ''
+    try { $full = [System.IO.Path]::GetFullPath($Source) } catch { return $null }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
+    $item = Get-Item -LiteralPath $full -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    $size = [long]$item.Length
+    $ticks = [string]$item.LastWriteTimeUtc.Ticks
+    $labelValue = $Label
+    if (-not $labelValue) { $labelValue = $script:CurrentOp }
+    if (-not $labelValue) { $labelValue = 'backup' }
+
+    if (-not $Force) {
+        if (Test-SnapshotExists -BackupDir $BackupDir -Source $full -SourceSize $size -SourceMtimeUtc $ticks) { return $null }
+    }
+    if (Test-Path -LiteralPath $BackupDir) {
+        if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) {
+            Warn ('the backup path is not a folder: ' + $BackupDir)
+            return $null
+        }
+    } else {
+        try { New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null }
+        catch {
+            Warn ('could not create the backup folder ' + $BackupDir + ': ' + $_.Exception.Message)
+            return $null
+        }
+    }
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($full)
     if (-not $base) { $base = 'drawing' }
     $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
     $target = Join-Path $BackupDir ($base + '-' + $stamp + '.dwg')
@@ -468,11 +526,59 @@ function Backup-Document {
         $target = Join-Path $BackupDir ($base + '-' + $stamp + '-' + $index + '.dwg')
         $index += 1
     }
-    Copy-Item -LiteralPath $source -Destination $target -Force
+    Copy-Item -LiteralPath $full -Destination $target -Force -ErrorAction Stop
+    $savedAt = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+    $sidecar = [System.IO.Path]::ChangeExtension($target, '.json')
+    $drawingName = [System.IO.Path]::GetFileName($full)
+    $meta = [ordered]@{
+        version        = 1
+        source         = $full
+        drawing        = $drawingName
+        savedAt        = $savedAt
+        sourceSize     = $size
+        sourceMtimeUtc = $ticks
+        dirty          = [bool]$Dirty
+        label          = [string]$labelValue
+        op             = [string]$labelValue
+    }
+    try {
+        [System.IO.File]::WriteAllText($sidecar, ($meta | ConvertTo-Json -Depth 6 -Compress), $script:Utf8)
+    } catch {
+        Warn ('could not write the snapshot metadata ' + $sidecar + ': ' + $_.Exception.Message)
+    }
+    return [pscustomobject]@{
+        Path           = $target
+        Sidecar        = $sidecar
+        Source         = $full
+        Drawing        = $drawingName
+        SavedAt        = $savedAt
+        SourceSize     = $size
+        SourceMtimeUtc = $ticks
+        Dirty          = [bool]$Dirty
+        Label          = [string]$labelValue
+    }
+}
+
+function New-BackupSnapshot {
+    param($Document, [string]$BackupDir, [string]$Label, [switch]$Force)
+    if (-not $BackupDir) { return $null }
+    $source = ''
+    try { $source = [string](Com { $Document.FullName }).Value } catch { $source = '' }
+    if (-not $source -or -not (Test-Path -LiteralPath $source)) { return $null }
     $dirty = $false
     try { $dirty = -not [bool](Com { $Document.Saved }).Value } catch { }
-    if ($dirty) { Warn ('the backup contains the last saved version; unsaved changes are not included: ' + $target) }
-    return $target
+    $info = New-FileSnapshot -Source $source -BackupDir $BackupDir -Label $Label -Dirty $dirty -Force:$Force
+    if ($null -ne $info -and $dirty) {
+        Warn ('the backup contains the last saved version; unsaved changes are not included: ' + $info.Path)
+    }
+    return $info
+}
+
+function Backup-Document {
+    param($Document, [string]$BackupDir, [string]$Label = $script:CurrentOp, [switch]$Force)
+    $info = New-BackupSnapshot -Document $Document -BackupDir $BackupDir -Label $Label -Force:$Force
+    if ($null -eq $info) { return $null }
+    return $info.Path
 }
 
 function Assert-CommandSafe {
@@ -1277,6 +1383,13 @@ function Op-Draw($app, $a) {
     }
     $specs = @($a.entities)
     if ($specs.Count -eq 0) { throw 'entities must contain at least one entity specification' }
+    # Snapshot the saved DWG before adding anything; the sidecar dedupe keeps a
+    # long draw sequence at one snapshot per saved state.
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { Warn ('backup before draw: ' + $_.Exception.Message) }
+    }
     $created = @()
     $failed = @()
     foreach ($spec in $specs) {
@@ -1297,6 +1410,7 @@ function Op-Draw($app, $a) {
         created = $created
         failed  = $failed
         count   = [int](Com { $space.Count }).Value
+        backup  = $backup
     }
 }
 
@@ -3220,6 +3334,277 @@ function Op-PlotStyle {
     }
 }
 
+# ----------------------------------------------------------------- snapshots
+# Capture the active drawing as a restorable snapshot, or roll a saved snapshot
+# back onto its source drawing. Restoring never runs without a pre-restore copy:
+# the open document is snapshotted (label restore-before) and the on-disk target
+# is copied again with force before the snapshot overwrites it.
+
+function Op-SnapshotCapture {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $backupDir = ''
+    if ($null -ne $a.backupDir -and ([string]$a.backupDir).Trim()) {
+        $backupDir = ([string]$a.backupDir).Trim()
+        try { $backupDir = [System.IO.Path]::GetFullPath($backupDir) } catch { }
+    }
+    if (-not $backupDir) { throw 'backupDir is required for snapshot_capture' }
+    $label = 'snapshot_capture'
+    if ($null -ne $a.label -and ([string]$a.label).Trim()) { $label = ([string]$a.label).Trim() }
+    $force = $false
+    if ($null -ne $a.force) { $force = [bool]$a.force }
+
+    $doc = Get-AcadDocument -App $App
+    $fullName = ''
+    try { $fullName = [string](Com { $doc.FullName }).Value } catch { }
+    $drawingName = ''
+    try { $drawingName = [string](Com { $doc.Name }).Value } catch { }
+    if (-not $fullName -or -not (Test-Path -LiteralPath $fullName)) {
+        return [ordered]@{
+            action = 'snapshot_capture'
+            skipped = $true
+            reason = 'drawing has never been saved'
+            backup = $null
+            sidecar = $null
+            source = $null
+            drawing = $drawingName
+            savedAt = $null
+            sourceSize = $null
+            sourceMtimeUtc = $null
+            dirty = $null
+            label = $label
+        }
+    }
+    $info = New-BackupSnapshot -Document $doc -BackupDir $backupDir -Label $label -Force:$force
+    if ($null -eq $info) {
+        return [ordered]@{
+            action = 'snapshot_capture'
+            skipped = $true
+            reason = 'the drawing has not changed since the last snapshot; pass force=true to write another copy'
+            backup = $null
+            sidecar = $null
+            source = $fullName
+            drawing = $drawingName
+            savedAt = $null
+            sourceSize = $null
+            sourceMtimeUtc = $null
+            dirty = $null
+            label = $label
+        }
+    }
+    return [ordered]@{
+        action = 'snapshot_capture'
+        backup = $info.Path
+        sidecar = $info.Sidecar
+        source = $info.Source
+        drawing = $info.Drawing
+        savedAt = $info.SavedAt
+        sourceSize = $info.SourceSize
+        sourceMtimeUtc = $info.SourceMtimeUtc
+        dirty = $info.Dirty
+        label = $info.Label
+        skipped = $false
+        elapsedMs = [int]$clock.ElapsedMilliseconds
+    }
+}
+
+function Op-SnapshotRestore {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $stage = 'validate the request'
+    try {
+        $snapshotRaw = ''
+        if ($null -ne $a.snapshot) { $snapshotRaw = ([string]$a.snapshot).Trim() }
+        if (-not $snapshotRaw) { throw 'snapshot is required: the full path of a backup DWG' }
+        $snapshot = [System.IO.Path]::GetFullPath($snapshotRaw)
+        if (-not (Test-Path -LiteralPath $snapshot -PathType Leaf)) { throw ('snapshot file not found: ' + $snapshot) }
+        if ([System.IO.Path]::GetExtension($snapshot).ToLowerInvariant() -ne '.dwg') {
+            throw ('snapshot must be a .dwg file (got ' + $snapshot + ')')
+        }
+
+        # The sidecar is optional; it tells us which drawing the snapshot came from.
+        $sidecarValue = $null
+        $meta = $null
+        $sidecarPath = [System.IO.Path]::ChangeExtension($snapshot, '.json')
+        if (Test-Path -LiteralPath $sidecarPath -PathType Leaf) {
+            try {
+                $meta = [System.IO.File]::ReadAllText($sidecarPath, $script:Utf8) | ConvertFrom-Json
+                $sidecarValue = $sidecarPath
+            } catch {
+                Warn ('could not read the snapshot metadata ' + $sidecarPath + ': ' + $_.Exception.Message)
+                $meta = $null
+            }
+        }
+
+        $targetRaw = ''
+        if ($null -ne $a.target) { $targetRaw = ([string]$a.target).Trim() }
+        $target = ''
+        if ($targetRaw) {
+            $target = [System.IO.Path]::GetFullPath($targetRaw)
+        } elseif ($null -ne $meta -and [string]$meta.source) {
+            try { $target = [System.IO.Path]::GetFullPath([string]$meta.source) } catch { $target = '' }
+        }
+        if (-not $target) {
+            throw 'snapshot_restore needs to know which drawing to restore: pass target, or use a snapshot whose .json metadata contains source'
+        }
+        if ([System.IO.Path]::GetExtension($target).ToLowerInvariant() -ne '.dwg') {
+            throw ('target must be a .dwg file (got ' + $target + ')')
+        }
+        if ($target.Equals($snapshot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'target and snapshot are the same file; the snapshot must be a separate copy'
+        }
+        $targetDir = [System.IO.Path]::GetDirectoryName($target)
+        if ($targetDir -and -not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Force -Path $targetDir | Out-Null }
+        if (Test-Path -LiteralPath $target) {
+            $existingItem = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+            if ($null -ne $existingItem -and $existingItem.IsReadOnly) { throw ('the target drawing is read-only: ' + $target) }
+        }
+
+        $backupDir = ''
+        if ($null -ne $a.backupDir -and ([string]$a.backupDir).Trim()) {
+            $backupDir = ([string]$a.backupDir).Trim()
+            try { $backupDir = [System.IO.Path]::GetFullPath($backupDir) } catch { }
+        }
+        # Never overwrite a drawing without a pre-restore copy: fall back to the
+        # folder that holds the snapshot.
+        if (-not $backupDir) { $backupDir = [System.IO.Path]::GetDirectoryName($snapshot) }
+        # Fail before anything is closed or overwritten if the backup folder is
+        # unusable; the pre-restore copy must not be discovered to be impossible
+        # after the open document is gone.
+        if (Test-Path -LiteralPath $backupDir) {
+            if (-not (Test-Path -LiteralPath $backupDir -PathType Container)) {
+                throw ('the backup folder is not a folder: ' + $backupDir + '. Pass a backupDir that is (or can become) a folder; nothing was changed.')
+            }
+        } elseif (Test-Path -LiteralPath $target) {
+            try { New-Item -ItemType Directory -Force -Path $backupDir | Out-Null }
+            catch {
+                throw ('could not create the backup folder ' + $backupDir + ': ' + $_.Exception.Message + '. Nothing was changed.')
+            }
+        }
+
+        $closedOpen = $false
+        $backupPath = $null
+        $openDocBackup = $null
+        $fileBackup = $null
+
+        # 1) Close the open copy of the target, after snapshotting it.
+        $stage = 'close the open copy of the target'
+        $openDoc = Find-OpenDocument -App $App -Name $target
+        if ($null -ne $openDoc) {
+            $openPath = ''
+            try { $openPath = [string](Com { $openDoc.FullName }).Value } catch { }
+            if (-not $openPath -or -not $openPath.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) { $openDoc = $null }
+        }
+        if ($null -ne $openDoc) {
+            $openName = ''
+            try { $openName = [string](Com { $openDoc.Name }).Value } catch { }
+            $dirty = $false
+            try { $dirty = -not [bool](Com { $openDoc.Saved }).Value } catch { }
+            if ($dirty) {
+                Warn ('the open drawing ' + $openName + ' has unsaved changes; the restore-before snapshot contains only its last saved version, and closing it discards those changes')
+            }
+            # A dirty drawing gets a forced pre-close snapshot so the sidecar
+            # records dirty=true even when the last saved file matches an older
+            # snapshot; a clean drawing may reuse the existing one.
+            $openBackup = New-BackupSnapshot -Document $openDoc -BackupDir $backupDir -Label 'restore-before' -Force:$dirty
+            if ($null -ne $openBackup) {
+                $openDocBackup = $openBackup.Path
+                $backupPath = $openBackup.Path
+            }
+            $beforeCount = [int](Com { $App.Documents.Count }).Value
+            $null = (Com -TimeoutMs 20000 -Block { $openDoc.Close($false) }).Value
+            $closeSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($closeSw.ElapsedMilliseconds -lt 15000) {
+                if ([int](Com { $App.Documents.Count }).Value -lt $beforeCount) { break }
+                Start-Sleep -Milliseconds 200
+            }
+            $closedOpen = $true
+        }
+
+        # 2) Snapshot the on-disk target before it is overwritten. This copy is
+        # forced: it is the safety net even when the file matches an older
+        # snapshot and the dedupe rule would otherwise skip it.
+        $stage = 'back up the current target file'
+        if (Test-Path -LiteralPath $target) {
+            $stateText = 'the target file was not modified'
+            if ($closedOpen) { $stateText = 'the open copy of the target was already closed' }
+            if ($backupPath) { $stateText += '; the open copy is backed up at ' + $backupPath }
+            $fileBackup = $null
+            try {
+                $fileBackup = New-FileSnapshot -Source $target -BackupDir $backupDir -Label 'restore-before' -Dirty $false -Force
+            } catch {
+                throw ('could not create the restore-before backup of ' + $target + ' in ' + $backupDir + '; ' + $stateText + ': ' + $_.Exception.Message)
+            }
+            if ($null -eq $fileBackup) {
+                throw ('could not create the restore-before backup of ' + $target + ' in ' + $backupDir + '; ' + $stateText + '. Fix the backup folder and retry: the drawing on disk is unchanged.')
+            }
+            $backupPath = $fileBackup.Path
+        }
+
+        # 3) Overwrite the target with the snapshot.
+        $stage = 'copy the snapshot over the target'
+        try {
+            Copy-Item -LiteralPath $snapshot -Destination $target -Force
+        } catch {
+            $stateText = 'the target file was not modified'
+            if ($closedOpen) { $stateText = 'the open copy of the target was closed and the changes it had are gone except for the backup' }
+            if ($backupPath) { $stateText += '; the restore-before backup is at ' + $backupPath }
+            throw ($stateText + ': ' + $_.Exception.Message)
+        }
+        $snapshotItem = Get-Item -LiteralPath $snapshot -ErrorAction SilentlyContinue
+        $restoredItem = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+        $restoredSize = $null
+        if ($null -ne $restoredItem) { $restoredSize = [long]$restoredItem.Length }
+        if ($null -ne $snapshotItem -and $restoredSize -ne [long]$snapshotItem.Length) {
+            throw ('the snapshot was copied to ' + $target + ' but the file size does not match the snapshot (' + $restoredSize + ' vs ' + $snapshotItem.Length + ' bytes); the restore-before backup is at ' + $backupPath)
+        }
+
+        # 4) Open the restored drawing, rolling the file back if that fails.
+        $stage = 'open the restored drawing'
+        $opened = $null
+        try {
+            $opened = Open-DocumentByPath -App $App -Path $target
+            if ($null -eq $opened.Document) { throw 'AutoCAD returned no document for the restored drawing' }
+        } catch {
+            $openError = $_.Exception.Message
+            $rollbackText = 'no restore-before copy was available'
+            if ($null -ne $fileBackup -and (Test-Path -LiteralPath $fileBackup.Path) -and (Test-Path -LiteralPath $target)) {
+                try {
+                    Copy-Item -LiteralPath $fileBackup.Path -Destination $target -Force
+                    $rollbackText = 'the previous file was copied back from ' + $fileBackup.Path
+                } catch {
+                    $rollbackText = 'copying the previous file back from ' + $fileBackup.Path + ' also failed: ' + $_.Exception.Message
+                }
+            }
+            throw ('AutoCAD could not open the restored drawing: ' + $openError + '. ' + $rollbackText)
+        }
+        $doc = $opened.Document
+        $openedName = ''
+        try { $openedName = [string](Com { $doc.Name }).Value } catch { }
+        $openedSaved = $false
+        try { $openedSaved = [bool](Com { $doc.Saved }).Value } catch { }
+
+        return [ordered]@{
+            action = 'snapshot_restore'
+            snapshot = $snapshot
+            sidecar = $sidecarValue
+            target = $target
+            backup = $backupPath
+            closedOpen = $closedOpen
+            openedName = $openedName
+            opened = $true
+            sourceSize = $restoredSize
+            openedDocSaved = $openedSaved
+            openDocBackup = $openDocBackup
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    } catch {
+        $message = $_.Exception.Message
+        if ($stage -eq 'validate the request') { throw }
+        throw ('snapshot_restore failed while trying to ' + $stage + ': ' + $message)
+    }
+}
+
 # ------------------------------------------------------------------ selftest
 
 function Op-Selftest {
@@ -3505,6 +3890,12 @@ function Op-Frame {
 
     $created = 0
     $failed = 0
+    # Snapshot the saved DWG before the frame geometry is added.
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { Warn ('backup before frame: ' + $_.Exception.Message) }
+    }
     $space = $doc.ModelSpace
     foreach ($line in $lines) {
         try {
@@ -3566,6 +3957,7 @@ function Op-Frame {
         failed     = $failed
         titleBlock = $titleBlock
         layers     = @('FRAME', 'TEXT')
+        backup     = $backup
     }
 }
 
@@ -5068,6 +5460,13 @@ function Op-Hatch {
     }
     if ($null -ne $point -and $point.Count -lt 2) { throw 'point needs [x, y]' }
 
+    # Snapshot the saved DWG before the hatch is created (deduplicated).
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { Warn ('backup before hatch: ' + $_.Exception.Message) }
+    }
+
     Ensure-Layer -Document $doc -Name $layer -Color $null
     $scaleText = $scale.ToString('0.######', $invariant)
     $angleText = $angle.ToString('0.######', $invariant)
@@ -5240,6 +5639,7 @@ function Op-Hatch {
         handles         = $handles
         created         = $created
         modelSpaceCount = $modelCount
+        backup          = $backup
         elapsedMs       = [int]$clock.ElapsedMilliseconds
     }
 }
@@ -6219,6 +6619,7 @@ function Invoke-CadRequest {
     param($request)
     try {
         $op = [string]$request.op
+        $script:CurrentOp = $op
         $a = $request.args
         if ($null -eq $a) { $a = [pscustomobject]@{} }
 
@@ -6364,6 +6765,8 @@ function Invoke-CadRequest {
             'standard' { $data = Op-Standard $app $a }
             'layouts' { $data = Op-Layouts $app $a }
             'plot_style' { $data = Op-PlotStyle $app $a }
+            'snapshot_capture' { $data = Op-SnapshotCapture $app $a }
+            'snapshot_restore' { $data = Op-SnapshotRestore $app $a }
             'bom_apply' { $data = Op-BomApply $app $a }
             default { throw "unknown op: $op" }
         }
