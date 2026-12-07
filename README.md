@@ -716,6 +716,24 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## v0.27 工程优化：超时契约、内部调用收口、测试门禁
+
+这一版不加新工具，专门修可靠性/可维护性缺口：
+
+- **超时看门狗统一**：硬超时改为按所属工具的 `timeoutMs` 推导，恒比工具超时早 10 秒先触发，保证调用方拿到结构化错误并能自动恢复。补齐 `xref`、`plot_style`、`snapshot_capture/restore`、`transaction`、`layer`、`dim`、`title_scan`、`bom_table`、`bench`、`diff_mark`、`ping` 等此前缺失的 op（此前它们会按 60 秒上限被误杀，并给下一次调用留下“需要 Esc 恢复”的标记）；`cad_command` / `cad_lisp` 传了较大的 `timeoutSeconds` 时不再被固定上限截断。`scripts/test-catalog.mjs` 会断言“每个 `callCad` op 都有硬超时，且硬超时低于工具超时”。
+- **内部调用收口**：面板「重跑」和 `cad_package` 内部调用 `cad_batch_plot` 改走统一的 `runTool`，不再直接调用 `tool.execute`——失败时会走事务回滚和结构化错误码，不会再绕过守卫。
+- **面板工具名映射补全**：`OP_TOOL_NAME` 补齐 11 个 worker op（`title_scan→cad_title`、`snapshot_capture/restore→cad_snapshot`、`review→cad_inspect`、`layer`、`dim`、`transaction`、`xref`、`bench`、`plot_style`、`bom_table`、`diff_mark` 等），面板时间线不再显示 `cad_title_scan`、`cad_snapshot_capture` 这类不存在的工具名；`cad_title` / `cad_snapshot` 的重跑白名单恢复生效。
+- **清理**：删除 `index.js` 里已无人调用的 xlsx 读回代码（约 120 行，读取统一用 `bom-tools.js`）；`pluginVersion` 的回退值不再写死 `0.12.0`。
+- **测试门禁**：`npm test` 现在跑全部离线套件（10 个）；需要 AutoCAD 的 worker 集成测试改为 opt-in，避免 `npm test` 意外启动 AutoCAD。
+
+  ```powershell
+  npm test                      # 离线：dsh-version/gb-templates/bom/pdf/png/parts/catalog/host/transport
+  npm run test:integration      # 需要 AutoCAD；先设 DSH_AUTO_CAD_IT=1
+  npm run test:all              # 离线 + 集成
+  ```
+
+  新增三个离线测试：`test-catalog` 校验工具目录、超时契约、README/locale/package 计数与重跑白名单一致；`test-host` 覆盖错误码分类、`runTool`/`findTool` 与重跑策略；`test-transport` 用假 worker 验证 daemon 复用、超时重置、取消与一次性进程回退。`DSH_AUTO_CAD_WORKER` 环境变量可指向别的 worker 脚本（测试/开发用）。
+
 ## v0.26 新功能：事务、错误码、对话框看门狗、集成测试
 
 P2 可靠性/工程化：
@@ -731,11 +749,7 @@ P2 可靠性/工程化：
   - 只读操作遇到 `AUTOCAD_BUSY` 时会自动执行一次 `recover`（Esc/Enter）再重试；
   - 后台 `cad-watchdog.ps1` 每 2 秒扫描 AutoCAD 的 `#32770` 对话框，只对“已经在处理作业 / already processing / print job”这类消息框按 OK，不会向命令行发 Esc，避免打断用户正常操作；
   - 看门狗随插件启动/卸载，父进程退出时也会自行结束。
-- **集成测试**：`scripts/test-worker.mjs` 直接启动 worker server，用临时 DWG 覆盖 connect/new/draw/save_as/query/review/BOM/preview/clear/close。
-  ```powershell
-  npm run test:unit
-  npm run test:worker
-  ```
+- **集成测试**：`scripts/test-worker.mjs` 直接启动 worker server，用临时 DWG 覆盖 connect/new/draw/save_as/query/review/BOM/preview/clear/close。测试命令在 v0.27 改为 `npm test`（离线套件）与 `npm run test:integration`（opt-in，需要 AutoCAD）。
 
 ## v0.24 新功能：图名识别、图层/标注编辑、BOM 表格
 

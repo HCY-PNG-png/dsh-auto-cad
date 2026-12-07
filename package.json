@@ -1,10 +1,11 @@
 {
   "name": "dsh-auto-cad",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "private": true,
   "description": "让 DeepSeek Harness 通过 COM 直接驱动本机 AutoCAD 2026：提供 37 个 cad_* 工具，覆盖图纸查看与体检（含缓存与 cad_inspect 一次调用概览）、批量绘图与编辑、模型/布局出图与交付包、BOM/表格与图纸维护、图层与标注编辑、标题栏图名识别、事务式编辑与结构化错误码，内置并自动安装 GB/T 14689 A1–A4 国标图纸模板（不覆盖用户已有文件，卸载时可选择保留/删除）。仅支持 Windows，需安装 AutoCAD 2026；兼容 DSH 0.2.2（rc 版本不限，0.2.9/0.2.3 等不接受）。",
   "engines": {
-    "dsh": ">=0.2.2-0 <0.2.3-0"
+    "dsh": ">=0.2.2-0 <0.2.3-0",
+    "node": ">=20.11"
   },
   "type": "module",
   "main": "index.js",
@@ -58,8 +59,9 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test:unit": "node scripts/test-dsh-version.mjs && node scripts/test-gb-templates.mjs",
-    "test:worker": "node scripts/test-worker.mjs",
-    "test": "npm run test:unit && npm run test:worker"
+    "test:offline": "node scripts/test-dsh-version.mjs && node scripts/test-gb-templates.mjs && node scripts/test-bom-tools.mjs && node scripts/test-pdf-ops.mjs && node scripts/test-png-tools.mjs && node scripts/test-parts-drive.mjs && node scripts/test-parts-standard.mjs && node scripts/test-catalog.mjs && node scripts/test-host.mjs && node scripts/test-transport.mjs",
+    "test:integration": "node scripts/test-worker.mjs",
+    "test": "npm run test:offline",
+    "test:all": "npm run test:offline && npm run test:integration"
   }
 }

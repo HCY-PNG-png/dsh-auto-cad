@@ -2,16 +2,22 @@
 /**
  * Worker integration test.
  *
- * Starts cad-worker.ps1 in server mode, creates a temporary drawing through the
- * same JSON protocol the plugin uses, and exercises query/review/preview/BOM/
- * clear. Requires Windows + AutoCAD 2026 (the test asks the worker to start
- * AutoCAD if it is not running). Every temporary drawing is created under the
- * OS temp folder and discarded afterwards.
+ * Opt-in: set DSH_AUTO_CAD_IT=1 to run it. Starts cad-worker.ps1 in server mode,
+ * creates a temporary drawing through the same JSON protocol the plugin uses,
+ * and exercises query/review/preview/BOM/clear. Requires Windows + AutoCAD 2026
+ * (the test asks the worker to start AutoCAD if it is not running). Every
+ * temporary drawing is created under the OS temp folder and discarded afterwards.
+ * `npm test` only runs the offline suites; use `npm run test:integration`.
  */
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+
+if (process.env.DSH_AUTO_CAD_IT !== '1') {
+  console.log('SKIP - set DSH_AUTO_CAD_IT=1 to run the AutoCAD worker integration test')
+  process.exit(0)
+}
 
 const root = path.resolve(import.meta.dirname, '..')
 const workerScript = path.join(root, 'cad-worker.ps1')

@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import { deflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
@@ -45,7 +45,12 @@ const packageDir = path.dirname(fileURLToPath(import.meta.url))
 // install, or a version exemption can still load the module. Keep the verdict
 // for the panel, cad_status and the Host log.
 const DSH_CHECK = checkDshVersion(detectDshVersion())
-const workerPath = path.join(packageDir, 'cad-worker.ps1')
+// DSH_AUTO_CAD_WORKER is an advanced escape hatch used by the transport tests
+// (and by developers who keep the worker script outside the plugin folder). The
+// default stays the worker shipped next to index.js.
+const workerPath = (process.env.DSH_AUTO_CAD_WORKER ?? '').trim()
+  ? path.resolve(process.env.DSH_AUTO_CAD_WORKER.trim())
+  : path.join(packageDir, 'cad-worker.ps1')
 
 /** Non-PowerShell values ignored for DSH_AUTO_CAD_SHELL, kept for diagnostics. */
 let rejectedShellOverride = null
@@ -571,35 +576,76 @@ function describeBlockingIssues(issues) {
  * call (AutoCAD sitting at a prompt) can wedge the child process, so this
  * watchdog kills it and settles the promise: an unanswered call must never keep
  * the serialization queue occupied for later calls.
+ *
+ * Keep every value below the owning tool's `timeoutMs` (see resolveHardTimeout):
+ * the host watchdog must fire first so the caller gets a structured error the
+ * worker/daemon can recover from, instead of the Host aborting a still-running
+ * op. `scripts/test-catalog.mjs` asserts both invariants.
  */
 const HARD_TIMEOUT_MS = {
-  connect: 210000,
+  connect: 230000,
   recover: 45000,
-  status: 45000,
-  query: 90000,
-  draw: 150000,
-  command: 35000,
-  file: 180000,
-  lisp: 120000,
-  preview: 150000,
-  edit: 120000,
-  undo: 60000,
-  review: 150000,
-  batch_plot: 600000,
-  selftest: 300000,
-  frame: 120000,
-  diff: 300000,
-  layout: 180000,
-  rename: 120000,
-  clean: 240000,
-  fonts: 180000,
-  batch_attr: 900000,
-  hatch: 150000,
-  text: 900000,
-  bom: 240000,
-  standard: 240000,
+  status: 50000,
+  query: 170000,
+  draw: 170000,
+  command: 35000, // raised per call from args.timeoutSeconds
+  file: 230000,
+  lisp: 120000, // raised per call from args.timeoutSeconds
+  preview: 140000,
+  edit: 110000,
+  undo: 55000,
+  review: 140000,
+  batch_plot: 590000,
+  selftest: 290000,
+  frame: 110000,
+  diff: 290000,
+  layout: 170000,
+  rename: 110000,
+  clean: 230000,
+  fonts: 170000,
+  batch_attr: 890000,
+  hatch: 140000,
+  text: 890000,
+  bom: 230000,
+  standard: 230000,
   layouts: 60000,
-  bom_apply: 300000,
+  bom_apply: 230000,
+  layer: 110000,
+  dim: 110000,
+  title_scan: 80000,
+  transaction: 80000,
+  snapshot_capture: 240000,
+  snapshot_restore: 290000,
+  bom_table: 230000,
+  plot_style: 590000,
+  xref: 590000,
+  bench: 290000,
+  diff_mark: 590000,
+  ping: 15000,
+}
+
+/**
+ * Resolve the watchdog ceiling for one worker op. The tool definitions are the
+ * single source of truth for how long an operation may take: a hard ceiling is
+ * always 10s below the owning tool's `timeoutMs` so the host fires first, and
+ * `command`/`lisp` honor a caller-supplied `timeoutSeconds` instead of being cut
+ * short by their conservative default. Falls back to the explicit table value
+ * for internal ops (ping/fingerprint/...).
+ */
+function resolveHardTimeout(op, args) {
+  const base = HARD_TIMEOUT_MS[op] ?? 60000
+  const toolName = OP_TOOL_NAME[op]
+  const toolTimeout = toolName ? tools.find(tool => tool.name === toolName)?.timeoutMs : undefined
+  const ceiling = Number.isFinite(toolTimeout) ? Math.max(15000, toolTimeout - 10000) : null
+  let limit = ceiling === null ? base : Math.min(base, ceiling)
+  if (op === 'command' || op === 'lisp') {
+    const seconds = Number(args?.timeoutSeconds)
+    if (Number.isFinite(seconds) && seconds > 0) {
+      const wanted = seconds * 1000 + 15000
+      limit = ceiling === null ? Math.max(limit, wanted) : Math.min(Math.max(limit, wanted), ceiling)
+    }
+  }
+  return limit
 }
 
 // When a call has to be killed while AutoCAD is stuck at a prompt, the worker on
@@ -863,7 +909,7 @@ function runWorkerOnce(op, args, signal, limitMs) {
 }
 
 function runWorker(op, args, signal, hardTimeoutMs) {
-  const limitMs = hardTimeoutMs ?? HARD_TIMEOUT_MS[op] ?? 60000
+  const limitMs = hardTimeoutMs ?? resolveHardTimeout(op, args)
   const host = probeHostEnvironment()
   if (!host.ok) {
     return Promise.reject(new Error(`运行环境不满足要求：\n${describeBlockingIssues(host.issues)}`))
@@ -1030,6 +1076,25 @@ async function withTransactionGuard(tool, args, exec) {
     }
     throw error
   }
+}
+
+/** Look up a registered tool by name; returns null when it is not available. */
+function findTool(name) {
+  return tools.find(tool => tool.name === name) ?? null
+}
+
+/**
+ * Internal entry point for running a tool outside the Host's dispatch path
+ * (panel rerun, cad_package's nested batch plot). It must never call
+ * `tool.execute` directly: that skips transaction rollback and error codes.
+ */
+async function runTool(tool, args, exec) {
+  if (!tool || typeof tool.execute !== 'function') {
+    const error = new Error(`工具 ${tool?.name ?? '?'} 不存在或不可调用`)
+    error.code = 'TOOL_UNAVAILABLE'
+    throw classifyCadError(error)
+  }
+  return withTransactionGuard(tool, args, exec)
 }
 
 // ---------------------------------------------------------- drawing caches
@@ -1248,7 +1313,7 @@ const PANEL_ROUTES = {
   pdfPreview: '/dsh-auto-cad/pdf-preview',
 }
 
-let pluginVersion = '0.12.0'
+let pluginVersion = 'unknown'
 try { pluginVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')).version ?? pluginVersion } catch { }
 
 /** Re-read the package version so a bundle reload after a version bump shows the new number. */
@@ -1268,7 +1333,8 @@ const OP_TOOL_NAME = {
   draw: 'cad_draw',
   edit: 'cad_edit',
   undo: 'cad_undo',
-  review: 'cad_review',
+  review: 'cad_inspect',
+  inspect: 'cad_inspect',
   batch_plot: 'cad_batch_plot',
   selftest: 'cad_selftest',
   frame: 'cad_frame',
@@ -1286,9 +1352,24 @@ const OP_TOOL_NAME = {
   package: 'cad_package',
   layouts: 'cad_batch_plot',
   bom_apply: 'cad_bom',
+  bom_table: 'cad_bom',
   lisp: 'cad_lisp',
   command: 'cad_command',
   file: 'cad_file',
+  layer: 'cad_layer',
+  dim: 'cad_dim',
+  title_scan: 'cad_title',
+  transaction: 'cad_transaction',
+  snapshot_capture: 'cad_snapshot',
+  snapshot_restore: 'cad_snapshot',
+  plot_style: 'cad_plot_style',
+  xref: 'cad_xref',
+  bench: 'cad_bench',
+  diff_mark: 'cad_diff',
+  thumb: 'cad_preview',
+  fingerprint: 'cad_status',
+  template_dir: 'cad_status',
+  environment: 'cad_status',
 }
 
 function emptyPanelState() {
@@ -1804,13 +1885,15 @@ async function panelRerunResponse(operationId) {
   if (activeJob) {
     return { status: 409, payload: { ok: false, error: '有长任务进行中，等它完成后再重跑' } }
   }
-  const tool = tools.find(item => item.name === operation.tool)
+  const tool = findTool(operation.tool)
   if (!tool || typeof tool.execute !== 'function') {
     return { status: 501, payload: { ok: false, error: `工具 ${operation.tool} 不存在或不可调用` } }
   }
   const started = Date.now()
   try {
-    await tool.execute(operation.args, { signal: undefined })
+    // Route through the guarded entry so a failed rerun rolls back an open
+    // transaction and carries the same structured error code as a host call.
+    await runTool(tool, operation.args, { signal: undefined })
     return {
       status: 200,
       payload: {
@@ -4025,9 +4108,9 @@ async function runPackage(args, exec) {
 
   if (wantPdf) {
     try {
-      const batchTool = tools.find(tool => tool.name === 'cad_batch_plot')
+      const batchTool = findTool('cad_batch_plot')
       if (!batchTool) throw new Error('cad_batch_plot 工具不可用')
-      const plot = await batchTool.execute({
+      const plot = await runTool(batchTool, {
         paths,
         name: path.join(packageDir, `${safeName}.pdf`),
         merge: true,
@@ -4437,126 +4520,6 @@ function writeXlsxFile(targetPath, sheets) {
   entries.push({ name: 'xl/styles.xml', data: Buffer.from(styles, 'utf8') })
   createZip(entries, targetPath)
   return { sheets: prepared.map(sheet => sheet.name), bytes: readFileSync(targetPath).length }
-}
-
-// --------------------------------------------------------- xlsx read-back
-// Minimal read-only .xlsx support (zip + sheet XML) so a BOM edited in Excel can
-// be written straight back without exporting CSV first.
-
-function decodeXmlText(text) {
-  return String(text)
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, decimal) => String.fromCodePoint(Number(decimal)))
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
-}
-
-function readZipEntries(buffer) {
-  let eocd = -1
-  const lowest = Math.max(0, buffer.length - 65558)
-  for (let offset = buffer.length - 22; offset >= lowest; offset -= 1) {
-    if (buffer.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break }
-  }
-  if (eocd < 0) throw new Error('不是有效的 zip/xlsx 文件（找不到目录结尾）')
-  const count = buffer.readUInt16LE(eocd + 10)
-  const centralOffset = buffer.readUInt32LE(eocd + 16)
-  const entries = new Map()
-  let pointer = centralOffset
-  for (let index = 0; index < count; index += 1) {
-    if (pointer + 46 > buffer.length || buffer.readUInt32LE(pointer) !== 0x02014b50) {
-      throw new Error('zip 中央目录损坏')
-    }
-    const method = buffer.readUInt16LE(pointer + 10)
-    const compressedSize = buffer.readUInt32LE(pointer + 20)
-    const nameLength = buffer.readUInt16LE(pointer + 28)
-    const extraLength = buffer.readUInt16LE(pointer + 30)
-    const commentLength = buffer.readUInt16LE(pointer + 32)
-    const localOffset = buffer.readUInt32LE(pointer + 42)
-    const entryName = buffer.toString('utf8', pointer + 46, pointer + 46 + nameLength)
-    const localNameLength = buffer.readUInt16LE(localOffset + 26)
-    const localExtraLength = buffer.readUInt16LE(localOffset + 28)
-    const dataStart = localOffset + 30 + localNameLength + localExtraLength
-    const raw = buffer.subarray(dataStart, dataStart + compressedSize)
-    if (method === 0) entries.set(entryName, Buffer.from(raw))
-    else if (method === 8) entries.set(entryName, inflateRawSync(raw))
-    else throw new Error(`xlsx 使用了不支持的压缩方式 ${method}`)
-    pointer += 46 + nameLength + extraLength + commentLength
-  }
-  return entries
-}
-
-function xlsxColumnIndexFromRef(ref) {
-  let index = 0
-  for (const char of ref.replace(/\d+/g, '')) {
-    index = index * 26 + (char.charCodeAt(0) - 64)
-  }
-  return index - 1
-}
-
-/** Read the first worksheet of an .xlsx into rows of strings. */
-function readXlsxSheetRows(buffer) {
-  const entries = readZipEntries(buffer)
-  const sharedStrings = []
-  const sharedBuffer = entries.get('xl/sharedStrings.xml')
-  if (sharedBuffer) {
-    const sharedText = sharedBuffer.toString('utf8')
-    for (const item of sharedText.match(/<si>[\s\S]*?<\/si>/g) ?? []) {
-      const parts = [...item.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(match => decodeXmlText(match[1]))
-      sharedStrings.push(parts.join(''))
-    }
-  }
-  const workbook = entries.get('xl/workbook.xml')?.toString('utf8') ?? ''
-  const sheetRefs = [...workbook.matchAll(/<sheet\b[^>]*?name="([^"]*)"[^>]*?r:id="([^"]*)"/g)]
-    .map(match => ({ name: decodeXmlText(match[1]), rel: match[2] }))
-  let sheetPath = null
-  if (sheetRefs.length > 0) {
-    const rels = entries.get('xl/_rels/workbook.xml.rels')?.toString('utf8') ?? ''
-    const relMatch = new RegExp(`<Relationship[^>]*Id="${sheetRefs[0].rel}"[^>]*Target="([^"]+)"`).exec(rels)
-    if (relMatch) sheetPath = relMatch[1].replace(/^\/?xl\//, '').replace(/^\//, '')
-  }
-  const candidates = []
-  if (sheetPath) candidates.push(`xl/${sheetPath}`, sheetPath)
-  for (const candidate of candidates) {
-    if (entries.has(candidate)) { sheetPath = candidate; break }
-  }
-  if (!sheetPath || !entries.has(sheetPath)) {
-    for (const entryName of entries.keys()) {
-      if (/^xl\/worksheets\/sheet\d+\.xml$/.test(entryName)) { sheetPath = entryName; break }
-    }
-  }
-  if (!sheetPath) throw new Error('xlsx 里找不到工作表')
-  const sheetXml = entries.get(sheetPath).toString('utf8')
-  const rows = []
-  for (const rowMatch of sheetXml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) ?? []) {
-    const rowBody = rowMatch.replace(/^<row\b[^>]*>/, '').replace(/<\/row>$/, '')
-    const cells = []
-    for (const cellMatch of rowBody.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g) ?? []) {
-      const attrs = cellMatch[1]
-      const body = cellMatch[2]
-      const refMatch = /\br="([A-Z]+\d+)"/.exec(attrs)
-      const columnIndex = refMatch ? xlsxColumnIndexFromRef(refMatch[1]) : cells.length
-      const typeMatch = /\bt="([^"]+)"/.exec(attrs)
-      const type = typeMatch ? typeMatch[1] : ''
-      let value = ''
-      if (type === 'inlineStr') {
-        value = [...body.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(match => decodeXmlText(match[1])).join('')
-      } else {
-        const valueMatch = /<v>([\s\S]*?)<\/v>/.exec(body)
-        const rawValue = valueMatch ? decodeXmlText(valueMatch[1]) : ''
-        if (type === 's') value = sharedStrings[Number(rawValue)] ?? ''
-        else if (type === 'b') value = rawValue === '1' ? 'TRUE' : 'FALSE'
-        else value = rawValue
-      }
-      if (columnIndex < 0 || columnIndex > 16383) continue
-      while (cells.length < columnIndex) cells.push('')
-      cells[columnIndex] = value
-    }
-    rows.push(cells)
-  }
-  return rows.map(row => Array.from({ length: row.length }, (_, index) => row[index] ?? ''))
 }
 
 // --------------------------------------------------------- batch by layout
@@ -8831,3 +8794,33 @@ export function apply(ctx) {
   registerPanelRoutes(ctx)
 }
 
+/**
+ * Test-only surface for `scripts/test-*.mjs`. The Host only consumes `name`,
+ * `inject` and `apply`; extra exports are ignored by the plugin loader, so this
+ * lets offline tests cover host-side rules without starting AutoCAD.
+ */
+export const __test = {
+  classifyCadError,
+  resolveHardTimeout,
+  isRerunAllowed,
+  findTool,
+  runTool,
+  runWorker,
+  stopDaemon,
+  resetDaemon,
+  workerPath,
+  daemonInfo: () => ({
+    childPid: daemon.child?.pid ?? null,
+    disabled: daemon.disabled,
+    pending: daemon.pending.size,
+  }),
+  hardTimeouts: () => HARD_TIMEOUT_MS,
+  opToolNames: () => OP_TOOL_NAME,
+  rerunPolicies: () => RERUN_POLICIES,
+  toolList: () => tools.map(tool => ({
+    name: tool.name,
+    description: tool.description,
+    timeoutMs: tool.timeoutMs,
+    parameterCount: Object.keys(tool.parameters ?? {}).length,
+  })),
+}

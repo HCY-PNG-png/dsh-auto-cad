@@ -1,0 +1,140 @@
+/**
+ * Tool catalog and timeout-contract tests (offline, no AutoCAD).
+ *
+ * Guards the rules that are easy to break when a tool is added or a timeout is
+ * tuned:
+ *   - the registered catalog matches README/locale/package counts;
+ *   - every worker op reached through callCad has a watchdog ceiling;
+ *   - that ceiling stays below the owning tool's `timeoutMs` (host fires first);
+ *   - command/lisp honor a caller-supplied `timeoutSeconds`;
+ *   - panel tool-name mappings and rerun policies only reference real tools;
+ *   - the old xlsx reader and internal `tool.execute` bypasses stay removed.
+ */
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { __test } from '../index.js'
+
+const root = path.resolve(import.meta.dirname, '..')
+const source = readFileSync(path.join(root, 'index.js'), 'utf8')
+const readme = readFileSync(path.join(root, 'README.md'), 'utf8')
+const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+const zhLocale = JSON.parse(readFileSync(path.join(root, 'locale/zh.json'), 'utf8'))
+const enLocale = JSON.parse(readFileSync(path.join(root, 'locale/en.json'), 'utf8'))
+
+let failures = 0
+function check(label, actual, expected) {
+  const ok = actual === expected
+  if (!ok) failures += 1
+  console.log(`${ok ? 'ok' : 'FAIL'} - ${label}${ok ? '' : ` (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`}`)
+}
+function checkTrue(label, value) {
+  check(label, value, true)
+}
+
+// ---------------------------------------------------------------- catalog
+const tools = __test.toolList()
+const toolNames = tools.map(tool => tool.name)
+check('registered tool count', tools.length, 37)
+check('tool names are unique', new Set(toolNames).size, toolNames.length)
+check('every tool is a cad_* name', toolNames.every(name => /^cad_[a-z_]+$/.test(name)), true)
+check('every tool declares a positive timeout', tools.every(tool => Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0), true)
+check('every tool declares a description', tools.every(tool => String(tool.description ?? '').length > 20), true)
+check('only cad_status takes no parameters', tools.filter(tool => tool.parameterCount === 0).map(tool => tool.name).join(','), 'cad_status')
+
+const descriptionLengths = tools.map(tool => ({ name: tool.name, length: String(tool.description ?? '').length }))
+const oversized = descriptionLengths.filter(item => item.length > 1400)
+check('no tool description exceeds 1400 chars', oversized.length, 0)
+const totalDescription = descriptionLengths.reduce((sum, item) => sum + item.length, 0)
+check('total tool description stays under the token budget', totalDescription <= 20000, true)
+check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
+
+// ------------------------------------------------------- doc count parity
+const countPattern = new RegExp(`${tools.length}`)
+check('package description mentions the tool count', countPattern.test(packageJson.description), true)
+check('zh locale mentions the tool count', countPattern.test(zhLocale.meta.description), true)
+check('en locale mentions the tool count', countPattern.test(enLocale.meta.description), true)
+check('README mentions the tool count', countPattern.test(readme), true)
+
+// --------------------------------------------------- op ↔ timeout coverage
+const callOps = new Map()
+for (const match of source.matchAll(/callCad(Silent)?\('([a-z_]+)'/g)) {
+  const silent = Boolean(match[1])
+  const op = match[2]
+  const entry = callOps.get(op) ?? { direct: false, silent: false }
+  if (silent) entry.silent = true
+  else entry.direct = true
+  callOps.set(op, entry)
+}
+checkTrue('found the expected callCad ops', callOps.size >= 30)
+
+const hard = __test.hardTimeouts()
+const opToolNames = __test.opToolNames()
+const toolByName = new Map(tools.map(tool => [tool.name, tool]))
+const missingCeiling = []
+const missingMapping = []
+for (const [op, entry] of callOps) {
+  if (Number.isFinite(hard[op])) continue
+  // callCadSilent call sites pass an explicit ceiling, but every op should still
+  // be traceable to a public tool for the panel/timeline.
+  if (opToolNames[op] && toolByName.has(opToolNames[op])) continue
+  if (entry.direct) missingCeiling.push(op)
+  else missingMapping.push(op)
+}
+check('every direct callCad op has a watchdog ceiling', missingCeiling.join(','), '')
+check('every silent op is either bounded or mapped to a tool', missingMapping.join(','), '')
+
+const hardAboveTool = []
+for (const [op, ceiling] of Object.entries(hard)) {
+  const toolName = opToolNames[op]
+  const tool = toolName ? toolByName.get(toolName) : null
+  if (tool && ceiling >= tool.timeoutMs) hardAboveTool.push(`${op}:${ceiling}>=${tool.timeoutMs}`)
+}
+check('every watchdog ceiling stays below its tool timeout', hardAboveTool.join(','), '')
+
+// ------------------------------------------------------ dynamic timeouts
+check('command keeps its conservative default', __test.resolveHardTimeout('command', {}), 35000)
+check('command honors a 90s timeoutSeconds', __test.resolveHardTimeout('command', { timeoutSeconds: 90 }), 105000)
+check('command ignores a tiny timeoutSeconds', __test.resolveHardTimeout('command', { timeoutSeconds: 5 }), 35000)
+check('lisp keeps its conservative default', __test.resolveHardTimeout('lisp', {}), 120000)
+check('lisp honors a 120s timeoutSeconds', __test.resolveHardTimeout('lisp', { timeoutSeconds: 120 }), 135000)
+check('lisp caps at the tool ceiling', __test.resolveHardTimeout('lisp', { timeoutSeconds: 600 }), 140000)
+check('unknown op falls back to 60s', __test.resolveHardTimeout('no_such_op', {}), 60000)
+check('ceiling is always positive', Object.keys(hard).every(op => __test.resolveHardTimeout(op, {}) > 0), true)
+
+// ------------------------------------------------ panel mapping/policies
+const danglingMappings = Object.entries(opToolNames)
+  .filter(([, toolName]) => !toolByName.has(toolName))
+  .map(([op, toolName]) => `${op}->${toolName}`)
+check('panel op mappings only reference real tools', danglingMappings.join(','), '')
+check('review op maps to cad_inspect', opToolNames.review, 'cad_inspect')
+check('title_scan op maps to cad_title', opToolNames.title_scan, 'cad_title')
+check('snapshot ops map to cad_snapshot', opToolNames.snapshot_capture, 'cad_snapshot')
+check('diff_mark maps to cad_diff', opToolNames.diff_mark, 'cad_diff')
+check('bom_table maps to cad_bom', opToolNames.bom_table, 'cad_bom')
+checkTrue('no mapping points at the removed cad_review', opToolNames.review !== 'cad_review')
+
+const policies = __test.rerunPolicies()
+const danglingPolicies = Object.keys(policies).filter(name => !toolByName.has(name))
+check('rerun policies only reference real tools', danglingPolicies.join(','), '')
+check('cad_clean is not rerunnable without dryRun', __test.isRerunAllowed('cad_clean', {}), false)
+check('cad_clean dryRun is rerunnable', __test.isRerunAllowed('cad_clean', { dryRun: true }), true)
+check('cad_text dryRun is rerunnable', __test.isRerunAllowed('cad_text', { dryRun: true }), true)
+check('cad_query is rerunnable', __test.isRerunAllowed('cad_query', {}), true)
+check('cad_file export_pdf is rerunnable', __test.isRerunAllowed('cad_file', { action: 'export_pdf' }), true)
+check('cad_file new is not rerunnable', __test.isRerunAllowed('cad_file', { action: 'new' }), false)
+check('cad_bom writeback is not rerunnable', __test.isRerunAllowed('cad_bom', { action: 'writeback' }), false)
+check('unknown tool is not rerunnable', __test.isRerunAllowed('cad_nope', {}), false)
+
+// -------------------------------------------------------- hygiene guards
+checkTrue('dead xlsx reader is gone', !source.includes('readXlsxSheetRows'))
+checkTrue('dead xml helper is gone', !source.includes('decodeXmlText'))
+check('only the transaction guard awaits tool.execute', (source.match(/await tool\.execute\(/g) ?? []).length, 1)
+checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,200}await tool\.execute\(/.test(source))
+checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
+checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, operation.args'))
+
+if (failures > 0) {
+  console.error(`${failures} test(s) failed`)
+  process.exit(1)
+}
+console.log('ALL TESTS PASSED')
