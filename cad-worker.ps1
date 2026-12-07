@@ -14,6 +14,11 @@ $script:AutoRecovered = $false
 # Name of the op currently running; snapshot sidecars record it when no explicit
 # label is given.
 $script:CurrentOp = ''
+# Server-mode progress frames: the id of the request being executed and the
+# stdout writer the frames go to. Both stay at their empty values in one-shot
+# mode, where the last stdout line must remain the single result the host reads.
+$script:CurrentRequestId = 0
+$script:ProgressOut = $null
 
 function Write-Result([object]$payload) {
     $json = $payload | ConvertTo-Json -Depth 10 -Compress
@@ -21,6 +26,30 @@ function Write-Result([object]$payload) {
     $stdout = [Console]::OpenStandardOutput()
     $stdout.Write($bytes, 0, $bytes.Length)
     $stdout.Flush()
+}
+
+# One stdout line per progress event: {"id":<id>,"event":"progress","data":{...}}.
+# The host matches them to the running request by id and keeps waiting for the
+# real response. Only server mode has a request id and a persistent stdout writer;
+# in one-shot mode this is a no-op so the host's last-line-is-the-result rule holds.
+function Write-ProgressFrame([object]$Data) {
+    if ($script:CurrentRequestId -le 0) { return }
+    $out = $script:ProgressOut
+    if ($null -eq $out) { return }
+    try {
+        $frame = [ordered]@{
+            id    = [int]$script:CurrentRequestId
+            event = 'progress'
+            data  = $Data
+        }
+        $json = $frame | ConvertTo-Json -Depth 5 -Compress
+        $bytes = $script:Utf8.GetBytes($json + [string][char]10)
+        $out.Write($bytes, 0, $bytes.Length)
+        $out.Flush()
+    } catch {
+        # A broken progress channel must never fail the operation itself.
+        $script:ProgressOut = $null
+    }
 }
 
 function Warn([string]$message) { $script:Warnings.Add($message) }
@@ -2580,6 +2609,20 @@ function Op-BatchPlot {
     }
     if ($requests.Count -eq 0) { throw 'pass drawings (names of open drawings) or paths (DWG files) to plot' }
 
+    # Progress/cancel state for the host panel: one frame before the first item
+    # and one after every item, plus an optional cancel flag file that is checked
+    # before each item starts. Cancelling never throws, so the cleanup below (the
+    # temporary drawings and folder) still runs its normal path.
+    $total = $requests.Count
+    $done = 0
+    $lastOk = 0
+    $lastFailed = 0
+    $cancelled = $false
+    $cancelledBefore = ''
+    $cancelFile = ''
+    if ($null -ne $a.cancelFile -and ([string]$a.cancelFile).Trim()) { $cancelFile = ([string]$a.cancelFile).Trim() }
+    Write-ProgressFrame @{ phase = 'batch_plot'; done = 0; total = $total; label = ''; ok = 0; failed = 0 }
+
     $previousDoc = $null
     try { $previousDoc = $App.ActiveDocument } catch { }
     $results = New-Object System.Collections.Generic.List[object]
@@ -2590,7 +2633,15 @@ function Op-BatchPlot {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
     foreach ($request in $requests) {
+        if ($cancelFile -and (Test-Path -LiteralPath $cancelFile)) {
+            $cancelled = $true
+            $cancelledBefore = $request.Name
+            break
+        }
         $targetName = $request.Name
+        $fileOk = 0
+        $fileFailed = 0
+        $displayName = ''
         try {
             $doc = $null
             $openedByTool = $false
@@ -2733,8 +2784,26 @@ function Op-BatchPlot {
                     openedByTool    = $openedByTool
                     elapsedMs       = [int]$plotSw.ElapsedMilliseconds
                 })
+            $fileOk = 1
         } catch {
             $failures.Add([ordered]@{ target = $targetName; error = $_.Exception.Message })
+            $fileFailed = 1
+        }
+        $done += 1
+        $lastOk += $fileOk
+        $lastFailed += $fileFailed
+        $label = $targetName
+        if ($displayName) { $label = [string]$displayName }
+        Write-ProgressFrame @{ phase = 'batch_plot'; done = $done; total = $total; label = $label; ok = $lastOk; failed = $lastFailed }
+        # A host may cancel in response to that frame (for example a user clicking
+        # Cancel while the item finishes). Poll briefly for the flag so such a
+        # cancel is honoured instead of losing the race with the loop.
+        if ($cancelFile -and $done -lt $total) {
+            $graceSw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($graceSw.ElapsedMilliseconds -lt 250) {
+                if (Test-Path -LiteralPath $cancelFile) { break }
+                Start-Sleep -Milliseconds 25
+            }
         }
     }
 
@@ -2758,12 +2827,16 @@ function Op-BatchPlot {
         catch { Warn ('could not remove the temporary plot folder ' + $tempRoot + ': ' + $_.Exception.Message) }
     }
     return [ordered]@{
-        outputDir = $outputDir
-        count     = $results.Count
-        results   = $results
-        failures  = $failures
-        closed    = $closed
-        elapsedMs = [int]$clock.ElapsedMilliseconds
+        outputDir       = $outputDir
+        count           = $results.Count
+        results         = $results
+        failures        = $failures
+        closed          = $closed
+        cancelled       = $cancelled
+        cancelledBefore = $cancelledBefore
+        done            = $done
+        total           = $total
+        elapsedMs       = [int]$clock.ElapsedMilliseconds
     }
 }
 
@@ -6796,20 +6869,26 @@ if ($Server) {
     $serverIn = [Console]::OpenStandardInput()
     $serverReader = New-Object System.IO.StreamReader($serverIn, $script:Utf8)
     $serverOut = [Console]::OpenStandardOutput()
+    # Progress frames go to the same stdout stream; they are only emitted by ops
+    # that call Write-ProgressFrame and only while a request id is active.
+    $script:ProgressOut = $serverOut
     while ($true) {
         $line = $serverReader.ReadLine()
         if ($null -eq $line) { break }
         if (-not $line.Trim()) { continue }
         $script:Warnings.Clear()
         $script:AutoRecovered = $false
+        $script:CurrentRequestId = 0
         $request = $null
         $payload = $null
         try {
             $request = $line | ConvertFrom-Json
+            if ($null -ne $request -and $null -ne $request.id) { $script:CurrentRequestId = [int]$request.id }
             $payload = Invoke-CadRequest -request $request
         } catch {
             $payload = [ordered]@{ ok = $false; error = ('server request failed: ' + $_.Exception.Message); warnings = @() }
         }
+        $script:CurrentRequestId = 0
         if ($null -ne $request -and $null -ne $request.id) {
             $payload.id = [int]$request.id
         }

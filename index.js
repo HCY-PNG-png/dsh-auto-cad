@@ -651,6 +651,12 @@ function handleDaemonLine(line) {
   let payload
   try { payload = JSON.parse(line) } catch { return }
   daemon.everResponded = true
+  // Long-running jobs (batch plot) stream progress frames before their final
+  // response; they carry the request id but must not settle the pending call.
+  if (payload && payload.event === 'progress') {
+    applyProgressFrame(payload)
+    return
+  }
   const entry = daemon.pending.get(payload.id)
   if (!entry) return
   daemon.pending.delete(payload.id)
@@ -891,6 +897,7 @@ const PANEL_ROUTES = {
   panel: '/dsh-auto-cad/panel',
   file: '/dsh-auto-cad/file',
   reload: '/dsh-auto-cad/reload',
+  cancel: '/dsh-auto-cad/cancel',
 }
 
 let pluginVersion = '0.12.0'
@@ -948,6 +955,73 @@ function loadPanelState() {
 
 let panelState = loadPanelState()
 
+/**
+ * Currently running long job (batch plot). The panel polls /panel for this and
+ * the worker streams `{event:"progress"}` frames that update it. Kept in memory:
+ * a restart simply loses the live progress, the finished operation still lands
+ * in the panel history.
+ */
+let activeJob = null
+
+/** Start tracking a long job; returns the mutable job object. */
+function startActiveJob(kind, total, label = '') {
+  const cancelFile = path.join(tmpdir(), `dsh-cad-cancel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.flag`)
+  try { rmSync(cancelFile, { force: true }) } catch { }
+  activeJob = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    kind,
+    phase: kind,
+    total: Math.max(0, Number(total) || 0),
+    done: 0,
+    label: typeof label === 'string' ? label : '',
+    current: '',
+    ok: 0,
+    failed: 0,
+    startedAt: new Date().toISOString(),
+    cancelRequested: false,
+    cancelFile,
+  }
+  return activeJob
+}
+
+/** Update the live job from a worker progress frame (no-op when idle). */
+function applyProgressFrame(payload) {
+  if (!activeJob) return
+  const data = payload?.data ?? {}
+  if (data.done !== undefined) activeJob.done = Math.max(0, Number(data.done) || 0)
+  if (data.total !== undefined) activeJob.total = Math.max(0, Number(data.total) || 0)
+  if (typeof data.phase === 'string' && data.phase) activeJob.phase = data.phase
+  if (typeof data.label === 'string') activeJob.label = data.label
+  if (typeof data.current === 'string') activeJob.current = data.current
+  if (Number.isFinite(Number(data.ok))) activeJob.ok = Math.max(0, Number(data.ok))
+  if (Number.isFinite(Number(data.failed))) activeJob.failed = Math.max(0, Number(data.failed))
+}
+
+/** Patch the live job from host-side milestones (layout mode loops in the host). */
+function updateActiveJob(patch) {
+  if (!activeJob) return
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value !== undefined) activeJob[key] = value
+  }
+}
+
+/** Public (panel-facing) view of the live job; hides the cancel-flag path. */
+function panelActiveJob() {
+  if (!activeJob) return null
+  const { cancelFile, ...rest } = activeJob
+  return { ...rest }
+}
+
+/** Stop tracking the job and remove its cancel flag. */
+function finishActiveJob() {
+  const job = activeJob
+  activeJob = null
+  if (job?.cancelFile) {
+    try { rmSync(job.cancelFile, { force: true }) } catch { }
+  }
+  return job
+}
+
 function savePanelState() {
   try {
     mkdirSync(panelDir, { recursive: true })
@@ -971,7 +1045,13 @@ function panelSummary(op, args) {
     case 'edit': summary = `编辑 ${a.action ?? ''} ${a.filter?.type ?? ''}`.trim(); break
     case 'query': summary = `查询 ${a.what ?? ''}${a.type ? ` ${a.type}` : ''}`; break
     case 'review': summary = '图纸体检'; break
-    case 'batch_plot': summary = `批量出图 ${Array.isArray(a.drawings) ? a.drawings.length : Array.isArray(a.paths) ? a.paths.length : 0} 张`; break
+    case 'batch_plot': {
+      const targetCount = (Array.isArray(a.drawings) ? a.drawings.length : 0)
+        + (Array.isArray(a.paths) ? a.paths.length : 0)
+      const layoutMode = Array.isArray(a.layouts) && a.layouts.length > 0
+      summary = `${layoutMode ? '布局批量出图' : '批量出图'} ${targetCount} 张`
+      break
+    }
     case 'selftest': summary = '插件自检'; break
     case 'frame': summary = `图框 ${a.paper ?? 'A3'} ${a.scale ?? '1:1'}`; break
     case 'diff': summary = `对比 ${panelBaseName(a.before)} ↔ ${panelBaseName(a.after)}`; break
@@ -1130,6 +1210,7 @@ function panelPayload() {
     generatedAt: new Date().toISOString(),
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
+    activeJob: panelActiveJob(),
     tasks: panelTaskList(),
     operations: panelState.operations.slice(0, 50).map(operation => ({
       ...operation,
@@ -1254,6 +1335,47 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板重载路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.cancel,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => {
+            response.writeHead(status, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            })
+            response.end(JSON.stringify(value))
+          }
+          if (request.method !== 'POST') {
+            writeJson(405, { ok: false, error: 'POST required' })
+            return
+          }
+          const origin = request.headers.origin
+          if (origin) {
+            let sameOrigin = false
+            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
+            if (!sameOrigin) {
+              writeJson(403, { ok: false, error: 'cross-origin cancel refused' })
+              return
+            }
+          }
+          const job = activeJob
+          if (!job) {
+            writeJson(409, { ok: false, error: '没有进行中的长任务' })
+            return
+          }
+          try {
+            writeFileSync(job.cancelFile, 'cancel', 'utf8')
+          } catch (error) {
+            writeJson(500, { ok: false, error: `无法写入取消标记：${error.message}` })
+            return
+          }
+          job.cancelRequested = true
+          writeJson(200, { ok: true, jobId: job.id, done: job.done, total: job.total })
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板取消路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -3044,6 +3166,8 @@ async function runLayoutBatchPlot(args, exec) {
   const buffers = []
   const failures = []
   const inventory = []
+  const job = startActiveJob('batch_plot_layouts', Math.max(1, paths.length + drawings.length), '布局批量出图')
+  let cancelled = false
   try {
     const sources = [
       ...paths.map(target => ({ kind: 'path', target, label: path.basename(target, path.extname(target)) })),
@@ -3084,8 +3208,11 @@ async function runLayoutBatchPlot(args, exec) {
           if (sheetLayouts.length === 0) failures.push({ drawing: source.label, error: 'drawing has no paper-space layouts' })
           continue
         }
+        updateActiveJob({ total: Math.max(job.total, items.length + failures.length + selected.length), label: `${source.label}：${selected.length} 个布局` })
         for (const layout of selected) {
+          if (activeJob?.cancelRequested) { cancelled = true; break }
           const layoutName = String(layout.name)
+          updateActiveJob({ label: `${source.label} - ${layoutName}`, current: layoutName })
           const pdfPath = path.join(tempRoot, `${safePdfBase(source.label)}-${safePdfBase(layoutName)}-${items.length + 1}.pdf`)
           try {
             const plotted = await callCad('file', {
@@ -3115,7 +3242,9 @@ async function runLayoutBatchPlot(args, exec) {
           } catch (error) {
             failures.push({ drawing: source.label, layout: layoutName, error: error.message })
           }
+          updateActiveJob({ done: items.length + failures.length, label: `${source.label} - ${layoutName}`, current: layoutName })
         }
+        if (cancelled) break
       } catch (error) {
         failures.push({ drawing: source.label, error: error.message })
       } finally {
@@ -3124,12 +3253,12 @@ async function runLayoutBatchPlot(args, exec) {
         }
       }
     }
-    if (items.length === 0) {
+    if (items.length === 0 && !cancelled) {
       const detail = failures.map(failure => `${failure.drawing}${failure.layout ? ` / ${failure.layout}` : ''}: ${failure.error}`).join('；')
       throw new Error(`所有布局都没有成功出图：${detail || '未知错误'}`)
     }
     let mergedResult = null
-    if (mergeOutput) {
+    if (mergeOutput && buffers.length > 0) {
       const mergedBuffer = mergePdfs(buffers.map(entry => entry.buffer), { titles: buffers.map(entry => entry.title) })
       writeFileSync(merged.absolutePath, mergedBuffer)
       mergedResult = { path: merged.absolutePath, pages: readPdfPageCount(mergedBuffer), bytes: mergedBuffer.length }
@@ -3143,6 +3272,7 @@ async function runLayoutBatchPlot(args, exec) {
     return jsonSafe({
       ok: true,
       mode: 'layouts',
+      cancelled,
       scale,
       count: items.length,
       merged: mergedResult,
@@ -3160,6 +3290,7 @@ async function runLayoutBatchPlot(args, exec) {
       elapsedMs: Date.now() - started,
     })
   } finally {
+    finishActiveJob()
     try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
   }
 }
@@ -3984,6 +4115,8 @@ const tools = [
       if (layout !== 'Model') {
         throw new Error('cad_batch_plot 目前只支持 Model（模型空间）；图纸空间请用 cad_file export_pdf。')
       }
+      const job = startActiveJob('batch_plot', drawings.length + paths.length, '')
+      try {
       const marginMm = Number.isFinite(args.marginMm) ? Math.min(Math.max(Number(args.marginMm), 0), 20) : 0
       const stamp = timestampName()
       const mergedName = typeof args.name === 'string' && args.name.trim()
@@ -3995,7 +4128,13 @@ const tools = [
       mkdirSync(croppedDir, { recursive: true })
       const merged = await resolveOutputPath(mergedName, 'deliverable', exec)
 
-      const raw = await callCad('batch_plot', { drawings, paths, outputDir, media: args.media, layout }, exec)
+      const raw = await callCad('batch_plot', { drawings, paths, outputDir, media: args.media, layout, cancelFile: job.cancelFile }, exec)
+      const cancelled = raw.cancelled === true
+      if (cancelled) {
+        updateActiveJob({ phase: 'cancelled' })
+      } else {
+        updateActiveJob({ phase: 'merge', done: job.total, total: job.total, label: '裁切/合并 PDF' })
+      }
       const workerFailures = Array.isArray(raw.failures) ? raw.failures : []
       const failures = [...workerFailures]
       const items = []
@@ -4021,13 +4160,13 @@ const tools = [
           failures.push({ target: result.name, error: error.message })
         }
       }
-      if (items.length === 0) {
+      if (items.length === 0 && !cancelled) {
         throw new Error(`所有图纸都没有成功出图：${failures.map(failure => `${failure.target}: ${failure.error}`).join('；') || '未知错误'}`)
       }
 
       const deliverableDir = merged.routed ? merged.deliverableDir : path.dirname(merged.absolutePath)
       let mergedResult = null
-      if (args.merge !== false) {
+      if (args.merge !== false && mergeInputs.length > 0) {
         const mergedBuffer = mergePdfs(mergeInputs.map(input => input.buffer), {
           titles: mergeInputs.map(input => input.title),
         })
@@ -4046,6 +4185,7 @@ const tools = [
       }
       return jsonSafe({
         ok: true,
+        cancelled,
         count: items.length,
         merged: mergedResult,
         items: items.map(item => ({
@@ -4063,6 +4203,9 @@ const tools = [
           sourceUntouched: item.sourceUntouched,
         })),
         failures,
+        ...(cancelled
+          ? { warnings: [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] }
+          : {}),
         workspace: {
           root: probe.root,
           task: probe.task,
@@ -4073,6 +4216,9 @@ const tools = [
         },
         elapsedMs: raw.elapsedMs,
       })
+      } finally {
+        finishActiveJob()
+      }
     },
   },
   {

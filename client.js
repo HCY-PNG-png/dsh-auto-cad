@@ -8,12 +8,21 @@ window.__ModuleLoader__.load({
     const PANEL_ENDPOINT = '/dsh-auto-cad/panel'
     const FILE_ENDPOINT = '/dsh-auto-cad/file'
     const RELOAD_ENDPOINT = '/dsh-auto-cad/reload'
+    const CANCEL_ENDPOINT = '/dsh-auto-cad/cancel'
 
     const KIND_LABEL = {
       preview: '预览 PNG',
       batch: '批量出图 PDF',
       pdf: '单张 PDF',
     }
+
+    // Long jobs report the worker op as `activeJob.kind`; the panel names the
+    // running operation from it and stays generic for an unknown kind.
+    const ACTIVE_JOB_TITLE = {
+      batch_plot: '正在批量出图',
+      batch_plot_layouts: '正在布局批量出图',
+    }
+    const CANCEL_REQUESTED_NOTICE = '已请求取消，当前这张图完成后停止'
 
     // The desktop shell loads the page in Electron and cannot open a new window
     // for this app: `target="_blank"` was the reason clicking a plot looked
@@ -109,6 +118,23 @@ window.__ModuleLoader__.load({
 .cadp-dialog-note{display:flex;flex-direction:column;align-items:center;gap:8px;padding:34px 20px;text-align:center;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);max-width:420px}
 .cadp-dialog-note-main{font-size:13px;color:var(--dsw-alias-label-primary,#111827)}
 .cadp-dialog-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb);flex-wrap:wrap}
+/* Long-job progress card: same surface/border vocabulary as .cadp-timeline. */
+.cadp-job{margin-top:14px;padding:12px 14px 13px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-job-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cadp-job-title{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;font-size:13px;font-weight:650}
+.cadp-job-pulse{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2563eb) 78%,var(--dsw-alias-label-primary,#111827));animation:cadp-job-pulse 1.7s ease-in-out infinite}
+@keyframes cadp-job-pulse{0%,100%{opacity:.35;transform:scale(.8)}50%{opacity:1;transform:scale(1)}}
+@media (prefers-reduced-motion:reduce){.cadp-job-pulse{animation:none}}
+.cadp-job-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-job-count{display:inline-flex;align-items:baseline;gap:6px;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-job-percent{font-size:12px;font-weight:650;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-job-bar{position:relative;height:8px;margin-top:10px;border-radius:999px;overflow:hidden;background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 16%,var(--dsw-alias-bg-layer-2,#f5f6f8))}
+/* The fill mixes brand with the label colour on purpose: some skins define the
+   brand as a near-white accent, which would disappear on a light track alone. */
+.cadp-job-fill{height:100%;border-radius:inherit;background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 55%,var(--dsw-alias-label-primary,#111827));transition:width .35s ease}
+.cadp-job-meta{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-job-detail{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-job-meta-item{white-space:nowrap}
 `
 
     function formatTime(value) {
@@ -131,6 +157,22 @@ window.__ModuleLoader__.load({
       if (!bytes || bytes < 1024) return bytes ? `${bytes} B` : ''
       if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
       return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    }
+
+    // Live-job elapsed time is derived on every poll render; no extra timer.
+    function elapsedSeconds(startedAt) {
+      if (!startedAt) return 0
+      const started = new Date(startedAt).getTime()
+      if (Number.isNaN(started)) return 0
+      return Math.max(0, Math.floor((Date.now() - started) / 1000))
+    }
+
+    function formatDuration(seconds) {
+      const total = Math.max(0, Math.floor(Number(seconds) || 0))
+      if (total < 60) return `${total} 秒`
+      const minutes = Math.floor(total / 60)
+      if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`
+      return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
     }
 
     function fileUrl(id) {
@@ -162,9 +204,14 @@ window.__ModuleLoader__.load({
       const [reloading, setReloading] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [confirming, setConfirming] = React.useState(false)
+      const [cancelling, setCancelling] = React.useState(false)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
+      // Poll faster only while a long job is live. The job id (not the whole
+      // payload) is the dependency: ordinary data updates keep the same id and
+      // must not rebuild the interval and reset its cadence.
+      const activeJobId = data?.activeJob?.id ?? null
 
       const load = React.useCallback(async (isManual) => {
         const seq = ++loadSeq.current
@@ -197,15 +244,52 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // First read on mount; the interval effect below keeps the panel current.
       React.useEffect(() => {
         load(false)
-        const timer = setInterval(() => load(false), 5000)
-        return () => clearInterval(timer)
       }, [load])
+
+      // 1 s while a long job streams progress, 5 s when idle. Only an actual
+      // start/end of `activeJob` flips the cadence; a plain poll result with the
+      // same job id leaves this effect (and the running timer) untouched.
+      React.useEffect(() => {
+        const timer = setInterval(() => load(false), activeJobId ? 1000 : 5000)
+        return () => clearInterval(timer)
+      }, [load, activeJobId])
+
+      // A pending cancel only applies to the job it was sent for: once the host
+      // stops reporting that job, re-arm the button for a future one and drop a
+      // "cancel requested" banner that would otherwise outlive its job.
+      React.useEffect(() => {
+        if (activeJobId) return
+        setCancelling(false)
+        setNotice(current => (current === CANCEL_REQUESTED_NOTICE ? '' : current))
+      }, [activeJobId])
 
       React.useEffect(() => () => {
         if (flashTimer.current) window.clearTimeout(flashTimer.current)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
+      }, [])
+
+      const cancelJob = React.useCallback(async () => {
+        // Disable the button before the request so a double click cannot queue
+        // two cancels; the host would only write the flag once anyway.
+        setCancelling(true)
+        try {
+          const response = await fetch(CANCEL_ENDPOINT, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) throw new Error(payload?.error || `HTTP ${response.status}`)
+          // Keep `activeJob` in the local data: the host is the source of truth
+          // and the next poll decides when the job has actually stopped.
+          setNotice(CANCEL_REQUESTED_NOTICE)
+        } catch (cancelError) {
+          setCancelling(false)
+          setNotice(`取消失败：${cancelError?.message || '未知错误'}`)
+        }
       }, [])
 
       const reloadPlugin = React.useCallback(async () => {
@@ -246,7 +330,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, notice, load, requestReload }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, notice, load, requestReload, cancelJob }
     }
 
     function RefreshIcon({ spinning }) {
@@ -299,6 +383,61 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M6 2.5h7l5 5v14H6z' }),
       h('path', { d: 'M13 2.5v5h5' }),
       h('path', { d: 'M8.5 13h7M8.5 16.5h7' }))
+    }
+
+    // The card only exists while the host reports an `activeJob`, so every
+    // caller may pass `undefined`; the component renders nothing in that case.
+    // Elapsed time is computed during render: the panel re-renders on each fast
+    // poll anyway, so no extra ticking timer is needed.
+    function ActiveJobCard({ job, cancelling, onCancel }) {
+      if (!job) return null
+      const total = Math.max(0, Number(job.total) || 0)
+      const done = Math.max(0, Number(job.done) || 0)
+      const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0
+      const title = ACTIVE_JOB_TITLE[job.kind] || '正在执行长任务'
+      // The drawing at hand (`current`) beats the generic label, which in turn
+      // beats the raw worker phase string.
+      const detail = String(job.current || job.label || job.phase || '')
+      const startedText = formatTime(job.startedAt)
+      const elapsedText = formatDuration(elapsedSeconds(job.startedAt))
+      const cancelPending = Boolean(cancelling) || Boolean(job.cancelRequested)
+      const showCounts = typeof job.ok === 'number' || typeof job.failed === 'number'
+      const cancelHint = cancelPending
+        ? (job.cancelRequested ? CANCEL_REQUESTED_NOTICE : '正在发送取消请求…')
+        : '请求取消当前长任务，当前这张图完成后停止'
+      const metaItems = []
+      if (startedText) metaItems.push(h('span', { key: 'started', className: 'cadp-job-meta-item' }, `开始 ${startedText}`))
+      metaItems.push(h('span', { key: 'elapsed', className: 'cadp-job-meta-item' }, `已用 ${elapsedText}`))
+      if (showCounts) metaItems.push(h('span', { key: 'counts', className: 'cadp-job-meta-item' }, `成功 ${Number(job.ok) || 0} · 失败 ${Number(job.failed) || 0}`))
+
+      return h('section', { className: 'cadp-job', 'aria-label': '长任务进度' },
+        h('div', { className: 'cadp-job-head' },
+          h('div', { className: 'cadp-job-title' },
+            h('span', { className: 'cadp-job-pulse', 'aria-hidden': 'true' }),
+            h('span', { className: 'cadp-job-name', title }, title)),
+          h('span', { className: 'cadp-job-count' },
+            h('span', null, `${done}/${total}`),
+            h('span', { className: 'cadp-job-percent' }, `${percent}%`)),
+          h('button', {
+            type: 'button',
+            className: 'cadp-btn',
+            onClick: onCancel,
+            disabled: cancelPending,
+            title: cancelHint,
+          }, cancelPending ? '取消中…' : '取消任务')),
+        h('div', {
+          className: 'cadp-job-bar',
+          role: 'progressbar',
+          'aria-label': `${title}进度`,
+          'aria-valuemin': 0,
+          'aria-valuemax': 100,
+          'aria-valuenow': percent,
+          'aria-valuetext': `${done}/${total}，${percent}%`,
+        },
+        h('div', { className: 'cadp-job-fill', style: { width: `${percent}%` } })),
+        h('div', { className: 'cadp-job-meta' },
+          detail ? h('span', { className: 'cadp-job-detail', title: detail }, detail) : null,
+          metaItems))
     }
 
     function PlotCard({ plot, onOpen }) {
@@ -460,7 +599,7 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, notice, load, requestReload } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, notice, load, requestReload, cancelJob } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
       const closePreview = React.useCallback(() => setPreview(null), [])
@@ -555,6 +694,7 @@ window.__ModuleLoader__.load({
                     ? '会短暂停用插件并中断正在执行的 CAD 调用：再点一次确认'
                     : '停用并重新启用 dsh-auto-cad，然后刷新页面',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
+            h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
             notice ? h('div', { className: 'cadp-banner', role: 'status', 'aria-live': 'polite' },
               h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-business-primary,#2563eb)', marginTop: '5px' } }),
               h('span', null, notice)) : null,
