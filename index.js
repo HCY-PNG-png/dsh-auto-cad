@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell } from './bom-tools.js'
-import { EXPECTED_DSH_VERSION, checkDshVersion, detectDshVersion } from './dsh-version.js'
+import { checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 
