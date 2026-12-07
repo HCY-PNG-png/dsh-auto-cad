@@ -725,31 +725,59 @@ function Invoke-LispCode {
     $srcLisp = $srcPath -replace '\\', '/'
     $outLisp = $outPath -replace '\\', '/'
 
+    # MILLISECS around the load measures the real LISP execution time; the time
+    # the worker spends waiting for the result file is reported separately.
     $expression = '(progn (setq *dsh-sl* (getvar "SECURELOAD")) (setvar "SECURELOAD" 0) '
+    $expression += '(setq *dsh-t0* (getvar "MILLISECS")) '
     $expression += '(setq *dsh-r* (vl-catch-all-apply (quote load) (list "' + $srcLisp + '"))) '
+    $expression += '(setq *dsh-t1* (getvar "MILLISECS")) '
     $expression += '(setvar "SECURELOAD" *dsh-sl*) '
     $expression += '(setq *dsh-f* (open "' + $outLisp + '" "w")) '
+    $expression += '(write-line (strcat "ACAD " (itoa (- *dsh-t1* *dsh-t0*))) *dsh-f*) '
     $expression += '(write-line (if (vl-catch-all-error-p *dsh-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-r*)) (strcat "OK " (vl-princ-to-string *dsh-r*))) *dsh-f*) '
     $expression += '(close *dsh-f*) (princ))'
 
     try {
         $null = Com -TimeoutMs 5000 -Block { $Document.SendCommand($expression + [string][char]13) }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        # Fast first polls keep overheadMs small for quick LISP calls; the interval
+        # grows so long jobs do not spin on the file system.
+        $pollDelay = 20
         while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
             if (Test-Path -LiteralPath $outPath) { break }
-            Start-Sleep -Milliseconds 120
+            Start-Sleep -Milliseconds $pollDelay
+            if ($pollDelay -lt 150) { $pollDelay += 10 }
         }
         if (-not (Test-Path -LiteralPath $outPath)) {
             throw ("the LISP did not finish within {0} ms; AutoCAD is probably waiting at a prompt (call cad_connect with recover=true)" -f $TimeoutMs)
         }
-        $raw = ([System.IO.File]::ReadAllText($outPath, $script:Gbk)).Trim()
-        if ($raw.StartsWith('ERR ')) { throw ('LISP error: ' + $raw.Substring(4).Trim()) }
+        $allText = ([System.IO.File]::ReadAllText($outPath, $script:Gbk)).Trim()
+        $acadMs = $null
+        $raw = $allText
+        # First line is the LISP execution time; everything after it is the payload.
+        $textLines = [System.IO.File]::ReadAllLines($outPath, $script:Gbk)
+        if ($textLines.Count -gt 0) {
+            $acadMatch = [regex]::Match(([string]$textLines[0]).Trim(), '^ACAD\s+(-?\d+)$')
+            if ($acadMatch.Success) {
+                $acadMs = [int]$acadMatch.Groups[1].Value
+                if ($acadMs -lt 0) { $acadMs = $null }
+                $raw = (($textLines | Select-Object -Skip 1) -join "`n").Trim()
+            }
+        }
+        $overheadMs = [int]$sw.ElapsedMilliseconds
+        if ($raw.StartsWith('ERR ')) {
+            $timingText = ''
+            if ($null -ne $acadMs) { $timingText = ' after ' + $acadMs + ' ms' }
+            throw ('LISP error' + $timingText + ': ' + $raw.Substring(4).Trim())
+        }
         $value = ''
         if ($raw.StartsWith('OK ')) { $value = $raw.Substring(3).Trim() }
         return [ordered]@{
-            result    = $value
-            elapsedMs = [int]$sw.ElapsedMilliseconds
-            sourceLen = $Code.Length
+            result     = $value
+            acadMs     = $acadMs
+            overheadMs = $overheadMs
+            elapsedMs  = $(if ($null -ne $acadMs) { [int]$acadMs } else { $overheadMs })
+            sourceLen  = $Code.Length
         }
     } finally {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -1251,6 +1279,29 @@ function Op-Status($app) {
         $max = (Com { $doc.GetVariable('EXTMAX') }).Value
         $data.extents = [ordered]@{ min = (Read-Point $min); max = (Read-Point $max) }
     } catch { }
+    # Plot device of the active layout plus the canonical media names it supports;
+    # the host uses these to validate paper/media names before exporting.
+    $plot = [ordered]@{ config = ''; media = @() }
+    try {
+        $activeLayout = $doc.ActiveLayout
+        try { $plot.config = [string](Com -TimeoutMs 5000 -Block { $activeLayout.ConfigName }).Value } catch { }
+        $mediaNames = $null
+        try { $mediaNames = (Com -TimeoutMs 10000 -Block { $activeLayout.GetCanonicalMediaNames() }).Value } catch { $mediaNames = $null }
+        if ($null -eq $mediaNames) {
+            Warn 'the active layout did not expose its canonical media names on this build; plot.media is empty'
+        } else {
+            $unique = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($value in @($mediaNames)) {
+                $text = ([string]$value).Trim()
+                if ($text) { $null = $unique.Add($text) }
+            }
+            $mediaList = New-Object System.Collections.Generic.List[string]
+            foreach ($name in $unique) { $mediaList.Add([string]$name) }
+            if ($mediaList.Count -gt 200) { $mediaList = $mediaList.GetRange(0, 200) }
+            $plot.media = $mediaList.ToArray()
+        }
+    } catch { Warn ('plot media: ' + $_.Exception.Message) }
+    $data.plot = $plot
     return $data
 }
 
@@ -1340,24 +1391,38 @@ function Op-Query($app, $a) {
             $needle = [string]$a.contains
             $limit = 50
             if ($null -ne $a.limit) { $limit = [int]$a.limit }
+            if ($limit -lt 1) { $limit = 1 }
+            if ($limit -gt 1000) { $limit = 1000 }
+            $offset = 0
+            if ($null -ne $a.offset) { $offset = [int]$a.offset }
+            if ($offset -lt 0) { $offset = 0 }
             $count = [int](Com { $space.Count }).Value
             $hits = @()
+            $matched = 0
+            $truncated = $false
+            # Single pass: count matches, skip the first offset, collect limit rows
+            # and stop at the first extra match (that is what sets truncated).
             for ($i = 0; $i -lt $count; $i++) {
-                if ($hits.Count -ge $limit) { break }
                 $e = (Com { $space.Item($i) }).Value
                 $tn = [string](Com { $e.ObjectName }).Value
-                if ($tn -eq 'AcDbText' -or $tn -eq 'AcDbMText' -or $tn -eq 'AcDbAttributeDefinition') {
-                    $text = [string](Com { $e.TextString }).Value
-                    if (-not $needle -or $text.ToLowerInvariant().Contains($needle.ToLowerInvariant())) {
-                        $rec = [ordered]@{ index = $i; type = $tn; text = $text }
-                        try { $rec.handle = [string](Com { $e.Handle }).Value } catch { }
-                        try { $rec.position = Read-Point (Com { $e.InsertionPoint }).Value } catch { }
-                        $hits += $rec
-                    }
-                }
+                if ($tn -ne 'AcDbText' -and $tn -ne 'AcDbMText' -and $tn -ne 'AcDbAttributeDefinition') { continue }
+                $text = [string](Com { $e.TextString }).Value
+                if ($needle -and -not $text.ToLowerInvariant().Contains($needle.ToLowerInvariant())) { continue }
+                $matched += 1
+                if ($matched -le $offset) { continue }
+                if ($hits.Count -ge $limit) { $truncated = $true; break }
+                $rec = [ordered]@{ index = $i; type = $tn; text = $text }
+                try { $rec.handle = [string](Com { $e.Handle }).Value } catch { }
+                try { $rec.position = Read-Point (Com { $e.InsertionPoint }).Value } catch { }
+                $hits += $rec
             }
             $data.matches = $hits
             $data.count = $hits.Count
+            $data.offset = $offset
+            $data.limit = $limit
+            $data.truncated = $truncated
+            if ($truncated) { $data.nextOffset = $offset + $hits.Count }
+            else { $data.nextOffset = $null }
         }
         'entities' {
             $space = Get-SpaceForQuery -Document $doc -Layout $a.layout
@@ -1959,6 +2024,23 @@ function Op-Preview {
         throw ("preview only supports the Model layout in this version (requested '$layoutName'). Switch AutoCAD to the Model layout and retry, or use cad_file export_pdf for a paper-space layout.")
     }
 
+    # Model-space extents decide the automatic preview size and are handed back to
+    # the caller. An empty/unreadable drawing must not abort the preview: warn and
+    # fall back to the legacy size.
+    $previewExtents = $null
+    try {
+        $extentsInfo = Get-DocumentExtents -Document $doc
+        $previewExtents = [ordered]@{
+            min      = @([double]$extentsInfo.min[0], [double]$extentsInfo.min[1])
+            max      = @([double]$extentsInfo.max[0], [double]$extentsInfo.max[1])
+            widthMm  = [math]::Round([double]$extentsInfo.widthMm, 3)
+            heightMm = [math]::Round([double]$extentsInfo.heightMm, 3)
+        }
+    } catch {
+        $previewExtents = $null
+        Warn ('preview extents: ' + $_.Exception.Message)
+    }
+
     $view = 'extents'
     if ($a.view) { $view = ([string]$a.view).ToLowerInvariant() }
     $areaFlag = '_E'
@@ -1976,11 +2058,25 @@ function Op-Preview {
         '8k'       = '8K_UHD_(7680.00_x_4320.00_Pixels)'
     }
     $media = [string]$a.media
+    $size = 'custom'
     if (-not $media) {
-        $size = 'preview'
-        if ($a.size) { $size = ([string]$a.size).ToLowerInvariant() }
+        $size = 'auto'
+        if ($null -ne $a.size -and ([string]$a.size).Trim()) { $size = ([string]$a.size).Trim().ToLowerInvariant() }
+        if ($size -eq 'auto') {
+            # Pick by the longest model-space edge: small sheets stay cheap, large
+            # sheets get enough pixels to stay readable.
+            $longest = 0.0
+            if ($null -ne $previewExtents) { $longest = [math]::Max([double]$previewExtents.widthMm, [double]$previewExtents.heightMm) }
+            if ($longest -gt 0 -and $longest -le 320.0) { $size = 'hd' }
+            elseif ($longest -gt 0 -and $longest -le 500.0) { $size = 'fhd' }
+            elseif ($longest -gt 0) { $size = '4k' }
+            else { $size = 'preview' }
+        }
         if ($sizeMap.ContainsKey($size)) { $media = $sizeMap[$size] }
-        else { throw "unknown preview size '$size' (use preview|hd|fhd|qhd|4k|8k, or pass media)" }
+        else { throw "unknown preview size '$size' (use auto|preview|hd|fhd|qhd|4k|8k, or pass media)" }
+    } else {
+        # Explicit media: report the matching preset name when one matches.
+        foreach ($key in $sizeMap.Keys) { if ($sizeMap[$key] -eq $media) { $size = $key; break } }
     }
     $rotation = 0
     if ($null -ne $a.rotation) { $rotation = [int]$a.rotation }
@@ -2087,6 +2183,8 @@ function Op-Preview {
         height          = $height
         validPng        = $valid
         media           = $media
+        size            = $size
+        extents         = $previewExtents
         layout          = $layoutName
         view            = $view
         rotation        = $rotation

@@ -28,6 +28,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
+import { cropPng } from './png-tools.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 
@@ -1748,6 +1749,79 @@ function uniqueOutputPath(dir, base, extension) {
  * @param args - tool arguments: minTextHeight, minSize, maxSamples.
  * @returns `{ issues, summary }` where issues carry sample handles for cad_edit.
  */
+// ------------------------------------------------------------ review geometry
+/** Approximate text bounding box from the review dump (insertion point + height). */
+function textBoundingBox(entity) {
+  const x = Number(entity.x1)
+  const y = Number(entity.y1)
+  const height = Number(entity.height)
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(height) || height <= 0) return null
+  const plain = stripMTextFormatting(entity.text) || ''
+  let width = 0
+  for (const character of plain) {
+    width += (character.codePointAt(0) > 0x2E7F ? 1 : 0.6) * height
+  }
+  if (width <= 0) return null
+  // MTEXT/TEXT insertion is normally the lower-left corner; a small padding
+  // absorbs the ascender/descender so the check stays conservative.
+  return { x0: x, y0: y - 0.2 * height, x1: x + width, y1: y + 0.8 * height }
+}
+
+/** Segment vs axis-aligned rectangle (Liang-Barsky). */
+function segmentIntersectsRect(ax, ay, bx, by, rect) {
+  const inside = (px, py) => px >= rect.x0 && px <= rect.x1 && py >= rect.y0 && py <= rect.y1
+  if (inside(ax, ay) || inside(bx, by)) return true
+  const dx = bx - ax
+  const dy = by - ay
+  let t0 = 0
+  let t1 = 1
+  const clip = (p, q) => {
+    if (p === 0) return q >= 0
+    const r = q / p
+    if (p < 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+    return true
+  }
+  return clip(-dx, ax - rect.x0)
+    && clip(dx, rect.x1 - ax)
+    && clip(-dy, ay - rect.y0)
+    && clip(dy, rect.y1 - ay)
+    && t0 <= t1
+}
+
+/** Pairs of circles with (almost) equal radius that partially overlap. */
+function circleOverlapPairs(circles, limit = 60) {
+  const pairs = []
+  for (let i = 0; i < circles.length; i += 1) {
+    const first = circles[i]
+    const r1 = Number(first.radius)
+    const x1 = Number(first.x1)
+    const y1 = Number(first.y1)
+    if (!Number.isFinite(r1) || !Number.isFinite(x1) || !Number.isFinite(y1)) continue
+    for (let j = i + 1; j < circles.length; j += 1) {
+      const second = circles[j]
+      const r2 = Number(second.radius)
+      const x2 = Number(second.x1)
+      const y2 = Number(second.y1)
+      if (!Number.isFinite(r2) || !Number.isFinite(x2) || !Number.isFinite(y2)) continue
+      if (Math.abs(r1 - r2) > Math.max(0.5, 0.02 * Math.max(r1, r2))) continue
+      const distance = Math.hypot(x2 - x1, y2 - y1)
+      const overlapTolerance = 0.01
+      if (distance > Math.abs(r1 - r2) + overlapTolerance
+        && distance < r1 + r2 - overlapTolerance) {
+        pairs.push({ first, second, distance, radius: (r1 + r2) / 2 })
+        if (pairs.length >= limit) return pairs
+      }
+    }
+  }
+  return pairs
+}
+
 function analyzeDrawing(raw, args = {}) {
   const entities = Array.isArray(raw?.entities) ? raw.entities : []
   const layers = Array.isArray(raw?.layers) ? raw.layers : []
@@ -1905,6 +1979,70 @@ function analyzeDrawing(raw, args = {}) {
     )
   }
 
+  // --- overlap checks (approximate) ---------------------------------------
+  if (args.overlapChecks !== false) {
+    const lines = []
+    for (const entity of entities) {
+      if (entity.type !== 'LINE') continue
+      const ax = Number(entity.x1)
+      const ay = Number(entity.y1)
+      const bx = Number(entity.x2)
+      const by = Number(entity.y2)
+      if (![ax, ay, bx, by].every(Number.isFinite)) continue
+      if (Math.hypot(bx - ax, by - ay) <= Math.max(minSize, 1e-6)) continue
+      lines.push({ entity, ax, ay, bx, by })
+      if (lines.length >= 8000) break
+    }
+    const boxedTexts = []
+    for (const entity of texts) {
+      const box = textBoundingBox(entity)
+      if (box) boxedTexts.push({ entity, box })
+      if (boxedTexts.length >= 800) break
+    }
+    const textHits = []
+    const hitLineHandles = []
+    for (const item of boxedTexts) {
+      for (const line of lines) {
+        if (!segmentIntersectsRect(line.ax, line.ay, line.bx, line.by, item.box)) continue
+        textHits.push(item.entity)
+        if (hitLineHandles.length < 30) hitLineHandles.push(line.entity.handle)
+        break
+      }
+    }
+    addIssue(
+      'text-line-overlap',
+      'warning',
+      textHits.length,
+      textHits,
+      `有 ${textHits.length} 处文字与线段相交（文字压线，按文字插入点与字高估算的包围盒）。建议挪开文字或调整线条。`,
+      {
+        note: '近似检测：文字宽度按字高估算，可能误报/漏报；可用 cad_review {overlapChecks:false} 关闭。',
+        lines: hitLineHandles,
+      },
+    )
+
+    const circles = entities
+      .filter(entity => entity.type === 'CIRCLE' && Number(entity.radius) > 0)
+      .slice(0, 2000)
+    const overlapPairs = circleOverlapPairs(circles)
+    addIssue(
+      'circle-overlap',
+      'warning',
+      overlapPairs.length,
+      overlapPairs.map(pair => pair.first),
+      `有 ${overlapPairs.length} 对同半径圆部分重叠（序号圆或孔位可能压在一起）。建议错开位置或调整标注。`,
+      {
+        note: '只报告同半径、部分重叠的圆；同心/包含关系不算；可用 cad_review {overlapChecks:false} 关闭。',
+        pairs: overlapPairs.slice(0, 30).map(pair => ({
+          a: pair.first.handle,
+          b: pair.second.handle,
+          distance: Math.round(pair.distance * 1000) / 1000,
+          radius: Math.round(pair.radius * 1000) / 1000,
+        })),
+      },
+    )
+  }
+
   // --- block attributes ----------------------------------------------------
   const inserts = entities.filter(entity => entity.type === 'INSERT')
   let attributeTotal = 0
@@ -2011,9 +2149,13 @@ function analyzeDrawing(raw, args = {}) {
   issues.sort((a, b) => (ISSUE_LEVEL_ORDER[a.level] ?? 9) - (ISSUE_LEVEL_ORDER[b.level] ?? 9) || b.count - a.count)
   const counts = { error: 0, warning: 0, info: 0 }
   for (const issue of issues) counts[issue.level] = (counts[issue.level] ?? 0) + 1
+  // Info-level findings (explicit overrides, empty layers, sheet size) are
+  // generator noise for most users: keep them out of `issues` unless verbose.
+  const verbose = args.verbose === true
+  const visibleIssues = verbose ? issues : issues.filter(issue => issue.level !== 'info')
   const textHeights = texts.map(entity => Number(entity.height)).filter(Number.isFinite)
   return {
-    issues,
+    issues: visibleIssues,
     summary: {
       layout,
       entities: entities.length,
@@ -2027,6 +2169,8 @@ function analyzeDrawing(raw, args = {}) {
       textHeightMin: textHeights.length > 0 ? Math.min(...textHeights) : null,
       blockAttributes: { total: attributeTotal, empty: attributeEmpty },
       counts,
+      hiddenInfo: verbose ? 0 : counts.info,
+      verbose,
     },
   }
 }
@@ -4071,6 +4215,88 @@ function placeSymbolGeometry(type, options, built) {
   return { entities, layer, fillIndexes: built.fillIndexes }
 }
 
+// ------------------------------------------------------------- command safety
+// View-only AutoCAD commands must not create a snapshot: a preview workflow
+// sends ZOOM/PAN constantly, and the old report showed those commands polluted
+// the backup/snapshot history with warnings.
+const READ_ONLY_COMMANDS = new Set([
+  'ZOOM', 'PAN', 'REGEN', 'REGENALL', 'REDRAW', 'REDRAWALL', 'LIST', 'DIST',
+  'ID', 'AREA', 'DBLIST', 'STATUS', 'TIME', 'HELP',
+])
+
+function commandVerb(command) {
+  const text = String(command ?? '').trim()
+  if (!text) return ''
+  if (text.startsWith('(')) return '' // a LISP expression may modify anything
+  const token = text.split(/\s+/)[0]
+  return token.replace(/^[._-]+/, '').toUpperCase()
+}
+
+function commandsAreReadOnly(commands) {
+  if (!Array.isArray(commands) || commands.length === 0) return false
+  return commands.every(command => READ_ONLY_COMMANDS.has(commandVerb(command)))
+}
+
+/** `(load ...)` through cad_command is silently blocked while SECURELOAD=1. */
+function findLoadExpression(commands) {
+  if (!Array.isArray(commands)) return null
+  for (const command of commands) {
+    if (/\(\s*load\b/i.test(String(command ?? ''))) return String(command)
+  }
+  return null
+}
+
+// ------------------------------------------------------------ preview mapping
+function roundMm(value) {
+  return Math.round(value * 1e6) / 1e6
+}
+
+/**
+ * Preview images are produced by -PLOT "fit extents" into a pixel media, with
+ * no printable margin: the drawing extents map to a centered box of
+ * scale = min(imageW/modelW, imageH/modelH) px/mm. This was verified against
+ * real AutoCAD output (a 594x420 frame in a 1920x1080 PNG maps to 1527x1080 at
+ * x=196). Returns null when the worker did not report extents or image size.
+ */
+function buildPreviewMapping(preview) {
+  const extents = preview?.extents
+  const width = Number(preview?.width)
+  const height = Number(preview?.height)
+  if (!extents || !Array.isArray(extents.min) || !Array.isArray(extents.max)) return null
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+  const min = extents.min.map(Number)
+  const max = extents.max.map(Number)
+  if (![...min, ...max].every(Number.isFinite)) return null
+  const modelW = Number.isFinite(Number(extents.widthMm)) ? Number(extents.widthMm) : max[0] - min[0]
+  const modelH = Number.isFinite(Number(extents.heightMm)) ? Number(extents.heightMm) : max[1] - min[1]
+  if (!(modelW > 0) || !(modelH > 0)) return null
+  const scale = Math.min(width / modelW, height / modelH)
+  if (!(scale > 0) || !Number.isFinite(scale)) return null
+  const offsetX = (width - modelW * scale) / 2
+  const offsetY = (height - modelH * scale) / 2
+  return {
+    scale,
+    offsetX,
+    offsetY,
+    basis: 'extents-fit',
+    origin: [roundMm(min[0]), roundMm(max[1])],
+    windowToPixels(window) {
+      const px0 = Math.floor(offsetX + (window[0] - min[0]) * scale)
+      const px1 = Math.ceil(offsetX + (window[2] - min[0]) * scale)
+      const py0 = Math.floor(offsetY + (max[1] - window[3]) * scale)
+      const py1 = Math.ceil(offsetY + (max[1] - window[1]) * scale)
+      const x = Math.max(0, Math.min(width - 1, px0))
+      const y = Math.max(0, Math.min(height - 1, py0))
+      return {
+        x,
+        y,
+        width: Math.max(1, Math.min(width - x, px1 - x)),
+        height: Math.max(1, Math.min(height - y, py1 - y)),
+      }
+    },
+  }
+}
+
 const tools = [
   {
     name: 'cad_connect',
@@ -4255,7 +4481,10 @@ const tools = [
       + '不会再干等超时。如果命令仍然卡在提示符上，调用会在超时后被中止并留下恢复标记，下一次 cad_* 调用会自动按 Esc 恢复。'
       + '要执行多步绘图逻辑，用 cad_lisp，而不是把命令串起来。'
       + '能不用命令就不用：优先 cad_draw 与 cad_file。'
-      + 'variables 可在执行期间临时设置系统变量（如 {"FILEDIA":0,"CMDECHO":0}），结束后自动恢复原值。' + SERIAL_RULE,
+      + 'variables 可在执行期间临时设置系统变量（如 {"FILEDIA":0,"CMDECHO":0}），结束后自动恢复原值。\n'
+      + '只读命令（ZOOM/PAN/REGEN/LIST/DIST/ID/AREA/DBLIST/STATUS/TIME/HELP）不会创建 DWG 备份/快照，也不会刷备份 warning；'
+      + '混入修改类命令或显式 noBackup=true 时按修改类处理。\n'
+      + '不要用 cad_command 执行 (load "文件")：SECURELOAD=1 时会被静默拦截，请用 cad_lisp 执行代码或按文件加载。' + SERIAL_RULE,
     parameters: {
       commands: {
         type: 'array',
@@ -4266,6 +4495,10 @@ const tools = [
       variables: {
         type: 'object',
         description: '执行期间临时设置的系统变量，结束后恢复。',
+      },
+      noBackup: {
+        type: 'boolean',
+        description: '为 true 时本次调用不创建 DWG 备份/快照（默认 false；只读命令会自动跳过备份）。',
       },
       timeoutSeconds: {
         type: 'integer',
@@ -4280,14 +4513,24 @@ const tools = [
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
       const seconds = Math.min(Math.max(Number(args.timeoutSeconds) || 20, 5), 90)
-      const backupDir = await resolveBackupDir(exec)
-      return callCad('command', {
+      const commands = Array.isArray(args.commands) ? args.commands : []
+      const loadExpression = findLoadExpression(commands)
+      if (loadExpression) {
+        throw new Error('cad_command 不能执行 (load "...")：AutoCAD 的 SECURELOAD 会静默拦截它，可能让你以为代码没跑。'
+          + '请改用 cad_lisp 直接执行代码（cad_lisp {code:"..."}），或把 LSP 文件交给 cad_lisp 加载。')
+      }
+      const readOnly = commandsAreReadOnly(commands)
+      const skipBackup = readOnly || args.noBackup === true
+      const backupDir = skipBackup ? null : await resolveBackupDir(exec)
+      const value = await callCad('command', {
         commands: args.commands,
         variables: args.variables,
         drawing: args.drawing,
         ...(backupDir ? { backupDir } : {}),
+        readOnly,
         timeoutMs: seconds * 1000,
       }, exec, seconds * 1000 + 15000)
+      return readOnly ? { ...value, readOnly: true } : value
     },
   },
   {
@@ -4326,7 +4569,10 @@ const tools = [
       '把图纸渲染成 PNG 预览图并返回文件路径，用来“看”画得对不对。默认渲染当前模型空间的图形范围（自动缩放），'
       + '也可以 view="display" 渲染当前视图；目前只支持模型空间（layout 参数只接受 Model）。PNG 由 AutoCAD 自带的 PublishToWeb PNG.pc3 出图，不依赖外部工具。\n'
       + '预览是只读的：不改图形内容，也不会把已保存的图纸标记成已修改（走命令行 -PLOT 且不保存页面设置）。\n'
-      + '拿到 path 后，用 read_image 工具打开这个 PNG 查看。默认 1600×1280（size="preview"），可选 hd/fhd/qhd/4k/8k。\n'
+      + '坐标换算：返回 `extents`、`scale`（px/mm）和 `origin`（图像左上角对应的图纸坐标）；像素换图纸坐标：'
+      + 'px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。\n'
+      + 'window=[x0,y0,x1,y1]（图纸坐标 mm）只渲染局部：内部按 extents 映射成像素裁切，返回裁切后的 scale/origin；window 仅支持 rotation=0。\n'
+      + '默认 size="auto"（按图幅自动选 hd/fhd/4k），也可指定 preview/hd/fhd/qhd/4k/8k 或用 media 直接指定。\n'
       + '相对路径会落到当前任务的 中间/（kind="deliverable" 时进 交付/）；不传 path 时自动命名为 预览-<时间>.png。' + SERIAL_RULE,
     parameters: {
       view: {
@@ -4345,10 +4591,15 @@ const tools = [
         type: 'string',
         description: 'PNG 输出路径；相对路径落到当前任务文件夹，绝对路径原样使用。省略时自动命名。',
       },
+      window: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '只渲染模型空间的一个窗口 [x0,y0,x1,y1]（图纸单位 mm，x1>x0、y1>y0）；仅 rotation=0 可用。',
+      },
       size: {
         type: 'string',
-        enum: ['preview', 'hd', 'fhd', 'qhd', '4k', '8k'],
-        description: '预览分辨率档位，默认 preview（1600×1280）。',
+        enum: ['auto', 'preview', 'hd', 'fhd', 'qhd', '4k', '8k'],
+        description: '预览分辨率档位，默认 auto（<=320mm 用 hd、<=500mm 用 fhd、更大用 4k）。',
       },
       media: {
         type: 'string',
@@ -4357,7 +4608,7 @@ const tools = [
       rotation: {
         type: 'integer',
         enum: [0, 90, 180, 270],
-        description: '页面旋转角度，默认 0。',
+        description: '页面旋转角度，默认 0；传 window 时只支持 0。',
       },
       kind: {
         type: 'string',
@@ -4374,11 +4625,22 @@ const tools = [
         : `预览-${timestampName()}.png`
       const kind = args.kind === 'deliverable' ? 'deliverable' : 'test'
       const resolved = await resolveOutputPath(requested, kind, exec)
+      const rotation = Number.isFinite(Number(args.rotation)) ? Number(args.rotation) : 0
+      let window = null
+      if (args.window !== undefined) {
+        if (!Array.isArray(args.window) || args.window.length !== 4
+          || !args.window.every(value => Number.isFinite(Number(value)))) {
+          throw new Error('window 必须是 [x0,y0,x1,y1] 四个数字（图纸单位 mm）。')
+        }
+        window = args.window.map(Number)
+        if (window[2] <= window[0] || window[3] <= window[1]) throw new Error('window 需要 x1>x0 且 y1>y0。')
+        if (rotation !== 0) throw new Error('window 裁切只支持 rotation=0；需要旋转预览时请先不传 window。')
+      }
       const value = await callCad('preview', {
         path: resolved.absolutePath,
         view: args.view ?? 'extents',
         layout: args.layout,
-        size: args.size,
+        size: args.size ?? 'auto',
         media: args.media,
         rotation: args.rotation,
         drawing: args.drawing,
@@ -4386,7 +4648,46 @@ const tools = [
       const workspace = resolved.routed
         ? { routed: true, root: resolved.root, task: resolved.task, taskDir: resolved.taskDir, folder: kind === 'test' ? '中间' : '交付' }
         : { routed: false }
-      return { ...value, workspace }
+      const mapping = buildPreviewMapping(value)
+      if (!window) {
+        return {
+          ...value,
+          workspace,
+          ...(mapping
+            ? {
+              scale: mapping.scale,
+              pixelsPerMm: mapping.scale,
+              origin: mapping.origin,
+              mappingBasis: mapping.basis,
+              sourceExtents: value.extents,
+            }
+            : {}),
+        }
+      }
+      if (!mapping) {
+        throw new Error('worker 没有返回预览 extents，无法按 window 裁切；请先重载插件（新版 worker 必须返回 extents）后重试。')
+      }
+      const crop = mapping.windowToPixels(window)
+      const cropped = cropPng(readFileSync(value.path), crop)
+      writeFileSync(resolved.absolutePath, cropped)
+      const originX = value.extents.min[0] + (crop.x - mapping.offsetX) / mapping.scale
+      const originY = value.extents.max[1] - (crop.y - mapping.offsetY) / mapping.scale
+      return {
+        ...value,
+        path: resolved.absolutePath,
+        bytes: cropped.length,
+        width: crop.width,
+        height: crop.height,
+        window,
+        scale: mapping.scale,
+        pixelsPerMm: mapping.scale,
+        origin: [roundMm(originX), roundMm(originY)],
+        mappingBasis: mapping.basis,
+        crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height },
+        sourceExtents: value.extents,
+        workspace,
+        hint: 'origin 是裁切图左上角的图纸坐标；像素↔图纸换算：px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。',
+      }
     },
   },
   {
@@ -4505,8 +4806,10 @@ const tools = [
     name: 'cad_review',
     description:
       '只读图纸体检：一次扫描当前布局的全部图元，检查 0 层图元、长度≈0 的线、完全重合的重复图元、文字高度过小/空文字、'
-      + '块属性为空、标注与 DIMASSOC、图形单位、空图层与隐藏图层、图幅范围等，返回按严重程度排序的问题清单。\n'
+      + '块属性为空、标注与 DIMASSOC、图形单位、空图层与隐藏图层、图幅范围、文字压线、同半径圆重叠等，返回按严重程度排序的问题清单。\n'
       + '每条问题含 count、samples（示例句柄）和处理建议；拿到句柄后用 cad_edit 修正。不会修改图纸。\n'
+      + 'info 级提示（显式颜色/线型/线宽、空图层、图幅等）默认折叠，只给数量；verbose=true 时全部返回。\n'
+      + 'overlapChecks=false 可关闭“文字压线 + 同半径圆重叠”的近似检测。\n'
       + 'minTextHeight 默认 2.5 mm；minSize 默认 0.01 mm（小于它的线长/半径视为过小）。',
     parameters: {
       layout: {
@@ -4528,6 +4831,14 @@ const tools = [
         type: 'integer',
         description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
       },
+      overlapChecks: {
+        type: 'boolean',
+        description: '是否检查文字压线与同半径圆重叠（近似检测），默认 true。',
+      },
+      verbose: {
+        type: 'boolean',
+        description: '为 true 时同时返回 info 级提示（显式颜色/线型/线宽、空图层、图幅等）；默认 false 折叠。',
+      },
     },
     output,
     timeoutMs: 150000,
@@ -4535,20 +4846,25 @@ const tools = [
     execute: async (args, exec) => {
       const raw = await callCad('review', { layout: args.layout, drawing: args.drawing }, exec)
       const analysis = analyzeDrawing(raw, args)
-      const { counts } = analysis.summary
+      const { counts, hiddenInfo } = analysis.summary
       return {
         ok: true,
         layout: analysis.summary.layout,
         healthy: counts.error === 0,
         issueCount: analysis.issues.length,
         counts,
+        hiddenInfo,
         issues: analysis.issues,
         summary: analysis.summary,
         variables: raw.variables,
         timings: raw.timings,
         hint: analysis.issues.length === 0
-          ? '没有发现问题。'
-          : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；用 cad_edit 按 samples 中的句柄修正。`,
+          ? (hiddenInfo > 0
+            ? `没有错误/警告；另有 ${hiddenInfo} 个 info 提示被折叠，传 verbose:true 可查看。`
+            : '没有发现问题。')
+          : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；`
+            + `${hiddenInfo > 0 ? `其中 ${hiddenInfo} 个 info 已折叠，传 verbose:true 可查看；` : ''}`
+            + '用 cad_edit 按 samples 中的句柄修正。',
       }
     },
   },

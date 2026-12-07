@@ -15,6 +15,7 @@
     "client.js",
     "index.js",
     "pdf-tools.js",
+    "png-tools.js",
     "parts",
     "cad-worker.ps1",
     "notify-pwsh7.ps1",
