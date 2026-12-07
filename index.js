@@ -6839,7 +6839,7 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: 'create 是否横向，默认 true。',
+        description: 'create 是否横向；默认 A0–A3 横向、A4 纵向（与内置模板一致）。',
       },
       scale: {
         type: 'string',
@@ -6893,10 +6893,11 @@ const tools = [
         }, exec)
         return result
       }
+      const paper = args.paper ?? 'A3'
       const payload = {
         action: args.action,
-        paper: args.paper,
-        landscape: args.landscape,
+        paper,
+        landscape: args.action === 'create' && args.landscape === undefined ? paper !== 'A4' : args.landscape,
         scale: args.scale,
         bounds: args.bounds,
         margin: args.margin,
