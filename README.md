@@ -26,7 +26,7 @@
 | `cad_fonts` | 检查文字样式引用的字体是否缺失（换电脑文字变“问号”的主因），`fix=true` 可替换为可用字体 |
 | `cad_batch_attr` | 批量修改多张 DWG 的标题栏/块属性，支持 `{stem}`、`{index}`、`{date}` 等占位符；默认先预览 |
 | `cad_hatch` | 从内部点或闭合边界创建剖面线/实体填充，图案、比例、角度、图层可设 |
-| `cad_symbol` | 插入 GB 常用符号：表面粗糙度、基准、向视图箭头、剖切符号、中心线标记 |
+| `cad_symbol` | 插入 GB 常用符号：表面粗糙度、基准、向视图箭头、剖切符号、中心线标记、形位公差框格、中心孔标记 |
 | `cad_text` | 批量查找/替换文字（TEXT/MTEXT/块属性），支持正则、统一字高/样式、跨图纸 |
 | `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写 |
 | `cad_standard` | GB 图层/线型/标注样式/文字样式模板：检查或一键套用 |
@@ -410,13 +410,18 @@ cad_symbol {type:"datum", position:[200,50], label:"A", filled:true}
 cad_symbol {type:"viewArrow", position:[300,50], label:"A"}
 cad_symbol {type:"sectionArrow", position:[300,120], label:"B"}
 cad_symbol {type:"centerMark", position:[400,50]}
+cad_symbol {type:"tolerance", position:[100,100], symbol:"perpendicularity", value:"0.02", datums:["A","B"], leader:true}
+cad_symbol {type:"tolerance", position:[100,100], symbol:"垂直度", value:"Φ0.03", datums:["A"]}
+cad_symbol {type:"centerHole", position:[200,100], value:"中心孔 B2/6.3 GB/T 4459.5"}
 ```
 
 - `roughness`：表面粗糙度符号（60° 底部尖角、左短右长，符号高 = 1.4 × 文字高）；`variant=removed|basic|none` 对应去除材料/基本符号/不去除材料；`annotate` 控制是否画标注横线并写数值。
 - `datum`：基准符号（三角形 + 引出线 + 方框字母）；`filled=true` 时三角形实心填充，默认空白三角形（GB 允许）。
 - `viewArrow` / `sectionArrow`：向视图箭头、剖切符号（粗线 + 实心箭头 + 字母）。
 - `centerMark`：中心线交叉标记。`height` 是文字高度（mm），`rotation` 逆时针角度，文字始终保持水平。
-- 默认图层：粗糙度/基准 → `THIN`，箭头/剖切 → `OUTLINE`，中心标记 → `CENTER`；都可用 `layer` 覆盖。全部是普通可编辑图元。
+- `tolerance`（v0.17）：形位公差框格，用线画公差符号（不依赖 GD&T 字体）：`symbol` 支持直线度/平面度/圆度/圆柱度/平行度/垂直度/倾斜度/位置度/同轴度/对称度/圆跳动/全跳动（英文或中文），`value` 写公差值，`datums` 最多 3 个基准字母，`leader=true` 在左侧加引出线；`position` 是框格**左下角**，框格高 = 2 × 文字高。
+- `centerHole`（v0.17）：中心孔标记（十字 + 引出线 + 说明文字），`value` 可改说明（默认 `中心孔 B2/6.3 GB/T 4459.5`）。
+- 默认图层：粗糙度/基准/公差 → `THIN`，箭头/剖切 → `OUTLINE`，中心标记 → `CENTER`；都可用 `layer` 覆盖。全部是普通可编辑图元。
 - 简化画法：几何按 GB 比例简化，箭头/基准三角形可按需实心填充；不是块参照，方便直接改。
 
 ### 批量文字（`cad_text`）
@@ -674,7 +679,7 @@ cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          
 - `cad_fonts` 依赖本机支持路径与 Windows 字体注册表；`fix` 只改文字样式的字体引用，不嵌入字体、不改已有文字内容，自动回退字体可能改变字形观感；样式被多少图元引用按 TEXT/MTEXT/ATTRIB 等实体统计，块定义内部的文字不计入。
 - `cad_batch_attr` 只处理模型空间的块属性；多个候选块必须显式传 `block`；同一文件里的同名块实例会写成相同的值；已打开且有未保存修改的文件会被连同那些修改一起保存（有 warning）。
 - `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
-- `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。
+- `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
 - `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
 - `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。
 - `cad_standard` 只改图层/线型/标注/文字样式，不会把已有图元从 0 层挪走；`apply` 后 GB 会成为当前标注样式；线型载入依赖本机 `acadiso.lin`/`acad.lin`；HIDDEN 图层里用 `DASHED`，若图纸要求其它虚线线型需自行调整。

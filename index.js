@@ -3651,7 +3651,25 @@ async function runBomWriteback(args, exec) {
 // symbol stays ordinary editable entities. Closed shapes that need filling are
 // drawn as closed polylines first, then filled with a solid hatch.
 
-const SYMBOL_TYPES = ['roughness', 'datum', 'viewArrow', 'sectionArrow', 'centerMark']
+const SYMBOL_TYPES = ['roughness', 'datum', 'viewArrow', 'sectionArrow', 'centerMark', 'tolerance', 'centerHole']
+
+/** Feature-control-frame symbols supported by the simplified GB line art. */
+const TOLERANCE_SYMBOLS = ['straightness', 'flatness', 'roundness', 'cylindricity', 'parallelism',
+  'perpendicularity', 'angularity', 'position', 'concentricity', 'symmetry', 'runout', 'totalRunout']
+const TOLERANCE_ALIASES = {
+  '直线度': 'straightness', '平面度': 'flatness', '圆度': 'roundness', '圆柱度': 'cylindricity',
+  '平行度': 'parallelism', '垂直度': 'perpendicularity', '倾斜度': 'angularity', '位置度': 'position',
+  '同轴度': 'concentricity', '对称度': 'symmetry', '圆跳动': 'runout', '全跳动': 'totalRunout',
+}
+
+/** Resolve a tolerance-symbol name (English or Chinese) to its canonical key. */
+function resolveToleranceSymbol(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (!text) return null
+  const lowered = text.toLowerCase()
+  if (TOLERANCE_SYMBOLS.includes(lowered)) return lowered
+  return TOLERANCE_ALIASES[text] ?? null
+}
 
 function symbolLayerFor(type, override) {
   if (typeof override === 'string' && override.trim()) return override.trim()
@@ -3734,6 +3752,104 @@ function buildSymbolGeometry(type, options) {
   } else if (type === 'centerMark') {
     line([-1.5 * h, 0], [1.5 * h, 0])
     line([0, -1.5 * h], [0, 1.5 * h])
+  } else if (type === 'tolerance') {
+    // GB/T 1182 simplified feature-control frame: symbol cell + tolerance value
+    // cell + up to three datum cells. The insertion point is the frame's
+    // bottom-left corner; frame lines are thin and text stays horizontal.
+    const toleranceSymbol = options.toleranceSymbol || 'perpendicularity'
+    const valueText = options.value ? String(options.value) : ''
+    const datums = Array.isArray(options.datums) ? options.datums.slice(0, 3) : []
+    const cellH = 2 * h
+    const symbolCellW = 2.2 * h
+    const valueCellW = Math.max(2 * h, (String(valueText).length * 0.62 + 1.1) * h)
+    const datumCellW = 1.5 * h
+    const frameW = symbolCellW + valueCellW + datums.length * datumCellW
+    polyline([[0, 0], [frameW, 0], [frameW, cellH], [0, cellH]])
+    line([symbolCellW, 0], [symbolCellW, cellH])
+    line([symbolCellW + valueCellW, 0], [symbolCellW + valueCellW, cellH])
+    for (let index = 1; index < datums.length; index += 1) {
+      const dividerX = symbolCellW + valueCellW + index * datumCellW
+      line([dividerX, 0], [dividerX, cellH])
+    }
+    const cx = symbolCellW / 2
+    const cy = cellH / 2
+    const u = 0.55 * h
+    switch (toleranceSymbol) {
+      case 'straightness':
+        line([cx - u, cy], [cx + u, cy])
+        break
+      case 'flatness':
+        line([cx - u, cy - 0.45 * u], [cx + 0.55 * u, cy - 0.45 * u])
+        line([cx - 0.55 * u, cy + 0.45 * u], [cx + u, cy + 0.45 * u])
+        line([cx - u, cy - 0.45 * u], [cx - 0.55 * u, cy + 0.45 * u])
+        line([cx + 0.55 * u, cy - 0.45 * u], [cx + u, cy + 0.45 * u])
+        break
+      case 'roundness':
+        circle([cx, cy], 0.62 * u)
+        break
+      case 'cylindricity':
+        circle([cx, cy], 0.5 * u)
+        line([cx - 0.85 * u, cy - 0.55 * u], [cx - 0.85 * u, cy + 0.55 * u])
+        line([cx + 0.85 * u, cy - 0.55 * u], [cx + 0.85 * u, cy + 0.55 * u])
+        break
+      case 'parallelism':
+        line([cx - 0.7 * u, cy - 0.7 * u], [cx - 0.15 * u, cy + 0.7 * u])
+        line([cx + 0.2 * u, cy - 0.7 * u], [cx + 0.75 * u, cy + 0.7 * u])
+        break
+      case 'perpendicularity':
+        line([cx - 0.75 * u, cy - 0.7 * u], [cx + 0.75 * u, cy - 0.7 * u])
+        line([cx, cy - 0.7 * u], [cx, cy + 0.75 * u])
+        break
+      case 'angularity':
+        line([cx - 0.8 * u, cy - 0.7 * u], [cx + 0.8 * u, cy - 0.7 * u])
+        line([cx - 0.1 * u, cy - 0.7 * u], [cx + 0.65 * u, cy + 0.75 * u])
+        break
+      case 'position':
+        circle([cx, cy], 0.55 * u)
+        line([cx - 0.85 * u, cy], [cx + 0.85 * u, cy])
+        line([cx, cy - 0.85 * u], [cx, cy + 0.85 * u])
+        break
+      case 'concentricity':
+        circle([cx, cy], 0.4 * u)
+        circle([cx, cy], 0.75 * u)
+        break
+      case 'symmetry':
+        line([cx - 0.8 * u, cy - 0.55 * u], [cx + 0.8 * u, cy - 0.55 * u])
+        line([cx - 0.8 * u, cy + 0.55 * u], [cx + 0.8 * u, cy + 0.55 * u])
+        line([cx - 0.5 * u, cy], [cx + 0.5 * u, cy])
+        break
+      case 'runout':
+        line([cx - 0.8 * u, cy], [cx + 0.65 * u, cy])
+        line([cx + 0.65 * u, cy], [cx + 0.2 * u, cy + 0.42 * u])
+        line([cx + 0.65 * u, cy], [cx + 0.2 * u, cy - 0.42 * u])
+        break
+      case 'totalRunout':
+        line([cx - 0.8 * u, cy + 0.18 * u], [cx + 0.65 * u, cy + 0.18 * u])
+        line([cx + 0.65 * u, cy + 0.18 * u], [cx + 0.2 * u, cy + 0.6 * u])
+        line([cx + 0.65 * u, cy + 0.18 * u], [cx + 0.2 * u, cy - 0.24 * u])
+        line([cx - 0.8 * u, cy - 0.55 * u], [cx + 0.2 * u, cy - 0.55 * u])
+        break
+      default:
+        line([cx - u, cy], [cx + u, cy])
+    }
+    if (valueText) text(valueText, [symbolCellW + valueCellW / 2, cy], h, 'middle')
+    datums.forEach((datum, index) => {
+      text(String(datum), [symbolCellW + valueCellW + (index + 0.5) * datumCellW, cy], h, 'middle')
+    })
+    if (options.leader) {
+      line([0, cy], [-3 * h, cy], 35)
+      line([-3 * h, cy], [-2.2 * h, cy + 0.35 * h], 35)
+      line([-3 * h, cy], [-2.2 * h, cy - 0.35 * h], 35)
+    }
+  } else if (type === 'centerHole') {
+    // Center-hole callout: centre cross + leader + note (GB/T 4459.5 style).
+    const arm = 1.5 * h
+    line([-arm, 0], [arm, 0])
+    line([0, -arm], [0, arm])
+    const note = options.value ? String(options.value) : '中心孔 B2/6.3 GB/T 4459.5'
+    line([0, 0], [3 * h, 3 * h])
+    line([3 * h, 3 * h], [5 * h, 3 * h])
+    text(note, [3.2 * h, 3.25 * h], h, 'left')
   } else {
     throw new Error(`未知符号类型 ${type}；可用：${SYMBOL_TYPES.join('、')}`)
   }
@@ -5038,23 +5154,25 @@ const tools = [
       + '- viewArrow：向视图箭头（粗箭杆 + 实心箭头 + 字母）。\n'
       + '- sectionArrow：剖切符号（粗剖切短线 + 投射方向箭头 + 字母）。\n'
       + '- centerMark：中心线交叉标记。\n'
-      + 'position 是插入点（符号局部原点），rotation 逆时针角度（度），height 是文字高度（mm，默认 3.5；粗糙度符号按 1.4 倍自动放大）。'
-      + '默认图层：粗糙度/基准 → THIN，箭头/剖切 → OUTLINE，中心标记 → CENTER，可用 layer 覆盖。文字始终保持水平。' + SERIAL_RULE,
+      + '- tolerance：形位公差框格（GB/T 1182 简化线画符号）。symbol 选公差项目（straightness/flatness/roundness/cylindricity/parallelism/perpendicularity/angularity/position/concentricity/symmetry/runout/totalRunout，也接受中文名），value 写公差值（如 "0.02"、"Φ0.03"），datums 最多 3 个基准字母（如 ["A","B"]），leader=true 时在左侧画引出线；position 是框格左下角。\n'
+      + '- centerHole：中心孔标记（十字 + 引出线 + 说明文字），value 可改说明文字（默认 "中心孔 B2/6.3 GB/T 4459.5"）。\n'
+      + 'position 是插入点（符号局部原点；公差框格是框格左下角），rotation 逆时针角度（度），height 是文字高度（mm，默认 3.5；粗糙度符号按 1.4 倍自动放大，公差框格高 = 2 × height）。'
+      + '默认图层：粗糙度/基准/公差 → THIN，箭头/剖切 → OUTLINE，中心标记 → CENTER，可用 layer 覆盖。文字始终保持水平。' + SERIAL_RULE,
     parameters: {
       type: {
         type: 'string',
         required: true,
         enum: SYMBOL_TYPES,
-        description: '符号类型：roughness（表面粗糙度）、datum（基准）、viewArrow（向视图箭头）、sectionArrow（剖切符号）、centerMark（中心线标记）。',
+        description: '符号类型：roughness（表面粗糙度）、datum（基准）、viewArrow（向视图箭头）、sectionArrow（剖切符号）、centerMark（中心线标记）、tolerance（形位公差框格）、centerHole（中心孔标记）。',
       },
       position: {
         type: 'array',
         items: { type: 'number' },
-        description: '插入点 [x,y]，默认 [0,0]；粗糙度符号的尖点、基准三角形的尖端、箭头的箭头尖都在这个点上。',
+        description: '插入点 [x,y]，默认 [0,0]；粗糙度符号的尖点、基准三角形的尖端、箭头的箭头尖都在这个点上；公差框格是左下角。',
       },
       height: {
         type: 'number',
-        description: '文字高度（mm），默认 3.5，范围 0.5-50；粗糙度符号总高 = 1.4 × height。',
+        description: '文字高度（mm），默认 3.5，范围 0.5-50；粗糙度符号总高 = 1.4 × height，公差框格高 = 2 × height。',
       },
       rotation: {
         type: 'number',
@@ -5070,7 +5188,20 @@ const tools = [
       },
       value: {
         type: 'string',
-        description: '粗糙度数值文字，默认 "Ra 6.3"，例如 "Ra 3.2"、"Rz 6.3"；传 "" 可只画符号不写字。',
+        description: '粗糙度数值（默认 "Ra 6.3"）/ 形位公差值（如 "0.02"，tolerance 必填）/ 中心孔说明文字；传 "" 可只画符号不写字。',
+      },
+      symbol: {
+        type: 'string',
+        description: 'tolerance 的公差项目：straightness/flatness/roundness/cylindricity/parallelism/perpendicularity/angularity/position/concentricity/symmetry/runout/totalRunout，或中文名（直线度/平面度/圆度/圆柱度/平行度/垂直度/倾斜度/位置度/同轴度/对称度/圆跳动/全跳动）。',
+      },
+      datums: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'tolerance 的基准字母，最多 3 个（如 ["A","B"]）；省略只画“符号 + 公差值”两格。',
+      },
+      leader: {
+        type: 'boolean',
+        description: 'tolerance 是否在框格左侧画引出线（带箭头），默认 false。',
       },
       variant: {
         type: 'string',
@@ -5105,9 +5236,32 @@ const tools = [
       const variant = ['removed', 'basic', 'none'].includes(args.variant) ? args.variant : 'removed'
       const annotate = args.annotate !== false
       const filled = args.filled === true
+      const datums = (Array.isArray(args.datums) ? args.datums : [])
+        .map(item => String(item ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 3)
+      const leader = args.leader === true
+      let toleranceSymbol = null
+      if (type === 'tolerance') {
+        toleranceSymbol = resolveToleranceSymbol(args.symbol)
+        if (!toleranceSymbol) {
+          throw new Error(`tolerance 需要 symbol（可选 ${TOLERANCE_SYMBOLS.join('、')}，或中文名 ${Object.keys(TOLERANCE_ALIASES).join('、')}）。`)
+        }
+        if (!symbolText.trim()) throw new Error('tolerance 需要 value（公差值，如 "0.02"）。')
+      }
       const started = Date.now()
       const backupDir = await resolveBackupDir(exec)
-      const built = buildSymbolGeometry(type, { height, variant, annotate, value: symbolText, label, filled })
+      const built = buildSymbolGeometry(type, {
+        height,
+        variant,
+        annotate,
+        value: symbolText,
+        label,
+        filled,
+        toleranceSymbol,
+        datums,
+        leader,
+      })
       const placed = placeSymbolGeometry(type, { position, rotation, layer: args.layer }, built)
       const draw = await callCad('draw', { entities: placed.entities, layout: 'Model', ...(backupDir ? { backupDir } : {}) }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
@@ -5141,6 +5295,11 @@ const tools = [
         elapsedMs: Date.now() - started,
       }
       if (warnings.length > 0) value.warnings = warnings
+      if (toleranceSymbol) {
+        value.symbol = toleranceSymbol
+        value.datums = datums
+        value.leader = leader
+      }
       return value
     },
   },
