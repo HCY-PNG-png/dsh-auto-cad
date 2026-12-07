@@ -944,6 +944,270 @@ export function readPdfOutlines(buffer) {
   return entries
 }
 
+// ------------------------------------------------- page rotation & reorder
+
+/** Normalise any /Rotate value into 0/90/180/270. */
+function normalizeRotation(value) {
+  return ((Math.round(Number(value)) % 360) + 360) % 360
+}
+
+/** Effective /Rotate of a page dictionary, following inherited /Parent values. */
+function pageRotation(dict, objects, depth = 0) {
+  const match = /\/Rotate\s+(-?\d+)/.exec(dict)
+  if (match) return Number(match[1])
+  const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(dict)
+  if (!parent || depth >= 10) return 0
+  const parentObject = objects.get(Number(parent[1]))
+  return parentObject ? pageRotation(parentObject.dict, objects, depth + 1) : 0
+}
+
+/** Replace or append an absolute /Rotate value on a page dictionary. */
+function setPageRotation(dict, value) {
+  if (/\/Rotate\s+-?\d+/.test(dict)) return dict.replace(/\/Rotate\s+-?\d+/, `/Rotate ${value}`)
+  return beforeClosingDict(dict, ` /Rotate ${value}`)
+}
+
+/** Point a page dictionary at the rebuilt page tree root. */
+function setPageParent(dict, pagesId) {
+  if (/\/Parent\s+\d+\s+\d+\s+R/.test(dict)) return dict.replace(/\/Parent\s+\d+\s+\d+\s+R/, `/Parent ${pagesId} 0 R`)
+  return beforeClosingDict(dict, ` /Parent ${pagesId} 0 R`)
+}
+
+/** Validate a rotation angle and normalise it to 0/90/180/270. */
+function rotationDelta(degrees) {
+  const value = Number(degrees)
+  if (!Number.isFinite(value) || value % 90 !== 0) {
+    throw new Error('degrees must be a multiple of 90 (90, 180 or 270)')
+  }
+  return normalizeRotation(value)
+}
+
+/** Parse a page selection into 1-based numbers; duplicates are kept. */
+function parsePageSelection(pages, pageCount, optionName = 'pages') {
+  const numbers = []
+  const addToken = (raw) => {
+    const token = String(raw).trim()
+    if (!token) throw new Error(`${optionName} has an empty page number`)
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(token)
+    if (range) {
+      const from = Number(range[1])
+      const to = Number(range[2])
+      if (from > to) throw new Error(`${optionName} range "${token}" is reversed`)
+      for (let page = from; page <= to; page += 1) numbers.push(page)
+      return
+    }
+    if (!/^\d+$/.test(token)) throw new Error(`${optionName} has an invalid page number "${token}"`)
+    numbers.push(Number(token))
+  }
+  if (pages === 'all' || pages === undefined) {
+    for (let page = 1; page <= pageCount; page += 1) numbers.push(page)
+  } else if (Array.isArray(pages)) {
+    for (const entry of pages) addToken(entry)
+  } else if (typeof pages === 'string') {
+    for (const entry of pages.split(',')) addToken(entry)
+  } else {
+    throw new Error(`${optionName} must be 'all', an array or a page range string`)
+  }
+  if (numbers.length === 0) throw new Error(`${optionName} must not be empty`)
+  for (const page of numbers) {
+    if (page < 1 || page > pageCount) throw new Error(`page ${page} is outside 1-${pageCount}`)
+  }
+  return numbers
+}
+
+/**
+ * Add a relative rotation to the selected pages (default: all of them).
+ *
+ * Existing /Rotate values accumulate, so rotating twice by 90 ends at 180.
+ * Only the page dictionaries are patched: bookmarks, layers and every other
+ * object survive because the document is re-serialised with a fresh xref.
+ *
+ * @param buffer - source PDF.
+ * @param options.pages - 'all' (default), [1, 3] or '1-3,5'.
+ * @param options.degrees - relative angle, a multiple of 90; -90 and 450 work.
+ * @returns the rotated PDF as a Buffer.
+ */
+export function rotatePdf(buffer, { pages = 'all', degrees = 90 } = {}) {
+  const delta = rotationDelta(degrees)
+  const source = parsePdf(buffer)
+  const selected = new Set(parsePageSelection(pages, source.pageOrder.length, 'pages'))
+  for (const pageNumber of selected) {
+    const page = source.objects.get(source.pageOrder[pageNumber - 1])
+    if (!page) continue
+    page.dict = setPageRotation(page.dict, normalizeRotation(pageRotation(page.dict, source.objects) + delta))
+  }
+  return serializePdf(source.objects, { rootId: source.rootId, infoId: source.infoId })
+}
+
+/**
+ * Rebuild a document with the pages in a new order.
+ *
+ * Repeated pages are allowed: every occurrence becomes its own page object,
+ * while shared objects (fonts, content streams, layers) are copied once.
+ * Pages missing from the order are dropped. The page tree and the bookmarks are
+ * rewritten; bookmark titles are reused from the source when possible.
+ *
+ * @param buffer - source PDF.
+ * @param options.order - required, 1-based, e.g. '3,1,2' or [3, 1, 2].
+ * @param options.rotate - optional {pages, degrees} applied after reordering;
+ *   pages refer to the new page numbers.
+ * @returns the reordered PDF as a Buffer.
+ */
+export function reorderPdf(buffer, { order, rotate } = {}) {
+  if (order === undefined || order === null) throw new Error('reorderPdf needs an order')
+  const source = parsePdf(buffer)
+  const pageCount = source.pageOrder.length
+  const positions = parsePageSelection(order, pageCount, 'order').map((page) => page - 1)
+  let rotation = null
+  if (rotate !== undefined && rotate !== null) {
+    if (typeof rotate !== 'object') throw new Error('rotate must be an object like {pages, degrees}')
+    rotation = {
+      delta: rotationDelta(rotate.degrees ?? 90),
+      positions: new Set(parsePageSelection(rotate.pages ?? 'all', positions.length, 'rotate.pages')),
+    }
+  }
+
+  const wanted = new Set(positions)
+  const unselected = new Set()
+  source.pageOrder.forEach((id, index) => {
+    if (!wanted.has(index)) unselected.add(id)
+  })
+  const skip = new Set([...source.skipIds, ...unselected])
+  const oldIds = [...source.objects.keys()].sort((a, b) => a - b)
+  const idMap = new Map()
+  let nextId = 1
+  for (const oldId of oldIds) {
+    if (skip.has(oldId)) continue
+    idMap.set(oldId, nextId)
+    nextId += 1
+  }
+  const copied = []
+  const copiedById = new Map()
+  for (const oldId of oldIds) {
+    if (!idMap.has(oldId)) continue
+    const object = source.objects.get(oldId)
+    const copy = {
+      id: idMap.get(oldId),
+      dict: rewriteReferences(object.dict, idMap),
+      stream: object.stream ?? null,
+      page: source.pageIdSet.has(oldId),
+    }
+    copied.push(copy)
+    copiedById.set(copy.id, copy)
+  }
+
+  const firstPageObjects = new Map()
+  const pageRefs = []
+  for (const index of positions) {
+    const originalId = source.pageOrder[index]
+    const firstId = idMap.get(originalId)
+    if (firstId === undefined) throw new Error(`page object ${originalId} was not copied`)
+    const existing = firstPageObjects.get(index)
+    let pageObject
+    let inherited
+    if (existing) {
+      pageObject = { id: nextId, dict: existing.object.dict, stream: existing.object.stream, page: true }
+      nextId += 1
+      copied.push(pageObject)
+      copiedById.set(pageObject.id, pageObject)
+      inherited = existing.rotation
+    } else {
+      pageObject = copiedById.get(firstId)
+      inherited = normalizeRotation(pageRotation(pageObject.dict, source.objects))
+      firstPageObjects.set(index, { object: pageObject, rotation: inherited })
+    }
+    pageRefs.push({ id: pageObject.id, index, object: pageObject, rotation: inherited })
+  }
+
+  const pagesId = nextId
+  nextId += 1
+  const catalogId = nextId
+  nextId += 1
+  const outlineItemIds = []
+  for (const _page of pageRefs) {
+    outlineItemIds.push(nextId)
+    nextId += 1
+  }
+  const outlinesRootId = nextId
+  nextId += 1
+  const infoId = nextId
+  nextId += 1
+
+  for (const object of copied) {
+    if (!object.page) continue
+    object.dict = setPageParent(object.dict, pagesId)
+  }
+  pageRefs.forEach((page, index) => {
+    const extra = rotation && rotation.positions.has(index + 1) ? rotation.delta : 0
+    const value = normalizeRotation(page.rotation + extra)
+    if (value !== 0) page.object.dict = setPageRotation(page.object.dict, value)
+  })
+
+  const sourceTitles = new Map()
+  try {
+    for (const entry of readPdfOutlines(buffer)) {
+      if (entry.pageIndex === null || entry.pageIndex === undefined) continue
+      if (!sourceTitles.has(entry.pageIndex)) sourceTitles.set(entry.pageIndex, entry.title)
+    }
+  } catch {
+    sourceTitles.clear()
+  }
+
+  const newObjects = []
+  const kids = pageRefs.map((page) => `${page.id} 0 R`).join(' ')
+  newObjects.push({
+    id: pagesId,
+    dict: `<< /Type /Pages /Kids [${kids}] /Count ${pageRefs.length} >>`,
+    stream: null,
+  })
+  newObjects.push({
+    id: outlinesRootId,
+    dict: `<< /Type /Outlines /Count ${pageRefs.length} /First ${outlineItemIds[0]} 0 R /Last ${outlineItemIds[outlineItemIds.length - 1]} 0 R >>`,
+    stream: null,
+  })
+  pageRefs.forEach((page, index) => {
+    const title = sourceTitles.get(page.index) ?? `Page ${index + 1}`
+    const parts = [
+      '/Title ' + pdfStringUtf16(title),
+      `/Parent ${outlinesRootId} 0 R`,
+      `/Dest [${page.id} 0 R /Fit]`,
+    ]
+    if (index > 0) parts.push(`/Prev ${outlineItemIds[index - 1]} 0 R`)
+    if (index < pageRefs.length - 1) parts.push(`/Next ${outlineItemIds[index + 1]} 0 R`)
+    newObjects.push({ id: outlineItemIds[index], dict: `<< ${parts.join(' ')} >>`, stream: null })
+  })
+
+  const sourceOcgs = collectReferences(source.catalog.dict, 'OCGs')
+    .map((id) => idMap.get(id))
+    .filter((id) => id !== undefined)
+  const sourceOff = collectReferences(source.catalog.dict, 'OFF')
+    .map((id) => idMap.get(id))
+    .filter((id) => id !== undefined)
+  let ocProperties = ''
+  const indirectOcProperties = /\/OCProperties\s+(\d+)\s+\d+\s+R/.exec(source.catalog.dict)
+  if (indirectOcProperties) {
+    // Some producers keep /OCProperties in its own object; reuse it by reference
+    // so layers survive (the generic copy already remapped its references).
+    const mapped = idMap.get(Number(indirectOcProperties[1]))
+    if (mapped !== undefined) ocProperties = ` /OCProperties ${mapped} 0 R`
+  } else if (sourceOcgs.length > 0) {
+    const all = [...new Set(sourceOcgs)].map((id) => `${id} 0 R`).join(' ')
+    const off = [...new Set(sourceOff)].map((id) => `${id} 0 R`).join(' ')
+    ocProperties = ` /OCProperties << /OCGs [${all}] /D << /Order [${all}] /OFF [${off}] >> >>`
+  }
+  newObjects.push({
+    id: catalogId,
+    dict: `<< /Type /Catalog /Pages ${pagesId} 0 R /Outlines ${outlinesRootId} 0 R /PageMode /UseOutlines${ocProperties} >>`,
+    stream: null,
+  })
+  newObjects.push({
+    id: infoId,
+    dict: `<< /Producer (dsh-auto-cad) /CreationDate (D:${stamp()}+08'00') >>`,
+    stream: null,
+  })
+  return serializeObjects(copied.concat(newObjects), { rootId: catalogId, infoId })
+}
+
 function measurePdfTextWidth(text, size) {
   let width = 0
   for (const char of String(text)) {

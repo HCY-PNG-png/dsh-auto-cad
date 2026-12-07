@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createTextPdfPage, cropPdf, extractPdfPages, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, stampPdf } from './pdf-tools.js'
+import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 
 export const name = 'dsh-auto-cad'
 export const inject = ['tools']
@@ -2194,6 +2194,21 @@ function buildCoverPdf(buffer, { title = '', subtitle = '', author = '', date = 
   }
 }
 
+/** Per-page /Rotate values (0/90/180/270) of a PDF buffer, best effort. */
+function pdfPageRotations(buffer) {
+  try {
+    const parsed = parsePdf(buffer)
+    return parsed.pageOrder.map((id) => {
+      const dict = parsed.objects.get(id)?.dict ?? ''
+      const match = /\/Rotate\s+(-?\d+)/.exec(dict)
+      const value = match ? Number(match[1]) : 0
+      return ((value % 360) + 360) % 360
+    })
+  } catch {
+    return []
+  }
+}
+
 async function runPdfTool(args, exec) {
   const action = String(args.action ?? '').toLowerCase()
   const workspaceDir = resolveWorkspaceDir(exec)
@@ -2310,6 +2325,62 @@ async function runPdfTool(args, exec) {
     })
     return { ok: true, action, source: sourcePath, directory: outputDir, files, count: files.length }
   }
+  if (action === 'rotate') {
+    const { target: sourcePath, buffer } = readSource(args.path)
+    const degrees = Number(args.degrees ?? 90)
+    const rotated = rotatePdf(buffer, { pages: args.pages ?? 'all', degrees })
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `${base}-旋转-${stamp}.pdf`
+    const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+    const output = await resolveOutputPath(finalName, 'deliverable', exec)
+    mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+    writeFileSync(output.absolutePath, rotated)
+    return {
+      ok: true,
+      action,
+      path: output.absolutePath,
+      bytes: rotated.length,
+      pages: readPdfPageCount(rotated),
+      source: sourcePath,
+      degrees,
+      selections: args.pages ?? 'all',
+      rotations: pdfPageRotations(rotated),
+    }
+  }
+  if (action === 'reorder') {
+    const { target: sourcePath, buffer } = readSource(args.path)
+    if (typeof args.order !== 'string' || !args.order.trim()) {
+      throw new Error('reorder 需要 order（新页序，例如 "3,1,2" 或 "2-5,1"）')
+    }
+    const rotate = args.degrees !== undefined || args.pages !== undefined
+      ? { pages: args.pages ?? 'all', degrees: Number(args.degrees ?? 90) }
+      : undefined
+    const reordered = reorderPdf(buffer, {
+      order: args.order.trim(),
+      ...(rotate ? { rotate } : {}),
+    })
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `${base}-重排-${stamp}.pdf`
+    const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+    const output = await resolveOutputPath(finalName, 'deliverable', exec)
+    mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+    writeFileSync(output.absolutePath, reordered)
+    return {
+      ok: true,
+      action,
+      path: output.absolutePath,
+      bytes: reordered.length,
+      pages: readPdfPageCount(reordered),
+      source: sourcePath,
+      order: args.order.trim(),
+      rotated: rotate ? { pages: rotate.pages, degrees: rotate.degrees } : null,
+      rotations: pdfPageRotations(reordered),
+    }
+  }
   if (action === 'stamp') {
     const { target: sourcePath, buffer } = readSource(args.path)
     const watermark = typeof args.watermark === 'string' ? args.watermark : ''
@@ -2372,7 +2443,7 @@ async function runPdfTool(args, exec) {
       firstPageSizeMm: built.pageSizeMm,
     }
   }
-  throw new Error('action 必须是 info、merge、extract、split、stamp 或 cover')
+  throw new Error('action 必须是 info、merge、extract、split、stamp、cover、rotate 或 reorder')
 }
 
 /** One-click deliverable package: merged PDF + lower-version DWGs (+DXF) + report + zip. */
@@ -4739,6 +4810,8 @@ const tools = [
       + '- merge：把多份 PDF 合并成一份，每份按文件名生成书签（可用 titles 覆盖）；\n'
       + '- extract：从一份 PDF 抽取一个连续页码范围（如 pages:"1-3" 或 "5"），可选加书签；\n'
       + '- split：按 pages 里的每段范围各生成一个 PDF（省略 pages 时逐页拆分），输出到 交付/<文件名>-拆页-<时间>/。\n'
+      + '- rotate：给指定页叠加旋转（degrees=90/180/270，相对旋转可累加；pages 默认 all，支持 "1-3,5"），用于把横放的图转正。\n'
+      + '- reorder：按 order 重排页面（如 "3,1,2" 或 [3,1,2]，1 起；可重复页，未列出的页丢弃），可选 degrees/pages 在重排后再旋转。\n'
       + '- stamp：给每页叠加水印文字和/或「n / N」页码（内置 Helvetica，只支持英文/数字等 Latin-1 字符；原图层和书签保留）。\n'
       + '- cover：给图册加封面页和/或目录页。封面写标题/副标题/作者/日期；目录按源 PDF 的书签生成（没有书签时按「第 n 页」列出）并标注新页码，中文用内置 STSong-Light 显示，不嵌入字体。\n'
       + '输入路径用 paths 或 path（相对路径按会话工作区解析），输出用 name（相对路径落到当前任务的 交付/）。' + SERIAL_RULE,
@@ -4746,7 +4819,7 @@ const tools = [
       action: {
         type: 'string',
         required: true,
-        enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover'],
+        enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover', 'rotate', 'reorder'],
         description: '要执行的操作。',
       },
       paths: {
@@ -4756,15 +4829,23 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'extract/split 的源 PDF 路径；info 也可只传它。',
+        description: 'extract/split/rotate/reorder 的源 PDF 路径；info 也可只传它。',
       },
       pages: {
         type: 'string',
-        description: '页码或范围，从 1 开始，例如 "1-3,5"。extract 只接受一个连续范围；split 会按每段各拆一个文件；省略 pages 时 split 逐页拆。',
+        description: '页码或范围，从 1 开始，例如 "1-3,5"。extract 只接受一个连续范围；split 会按每段各拆一个文件；rotate 用它选要旋转的页（默认 all）；reorder 时表示重排后再旋转哪些页。',
+      },
+      order: {
+        type: 'string',
+        description: 'reorder 的新页序，从 1 开始，例如 "3,1,2" 或 "2-5,1"；可以重复页，未列出的页会被丢弃。',
+      },
+      degrees: {
+        type: 'integer',
+        description: 'rotate 的旋转角度（相对，90/180/270，可累加）；reorder 时可选，表示重排后再旋转的角度。默认 90。',
       },
       name: {
         type: 'string',
-        description: 'merge/extract 的输出文件名，默认自动命名并落到 交付/。',
+        description: 'merge/extract/rotate/reorder 的输出文件名，默认自动命名并落到 交付/。',
       },
       titles: {
         type: 'array',
@@ -4825,6 +4906,116 @@ const tools = [
         recordPanelOperation('pdf', args, false, Date.now() - started, null, error, exec)
         throw error
       }
+    },
+  },
+  {
+    name: 'cad_plot_style',
+    description:
+      '设置图纸的打印样式表（CTB/STB，交 PDF 时最常用 monochrome.ctb 出黑白）、线宽设置与页面设置，可批量处理多张 DWG。\n'
+      + 'action="list"：列出本机可用的 .ctb / .stb 打印样式表；action="check"：只读当前样式；action="apply"：套用并保存。\n'
+      + 'drawings 传已打开图纸名，paths 传 DWG 路径（相对路径按会话工作区解析，会逐张备份后打开、设置、保存、关闭）；都不传则改当前图纸。\n'
+      + 'layouts 默认 ["all"]（含 Model 和全部布局），也可传 ["Model","布局1"]；style 传 "monochrome.ctb" 出黑白、"grayscale.ctb" 出灰度、'
+      + '或 "none" 清空打印样式；plotWithPlotStyles / plotWithLineweights / scaleLineweights / showPlotStyles 会映射到布局同名属性；'
+      + 'paper（A0–A4）与 orientation 可选，用于统一页面设置。\n'
+      + 'apply 前会校验样式文件是否存在（找不到会列出可用样式名）；dryRun=true 只检查不改图；save 控制是否保存（当前图纸默认 false，paths 批量默认 true）。'
+      + '打印样式保存在图纸的页面设置里，之后 cad_file export_pdf / cad_batch_plot 出 PDF 会沿用。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['list', 'check', 'apply'],
+        description: '要执行的操作：list 列出可用样式、check 只读检查、apply 套用并保存。',
+      },
+      drawings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '已打开的图纸名字或路径；与 paths 二选一，都不传则处理当前活动图纸。',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'DWG 文件路径列表；相对路径按会话工作区解析。批量时会逐张备份、打开、设置、保存并关闭。',
+      },
+      layouts: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '要处理的布局名列表，默认 ["all"]（Model + 全部图纸空间布局）；大小写不敏感。',
+      },
+      style: {
+        type: 'string',
+        description: '打印样式表名（如 "monochrome.ctb"、"grayscale.ctb"、"monochrome.stb"）；"none" 表示清空。apply 时必填。',
+      },
+      plotWithPlotStyles: {
+        type: 'boolean',
+        description: '是否启用打印样式（PlotWithPlotStyles），建议出图时 true。',
+      },
+      plotWithLineweights: {
+        type: 'boolean',
+        description: '是否打印线宽（PlotWithLineweights）。',
+      },
+      scaleLineweights: {
+        type: 'boolean',
+        description: '是否按打印比例缩放线宽（ScaleLineweights）。',
+      },
+      showPlotStyles: {
+        type: 'boolean',
+        description: '是否在屏幕上显示打印样式（ShowPlotStyles）。',
+      },
+      paper: {
+        type: 'string',
+        enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
+        description: '统一页面设置的图幅（可选）；不传则不动布局的图纸尺寸。',
+      },
+      orientation: {
+        type: 'string',
+        enum: ['landscape', 'portrait'],
+        description: '页面方向（可选），默认 landscape。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'apply 后是否保存；当前图纸默认 false（只改内存），paths/drawings 批量默认 true。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '默认 false（apply 直接生效）；true 时只检查不修改。',
+      },
+    },
+    output,
+    timeoutMs: 600000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = String(args.action ?? '').toLowerCase()
+      if (!['list', 'check', 'apply'].includes(action)) throw new Error('action 必须是 list、check 或 apply。')
+      if (action === 'list') return callCad('plot_style', { action }, exec)
+      if (action === 'apply' && (typeof args.style !== 'string' || !args.style.trim())) {
+        throw new Error('apply 需要 style（打印样式表名，如 "monochrome.ctb"；"none" 表示清空）。')
+      }
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const paths = (Array.isArray(args.paths) ? args.paths : [])
+        .filter(item => typeof item === 'string' && item.trim())
+        .map(item => {
+          const trimmed = item.trim()
+          return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
+        })
+      const drawings = (Array.isArray(args.drawings) ? args.drawings : [])
+        .filter(item => typeof item === 'string' && item.trim())
+      const dryRun = action === 'check' || args.dryRun === true
+      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const layouts = (Array.isArray(args.layouts) ? args.layouts : [])
+        .filter(item => typeof item === 'string' && item.trim())
+      const request = { action, dryRun }
+      if (paths.length > 0) request.paths = paths
+      if (drawings.length > 0) request.drawings = drawings
+      if (layouts.length > 0) request.layouts = layouts
+      for (const key of ['style', 'paper', 'orientation']) {
+        if (typeof args[key] === 'string' && args[key].trim()) request[key] = args[key].trim()
+      }
+      for (const key of ['plotWithPlotStyles', 'plotWithLineweights', 'scaleLineweights', 'showPlotStyles']) {
+        if (typeof args[key] === 'boolean') request[key] = args[key]
+      }
+      if (typeof args.save === 'boolean') request.save = args.save
+      if (backupDir) request.backupDir = backupDir
+      return callCad('plot_style', request, exec)
     },
   },
   {

@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/水印页码/封面目录、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：附着或启动实例、读图纸、批量画图、编辑与撤销、渲染预览、图纸体检、清理图纸、检查/修复缺失字体、批量修改标题栏属性、画剖面线、插入 GB 符号、批量查找替换文字、套用 GB 图层/标注模板、导出明细表（CSV/Excel）并从 CSV/Excel 回写、PDF 合并拆分/旋转重排/水印页码/封面目录、打印样式（CTB/STB 黑白）与批量页面设置、一键生成带封面目录（可加水印页码）的交付包、模型与布局空间批量出图、布局视口、图框、版本转换、两版对比、批量出图并合并交付，并提供一个显示当前任务、按任务分组/筛选、可内嵌预览 PDF 的 CAD 出图面板。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -29,7 +29,8 @@
 | `cad_text` | 批量查找/替换文字（TEXT/MTEXT/块属性），支持正则、统一字高/样式、跨图纸 |
 | `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写 |
 | `cad_standard` | GB 图层/线型/标注样式/文字样式模板：检查或一键套用 |
-| `cad_pdf` | PDF 工具（纯 JS）：info / merge / extract / split / stamp（水印页码）/ cover（封面目录页） |
+| `cad_pdf` | PDF 工具（纯 JS）：info / merge / extract / split / rotate（旋转）/ reorder（重排）/ stamp（水印页码）/ cover（封面目录页） |
+| `cad_plot_style` | 打印样式与页面设置：列出/检查/套用 CTB/STB（monochrome 出黑白），可批量处理多张 DWG |
 | `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip |
 | `cad_selftest` | 在临时图纸里自测新建/绘图/查询/编辑/撤销/LISP/预览/另存，不碰你的图纸 |
 | `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选） |
@@ -574,6 +575,33 @@ cad_package {paths:[...], name:"减速器-交付", coverTitle:"减速器课程�
 - 每个任务分组标题左侧显示该组第一张预览图缩略图；带封面的 PDF 显示「含封面/目录（N 页前置）」。
 - 改的是 `client.js`，需要**刷新页面**。
 
+## PDF 页序与打印样式（v0.13）
+
+### PDF 旋转与重排（`cad_pdf`）
+```text
+cad_pdf {action:"rotate", path:"图册.pdf", pages:"2", degrees:90}
+cad_pdf {action:"rotate", path:"图册.pdf", degrees:180}                  # 全部页
+cad_pdf {action:"reorder", path:"图册.pdf", order:"3,1,2", name:"图册-重排.pdf"}
+cad_pdf {action:"reorder", path:"图册.pdf", order:"1,1,3", degrees:180}  # 重排后再旋转
+```
+- `rotate` 是**相对旋转**：读取每页现有 `/Rotate` 后累加，归一化到 0/90/180/270；`pages` 默认 all，支持 `"1-3,5"`。
+- `reorder` 的 `order` 从 1 开始，允许重复页（每次出现生成独立页面对象）、允许不列全部页（未列出的丢弃）；`degrees`/`pages` 会在重排结果上继续旋转。
+- 纯 JS 重写 xref：非页面对象（字体、内容流、图层 OCG）只复制一次；书签按页重建（源书签标题能映射则沿用，否则 `Page N`）。
+- 限制：页面级注释（`/Annots`）不做深拷贝；`reorder` 会重建 `/Info`（`rotate` 保留）；不支持加密 PDF。
+
+### 打印样式与批量页面设置（`cad_plot_style`）
+```text
+cad_plot_style {action:"list"}                                    # 本机可用 .ctb/.stb
+cad_plot_style {action:"check"}                                   # 只读当前图纸的布局打印设置
+cad_plot_style {action:"apply", style:"monochrome.ctb", layouts:["all"], save:true}
+cad_plot_style {action:"apply", paths:["图纸/01.dwg","图纸/02.dwg"],
+  style:"monochrome.ctb", save:true}                              # 批量：逐张备份→打开→设置→保存→关闭
+```
+- 设置的是布局页面设置里的 `StyleSheet`（打印样式表）与 `PlotWithPlotStyles`、`PlotWithLineweights`、`ScaleLineweights`、`ShowPlotStyles`；`paper`（A0–A4）与 `orientation` 可选。
+- 交 PDF 前套 `monochrome.ctb`，之后 `cad_file export_pdf` / `cad_batch_plot` 出图就是黑白；`grayscale.ctb` 出灰度；`"none"` 清空样式。
+- `paths` 批量会逐张备份（`中间/备份`）、打开、设置、保存并关闭自己打开的文档；已经在 AutoCAD 中打开的图纸复用并给 warning；当前图纸默认只改内存（`save=true` 才存盘）。
+- 限制：CTB/STB 必须与图纸的 `PSTYLEMODE` 一致（CTB 图用 STB 样式会 warning，需要先 `CONVERTPSTYLES`）；`paper` 依赖布局现有打印设备支持该 ISO 图幅，不支持时按布局 warning（工程上不会擅自更换打印设备）；样式按打印样式目录里的文件名大小写不敏感匹配。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
@@ -617,6 +645,8 @@ cad_package {paths:[...], name:"减速器-交付", coverTitle:"减速器课程�
 - `cad_package` 的 `watermark` 只支持 Latin-1 字符；页码/水印会叠加到最终 PDF 的所有页（含封面和目录页）。
 - 面板内嵌 PDF 预览依赖浏览器自带 PDF 查看器：桌面壳或部分环境不显示时，用「下载」或「在浏览器中打开」；面板本身不生成 PDF 缩略图。
 - 面板缩略图只对 `cad_preview` 的 PNG 可直接显示；`cad_batch_plot` / `export_pdf` 的 PDF 不能在面板内渲染，卡片里提供下载（`?download=1` 走 attachment），桌面端不提供新窗口。面板依赖 Web GUI，桌面端 file:// 页面不适用。
+- `cad_pdf` 的 `rotate`/`reorder` 只做页面级变换：页面注释不深拷贝、不支持加密 PDF、重排会重建 `/Info`；书签层级会压平为一级。
+- `cad_plot_style` 的 `style` 只改布局页面设置，不改图层/图元的打印样式名；`PSTYLEMODE` 不匹配（CTB 图套 STB）时 COM 会逐布局拒绝，需先 `CONVERTPSTYLES`；`paper` 需要布局的打印设备支持对应 ISO 图幅，否则只在结果里 warning。
 
 
 ## 安装与卸载

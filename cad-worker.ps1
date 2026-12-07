@@ -2393,15 +2393,21 @@ function Get-DocumentExtents {
     throw 'the drawing has no usable extents (it may be empty); batch plot needs model-space geometry'
 }
 
-function Get-PlotMediaPlan {
-    param([double]$WidthMm, [double]$HeightMm, [string]$Override)
-    $sheets = @(
+# The ISO sheet table is shared by batch plotting (which detects the sheet from
+# the extents) and by the plot style op (which sets an explicit A0-A4 paper).
+function Get-PlotSheetTable {
+    return @(
         [ordered]@{ Name = 'A4'; Long = 297.0; Short = 210.0; Media = 'ISO_A4_(210.00_x_297.00_MM)' },
         [ordered]@{ Name = 'A3'; Long = 420.0; Short = 297.0; Media = 'ISO_A3_(420.00_x_297.00_MM)' },
         [ordered]@{ Name = 'A2'; Long = 594.0; Short = 420.0; Media = 'ISO_A2_(594.00_x_420.00_MM)' },
         [ordered]@{ Name = 'A1'; Long = 841.0; Short = 594.0; Media = 'ISO_A1_(841.00_x_594.00_MM)' },
         [ordered]@{ Name = 'A0'; Long = 1189.0; Short = 841.0; Media = 'ISO_A0_(1189.00_x_841.00_MM)' }
     )
+}
+
+function Get-PlotMediaPlan {
+    param([double]$WidthMm, [double]$HeightMm, [string]$Override)
+    $sheets = Get-PlotSheetTable
     if ($Override) {
         return [ordered]@{ Media = $Override; Detected = $null; PlotSheet = $null; TooLarge = $false }
     }
@@ -2643,6 +2649,573 @@ function Op-BatchPlot {
         results   = $results
         failures  = $failures
         closed    = $closed
+        elapsedMs = [int]$clock.ElapsedMilliseconds
+    }
+}
+
+# ---------------------------------------------------------------- plot styles
+# Plot style tables (CTB/STB), lineweights and the page setup are plain ActiveX
+# properties on Layout, so this op needs no plotting and never touches the
+# drawing geometry. No dialog or command-line prompt is involved.
+#
+# Style files are looked up in the folders AutoCAD itself searches: the printer
+# style sheet path from Preferences, the per-user roaming profile
+# (%APPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Plotters\Plot Styles) and the
+# install folders found through the registry and Program Files.
+
+function Add-PlotStyleDir {
+    param($List, $Seen, [string]$Path)
+    if (-not $Path) { return }
+    $dir = $Path.Trim().Trim('"')
+    if (-not $dir) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+        $resolved = (Resolve-Path -LiteralPath $dir).Path
+    } catch { return }
+    if (-not $resolved) { return }
+    if (-not $Seen.Add($resolved)) { return }
+    $List.Add($resolved)
+}
+
+function Get-PlotStyleCatalog {
+    param($App)
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $seenDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    # 1) The search path AutoCAD uses for printer style sheets (semicolon separated).
+    if ($null -ne $App) {
+        try {
+            $searchPath = [string](Com -TimeoutMs 5000 -Block { $App.Preferences.Files.PrinterStyleSheetPath }).Value
+            foreach ($part in @($searchPath -split ';')) { Add-PlotStyleDir -List $dirs -Seen $seenDirs -Path $part }
+        } catch { }
+    }
+
+    # 2) Per-user roaming profile, e.g.
+    #    %APPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Plotters\Plot Styles
+    if ($env:APPDATA) {
+        $autodeskRoot = Join-Path $env:APPDATA 'Autodesk'
+        if (Test-Path -LiteralPath $autodeskRoot) {
+            $products = New-Object System.Collections.Generic.List[string]
+            foreach ($name in @('AutoCAD 2026', 'AutoCAD 2025', 'AutoCAD 2024')) { $products.Add((Join-Path $autodeskRoot $name)) }
+            try {
+                foreach ($item in @(Get-ChildItem -LiteralPath $autodeskRoot -Directory -Filter 'AutoCAD*' -ErrorAction SilentlyContinue)) {
+                    if ($products -notcontains $item.FullName) { $products.Add($item.FullName) }
+                }
+            } catch { }
+            foreach ($product in $products) {
+                if (-not (Test-Path -LiteralPath $product)) { continue }
+                try {
+                    foreach ($release in @(Get-ChildItem -LiteralPath $product -Directory -Filter 'R*' -ErrorAction SilentlyContinue)) {
+                        try {
+                            foreach ($language in @(Get-ChildItem -LiteralPath $release.FullName -Directory -ErrorAction SilentlyContinue)) {
+                                Add-PlotStyleDir -List $dirs -Seen $seenDirs -Path (Join-Path $language.FullName 'Plotters\Plot Styles')
+                            }
+                        } catch { }
+                    }
+                } catch { }
+            }
+        }
+    }
+
+    # 3) Install folders: the registry install locations first (this build lives
+    #    in D:\Program Files\AutoCAD 2026), then the usual Program Files layouts.
+    foreach ($hive in @('HKLM:\SOFTWARE\Autodesk\AutoCAD', 'HKCU:\SOFTWARE\Autodesk\AutoCAD')) {
+        if (-not (Test-Path -LiteralPath $hive)) { continue }
+        try {
+            foreach ($release in @(Get-ChildItem -LiteralPath $hive -ErrorAction SilentlyContinue)) {
+                foreach ($product in @(Get-ChildItem -LiteralPath $release.PSPath -ErrorAction SilentlyContinue)) {
+                    $location = ''
+                    try { $location = [string](Get-ItemProperty -LiteralPath $product.PSPath -ErrorAction Stop).AcadLocation } catch { }
+                    if ($location) { Add-PlotStyleDir -List $dirs -Seen $seenDirs -Path (Join-Path $location 'Plotters\Plot Styles') }
+                }
+            }
+        } catch { }
+    }
+    $programRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432)) {
+        if (-not $root) { continue }
+        if ($programRoots -notcontains $root) { $programRoots.Add($root) }
+        try {
+            $autodesk = Join-Path $root 'Autodesk'
+            if ($programRoots -notcontains $autodesk) { $programRoots.Add($autodesk) }
+        } catch { }
+    }
+    if (Test-Path -LiteralPath 'D:\Program Files\AutoCAD 2026') { $programRoots.Add('D:\Program Files\AutoCAD 2026') }
+    foreach ($root in $programRoots) {
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        try {
+            foreach ($item in @(Get-ChildItem -LiteralPath $root -Directory -Filter 'AutoCAD*' -ErrorAction SilentlyContinue)) {
+                Add-PlotStyleDir -List $dirs -Seen $seenDirs -Path (Join-Path $item.FullName 'Plotters\Plot Styles')
+            }
+        } catch { }
+    }
+
+    $ctb = New-Object System.Collections.Generic.List[string]
+    $stb = New-Object System.Collections.Generic.List[string]
+    $files = @{}
+    foreach ($dir in $dirs) {
+        try {
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+                $extension = [System.IO.Path]::GetExtension($file.Name).ToLowerInvariant()
+                if ($extension -ne '.ctb' -and $extension -ne '.stb') { continue }
+                if ($files.ContainsKey($file.Name)) { continue }
+                $files[$file.Name] = $file.FullName
+                if ($extension -eq '.ctb') { $ctb.Add($file.Name) } else { $stb.Add($file.Name) }
+            }
+        } catch { }
+    }
+    return [pscustomobject]@{
+        dirs  = @($dirs)
+        ctb   = @($ctb | Sort-Object)
+        stb   = @($stb | Sort-Object)
+        files = $files
+    }
+}
+
+function Get-LayoutPlotSettings {
+    param($Layout)
+    $name = ''
+    try { $name = [string](Com { $Layout.Name }).Value } catch { }
+    $style = ''
+    try { $style = [string](Com { $Layout.StyleSheet }).Value } catch { }
+    $withPlotStyles = $null
+    try { $withPlotStyles = [bool](Com { $Layout.PlotWithPlotStyles }).Value } catch { }
+    $withLineweights = $null
+    try { $withLineweights = [bool](Com { $Layout.PlotWithLineweights }).Value } catch { }
+    $scaledLineweights = $null
+    try { $scaledLineweights = [bool](Com { $Layout.ScaleLineweights }).Value } catch { }
+    $showPlotStyles = $null
+    try { $showPlotStyles = [bool](Com { $Layout.ShowPlotStyles }).Value } catch { }
+    $media = ''
+    try { $media = [string](Com { $Layout.CanonicalMediaName }).Value } catch { }
+    $rotation = $null
+    try { $rotation = [int](Com { $Layout.PlotRotation }).Value } catch { }
+    return [ordered]@{
+        name                = $name
+        style               = $style
+        plotWithPlotStyles  = $withPlotStyles
+        plotWithLineweights = $withLineweights
+        scaleLineweights    = $scaledLineweights
+        showPlotStyles      = $showPlotStyles
+        canonicalMediaName  = $media
+        plotRotation        = $rotation
+    }
+}
+
+function Test-LayoutPlotChanged {
+    param($Before, $After)
+    foreach ($key in @('style', 'plotWithPlotStyles', 'plotWithLineweights', 'scaleLineweights', 'showPlotStyles', 'canonicalMediaName', 'plotRotation')) {
+        $old = $Before[$key]
+        $new = $After[$key]
+        if ($null -eq $old -and $null -eq $new) { continue }
+        if ($null -eq $old -or $null -eq $new) { return $true }
+        if ([string]$old -ne [string]$new) { return $true }
+    }
+    return $false
+}
+
+function Op-PlotStyle {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $action = 'list'
+    if ($null -ne $a.action -and ([string]$a.action).Trim()) { $action = ([string]$a.action).Trim().ToLowerInvariant() }
+    if (@('list', 'check', 'apply') -notcontains $action) {
+        throw ("action must be list, check or apply (got '" + [string]$a.action + "')")
+    }
+    $dryRun = $false
+    if ($null -ne $a.dryRun) { $dryRun = [bool]$a.dryRun }
+
+    $styleText = ''
+    if ($null -ne $a.style) { $styleText = ([string]$a.style).Trim() }
+    $styleValue = $null
+    if ($styleText) { $styleValue = $styleText }
+
+    $catalog = $null
+    $stylesPayload = $null
+    if ($action -ne 'check') {
+        $catalog = Get-PlotStyleCatalog -App $App
+        $stylesPayload = [ordered]@{ dirs = @($catalog.dirs); ctb = @($catalog.ctb); stb = @($catalog.stb) }
+    }
+    if ($action -eq 'list') {
+        return [ordered]@{
+            action    = 'list'
+            style     = $styleValue
+            files     = @()
+            styles    = $stylesPayload
+            failures  = @()
+            closed    = @()
+            dryRun    = $dryRun
+            elapsedMs = [int]$clock.ElapsedMilliseconds
+        }
+    }
+
+    # Validate the requested style once, before any drawing is opened: a bad
+    # style name must not leave a batch of drawings modified.
+    $clearStyle = $false
+    $resolvedStyle = ''
+    if ($action -eq 'apply') {
+        if (-not $styleText) {
+            throw 'style is required for apply: pass a .ctb/.stb file name (for example monochrome.ctb), or "none" to clear the layout style sheet'
+        }
+        if ($styleText -ieq 'none') {
+            $clearStyle = $true
+        } else {
+            $matchName = $null
+            $styleHasExtension = $styleText.Contains('.')
+            foreach ($list in @($catalog.ctb, $catalog.stb)) {
+                foreach ($candidate in @($list)) {
+                    if ($matchName) { break }
+                    if ($candidate.Equals($styleText, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $matchName = $candidate
+                    } elseif (-not $styleHasExtension -and [System.IO.Path]::GetFileNameWithoutExtension($candidate).Equals($styleText, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        # "monochrome" is accepted as shorthand for monochrome.ctb.
+                        $matchName = $candidate
+                    }
+                }
+                if ($matchName) { break }
+            }
+            if ($null -eq $matchName) {
+                $available = @($catalog.ctb) + @($catalog.stb)
+                throw ("plot style '" + $styleText + "' was not found in the plot style folders (" + (@($catalog.dirs) -join '; ') + '). Available styles: ' + ($available -join ', '))
+            }
+            $resolvedStyle = [string]$matchName
+        }
+    }
+
+    # Target documents: paths (DWG files), drawings (names of open drawings), or
+    # the active drawing when neither is given.
+    $requests = New-Object System.Collections.Generic.List[object]
+    $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($a.paths) {
+        foreach ($value in @($a.paths)) {
+            $item = ([string]$value).Trim()
+            if (-not $item) { continue }
+            $full = $item
+            try { $full = [System.IO.Path]::GetFullPath($item) } catch { $full = $item }
+            if ($seenPaths.Add($full)) { $requests.Add([ordered]@{ kind = 'path'; name = $full }) }
+        }
+    }
+    if ($a.drawings) {
+        foreach ($value in @($a.drawings)) {
+            $item = ([string]$value).Trim()
+            if ($item) { $requests.Add([ordered]@{ kind = 'drawing'; name = $item }) }
+        }
+    }
+    $currentOnly = ($requests.Count -eq 0)
+    if ($currentOnly) { $requests.Add([ordered]@{ kind = 'current'; name = '' }) }
+
+    # Batch targets are saved by default. The active drawing is only saved when
+    # asked for, so a plain call cannot rewrite the drawing someone is editing.
+    $save = -not $currentOnly
+    if ($null -ne $a.save) { $save = [bool]$a.save }
+    $backupDir = ''
+    if ($null -ne $a.backupDir -and ([string]$a.backupDir).Trim()) {
+        $backupDir = ([string]$a.backupDir).Trim()
+        try { $backupDir = [System.IO.Path]::GetFullPath($backupDir) } catch { }
+    }
+
+    # layouts: all by default; names are matched case-insensitively and a missing
+    # one only warns, so a renamed layout does not abort a whole batch.
+    $requestedLayouts = New-Object System.Collections.Generic.List[string]
+    $hasAll = $false
+    if ($null -ne $a.layouts) {
+        foreach ($value in @($a.layouts)) {
+            $name = ([string]$value).Trim()
+            if (-not $name) { continue }
+            if ($name -ieq 'all') { $hasAll = $true } else { $requestedLayouts.Add($name) }
+        }
+    }
+    $wantAll = ($hasAll -or $requestedLayouts.Count -eq 0)
+
+    # paper: A0-A4 maps to the same canonical media names the batch plot uses; a
+    # full canonical name is passed through so non-ISO sheets stay usable.
+    $mediaName = ''
+    if ($null -ne $a.paper -and ([string]$a.paper).Trim()) {
+        $paperText = ([string]$a.paper).Trim()
+        $sheetTable = Get-PlotSheetTable
+        $matchedSheet = $null
+        foreach ($sheet in $sheetTable) {
+            if ($paperText -eq [string]$sheet.Name) { $matchedSheet = $sheet; break }
+        }
+        if ($null -eq $matchedSheet) {
+            $sheetMatch = [regex]::Match($paperText.ToUpperInvariant(), 'A[0-4]')
+            if ($sheetMatch.Success) {
+                foreach ($sheet in $sheetTable) {
+                    if ([string]$sheet.Name -eq $sheetMatch.Value) { $matchedSheet = $sheet; break }
+                }
+            }
+        }
+        if ($null -ne $matchedSheet) {
+            $mediaName = [string]$matchedSheet.Media
+        } elseif ($paperText.Contains('(') -or $paperText -like '*_MM*') {
+            $mediaName = $paperText
+        } else {
+            throw ("paper must be A0, A1, A2, A3, A4 or an AutoCAD canonical media name (got '" + $paperText + "')")
+        }
+    }
+
+    # PlotRotation enum: 0 = 0 deg, 1 = 90 deg, 2 = 180 deg, 3 = 270 deg.
+    $rotationValue = $null
+    if ($null -ne $a.orientation -and ([string]$a.orientation).Trim()) {
+        $orientationText = ([string]$a.orientation).Trim().ToLowerInvariant()
+        if (@('landscape', 'l', 'horizontal') -contains $orientationText) { $rotationValue = 0 }
+        elseif (@('portrait', 'p', 'vertical') -contains $orientationText) { $rotationValue = 1 }
+        else { throw ("orientation must be landscape or portrait (got '" + [string]$a.orientation + "')") }
+    }
+
+    # Null means "leave the current value alone"; false is a real value.
+    $withPlotStyles = $null
+    if ($null -ne $a.plotWithPlotStyles) { $withPlotStyles = [bool]$a.plotWithPlotStyles }
+    $withLineweights = $null
+    if ($null -ne $a.plotWithLineweights) { $withLineweights = [bool]$a.plotWithLineweights }
+    $scaledLineweights = $null
+    if ($null -ne $a.scaleLineweights) { $scaledLineweights = [bool]$a.scaleLineweights }
+    $showPlotStyles = $null
+    if ($null -ne $a.showPlotStyles) { $showPlotStyles = [bool]$a.showPlotStyles }
+
+    $previousDoc = $null
+    try { $previousDoc = $App.ActiveDocument } catch { }
+    $openedDocs = New-Object System.Collections.Generic.List[object]
+    $files = New-Object System.Collections.Generic.List[object]
+    $failures = New-Object System.Collections.Generic.List[object]
+    $closed = @()
+
+    foreach ($request in $requests) {
+        $target = $request.name
+        if ($request.kind -eq 'current') { $target = 'the active drawing' }
+        try {
+            $doc = $null
+            $openedByTool = $false
+            if ($request.kind -eq 'current') {
+                $doc = Get-AcadDocument -App $App
+            } elseif ($request.kind -eq 'drawing') {
+                $doc = Find-OpenDocument -App $App -Name $request.name
+                if ($null -eq $doc) {
+                    $openNames = @()
+                    $docCount = [int](Com { $App.Documents.Count }).Value
+                    for ($di = 0; $di -lt $docCount; $di++) { $openNames += [string](Com { $App.Documents.Item($di).Name }).Value }
+                    throw ("no open drawing matches '" + $request.name + "'. Open drawings: " + ($openNames -join ', ') + '. Open the file first or pass it in paths.')
+                }
+            } else {
+                $fullPath = $request.name
+                if (-not (Test-Path -LiteralPath $fullPath)) { throw ('file not found: ' + $fullPath) }
+                $existing = Find-OpenDocument -App $App -Name $fullPath
+                if ($null -ne $existing) {
+                    $doc = $existing
+                    Warn ('the drawing is already open in AutoCAD, so the in-memory copy is updated: ' + $fullPath)
+                } else {
+                    $opened = Open-DocumentByPath -App $App -Path $fullPath
+                    $doc = $opened.Document
+                    $openedByTool = $opened.Opened
+                    if ($null -eq $doc) {
+                        Start-Sleep -Milliseconds 400
+                        try { $doc = Get-AcadDocument -App $App } catch { $doc = $null }
+                    }
+                    if ($null -eq $doc) { throw ('could not activate ' + $fullPath) }
+                    if ($openedByTool) { $openedDocs.Add($doc) }
+                }
+            }
+            if ($null -eq $doc) { throw ('could not resolve a drawing for ' + $target) }
+            $null = Com { $App.ActiveDocument = $doc }
+            $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
+            # Remember this before the layout changes below: the save warning must
+            # only report changes the caller brought in, not our own edit.
+            $cleanBeforeEdit = $true
+            try { $cleanBeforeEdit = [bool](Com { $doc.Saved }).Value } catch { }
+            $fullName = ''
+            try { $fullName = [string](Com { $doc.FullName }).Value } catch { }
+            $displayName = ''
+            try { $displayName = [string](Com { $doc.Name }).Value } catch { }
+            if (-not $fullName) { $fullName = $displayName }
+
+            # Layouts are walked in collection order, so Model (index 0) comes first.
+            $layoutsCollection = (Com { $doc.Layouts }).Value
+            $layoutCount = [int](Com { $layoutsCollection.Count }).Value
+            $availableNames = @()
+            for ($li = 0; $li -lt $layoutCount; $li++) {
+                $probe = (Com { $layoutsCollection.Item($li) }).Value
+                $probeName = ''
+                try { $probeName = [string](Com { $probe.Name }).Value } catch { }
+                $availableNames += $probeName
+            }
+            $chosenIndices = New-Object System.Collections.Generic.List[int]
+            if ($wantAll) {
+                for ($li = 0; $li -lt $layoutCount; $li++) { $chosenIndices.Add($li) }
+            } else {
+                foreach ($wanted in $requestedLayouts) {
+                    $foundIndex = -1
+                    for ($li = 0; $li -lt $layoutCount; $li++) {
+                        if ([string]$availableNames[$li] -eq $wanted) { $foundIndex = $li; break }
+                    }
+                    if ($foundIndex -lt 0) {
+                        Warn ('layout ' + $wanted + ' does not exist in ' + $displayName + '; available layouts: ' + ($availableNames -join ', '))
+                    } elseif (-not $chosenIndices.Contains($foundIndex)) {
+                        $chosenIndices.Add($foundIndex)
+                    }
+                }
+                if ($chosenIndices.Count -eq 0) {
+                    throw ('none of the requested layouts exists in ' + $displayName + ' (available: ' + ($availableNames -join ', ') + ')')
+                }
+            }
+
+            $backup = $null
+            if ($action -eq 'apply' -and -not $dryRun -and $backupDir) {
+                try { $backup = Backup-Document -Document $doc -BackupDir $backupDir }
+                catch { Warn ('backup before the plot style update: ' + $_.Exception.Message) }
+            }
+
+            # A color-dependent style cannot be assigned to a drawing that uses
+            # named plot styles (and the other way round). COM cannot change that
+            # mode, so warn once here instead of only failing per layout.
+            if ($action -eq 'apply' -and -not $dryRun -and $resolvedStyle) {
+                $styleExtension = [System.IO.Path]::GetExtension($resolvedStyle).ToLowerInvariant()
+                $styleMode = $null
+                try { $styleMode = (Com -TimeoutMs 5000 -Block { $doc.GetVariable('PSTYLEMODE') }).Value } catch { }
+                if ($null -ne $styleMode) {
+                    if ($styleExtension -eq '.ctb' -and [int]$styleMode -ne 1) {
+                        Warn ($displayName + ' uses named plot style tables (PSTYLEMODE=0), so assigning ' + $resolvedStyle + ' may be rejected; run CONVERTPSTYLES to make the drawing color-dependent.')
+                    } elseif ($styleExtension -eq '.stb' -and [int]$styleMode -ne 0) {
+                        Warn ($displayName + ' uses color-dependent plot style tables (PSTYLEMODE=1), so assigning ' + $resolvedStyle + ' may be rejected; run CONVERTPSTYLES to make the drawing use named plot styles.')
+                    }
+                }
+            }
+
+            $layoutResults = New-Object System.Collections.Generic.List[object]
+            $anyChange = $false
+            foreach ($index in $chosenIndices) {
+                $layout = (Com { $layoutsCollection.Item($index) }).Value
+                $before = Get-LayoutPlotSettings -Layout $layout
+                $layoutErrors = New-Object System.Collections.Generic.List[string]
+                if ($action -eq 'apply' -and -not $dryRun) {
+                    $styleTarget = $resolvedStyle
+                    if ($clearStyle) { $styleTarget = '' }
+                    try { $null = (Com -TimeoutMs 10000 -Block { $layout.StyleSheet = $styleTarget }).Value }
+                    catch { $layoutErrors.Add('style: ' + $_.Exception.Message) }
+                    if ($null -ne $withPlotStyles) {
+                        try { $null = (Com { $layout.PlotWithPlotStyles = [bool]$withPlotStyles }).Value }
+                        catch { $layoutErrors.Add('plotWithPlotStyles: ' + $_.Exception.Message) }
+                    }
+                    if ($null -ne $withLineweights) {
+                        try { $null = (Com { $layout.PlotWithLineweights = [bool]$withLineweights }).Value }
+                        catch { $layoutErrors.Add('plotWithLineweights: ' + $_.Exception.Message) }
+                    }
+                    if ($null -ne $scaledLineweights) {
+                        try { $null = (Com { $layout.ScaleLineweights = [bool]$scaledLineweights }).Value }
+                        catch { $layoutErrors.Add('scaleLineweights: ' + $_.Exception.Message) }
+                    }
+                    if ($null -ne $showPlotStyles) {
+                        try { $null = (Com { $layout.ShowPlotStyles = [bool]$showPlotStyles }).Value }
+                        catch { $layoutErrors.Add('showPlotStyles: ' + $_.Exception.Message) }
+                    }
+                    if ($mediaName) {
+                        try { $null = (Com -TimeoutMs 10000 -Block { $layout.CanonicalMediaName = $mediaName }).Value }
+                        catch {
+                            # A layout's canonical media names belong to its plot
+                            # device: a Windows printer rejects the ISO names of
+                            # DWG To PDF.pc3, so name the device in the warning.
+                            $deviceName = ''
+                            try { $deviceName = [string](Com -TimeoutMs 3000 -Block { $layout.ConfigName }).Value } catch { }
+                            $deviceText = 'the current plot device'
+                            if ($deviceName) { $deviceText = ("plot device '" + $deviceName + "'") }
+                            $layoutErrors.Add('paper: ' + $deviceText + ' rejected the canonical media name ' + $mediaName + ' (' + $_.Exception.Message + '). A device that supports ISO sheets (for example DWG To PDF.pc3) is required for an A0-A4 paper setting.')
+                        }
+                    }
+                    if ($null -ne $rotationValue) {
+                        try { $null = (Com { $layout.PlotRotation = [int]$rotationValue }).Value }
+                        catch { $layoutErrors.Add('orientation: ' + $_.Exception.Message) }
+                    }
+                }
+                # Read the values back: a rejected assignment keeps the old value,
+                # and the caller has to see the state the layout really has.
+                $after = $before
+                if ($action -eq 'apply' -and -not $dryRun) { $after = Get-LayoutPlotSettings -Layout $layout }
+                $layoutResults.Add([ordered]@{
+                        name                = $after.name
+                        style               = $after.style
+                        plotWithPlotStyles  = $after.plotWithPlotStyles
+                        plotWithLineweights = $after.plotWithLineweights
+                        scaleLineweights    = $after.scaleLineweights
+                        showPlotStyles      = $after.showPlotStyles
+                        canonicalMediaName  = $after.canonicalMediaName
+                        plotRotation        = $after.plotRotation
+                    })
+                foreach ($message in $layoutErrors) {
+                    Warn ('layout ' + [string]$after.name + ' in ' + $displayName + ': ' + $message)
+                }
+                # A rejected assignment keeps its old value, but the assignments
+                # that did succeed are real changes and must be saved.
+                if ($action -eq 'apply' -and -not $dryRun) {
+                    if (Test-LayoutPlotChanged -Before $before -After $after) { $anyChange = $true }
+                }
+            }
+
+            $saved = $false
+            $saveSkipped = $null
+            if ($action -eq 'apply' -and -not $dryRun -and $save) {
+                if (-not $anyChange) {
+                    $saveSkipped = 'nothing to save: every selected layout already has these settings'
+                } elseif (-not $fullName -or -not (Test-Path -LiteralPath $fullName)) {
+                    $saveSkipped = 'the drawing has never been saved, so the plot style settings stay in memory only'
+                    Warn ($displayName + ': ' + $saveSkipped)
+                } else {
+                    if (-not $cleanBeforeEdit) { Warn ('drawing ' + $fullName + ' had unsaved changes before the plot style update; saving it will also save those changes') }
+                    try {
+                        $null = (Com -TimeoutMs 60000 -Block { $doc.Save() }).Value
+                        $saved = $true
+                    } catch { Warn ('saving ' + $fullName + ' failed: ' + $_.Exception.Message) }
+                }
+            } elseif ($action -eq 'apply' -and -not $dryRun -and -not $save) {
+                $saveSkipped = 'save=false keeps the plot style settings in memory only'
+            }
+
+            $files.Add([ordered]@{
+                    path         = $fullName
+                    name         = $displayName
+                    openedByTool = $openedByTool
+                    saved        = $saved
+                    changed      = ($action -eq 'apply' -and -not $dryRun -and $anyChange)
+                    layouts      = $layoutResults
+                    backup       = $backup
+                    saveSkipped  = $saveSkipped
+                })
+        } catch {
+            $detail = [ordered]@{ target = $target; error = $_.Exception.Message }
+            try { $detail.line = $_.InvocationInfo.ScriptLineNumber } catch { }
+            $failures.Add($detail)
+            Warn ('plot style ' + $action + ' failed for ' + $target + ': ' + $_.Exception.Message)
+        }
+    }
+
+    if ($null -ne $previousDoc) {
+        try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { Warn ('could not restore the active drawing: ' + $_.Exception.Message) }
+    }
+    foreach ($openedDoc in $openedDocs) {
+        try {
+            $openedName = [string](Com { $openedDoc.Name }).Value
+            $null = (Com -TimeoutMs 15000 -Block { $openedDoc.Close($false) }).Value
+            $closed += $openedName
+        } catch {
+            Warn ('could not close a drawing opened for the plot style update: ' + $_.Exception.Message)
+        }
+        Start-Sleep -Milliseconds 300
+    }
+
+    # One failed target is an error (a typo in a drawing name must not look like
+    # success); in a batch the other documents are still processed and the
+    # failures are reported with the warnings.
+    if ($files.Count -eq 0 -and $failures.Count -gt 0) {
+        throw ('plot style ' + $action + ' did not touch any drawing. ' + ([string]$failures[0].error))
+    }
+
+    return [ordered]@{
+        action    = $action
+        style     = $styleValue
+        files     = $files
+        styles    = $stylesPayload
+        failures  = $failures
+        closed    = $closed
+        dryRun    = $dryRun
+        save      = $save
         elapsedMs = [int]$clock.ElapsedMilliseconds
     }
 }
@@ -5790,6 +6363,7 @@ function Invoke-CadRequest {
             'bom' { $data = Op-Bom $app $a }
             'standard' { $data = Op-Standard $app $a }
             'layouts' { $data = Op-Layouts $app $a }
+            'plot_style' { $data = Op-PlotStyle $app $a }
             'bom_apply' { $data = Op-BomApply $app $a }
             default { throw "unknown op: $op" }
         }

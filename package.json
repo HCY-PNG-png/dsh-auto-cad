@@ -1,8 +1,8 @@
 {
   "name": "dsh-auto-cad",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "private": true,
-  "description": "DeepSeek Harness 插件：通过 COM 驱动本机 AutoCAD 2026，提供查询、绘图、编辑、预览、体检、清理、字体检查、批量属性、剖面线、GB 符号、批量文字、GB 标准模板、明细表导出 CSV/Excel 与从 CSV/Excel 回写、PDF 工具/水印/封面目录页、交付包（可加封面目录水印页码）、模型/布局批量出图、布局视口、图框、版本转换、两版对比、批量重命名、自检和带当前任务、任务分组与 PDF 内嵌预览的 CAD 出图面板。",
+  "description": "DeepSeek Harness 插件：通过 COM 驱动本机 AutoCAD 2026，提供查询、绘图、编辑、预览、体检、清理、字体检查、批量属性、剖面线、GB 符号、批量文字、GB 标准模板、明细表导出 CSV/Excel 与从 CSV/Excel 回写、PDF 工具（合并/拆分/旋转/重排/水印/封面目录页）、打印样式（CTB/STB 黑白）与批量页面设置、交付包（可加封面目录水印页码）、模型/布局批量出图、布局视口、图框、版本转换、两版对比、批量重命名、自检和带当前任务、任务分组与 PDF 内嵌预览的 CAD 出图面板。",
   "type": "module",
   "main": "index.js",
   "exports": {
