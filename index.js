@@ -1,0 +1,5343 @@
+/**
+ * AutoCAD 2026 bridge for DeepSeek Harness.
+ *
+ * Registers the `cad_*` tool family. Every call serializes one request into a
+ * temporary JSON file and runs `cad-worker.ps1` in Windows PowerShell 5.1, which
+ * talks to the drawing through AutoCAD's COM automation server and prints one
+ * JSON line. Keeping the COM work in PowerShell leaves this module free of
+ * native dependencies and keeps the bridge usable from any Host build.
+ */
+
+import { spawn } from 'node:child_process'
+import {
+  accessSync,
+  constants as FsConstants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createTextPdfPage, cropPdf, extractPdfPages, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, stampPdf } from './pdf-tools.js'
+
+export const name = 'dsh-auto-cad'
+export const inject = ['tools']
+
+const packageDir = path.dirname(fileURLToPath(import.meta.url))
+const workerPath = path.join(packageDir, 'cad-worker.ps1')
+
+/** Non-PowerShell values ignored for DSH_AUTO_CAD_SHELL, kept for diagnostics. */
+let rejectedShellOverride = null
+
+/** Captured in apply() so tools can reach the optional workingDirectory service. */
+let pluginCtx = null
+
+/**
+ * Pick the shell that runs the worker. PowerShell 7 is preferred when it is
+ * installed, and Windows PowerShell 5.1 is the fallback.
+ * `DSH_AUTO_CAD_SHELL` can force a choice: an executable path, "pwsh"/"7"/"core",
+ * or "powershell"/"5.1"/"5"/"desktop".
+ * @returns {{engine: string, label: string, path: string}} the chosen shell.
+ */
+function resolveShell() {
+  const windowsPowerShell = path.join(
+    process.env.SystemRoot ?? 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  )
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'
+  const pwshCandidates = [
+    path.join(programFiles, 'PowerShell', '7', 'pwsh.exe'),
+    path.join(programFiles, 'PowerShell', '7-preview', 'pwsh.exe'),
+    path.join(process.env.ProgramW6432 ?? programFiles, 'PowerShell', '7', 'pwsh.exe'),
+  ]
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (entry) pwshCandidates.push(path.join(entry, 'pwsh.exe'))
+  }
+  const pwshPath = pwshCandidates.find((candidate) => {
+    try { return existsSync(candidate) } catch { return false }
+  })
+  const pwshAvailable = Boolean(pwshPath)
+  const pwsh = pwshPath
+    ? { engine: 'pwsh', label: 'PowerShell 7', path: pwshPath, pwshAvailable }
+    : null
+  const windows = { engine: 'windows-powershell', label: 'Windows PowerShell 5.1', path: windowsPowerShell, pwshAvailable }
+
+  const override = (process.env.DSH_AUTO_CAD_SHELL ?? '').trim()
+  if (override) {
+    const lowered = override.toLowerCase()
+    if (['pwsh', '7', 'core'].includes(lowered)) {
+      if (pwsh) return pwsh
+    } else if (['powershell', '5.1', '5', 'desktop'].includes(lowered)) {
+      return windows
+    } else if (existsSync(override)) {
+      const baseName = path.basename(override).toLowerCase()
+      if (baseName.startsWith('pwsh')) {
+        return { engine: 'pwsh', label: 'PowerShell 7', path: override, pwshAvailable }
+      }
+      if (baseName.startsWith('powershell')) return windows
+      // A bash.exe / sh.exe / node.exe path is not a PowerShell interpreter.
+      // Keep the default so the plugin still works, and report the ignored value.
+      rejectedShellOverride = { path: override, name: path.basename(override) }
+    }
+  }
+  return pwsh ?? windows
+}
+
+const shell = resolveShell()
+const powershellPath = shell.path
+if (rejectedShellOverride) {
+  console.warn(`[dsh-auto-cad] DSH_AUTO_CAD_SHELL=${rejectedShellOverride.path} 不是 PowerShell；`
+    + `插件只支持 pwsh.exe / powershell.exe，已忽略 ${rejectedShellOverride.name} 并继续使用 ${powershellPath}。`
+    + 'Git Bash / WSL 不能直接执行 cad-worker.ps1。')
+}
+
+/** Microsoft's official PowerShell-on-Windows installation page. */
+const PWSH7_DOWNLOAD_URL = 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows'
+const noticeScriptPath = path.join(packageDir, 'notify-pwsh7.ps1')
+const noticeMarkerPath = path.join(process.env.LOCALAPPDATA ?? tmpdir(), 'dsh-auto-cad', 'pwsh7-notice.json')
+/** "稍后提醒" waits this long before the recommendation is shown again. */
+const NOTICE_SNOOZE_MS = 14 * 24 * 60 * 60 * 1000
+/** Let the Host finish starting before a window appears over the desktop. */
+const NOTICE_DELAY_MS = 4000
+
+function readNoticeState() {
+  try { return JSON.parse(readFileSync(noticeMarkerPath, 'utf8')) } catch { return null }
+}
+
+/**
+ * True when the machine only has Windows PowerShell 5.1 and the user has not
+ * permanently dismissed the recommendation.
+ * `DSH_AUTO_CAD_NO_PWSH7_NOTICE=1` silences it.
+ * @returns whether the recommendation dialog should be shown.
+ */
+function shouldShowPwsh7Notice() {
+  if (process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE === '1') return false
+  if (process.platform !== 'win32') return false
+  if (shell.engine !== 'windows-powershell' || shell.pwshAvailable) return false
+  if (!existsSync(powershellPath) || !existsSync(noticeScriptPath)) return false
+  const state = readNoticeState()
+  if (!state) return true
+  if (state.state === 'never') return false
+  const shownAt = Date.parse(state.shownAt ?? '')
+  if (Number.isNaN(shownAt)) return true
+  return Date.now() - shownAt >= NOTICE_SNOOZE_MS
+}
+
+/**
+ * Show the recommendation as a native Windows dialog.
+ *
+ * A direct spawn from this process is not enough: a detached or stdio-ignored
+ * child has no usable console and PowerShell exits before the window appears.
+ * Instead a short-lived PowerShell runner starts the dialog with
+ * `Start-Process -WindowStyle Hidden`, which detaches it from the runner, hides
+ * the console, and keeps the window visible (the script re-shows it explicitly).
+ */
+function showPwsh7Notice() {
+  const contentPath = path.join(tmpdir(), `dsh-cad-notice-${process.pid}-${Date.now()}.json`)
+  const content = {
+    title: 'dsh-auto-cad',
+    heading: '建议安装 PowerShell 7',
+    message: 'dsh-auto-cad 检测到本机只有 Windows PowerShell 5.1。\n\n'
+      + 'PowerShell 7 是微软当前维护的版本，插件在它下面启动更快、COM 调用更稳定'
+      + '（同一批实测约快 1 倍），装好后会被自动优先使用，不需要改配置。\n\n'
+      + '注意：用哪个引擎在插件加载时就确定了。装完 PowerShell 7 后，请在插件页重载一次 '
+      + 'dsh-auto-cad（或重启 DSH），插件才会切换到 PowerShell 7，这条提示也会随之停止。\n\n'
+      + '下面是微软官方的安装说明（免费，含 MSI 与 winget 两种方式）。',
+    link: PWSH7_DOWNLOAD_URL,
+    // Shown without the scheme so the whole address fits on one line.
+    linkText: PWSH7_DOWNLOAD_URL.replace(/^https:\/\//, ''),
+    openText: '打开下载页面',
+    laterText: '稍后提醒',
+    neverText: '不再提示',
+    markerPath: noticeMarkerPath,
+  }
+  writeFileSync(contentPath, JSON.stringify(content), 'utf8')
+  // Record the attempt first: a crash or an immediate close still snoozes it.
+  try {
+    mkdirSync(path.dirname(noticeMarkerPath), { recursive: true })
+    writeFileSync(noticeMarkerPath, JSON.stringify({ state: 'later', shownAt: new Date().toISOString() }), 'utf8')
+  } catch { /* the dialog works without the marker, it just may reappear */ }
+
+  const quote = (value) => String(value).replace(/'/g, "''")
+  const launcher = [
+    `$exe = '${quote(powershellPath)}'`,
+    `$target = '${quote(noticeScriptPath)}'`,
+    `$argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $target + '"'`,
+    'Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Hidden',
+  ].join('; ')
+  const runner = spawn(
+    powershellPath,
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(launcher, 'utf16le').toString('base64')],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, DSH_CAD_NOTICE_CONTENT: contentPath },
+    },
+  )
+  runner.stdout.on('data', () => {})
+  runner.stderr.on('data', () => {})
+  runner.on('error', () => {})
+  runner.unref?.()
+}
+
+/** Model-facing cap on one rendered result; the worker already bounds its own lists. */
+const MAX_TEXT = 12000
+
+// ----------------------------------------------------------------- workspace
+// Deliverables and scratch drawings land in <session workspace>/<root>/<task>/
+// so a drawing session never scatters files across the project directory.
+
+const WORKSPACE_STATE_FILE = '.dsh-cad-workspace.json'
+const DELIVERABLE_SUBDIR = '交付'
+const TEST_SUBDIR = '中间'
+
+/** Root folder name under the workspace; override with DSH_AUTO_CAD_OUTPUT_DIR. */
+function outputRootName() {
+  const configured = (process.env.DSH_AUTO_CAD_OUTPUT_DIR ?? '').trim()
+  return configured || 'CAD输出'
+}
+
+/** Resolve the Session's working directory, falling back to the Host's cwd. */
+function resolveWorkspaceDir(exec) {
+  const service = pluginCtx?.get?.('workingDirectory')
+  try {
+    const session = exec?.agent?.session
+    if (service && session) return service.get(session)
+    if (service?.defaultDirectory) return service.defaultDirectory
+  } catch { /* fall through to cwd */ }
+  return process.cwd()
+}
+
+/** Make a task name safe to use as a Windows folder name. */
+function taskSlug(name) {
+  const cleaned = String(name ?? '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\u0000-\u001f]/g, '')
+    .replace(/[.\s]+$/g, '')
+    .trim()
+    .slice(0, 60)
+  return cleaned || '任务'
+}
+
+function workspacePaths(workspaceDir, taskName) {
+  const root = path.join(workspaceDir, outputRootName())
+  const slug = taskSlug(taskName)
+  const taskDir = path.join(root, slug)
+  return {
+    root,
+    task: slug,
+    taskDir,
+    deliverableDir: path.join(taskDir, DELIVERABLE_SUBDIR),
+    testDir: path.join(taskDir, TEST_SUBDIR),
+  }
+}
+
+function stateFilePath(root) {
+  return path.join(root, WORKSPACE_STATE_FILE)
+}
+
+function readWorkspaceState(root) {
+  try { return JSON.parse(readFileSync(stateFilePath(root), 'utf8')) } catch { return null }
+}
+
+function writeWorkspaceState(root, state) {
+  mkdirSync(root, { recursive: true })
+  writeFileSync(stateFilePath(root), JSON.stringify(state, null, 2), 'utf8')
+}
+
+/**
+ * Create (or reuse) one task folder with its 交付 / 中间 children and make it current.
+ * @returns the resolved paths plus whether the folder already existed.
+ */
+function ensureTask(workspaceDir, taskName) {
+  const paths = workspacePaths(workspaceDir, taskName)
+  const existed = existsSync(paths.taskDir)
+  mkdirSync(paths.deliverableDir, { recursive: true })
+  mkdirSync(paths.testDir, { recursive: true })
+  const state = readWorkspaceState(paths.root) ?? { version: 1, current: null, tasks: {} }
+  if (!state.tasks || typeof state.tasks !== 'object') state.tasks = {}
+  const now = new Date().toISOString()
+  const previous = state.tasks[paths.task]
+  state.version = 1
+  state.current = paths.task
+  state.tasks[paths.task] = {
+    dir: paths.task,
+    createdAt: previous?.createdAt ?? now,
+    updatedAt: now,
+  }
+  writeWorkspaceState(paths.root, state)
+  return { ...paths, workspace: workspaceDir, created: !existed }
+}
+
+/** Count regular files in a folder; 0 when it does not exist. */
+function countFiles(dir) {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).length
+  } catch {
+    return 0
+  }
+}
+
+/** Name a task after the active drawing, falling back to a generic name. */
+async function deriveTaskName(exec) {
+  try {
+    const ping = await callCad('ping', {}, exec)
+    const document = typeof ping.document === 'string' ? ping.document.trim() : ''
+    if (document) return document.replace(/\.(dwg|dxf|dwt)$/i, '')
+  } catch { /* no running AutoCAD: keep the generic name */ }
+  return '任务'
+}
+
+/** Current task, created on demand from the drawing name when none is set. */
+async function currentTask(workspaceDir, exec) {
+  const root = path.join(workspaceDir, outputRootName())
+  const state = readWorkspaceState(root)
+  const current = typeof state?.current === 'string' ? state.current : ''
+  if (current && existsSync(path.join(root, current))) {
+    return { ...workspacePaths(workspaceDir, current), workspace: workspaceDir, created: false }
+  }
+  return ensureTask(workspaceDir, await deriveTaskName(exec))
+}
+
+/**
+ * Turn a relative drawing path into one inside the current task folder. Absolute
+ * paths pass through untouched, so existing callers keep working.
+ * @param rawPath - the path the tool was called with.
+ * @param kind - "deliverable" (default) or "test".
+ * @param exec - tool run context, used for the workspace and the drawing name.
+ * @returns the absolute path plus, for relative paths, the workspace context.
+ */
+async function resolveOutputPath(rawPath, kind, exec) {
+  if (path.isAbsolute(rawPath)) {
+    mkdirSync(path.dirname(rawPath), { recursive: true })
+    return { absolutePath: rawPath, routed: false }
+  }
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const task = await currentTask(workspaceDir, exec)
+  const targetDir = kind === 'test' ? task.testDir : task.deliverableDir
+  const absolutePath = path.join(targetDir, rawPath)
+  mkdirSync(path.dirname(absolutePath), { recursive: true })
+  return {
+    absolutePath,
+    routed: true,
+    workspace: workspaceDir,
+    root: task.root,
+    task: task.task,
+    taskDir: task.taskDir,
+    deliverableDir: task.deliverableDir,
+    testDir: task.testDir,
+  }
+}
+
+/**
+ * Directory for the automatic DWG backup made before destructive edits/commands.
+ * `DSH_AUTO_CAD_NO_BACKUP=1` disables it.
+ */
+async function resolveBackupDir(exec) {
+  if (process.env.DSH_AUTO_CAD_NO_BACKUP === '1') return null
+  const probe = await resolveOutputPath(path.join('备份', '_probe.dwg'), 'test', exec)
+  return path.dirname(probe.absolutePath)
+}
+
+/**
+ * Host-side environment probe. It runs before every call because the checks are
+ * a few synchronous stat calls, and a missing PowerShell or a moved package
+ * directory is otherwise reported as a generic spawn failure.
+ * @returns {{ok: boolean, issues: object[], host: object}}
+ */
+function probeHostEnvironment() {
+  const issues = []
+  if (rejectedShellOverride) {
+    issues.push({
+      level: 'warning',
+      code: 'shell-override',
+      message: `DSH_AUTO_CAD_SHELL=${rejectedShellOverride.path} 不是 PowerShell，已忽略；`
+        + '插件只支持 pwsh.exe 或 powershell.exe。Git Bash / WSL 不能直接执行 cad-worker.ps1。',
+    })
+  }
+  const host = {
+    platform: `${process.platform} ${process.arch}`,
+    node: process.versions.node,
+    powershell: { engine: shell.engine, label: shell.label, path: powershellPath, exists: false, pwshAvailable: shell.pwshAvailable },
+    worker: { path: workerPath, exists: false },
+    temp: { dir: tmpdir(), writable: false },
+  }
+  if (process.platform !== 'win32') {
+    issues.push({
+      level: 'error',
+      code: 'platform',
+      message: `本插件只能驱动 Windows 上的 AutoCAD，当前系统是 ${process.platform}，cad_* 工具无法工作。`,
+    })
+    return { ok: false, issues, host }
+  }
+  host.powershell.exists = existsSync(powershellPath)
+  if (!host.powershell.exists) {
+    issues.push({
+      level: 'error',
+      code: 'powershell',
+      message: `找不到可用的 PowerShell：${powershellPath} 不存在。插件需要 Windows PowerShell 5.1 或 PowerShell 7；`
+        + '安装 PowerShell 7 后在插件页重新加载，或用环境变量 DSH_AUTO_CAD_SHELL 指定 pwsh.exe / powershell.exe 的完整路径。'
+        + 'Git Bash / WSL 不能直接运行 cad-worker.ps1。',
+    })
+  }
+  host.worker.exists = existsSync(workerPath)
+  if (!host.worker.exists) {
+    issues.push({
+      level: 'error',
+      code: 'worker',
+      message: `插件文件缺失：${workerPath}。插件目录被移动或删除会失效，请重新安装 dsh-auto-cad。`,
+    })
+  }
+  try {
+    accessSync(tmpdir(), FsConstants.W_OK)
+    host.temp.writable = true
+  } catch {
+    host.temp.writable = false
+  }
+  if (!host.temp.writable) {
+    issues.push({ level: 'error', code: 'temp', message: `临时目录不可写：${tmpdir()}，插件无法传递请求文件。` })
+  }
+  // Recommendation only: the plugin works on 5.1, 7 is simply faster and better supported.
+  if (host.powershell.exists && host.powershell.engine === 'windows-powershell' && !shell.pwshAvailable) {
+    issues.push({
+      level: 'warning',
+      code: 'powershell-7-recommended',
+      message: '本机只有 Windows PowerShell 5.1，插件会用它正常工作；安装 PowerShell 7 后启动更快、COM 调用更稳定。'
+        + `微软官方安装说明：${PWSH7_DOWNLOAD_URL}`,
+    })
+  }
+  return { ok: issues.every(issue => issue.level !== 'error'), issues, host }
+}
+
+/**
+ * Chinese guidance for the issue codes the worker reports. The worker stays
+ * ASCII-only (Windows PowerShell 5.1 reads a BOM-less script as ANSI), so the
+ * user-facing wording lives here.
+ */
+const ISSUE_TEXT = {
+  'autocad-missing': '未检测到 AutoCAD 安装：注册表里既没有安装记录，也没有 AutoCAD.Application 的 ProgID。请先安装 AutoCAD 2026，或用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。',
+  'autocad-not-registered': '找到 AutoCAD 安装目录，但自动化接口没有注册（缺少 AutoCAD.Application ProgID）。手动启动一次 AutoCAD 让它完成注册，或修复安装。',
+  'autocad-not-running': 'AutoCAD 当前没有运行。调用 cad_connect 并传 start=true 可以启动它（约 20-40 秒），或手动打开后重试。',
+  'powershell-bitness': '当前 PowerShell 是 32 位，而 AutoCAD 是 64 位程序；如果 COM 调用失败，请改用 64 位 PowerShell。',
+}
+
+/**
+ * Attach Chinese text to a worker issue while keeping the original message.
+ * @param issue - one issue object from the worker.
+ * @param environment - the worker environment block, for version details.
+ * @returns a copy of the issue with `message` in Chinese when a mapping exists.
+ */
+function localizeIssue(issue, environment) {
+  if (!issue || typeof issue !== 'object') return issue
+  if (issue.code === 'autocad-version') {
+    const releases = [...new Set((environment?.autocad?.installs ?? []).map(item => item.release).filter(Boolean))]
+    return {
+      ...issue,
+      messageEn: issue.message,
+      message: `检测到的 AutoCAD 版本是 ${releases.join(' / ') || '未知'}，不是 2026（R25.1）。插件按 2026 编写并验证，旧版本可能缺少个别属性。`,
+    }
+  }
+  const text = ISSUE_TEXT[issue.code]
+  return text ? { ...issue, messageEn: issue.message, message: text } : issue
+}
+
+/**
+ * Merge the host probe with the worker's deeper report (registry installs,
+ * running process, ProgID list) into one environment object.
+ * @param workerEnv - environment returned by the worker, when it could run.
+ * @param host - result of `probeHostEnvironment()`.
+ * @returns the merged environment block.
+ */
+function mergeEnvironment(workerEnv, host) {
+  const worker = workerEnv && typeof workerEnv === 'object' ? workerEnv : {}
+  const workerIssues = (Array.isArray(worker.issues) ? worker.issues : []).map(issue => localizeIssue(issue, worker))
+  const issues = [...(host.issues ?? []), ...workerIssues]
+  return {
+    ok: issues.every(issue => issue.level !== 'error'),
+    issues,
+    host: host.host,
+    os: worker.os ?? null,
+    autocad: worker.autocad ?? null,
+  }
+}
+
+/** Render the error-level issues as one message for a failed precondition. */
+function describeBlockingIssues(issues) {
+  const blocking = issues.filter(issue => issue.level === 'error')
+  return blocking.map(issue => `- ${issue.message}`).join('\n')
+}
+
+/**
+ * Wall-clock ceiling per operation. The worker bounds itself, but a blocked COM
+ * call (AutoCAD sitting at a prompt) can wedge the child process, so this
+ * watchdog kills it and settles the promise: an unanswered call must never keep
+ * the serialization queue occupied for later calls.
+ */
+const HARD_TIMEOUT_MS = {
+  connect: 210000,
+  recover: 45000,
+  status: 45000,
+  query: 90000,
+  draw: 150000,
+  command: 35000,
+  file: 180000,
+  lisp: 120000,
+  preview: 150000,
+  edit: 120000,
+  undo: 60000,
+  review: 150000,
+  batch_plot: 600000,
+  selftest: 300000,
+  frame: 120000,
+  diff: 300000,
+  layout: 180000,
+  rename: 120000,
+  clean: 240000,
+  fonts: 180000,
+  batch_attr: 900000,
+  hatch: 150000,
+  text: 900000,
+  bom: 240000,
+  standard: 240000,
+  layouts: 60000,
+  bom_apply: 300000,
+}
+
+// When a call has to be killed while AutoCAD is stuck at a prompt, the worker on
+// the next call sees this marker, presses Esc once and continues.
+const RECOVER_MARKER_PATH = path.join(tmpdir(), 'dsh-cad-recover-needed.json')
+
+function markRecoverNeeded(reason) {
+  try {
+    writeFileSync(RECOVER_MARKER_PATH, JSON.stringify({ reason, at: new Date().toISOString() }), 'utf8')
+  } catch { /* the marker is best-effort */ }
+}
+
+function isPromptStuckError(message) {
+  return /not accepting automation|CMDACTIVE|left AutoCAD in a state|was still running after|RPC_E|0x80010001|0x8001010A|prompt|dialog/i.test(String(message ?? ''))
+}
+
+// AutoCAD accepts one automation call at a time, so tool calls queue here even
+// when the model issues several in one step.
+let tail = Promise.resolve()
+function serialize(job) {
+  const next = tail.then(job, job)
+  tail = next.then(() => undefined, () => undefined)
+  return next
+}
+
+// ------------------------------------------------------------ worker transport
+// Normal calls use one long-lived PowerShell process that keeps the worker
+// script parsed and COM attach warm (much lower latency than starting
+// PowerShell for every call). If it cannot start, calls fall back to the
+// one-shot process used by older versions.
+
+const daemon = {
+  child: null,
+  buffer: '',
+  nextId: 1,
+  pending: new Map(),
+  stderr: '',
+  disabled: false,
+  everResponded: false,
+  idleTimer: null,
+}
+
+function daemonUnavailable() {
+  const error = new Error('无法启动常驻 worker')
+  error.code = 'DAEMON_UNAVAILABLE'
+  return error
+}
+
+function daemonTimeoutMessage(op, args, limitMs) {
+  const lastCommand = op === 'command' && Array.isArray(args?.commands) && args.commands.length > 0
+    ? `\n最后发送的命令：${args.commands[args.commands.length - 1]}`
+    : ''
+  return `AutoCAD 桥接在 ${Math.round(limitMs / 1000)} 秒内没有返回，已中止本次调用。`
+    + '这通常是 AutoCAD 停在命令提示符或对话框上；下一次 cad_* 调用会尝试自动按 Esc 恢复，'
+    + '也可以用 cad_connect 并传 recover=true 手动解卡。' + lastCommand
+}
+
+function resetDaemon(error) {
+  const child = daemon.child
+  daemon.child = null
+  daemon.buffer = ''
+  if (daemon.idleTimer) {
+    clearTimeout(daemon.idleTimer)
+    daemon.idleTimer = null
+  }
+  for (const entry of daemon.pending.values()) {
+    clearTimeout(entry.timer)
+    entry.signal?.removeEventListener('abort', entry.onAbort)
+    entry.reject(error)
+  }
+  daemon.pending.clear()
+  if (child) {
+    try { child.kill() } catch { /* already gone */ }
+  }
+}
+
+function handleDaemonLine(line) {
+  let payload
+  try { payload = JSON.parse(line) } catch { return }
+  daemon.everResponded = true
+  const entry = daemon.pending.get(payload.id)
+  if (!entry) return
+  daemon.pending.delete(payload.id)
+  clearTimeout(entry.timer)
+  entry.signal?.removeEventListener('abort', entry.onAbort)
+  if (payload.ok === true) entry.resolve(payload)
+  else entry.reject(new Error(payload.error || 'AutoCAD 操作失败'))
+  if (daemon.pending.size === 0) scheduleDaemonIdleStop()
+}
+
+/** Stop the warm worker after a period without requests to release memory. */
+function scheduleDaemonIdleStop() {
+  if (daemon.idleTimer) clearTimeout(daemon.idleTimer)
+  daemon.idleTimer = setTimeout(() => {
+    daemon.idleTimer = null
+    if (daemon.pending.size > 0) return
+    const child = daemon.child
+    daemon.child = null
+    if (child) {
+      try { child.kill() } catch { /* already gone */ }
+    }
+  }, 10 * 60 * 1000)
+  daemon.idleTimer.unref?.()
+}
+
+function stopDaemon() {
+  daemon.disabled = true
+  resetDaemon(new Error('常驻 worker 已停止'))
+}
+
+function ensureDaemon() {
+  if (daemon.disabled) return null
+  if (daemon.child && daemon.child.exitCode === null && !daemon.child.killed) return daemon.child
+  const child = spawn(
+    powershellPath,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', workerPath, '-Server'],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] },
+  )
+  daemon.child = child
+  daemon.buffer = ''
+  daemon.stderr = ''
+  daemon.everResponded = false
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    daemon.buffer += chunk
+    let newline
+    while ((newline = daemon.buffer.indexOf('\n')) >= 0) {
+      const line = daemon.buffer.slice(0, newline).trim()
+      daemon.buffer = daemon.buffer.slice(newline + 1)
+      if (line) handleDaemonLine(line)
+    }
+  })
+  child.stderr.on('data', (chunk) => { daemon.stderr = (daemon.stderr + chunk).slice(-2000) })
+  child.stdin.on('error', () => {})
+  child.on('error', () => resetDaemon(daemonUnavailable()))
+  child.on('close', () => {
+    if (daemon.child !== child) return
+    const tail = daemon.stderr.trim().split(/\r?\n/).slice(-2).join(' | ')
+    const error = new Error('常驻 worker 进程已退出；下一次调用会重新启动。' + (tail ? `（${tail}）` : ''))
+    if (!daemon.everResponded) error.code = 'DAEMON_UNAVAILABLE'
+    resetDaemon(error)
+  })
+  process.once('exit', () => { try { child.kill() } catch { /* exiting */ } })
+  return child
+}
+
+function runDaemonRequest(op, args, signal, limitMs) {
+  let child
+  try {
+    child = ensureDaemon()
+  } catch {
+    return Promise.reject(daemonUnavailable())
+  }
+  if (!child) return Promise.reject(daemonUnavailable())
+  if (daemon.idleTimer) {
+    clearTimeout(daemon.idleTimer)
+    daemon.idleTimer = null
+  }
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('已取消'))
+      return
+    }
+    const id = daemon.nextId
+    daemon.nextId += 1
+    let timer
+    let settled = false
+    const onAbort = () => {
+      if (settled) return
+      resetDaemon(new Error('已取消'))
+    }
+    const finish = (deliver) => (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      deliver(value)
+    }
+    timer = setTimeout(() => {
+      markRecoverNeeded('daemon-watchdog')
+      resetDaemon(new Error(daemonTimeoutMessage(op, args, limitMs)))
+    }, limitMs)
+    daemon.pending.set(id, { resolve: finish(resolve), reject: finish(reject), timer, signal, onAbort })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      child.stdin.write(`${JSON.stringify({ id, op, args: args ?? {} })}\n`)
+    } catch {
+      resetDaemon(daemonUnavailable())
+    }
+  })
+}
+
+function runWorkerOnce(op, args, signal, limitMs) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('已取消'))
+      return
+    }
+    const workDir = mkdtempSync(path.join(tmpdir(), 'dsh-cad-'))
+    const requestFile = path.join(workDir, 'request.json')
+    writeFileSync(requestFile, JSON.stringify({ op, args: args ?? {} }), 'utf8')
+    const child = spawn(
+      powershellPath,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', workerPath, '-RequestFile', requestFile],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let watchdog
+    const settle = (deliver, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      try { rmSync(workDir, { recursive: true, force: true }) } catch { /* temp only */ }
+      deliver(value)
+    }
+    const onAbort = () => { child.kill() }
+    watchdog = setTimeout(() => {
+      child.kill()
+      markRecoverNeeded('watchdog')
+      settle(reject, new Error(daemonTimeoutMessage(op, args, limitMs)))
+    }, limitMs)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    child.on('error', (error) => {
+      signal?.removeEventListener('abort', onAbort)
+      const detail = describeBlockingIssues(probeHostEnvironment().issues)
+      settle(reject, new Error(`无法启动 PowerShell，AutoCAD 桥接不可用：${error.message}${detail ? `\n${detail}` : ''}`))
+    })
+    child.on('close', () => {
+      signal?.removeEventListener('abort', onAbort)
+      const line = stdout.trim().split(/\r?\n/).filter(Boolean).pop() ?? ''
+      let payload
+      try {
+        payload = JSON.parse(line)
+      } catch {
+        const tailText = stderr.trim().split(/\r?\n/).slice(-4).join(' | ')
+        settle(reject, new Error(`AutoCAD 桥接脚本没有返回可解析的结果${tailText ? `（${tailText}）` : ''}`))
+        return
+      }
+      if (payload?.ok !== true) {
+        const message = payload?.error || 'AutoCAD 操作失败'
+        if (isPromptStuckError(message)) markRecoverNeeded(message)
+        settle(reject, new Error(message))
+        return
+      }
+      settle(resolve, payload)
+    })
+  })
+}
+
+function runWorker(op, args, signal, hardTimeoutMs) {
+  const limitMs = hardTimeoutMs ?? HARD_TIMEOUT_MS[op] ?? 60000
+  const host = probeHostEnvironment()
+  if (!host.ok) {
+    return Promise.reject(new Error(`运行环境不满足要求：\n${describeBlockingIssues(host.issues)}`))
+  }
+  return serialize(() => {
+    if (signal?.aborted) return Promise.reject(new Error('已取消'))
+    if (process.env.DSH_AUTO_CAD_NO_DAEMON === '1') return runWorkerOnce(op, args, signal, limitMs)
+    return runDaemonRequest(op, args, signal, limitMs).catch((error) => {
+      if (error?.code === 'DAEMON_UNAVAILABLE') {
+        daemon.disabled = true
+        return runWorkerOnce(op, args, signal, limitMs)
+      }
+      throw error
+    })
+  })
+}
+
+
+async function callCad(op, args, exec, hardTimeoutMs) {
+  const started = Date.now()
+  try {
+    const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
+    const value = { ok: true, ...(payload.data ?? {}) }
+    if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+    recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
+    return value
+  } catch (error) {
+    recordPanelOperation(op, args, false, Date.now() - started, null, error, exec)
+    throw error
+  }
+}
+
+function renderResult(_args, value) {
+  let text
+  try {
+    text = JSON.stringify(value, null, 2)
+  } catch {
+    text = String(value)
+  }
+  if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… 结果已截断（完整长度 ${text.length} 字符）`
+  return [{ type: 'text', text }]
+}
+
+/** Round-trip through JSON so `undefined` fields never reach the Host's lossless-JSON check. */
+function jsonSafe(value) {
+  return JSON.parse(JSON.stringify(value))
+}
+
+// --------------------------------------------------------------- DSH panel
+// The panel is backed by a small JSON state file plus read-only HTTP routes.
+// Every cad_* call appends one timeline row; calls that produce a PDF/PNG keep
+// a plot record the client can list and open.
+
+const panelDir = path.join(process.env.LOCALAPPDATA ?? tmpdir(), 'dsh-auto-cad')
+const panelStatePath = path.join(panelDir, 'panel-state.json')
+const PANEL_STATE_VERSION = 1
+const PANEL_OPERATION_LIMIT = 100
+const PANEL_PLOT_LIMIT = 40
+const PANEL_ROUTES = {
+  panel: '/dsh-auto-cad/panel',
+  file: '/dsh-auto-cad/file',
+  reload: '/dsh-auto-cad/reload',
+}
+
+let pluginVersion = '0.12.0'
+try { pluginVersion = JSON.parse(readFileSync(path.join(packageDir, 'package.json'), 'utf8')).version ?? pluginVersion } catch { }
+
+const OP_TOOL_NAME = {
+  connect: 'cad_connect',
+  status: 'cad_status',
+  query: 'cad_query',
+  preview: 'cad_preview',
+  draw: 'cad_draw',
+  edit: 'cad_edit',
+  undo: 'cad_undo',
+  review: 'cad_review',
+  batch_plot: 'cad_batch_plot',
+  selftest: 'cad_selftest',
+  frame: 'cad_frame',
+  diff: 'cad_diff',
+  layout: 'cad_layout',
+  rename: 'cad_rename',
+  clean: 'cad_clean',
+  fonts: 'cad_fonts',
+  batch_attr: 'cad_batch_attr',
+  hatch: 'cad_hatch',
+  text: 'cad_text',
+  bom: 'cad_bom',
+  standard: 'cad_standard',
+  pdf: 'cad_pdf',
+  package: 'cad_package',
+  layouts: 'cad_batch_plot',
+  bom_apply: 'cad_bom',
+  lisp: 'cad_lisp',
+  command: 'cad_command',
+  file: 'cad_file',
+}
+
+function emptyPanelState() {
+  return { version: PANEL_STATE_VERSION, operations: [], plots: [], currentTask: null }
+}
+
+function loadPanelState() {
+  try {
+    const parsed = JSON.parse(readFileSync(panelStatePath, 'utf8'))
+    if (!Array.isArray(parsed.operations) || !Array.isArray(parsed.plots)) return emptyPanelState()
+    return {
+      version: PANEL_STATE_VERSION,
+      operations: parsed.operations.slice(0, PANEL_OPERATION_LIMIT),
+      plots: parsed.plots.slice(0, PANEL_PLOT_LIMIT),
+      currentTask: typeof parsed.currentTask === 'string' ? parsed.currentTask : null,
+    }
+  } catch {
+    return emptyPanelState()
+  }
+}
+
+let panelState = loadPanelState()
+
+function savePanelState() {
+  try {
+    mkdirSync(panelDir, { recursive: true })
+    const temporary = `${panelStatePath}.${process.pid}.tmp`
+    writeFileSync(temporary, JSON.stringify(panelState), 'utf8')
+    renameSync(temporary, panelStatePath)
+  } catch { /* the panel is a cache: never fail a CAD call because of it */ }
+}
+
+function panelBaseName(value) {
+  if (!value) return ''
+  return path.basename(String(value))
+}
+
+function panelSummary(op, args) {
+  const a = args ?? {}
+  let summary = ''
+  switch (op) {
+    case 'preview': summary = `预览 ${panelBaseName(a.path) || ''}`.trim(); break
+    case 'draw': summary = `绘制 ${Array.isArray(a.entities) ? a.entities.length : 0} 个图元`; break
+    case 'edit': summary = `编辑 ${a.action ?? ''} ${a.filter?.type ?? ''}`.trim(); break
+    case 'query': summary = `查询 ${a.what ?? ''}${a.type ? ` ${a.type}` : ''}`; break
+    case 'review': summary = '图纸体检'; break
+    case 'batch_plot': summary = `批量出图 ${Array.isArray(a.drawings) ? a.drawings.length : Array.isArray(a.paths) ? a.paths.length : 0} 张`; break
+    case 'selftest': summary = '插件自检'; break
+    case 'frame': summary = `图框 ${a.paper ?? 'A3'} ${a.scale ?? '1:1'}`; break
+    case 'diff': summary = `对比 ${panelBaseName(a.before)} ↔ ${panelBaseName(a.after)}`; break
+    case 'layout': summary = `布局 ${a.action ?? ''}${a.layout ? ` ${a.layout}` : ''}`.trim(); break
+    case 'rename': summary = `重命名 ${a.scope === 'files' ? '文件' : (a.target ?? '图纸名称')}${a.mapping ? ` ${Object.keys(a.mapping).length} 项` : ''}`.trim(); break
+    case 'clean': summary = `清理图纸${Array.isArray(a.steps) ? ` ${a.steps.length} 步` : ''}${a.dryRun ? '（预览）' : ''}`; break
+    case 'fonts': summary = `字体检查${a.fix ? ' + 修复' : ''}`; break
+    case 'batch_attr': summary = `批量属性 ${Array.isArray(a.paths) ? a.paths.length : Array.isArray(a.drawings) ? a.drawings.length : 0} 张`; break
+    case 'hatch': summary = `剖面线 ${a.solid ? 'SOLID' : (a.pattern ?? 'ANSI31')}${a.point ? ' @点' : ''}${Array.isArray(a.boundary) ? ' 边界' : ''}`; break
+    case 'text': summary = `文字 ${a.find ? `查找 ${a.find}` : '扫描'}${a.replace !== undefined ? ' + 替换' : ''}${a.dryRun ? '（预览）' : ''}`; break
+    case 'bom': summary = `明细表 ${a.block ? `块 ${a.block}` : '全部块'}`; break
+    case 'standard': summary = `GB 标准 ${a.action === 'apply' ? '套用' : '检查'}${a.scale ? ` ${a.scale}` : ''}`; break
+    case 'pdf': summary = `PDF ${a.action ?? ''}${Array.isArray(a.paths) ? ` ${a.paths.length} 份` : ''}`; break
+    case 'package': summary = `交付包 ${a.name ? panelBaseName(a.name) : ''}`.trim(); break
+    case 'layouts': summary = `布局列表${a.drawing ? ` ${panelBaseName(a.drawing)}` : ''}`; break
+    case 'bom_apply': summary = `明细表回写 ${Array.isArray(a.rows) ? a.rows.length : 0} 行`; break
+    case 'file': summary = `文件 ${a.action ?? ''}${a.path ? ` ${panelBaseName(a.path)}` : ''}`.trim(); break
+    case 'command': summary = `命令 ${(Array.isArray(a.commands) ? a.commands[0] : '') ?? ''}`; break
+    case 'lisp': summary = '执行 AutoLISP'; break
+    case 'status': summary = 'AutoCAD 状态'; break
+    case 'connect': summary = '连接 AutoCAD'; break
+    case 'undo': summary = `撤销 ${a.steps ?? 1} 步`; break
+    default: summary = op
+  }
+  summary = String(summary).trim()
+  return summary.length > 160 ? `${summary.slice(0, 157)}…` : summary
+}
+
+function collectPanelPlot(op, args, value) {
+  if (!value || value.ok !== true) return null
+  const a = args ?? {}
+  let plot = null
+  if (op === 'preview' && value.path) {
+    plot = {
+      kind: 'preview',
+      path: value.path,
+      name: panelBaseName(value.path),
+      bytes: value.bytes ?? null,
+      width: value.width ?? null,
+      height: value.height ?? null,
+      layout: value.layout ?? null,
+      thumbnail: true,
+    }
+  } else if (op === 'batch_plot' && value.merged?.path) {
+    plot = {
+      kind: 'batch',
+      path: value.merged.path,
+      name: panelBaseName(value.merged.path),
+      bytes: value.merged.bytes ?? null,
+      pages: value.merged.pages ?? value.count ?? null,
+      thumbnail: false,
+    }
+  } else if (op === 'file' && a.action === 'export_pdf' && value.path) {
+    plot = {
+      kind: 'pdf',
+      path: value.path,
+      name: panelBaseName(value.path),
+      bytes: value.bytes ?? null,
+      layout: value.layout ?? null,
+      thumbnail: false,
+    }
+  } else if ((op === 'pdf' && value.path) || (op === 'package' && value.pdf?.path)) {
+    const plotPath = op === 'pdf' ? value.path : value.pdf.path
+    plot = {
+      kind: 'pdf',
+      path: plotPath,
+      name: panelBaseName(plotPath),
+      bytes: value.bytes ?? value.pdf?.bytes ?? null,
+      pages: value.pages ?? value.pdf?.pages ?? null,
+      cover: op === 'pdf'
+        ? Boolean(value.frontPages)
+        : Boolean(value.pdf?.cover),
+      frontPages: op === 'pdf' ? (value.frontPages ?? null) : (value.pdf?.cover?.frontPages ?? null),
+      tocEntries: op === 'pdf' ? (value.tocEntries ?? null) : (value.pdf?.cover?.tocEntries ?? null),
+      thumbnail: false,
+    }
+  }
+  if (!plot) return null
+  plot.id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  plot.at = new Date().toISOString()
+  return plot
+}
+
+/** Current workspace task name for the panel, or null when no task is set. */
+function panelTaskName(exec) {
+  try {
+    const workspace = resolveWorkspaceDir(exec)
+    const state = readWorkspaceState(path.join(workspace, outputRootName()))
+    const current = typeof state?.current === 'string' ? state.current : ''
+    return current || null
+  } catch {
+    return null
+  }
+}
+
+function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
+  try {
+    if (op === 'ping') return
+    const task = panelTaskName(exec)
+    if (task) panelState.currentTask = task
+    const tool = OP_TOOL_NAME[op] ?? `cad_${op}`
+    const operation = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      at: new Date().toISOString(),
+      tool,
+      task,
+      ok: Boolean(ok),
+      ms: Math.max(0, Math.round(Number(elapsedMs) || 0)),
+      summary: ok ? panelSummary(op, args) : String(error?.message ?? '调用失败').slice(0, 200),
+      action: args?.action ?? null,
+      layout: args?.layout ?? null,
+    }
+    panelState.operations.unshift(operation)
+    panelState.operations = panelState.operations.slice(0, PANEL_OPERATION_LIMIT)
+    const plot = ok ? collectPanelPlot(op, args, value) : null
+    if (plot) {
+      plot.task = task
+      panelState.plots.unshift(plot)
+      panelState.plots = panelState.plots.slice(0, PANEL_PLOT_LIMIT)
+    }
+    savePanelState()
+  } catch { /* ignore panel errors */ }
+}
+
+/** Remember the current workspace task so the panel can show it without a CAD call. */
+function setPanelCurrentTask(name) {
+  try {
+    const task = typeof name === 'string' && name.trim() ? name.trim() : null
+    if (panelState.currentTask === task) return
+    panelState.currentTask = task
+    savePanelState()
+  } catch { /* panel cache only */ }
+}
+
+/** Task names seen in the panel history, newest first. */
+function panelTaskList() {
+  const names = []
+  const seen = new Set()
+  if (panelState.currentTask) {
+    names.push(panelState.currentTask)
+    seen.add(panelState.currentTask)
+  }
+  for (const operation of panelState.operations) {
+    if (operation.task && !seen.has(operation.task)) { seen.add(operation.task); names.push(operation.task) }
+  }
+  for (const plot of panelState.plots) {
+    if (plot.task && !seen.has(plot.task)) { seen.add(plot.task); names.push(plot.task) }
+  }
+  return names
+}
+
+function panelPayload() {
+  return {
+    ok: true,
+    version: pluginVersion,
+    generatedAt: new Date().toISOString(),
+    daemon: daemon?.child ? 'running' : 'idle',
+    currentTask: panelState.currentTask ?? panelTaskName(),
+    tasks: panelTaskList(),
+    operations: panelState.operations.slice(0, 50).map(operation => ({
+      ...operation,
+      task: operation.task ?? null,
+    })),
+    plots: panelState.plots.slice(0, 24).map(plot => ({
+      id: plot.id,
+      kind: plot.kind,
+      name: plot.name,
+      at: plot.at,
+      task: plot.task ?? null,
+      bytes: plot.bytes ?? null,
+      pages: plot.pages ?? null,
+      width: plot.width ?? null,
+      height: plot.height ?? null,
+      layout: plot.layout ?? null,
+      cover: Boolean(plot.cover),
+      frontPages: plot.frontPages ?? null,
+      tocEntries: plot.tocEntries ?? null,
+      thumbnail: Boolean(plot.thumbnail),
+    })),
+  }
+}
+
+function panelJson(value, status = 200) {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+function panelFileResponse(request) {
+  try {
+    const url = new URL(request.url, 'http://127.0.0.1')
+    const id = url.searchParams.get('id') ?? ''
+    const plot = panelState.plots.find(entry => entry.id === id)
+    if (!plot || !plot.path) return panelJson({ ok: false, error: 'plot not found' }, 404)
+    if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
+    const extension = path.extname(plot.path).toLowerCase()
+    const contentType = extension === '.png' ? 'image/png'
+      : extension === '.pdf' ? 'application/pdf'
+        : extension === '.jpg' || extension === '.jpeg' ? 'image/jpeg'
+          : 'application/octet-stream'
+    // `?download=1` forces a save dialog; the default stays inline so the same
+    // route can back an <img> thumbnail and the in-panel preview.
+    const disposition = url.searchParams.get('download') === '1' ? 'attachment' : 'inline'
+    return new Response(readFileSync(plot.path), {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(panelBaseName(plot.path))}`,
+        'cache-control': 'no-store',
+      },
+    })
+  } catch (error) {
+    return panelJson({ ok: false, error: error.message }, 500)
+  }
+}
+
+async function panelReloadResponse() {
+  try {
+    const manager = pluginCtx?.get?.('pluginManager') ?? pluginCtx?.pluginManager
+    if (!manager?.setBundleEnabled) return panelJson({ ok: false, error: 'pluginManager service is not available' }, 501)
+    const disabled = await manager.setBundleEnabled('dsh-auto-cad', false)
+    const enabled = await manager.setBundleEnabled('dsh-auto-cad', true)
+    return panelJson({ ok: true, disabled, enabled })
+  } catch (error) {
+    return panelJson({ ok: false, error: error.message }, 500)
+  }
+}
+
+function registerPanelRoutes(ctx) {
+  let webServer = null
+  try { webServer = ctx.get?.('webServer') ?? ctx.webServer } catch { }
+  if (!webServer?.register) return
+  const install = () => {
+    const disposers = []
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.panel,
+        resource: async () => panelJson(panelPayload()),
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.file,
+        resource: async request => panelFileResponse(request),
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板文件路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.reload,
+        handler: async (request, response) => {
+          if (request.method !== 'POST') {
+            response.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            response.end(JSON.stringify({ ok: false, error: 'POST required' }))
+            return
+          }
+          const origin = request.headers.origin
+          if (origin) {
+            let sameOrigin = false
+            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
+            if (!sameOrigin) {
+              response.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+              response.end(JSON.stringify({ ok: false, error: 'cross-origin reload refused' }))
+              return
+            }
+          }
+          const result = await panelReloadResponse()
+          const body = await result.text()
+          response.writeHead(result.status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          })
+          response.end(body)
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板重载路由注册失败：${error.message}`) }
+    return () => {
+      for (const dispose of disposers) {
+        try { dispose() } catch { }
+      }
+    }
+  }
+  if (typeof ctx.effect === 'function') ctx.effect(install)
+  else install()
+}
+
+
+const output = {
+  schema: { type: 'object' },
+  render: renderResult,
+}
+
+const SERIAL_RULE = 'AutoCAD 一次只能处理一个自动化调用，本工具会与其他 cad_* 调用排队执行。'
+
+/**
+ * Convert the concise property maps below to the raw JSON Schema expected by
+ * ctx.tools.register(). In particular, a parameter named `type` must remain
+ * under `properties` instead of being mistaken for the root schema's type.
+ */
+function toParameterSchema(spec) {
+  const properties = {}
+  const required = []
+  for (const [key, definition] of Object.entries(spec)) {
+    const { required: isRequired, ...schema } = definition
+    properties[key] = schema
+    if (isRequired === true) required.push(key)
+  }
+  return {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+  }
+}
+
+// --------------------------------------------------------------- review rules
+// cad_review receives a raw entity dump produced by review.lsp inside AutoCAD
+// and applies the drawing checks below. Keeping the rules here means wording,
+// thresholds and issue codes can change without touching the LISP/PowerShell
+// side, and the model only ever sees the result summary, not the raw dump.
+
+const SHEET_SIZES = [
+  { name: 'A4', width: 297, height: 210 },
+  { name: 'A3', width: 420, height: 297 },
+  { name: 'A2', width: 594, height: 420 },
+  { name: 'A1', width: 841, height: 594 },
+  { name: 'A0', width: 1189, height: 841 },
+]
+
+const ISSUE_LEVEL_ORDER = { error: 0, warning: 1, info: 2 }
+
+/** Round to four decimals for stable duplicate keys. */
+function roundCoord(value) {
+  return Math.round(value * 10000) / 10000
+}
+
+/** Format a length for a Chinese message without trailing zeros. */
+function formatMillimeters(value) {
+  if (!Number.isFinite(value)) return '?'
+  return String(Math.round(value * 100) / 100)
+}
+
+/** Strip MTEXT formatting codes so "{\fSimSun;}" counts as empty. */
+function stripMTextFormatting(text) {
+  return String(text ?? '')
+    .replace(/\\[A-Za-z][^;]*;/g, '')
+    .replace(/\\P/gi, '')
+    .replace(/[{}]/g, '')
+    .trim()
+}
+
+/** A stable identity for entities that should never be drawn twice. */
+function duplicateKey(entity) {
+  const layer = entity.layer ?? ''
+  switch (entity.type) {
+    case 'LINE': {
+      const a = `${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}`
+      const b = `${roundCoord(entity.x2 ?? 0)},${roundCoord(entity.y2 ?? 0)}`
+      return `LINE|${layer}|${a < b ? `${a};${b}` : `${b};${a}`}`
+    }
+    case 'CIRCLE':
+    case 'ARC':
+      return `${entity.type}|${layer}|${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}|${roundCoord(entity.radius ?? 0)}`
+    case 'TEXT':
+    case 'MTEXT':
+      return `${entity.type}|${layer}|${stripMTextFormatting(entity.text)}|${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}|${roundCoord(entity.height ?? 0)}`
+    case 'POLYLINE':
+    case 'LWPOLYLINE':
+    case '3DPOLYLINE':
+      return `${entity.type}|${layer}|${entity.closed ?? ''}|${entity.points ?? ''}`
+    default:
+      return null
+  }
+}
+
+/** Bounding box of the drawable geometry in the dump (dimensions excluded). */
+function computeExtents(entities) {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  const push = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (x > maxX) maxX = x
+    if (y > maxY) maxY = y
+  }
+  for (const entity of entities) {
+    const type = String(entity.type ?? '')
+    if (type === 'LINE') {
+      push(entity.x1, entity.y1)
+      push(entity.x2, entity.y2)
+    } else if (type === 'CIRCLE' || type === 'ARC') {
+      const radius = Number(entity.radius)
+      if (!Number.isFinite(radius)) continue
+      push(Number(entity.x1) - radius, Number(entity.y1) - radius)
+      push(Number(entity.x1) + radius, Number(entity.y1) + radius)
+    } else if (type === 'TEXT' || type === 'MTEXT' || type === 'POINT' || type === 'INSERT') {
+      push(entity.x1, entity.y1)
+    } else if (type.includes('POLYLINE') && entity.points) {
+      const values = String(entity.points).split(',').map(Number)
+      const step = type.includes('3D') ? 3 : 2
+      for (let i = 0; i + 1 < values.length; i += step) push(values[i], values[i + 1])
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null
+  return {
+    min: [roundCoord(minX), roundCoord(minY)],
+    max: [roundCoord(maxX), roundCoord(maxY)],
+    width: roundCoord(maxX - minX),
+    height: roundCoord(maxY - minY),
+  }
+}
+
+/** Closest standard sheet for the drawing extents (2% tolerance, either orientation). */
+function estimateSheet(extents) {
+  if (!extents || !(extents.width > 0) || !(extents.height > 0)) return null
+  let best = null
+  for (const sheet of SHEET_SIZES) {
+    for (const [width, height] of [[sheet.width, sheet.height], [sheet.height, sheet.width]]) {
+      const score = Math.max(
+        Math.abs(extents.width - width) / width,
+        Math.abs(extents.height - height) / height,
+      )
+      if (score <= 0.02 && (!best || score < best.score)) {
+        best = { name: sheet.name, width, height, score }
+      }
+    }
+  }
+  return best
+}
+
+/** Timestamp used for default preview file names. */
+function timestampName() {
+  const now = new Date()
+  const pad = value => String(value).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+/** A drawing name usable as a file name. */
+function safePdfBase(name) {
+  return taskSlug(String(name ?? '').replace(/\.(dwg|dxf|dwt)$/i, ''))
+}
+
+/** Pick a path that does not overwrite an existing file. */
+function uniqueOutputPath(dir, base, extension) {
+  let candidate = path.join(dir, `${base}${extension}`)
+  let index = 2
+  while (existsSync(candidate)) {
+    candidate = path.join(dir, `${base}-${index}${extension}`)
+    index += 1
+  }
+  return candidate
+}
+
+/**
+ * Run the drawing checks over the worker dump.
+ * @param raw - `{ entities, layers, variables, layout }` from the review worker op.
+ * @param args - tool arguments: minTextHeight, minSize, maxSamples.
+ * @returns `{ issues, summary }` where issues carry sample handles for cad_edit.
+ */
+function analyzeDrawing(raw, args = {}) {
+  const entities = Array.isArray(raw?.entities) ? raw.entities : []
+  const layers = Array.isArray(raw?.layers) ? raw.layers : []
+  const variables = raw?.variables && typeof raw.variables === 'object' ? raw.variables : {}
+  const layout = typeof raw?.layout === 'string' ? raw.layout : 'Model'
+  const minTextHeight = Number.isFinite(args.minTextHeight) ? Number(args.minTextHeight) : 2.5
+  const minSize = Number.isFinite(args.minSize) ? Number(args.minSize) : 0.01
+  const maxSamples = Number.isFinite(args.maxSamples)
+    ? Math.min(Math.max(Math.trunc(args.maxSamples), 1), 50)
+    : 12
+
+  const issues = []
+  const addIssue = (code, level, count, samples, message, extra = {}) => {
+    if (!count) return
+    const handles = samples.map(entity => entity.handle).filter(Boolean).slice(0, maxSamples)
+    issues.push({ code, level, count, message, samples: handles, ...extra })
+  }
+
+  const byType = {}
+  const byLayer = {}
+  for (const entity of entities) {
+    const type = String(entity.type ?? 'unknown')
+    const layer = String(entity.layer ?? '0')
+    byType[type] = (byType[type] ?? 0) + 1
+    byLayer[layer] = (byLayer[layer] ?? 0) + 1
+  }
+
+  if (entities.length === 0) {
+    addIssue('no-entities', 'warning', 1, [], `当前空间（${layout}）里没有图元，请确认布局选对了，或图纸还没有开始画。`)
+  }
+
+  // --- layer 0 -------------------------------------------------------------
+  const layerZero = entities.filter(entity => String(entity.layer ?? '').toLowerCase() === '0')
+  addIssue(
+    'layer-zero',
+    'warning',
+    layerZero.length,
+    layerZero,
+    `有 ${layerZero.length} 个图元画在 0 层上。机械图的对象线、中心线、虚线通常应放在各自图层，否则线宽、线型和打印控制会失效。`,
+    { fix: '用 cad_edit 把这些 handle 的 props.layer 改到正确图层。' },
+  )
+
+  // --- degenerate geometry -------------------------------------------------
+  const zeroLength = []
+  const zeroRadius = []
+  const tiny = []
+  for (const entity of entities) {
+    const type = String(entity.type ?? '')
+    if (type === 'LINE') {
+      const length = Math.hypot(
+        Number(entity.x2 ?? 0) - Number(entity.x1 ?? 0),
+        Number(entity.y2 ?? 0) - Number(entity.y1 ?? 0),
+      )
+      if (length <= 1e-6) zeroLength.push(entity)
+      else if (length < minSize) tiny.push(entity)
+    } else if (type === 'CIRCLE' || type === 'ARC') {
+      const radius = Number(entity.radius)
+      if (!Number.isFinite(radius)) continue
+      if (radius <= 0) zeroRadius.push(entity)
+      else if (radius < minSize) tiny.push(entity)
+    }
+  }
+  addIssue(
+    'zero-length',
+    'warning',
+    zeroLength.length,
+    zeroLength,
+    `有 ${zeroLength.length} 条长度约为 0 的直线（起点与终点重合），多为误点或重复绘制，建议删除。`,
+  )
+  addIssue(
+    'zero-radius',
+    'warning',
+    zeroRadius.length,
+    zeroRadius,
+    `有 ${zeroRadius.length} 个半径约为 0 的圆或圆弧，可能是误画。`,
+  )
+  addIssue(
+    'tiny-entity',
+    'warning',
+    tiny.length,
+    tiny,
+    `有 ${tiny.length} 个图元的线长或半径小于 ${formatMillimeters(minSize)} mm，可能是误画或图形单位异常。`,
+  )
+
+  // --- exact duplicates ----------------------------------------------------
+  const duplicateGroups = new Map()
+  for (const entity of entities) {
+    const key = duplicateKey(entity)
+    if (!key) continue
+    const group = duplicateGroups.get(key)
+    if (group) group.push(entity)
+    else duplicateGroups.set(key, [entity])
+  }
+  const duplicateEntities = []
+  for (const group of duplicateGroups.values()) {
+    if (group.length > 1) duplicateEntities.push(...group)
+  }
+  addIssue(
+    'duplicate-entity',
+    'warning',
+    duplicateEntities.length,
+    duplicateEntities,
+    `有 ${duplicateEntities.length} 个图元与其它图元完全重合（重复绘制），会让线条打印加深，也影响选择与后续编辑。`,
+  )
+
+  // --- explicit property overrides ----------------------------------------
+  const explicitColor = entities.filter(entity => entity.color !== null && entity.color !== undefined)
+  const explicitLinetype = entities.filter(entity => entity.linetype && String(entity.linetype).trim() !== '')
+  const explicitLineweight = entities.filter(entity => entity.lineweight !== null && entity.lineweight !== undefined)
+  addIssue(
+    'explicit-color',
+    'info',
+    explicitColor.length,
+    explicitColor,
+    `有 ${explicitColor.length} 个图元单独指定了颜色（没有用 ByLayer）。如果是有意为之可以忽略，否则建议改回随层。`,
+  )
+  addIssue(
+    'explicit-linetype',
+    'info',
+    explicitLinetype.length,
+    explicitLinetype,
+    `有 ${explicitLinetype.length} 个图元单独指定了线型（没有用 ByLayer），图层线型变化时这些图元不会跟着变。`,
+  )
+  addIssue(
+    'explicit-lineweight',
+    'info',
+    explicitLineweight.length,
+    explicitLineweight,
+    `有 ${explicitLineweight.length} 个图元单独指定了线宽（没有用 ByLayer），打印线宽可能与图层规范不一致。`,
+  )
+
+  // --- text ---------------------------------------------------------------
+  const texts = entities.filter(entity => entity.type === 'TEXT' || entity.type === 'MTEXT')
+  const emptyText = texts.filter(entity => !stripMTextFormatting(entity.text))
+  const lowText = texts.filter(entity => stripMTextFormatting(entity.text)
+    && Number.isFinite(Number(entity.height))
+    && Number(entity.height) > 0
+    && Number(entity.height) < minTextHeight)
+  addIssue(
+    'text-empty',
+    'warning',
+    emptyText.length,
+    emptyText,
+    `有 ${emptyText.length} 个文字或多行文字对象的内容为空，可能是误建，建议删除。`,
+  )
+  if (lowText.length > 0) {
+    const min = Math.min(...lowText.map(entity => Number(entity.height)))
+    addIssue(
+      'text-height',
+      'warning',
+      lowText.length,
+      lowText,
+      `有 ${lowText.length} 处文字高度小于 ${formatMillimeters(minTextHeight)} mm（最小 ${formatMillimeters(min)} mm），按制图规范可能过小。`,
+      { detail: `minHeight=${formatMillimeters(min)}` },
+    )
+  }
+
+  // --- block attributes ----------------------------------------------------
+  const inserts = entities.filter(entity => entity.type === 'INSERT')
+  let attributeTotal = 0
+  let attributeEmpty = 0
+  const insertsWithEmptyAttributes = []
+  for (const entity of inserts) {
+    const total = Number(entity.attrsTotal) || 0
+    const empty = Number(entity.attrsEmpty) || 0
+    attributeTotal += total
+    attributeEmpty += empty
+    if (total > 0 && empty > 0) insertsWithEmptyAttributes.push(entity)
+  }
+  addIssue(
+    'block-attribute-empty',
+    'warning',
+    insertsWithEmptyAttributes.length,
+    insertsWithEmptyAttributes,
+    `有 ${insertsWithEmptyAttributes.length} 个块参照存在空属性（共 ${attributeTotal} 个属性，其中 ${attributeEmpty} 个为空），标题栏、明细表或图号可能没有填完整。`,
+  )
+
+  // --- dimensions and drafting variables ----------------------------------
+  const dimensions = entities.filter(entity => entity.type === 'DIMENSION')
+  if (dimensions.length > 0 && Number(variables.DIMASSOC) === 0) {
+    addIssue(
+      'dimassoc-off',
+      'warning',
+      dimensions.length,
+      dimensions,
+      `图纸里有 ${dimensions.length} 个标注，但 DIMASSOC=0：尺寸与几何不关联，修改图形后标注不会自动更新。建议设 DIMASSOC=2 后重建标注。`,
+      { fix: '用 cad_command 发送 {"variables":{"DIMASSOC":2}}，再重新标注。' },
+    )
+  }
+
+  const insunits = Number(variables.INSUNITS)
+  if (Number.isFinite(insunits) && insunits !== 4) {
+    addIssue(
+      'units',
+      'warning',
+      1,
+      [],
+      `图形单位 INSUNITS=${insunits}，不是毫米（4）。按毫米标注和出图时会出现 10 倍/25.4 倍的偏差。`,
+      { fix: '确认绘图单位；必要时用 _.INSUNITS 设为 4（毫米）。' },
+    )
+  }
+  const measurement = Number(variables.MEASUREMENT)
+  if (Number.isFinite(measurement) && measurement !== 1) {
+    addIssue(
+      'measurement',
+      'warning',
+      1,
+      [],
+      `MEASUREMENT=${measurement}，不是公制（1）。这会影响填充图案、线型文件和部分默认值。`,
+      { fix: '用 _.MEASUREMENT 设为 1（公制）。' },
+    )
+  }
+
+  // --- layers --------------------------------------------------------------
+  const emptyLayers = layers.filter(layer => !byLayer[String(layer.name ?? '')])
+  const hiddenLayers = layers.filter(layer => {
+    const count = byLayer[String(layer.name ?? '')] ?? 0
+    if (!count) return false
+    const color = Number(layer.color)
+    const flags = Number(layer.flags) || 0
+    const off = Number.isFinite(color) && color < 0
+    const frozen = (flags & 1) === 1
+    return off || frozen
+  })
+  addIssue(
+    'empty-layer',
+    'info',
+    emptyLayers.length,
+    [],
+    emptyLayers.length > 0
+      ? `有 ${emptyLayers.length} 个图层在当前空间没有图元：${emptyLayers.slice(0, 8).map(layer => layer.name).join('、')}${emptyLayers.length > 8 ? ' 等' : ''}。可能是废弃图层，可在确认后清理。`
+      : '',
+    { layers: emptyLayers.slice(0, 30).map(layer => layer.name) },
+  )
+  addIssue(
+    'hidden-layer',
+    'warning',
+    hiddenLayers.length,
+    [],
+    hiddenLayers.length > 0
+      ? `有 ${hiddenLayers.length} 个有图元的图层处于关闭或冻结状态：${hiddenLayers.slice(0, 8).map(layer => layer.name).join('、')}。这些图元不会显示，也不会打印。`
+      : '',
+    { layers: hiddenLayers.slice(0, 30).map(layer => layer.name) },
+  )
+
+  // --- sheet size ----------------------------------------------------------
+  const extents = computeExtents(entities)
+  const sheet = estimateSheet(extents)
+  let sheetMessage = ''
+  if (extents) {
+    const size = `${formatMillimeters(extents.width)}×${formatMillimeters(extents.height)}`
+    sheetMessage = sheet
+      ? `图形范围约 ${size} mm，接近 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm）。`
+      : `图形范围约 ${size} mm，与常见 A0-A4 标准图幅（横向或纵向）都不匹配；如果图纸有图框，建议核对图幅和绘图比例。`
+  }
+  addIssue('sheet-size', 'info', sheet || extents ? 1 : 0, [], sheetMessage, {
+    sheet: sheet ? { name: sheet.name, width: sheet.width, height: sheet.height } : null,
+    extents,
+  })
+
+  issues.sort((a, b) => (ISSUE_LEVEL_ORDER[a.level] ?? 9) - (ISSUE_LEVEL_ORDER[b.level] ?? 9) || b.count - a.count)
+  const counts = { error: 0, warning: 0, info: 0 }
+  for (const issue of issues) counts[issue.level] = (counts[issue.level] ?? 0) + 1
+  const textHeights = texts.map(entity => Number(entity.height)).filter(Number.isFinite)
+  return {
+    issues,
+    summary: {
+      layout,
+      entities: entities.length,
+      layers: layers.length,
+      dimensions: dimensions.length,
+      blocks: inserts.length,
+      byType,
+      byLayer,
+      extents,
+      sheet: sheet ? { name: sheet.name, width: sheet.width, height: sheet.height } : null,
+      textHeightMin: textHeights.length > 0 ? Math.min(...textHeights) : null,
+      blockAttributes: { total: attributeTotal, empty: attributeEmpty },
+      counts,
+    },
+  }
+}
+
+// --------------------------------------------------------------- drawing diff
+// Both sides come from review.lsp, so the fields match; handles are stable for
+// entities that were merely edited between two saved versions.
+
+const DIFF_NUMERIC_FIELDS = new Set(['x1', 'y1', 'x2', 'y2', 'radius', 'height', 'measurement'])
+const DIFF_FIELDS = [
+  'type', 'layer', 'color', 'linetype', 'lineweight',
+  'x1', 'y1', 'x2', 'y2', 'radius', 'text', 'height',
+  'closed', 'points', 'block', 'measurement',
+]
+
+function diffFieldEqual(field, left, right, tolerance) {
+  const leftEmpty = left === null || left === undefined || left === ''
+  const rightEmpty = right === null || right === undefined || right === ''
+  if (leftEmpty && rightEmpty) return true
+  if (DIFF_NUMERIC_FIELDS.has(field)) {
+    const a = Number(left)
+    const b = Number(right)
+    if (Number.isFinite(a) && Number.isFinite(b)) return Math.abs(a - b) <= tolerance
+  }
+  return String(left ?? '') === String(right ?? '')
+}
+
+function entityBrief(entity) {
+  const brief = {
+    handle: entity.handle,
+    type: entity.type,
+    layer: entity.layer,
+  }
+  if (entity.text) brief.text = entity.text
+  if (Number.isFinite(Number(entity.x1)) && Number.isFinite(Number(entity.y1))) {
+    brief.position = [Math.round(Number(entity.x1) * 1000) / 1000, Math.round(Number(entity.y1) * 1000) / 1000]
+  }
+  return brief
+}
+
+function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50 } = {}) {
+  const beforeEntities = Array.isArray(before?.entities) ? before.entities : []
+  const afterEntities = Array.isArray(after?.entities) ? after.entities : []
+  const beforeMap = new Map()
+  const afterMap = new Map()
+  for (const entity of beforeEntities) if (entity.handle) beforeMap.set(entity.handle, entity)
+  for (const entity of afterEntities) if (entity.handle) afterMap.set(entity.handle, entity)
+
+  const added = []
+  const removed = []
+  const changed = []
+  const textAdded = []
+  const textRemoved = []
+  const textChanged = []
+  let unchanged = 0
+
+  for (const [handle, entity] of afterMap) {
+    if (!beforeMap.has(handle)) {
+      added.push(entity)
+      if (entity.text) textAdded.push(entity)
+    }
+  }
+  for (const [handle, entity] of beforeMap) {
+    if (!afterMap.has(handle)) {
+      removed.push(entity)
+      if (entity.text) textRemoved.push(entity)
+      continue
+    }
+    const previous = afterMap.get(handle) ? beforeMap.get(handle) : null
+    const current = afterMap.get(handle)
+    const fieldChanges = {}
+    for (const field of DIFF_FIELDS) {
+      if (!diffFieldEqual(field, previous[field], current[field], tolerance)) {
+        fieldChanges[field] = { before: previous[field] ?? null, after: current[field] ?? null }
+      }
+    }
+    if (Object.keys(fieldChanges).length > 0) {
+      const record = {
+        handle,
+        type: current.type,
+        layer: current.layer,
+        changes: fieldChanges,
+      }
+      changed.push(record)
+      if (fieldChanges.text) textChanged.push(record)
+    } else {
+      unchanged += 1
+    }
+  }
+
+  const beforeLayers = new Set((before?.layers ?? []).map(layer => layer.name))
+  const afterLayers = new Set((after?.layers ?? []).map(layer => layer.name))
+  const layersAdded = [...afterLayers].filter(name => !beforeLayers.has(name))
+  const layersRemoved = [...beforeLayers].filter(name => !afterLayers.has(name))
+
+  const limit = items => items.slice(0, detailLimit)
+  const truncated = added.length > detailLimit || removed.length > detailLimit || changed.length > detailLimit
+  return {
+    summary: {
+      beforeEntities: beforeEntities.length,
+      afterEntities: afterEntities.length,
+      added: added.length,
+      removed: removed.length,
+      changed: changed.length,
+      unchanged,
+      textAdded: textAdded.length,
+      textRemoved: textRemoved.length,
+      textChanged: textChanged.length,
+      layersAdded,
+      layersRemoved,
+    },
+    added: limit(added).map(entityBrief),
+    removed: limit(removed).map(entityBrief),
+    changed: limit(changed),
+    textAdded: limit(textAdded).map(entityBrief),
+    textRemoved: limit(textRemoved).map(entityBrief),
+    textChanged: limit(textChanged),
+    truncated,
+  }
+}
+
+
+// --------------------------------------------------------------- rename helpers
+
+const RENAME_FILE_INVALID = /[<>:"/\\|?*\u0000-\u001f]/
+const RENAME_FILE_RESERVED = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+])
+
+function validRenameFileName(name) {
+  if (!name || name === '.' || name === '..') return 'name is empty'
+  if (RENAME_FILE_INVALID.test(name)) return 'name contains a Windows-invalid character'
+  if (/[. ]$/.test(name)) return 'name ends with a dot or space'
+  const stem = name.split('.')[0].toUpperCase()
+  if (RENAME_FILE_RESERVED.has(stem)) return 'name is a reserved Windows device name'
+  return ''
+}
+
+function collectRenameFiles(root, recursive, extensions) {
+  const files = []
+  const walk = (directory, depth) => {
+    if (depth > 20) return
+    let entries
+    try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name)
+      if (entry.isDirectory()) {
+        if (recursive) walk(full, depth + 1)
+        continue
+      }
+      if (!entry.isFile()) continue
+      const extension = path.extname(entry.name).toLowerCase()
+      if (extensions.size > 0 && !extensions.has(extension)) continue
+      files.push({ name: entry.name, path: full })
+    }
+  }
+  walk(root, 0)
+  return files
+}
+
+function buildFileRenamePlan(args, workspace) {
+  const directory = args.directory
+    ? (path.isAbsolute(args.directory) ? args.directory : path.resolve(workspace, args.directory))
+    : workspace
+  let directoryExists = false
+  try { directoryExists = readdirSync(directory).length >= 0 } catch { directoryExists = false }
+  if (!directoryExists) throw new Error(`directory not found: ${directory}`)
+
+  const extensionList = Array.isArray(args.extensions) && args.extensions.length > 0
+    ? args.extensions
+    : ['dwg', 'dxf', 'pdf']
+  const extensions = new Set(extensionList.map(extension => {
+    const value = String(extension).trim().toLowerCase()
+    return value.startsWith('.') ? value : `.${value}`
+  }))
+  const recursive = args.recursive === true
+  const files = collectRenameFiles(directory, recursive, extensions)
+  const mapping = args.mapping && typeof args.mapping === 'object' ? args.mapping : null
+  const rule = args.rule && typeof args.rule === 'object' ? args.rule : null
+  if (mapping && rule) throw new Error('use either mapping or rule, not both')
+  if (!mapping && !rule) throw new Error('mapping or rule is required')
+  const mappingByFull = new Map()
+  const mappingByStem = new Map()
+  if (mapping) {
+    const knownExtensions = new Set(['.dwg', '.dxf', '.pdf'])
+    for (const [from, to] of Object.entries(mapping)) {
+      const key = String(from)
+      const keyExtension = path.extname(key).toLowerCase()
+      if (knownExtensions.has(keyExtension)) mappingByFull.set(key.toLowerCase(), String(to))
+      else mappingByStem.set(key.toLowerCase(), String(to))
+    }
+  }
+  const find = rule?.find === undefined ? '' : String(rule.find)
+  const replace = rule?.replace === undefined ? '' : String(rule.replace)
+  const prefix = rule?.prefix === undefined ? '' : String(rule.prefix)
+  const suffix = rule?.suffix === undefined ? '' : String(rule.suffix)
+  if (rule && !find && !prefix && !suffix) throw new Error('rule needs find, prefix or suffix')
+
+  const plans = []
+  const errors = []
+  const usedTargets = new Set()
+  const matchedMappingKeys = new Set()
+  for (const file of files) {
+    const extension = path.extname(file.name)
+    const stem = path.basename(file.name, extension)
+    let nextName = null
+    let fromHasExtension = false
+    if (mapping) {
+      const fromFull = mappingByFull.get(file.name.toLowerCase())
+      const fromStem = mappingByStem.get(stem.toLowerCase())
+      if (fromFull !== undefined) {
+        matchedMappingKeys.add(file.name.toLowerCase())
+        nextName = fromFull
+        fromHasExtension = true
+      } else if (fromStem !== undefined) {
+        matchedMappingKeys.add(stem.toLowerCase())
+        nextName = fromStem
+      }
+      if (nextName === null) continue
+      if (fromHasExtension) {
+        if (!path.extname(nextName)) nextName += extension
+      } else if (!nextName.toLowerCase().endsWith(extension.toLowerCase())) {
+        nextName += extension
+      }
+    } else {
+      if (find && !stem.includes(find)) continue
+      const replaced = find ? stem.split(find).join(replace) : stem
+      nextName = prefix + replaced + suffix + extension
+    }
+    if (!nextName || nextName === file.name) continue
+    const invalid = validRenameFileName(nextName)
+    if (invalid) {
+      errors.push({ from: file.path, to: nextName, status: 'invalid', reason: invalid })
+      continue
+    }
+    const target = path.join(path.dirname(file.path), nextName)
+    const targetKey = target.toLowerCase()
+    if (usedTargets.has(targetKey)) {
+      errors.push({ from: file.path, to: target, status: 'duplicate-target', reason: 'another plan already uses this new name' })
+      continue
+    }
+    usedTargets.add(targetKey)
+    if (existsSync(target) && target.toLowerCase() !== file.path.toLowerCase()) {
+      errors.push({ from: file.path, to: target, status: 'target-exists', reason: 'the target file already exists' })
+      continue
+    }
+    plans.push({
+      from: file.path,
+      to: target,
+      fromName: file.name,
+      toName: nextName,
+      caseOnly: target.toLowerCase() === file.path.toLowerCase() && target !== file.path,
+      status: 'ok',
+    })
+  }
+  if (mapping) {
+    for (const key of [...mappingByFull.keys(), ...mappingByStem.keys()]) {
+      if (!matchedMappingKeys.has(key)) {
+        errors.push({ from: key, to: String(mappingByFull.get(key) ?? mappingByStem.get(key)), status: 'missing', reason: 'no selected file matches this mapping key' })
+      }
+    }
+  }
+  return { directory, extensions: [...extensions], recursive, plans, errors, fileCount: files.length }
+}
+
+function runFileRename(args, exec) {
+  const workspace = resolveWorkspaceDir(exec)
+  const plan = buildFileRenamePlan(args, workspace)
+  const dryRun = args.dryRun !== false
+  if (dryRun) {
+    return {
+      ok: true,
+      scope: 'files',
+      dryRun: true,
+      directory: plan.directory,
+      extensions: plan.extensions,
+      recursive: plan.recursive,
+      files: plan.fileCount,
+      planned: plan.plans.length,
+      plans: plan.plans.map(({ from, to, fromName, toName, caseOnly }) => ({ from, to, fromName, toName, caseOnly })),
+      errors: plan.errors,
+      changed: 0,
+      hint: plan.errors.length > 0
+        ? '先修掉 errors 里的冲突，再用 dryRun=false 应用；dryRun=false 时若仍有错误则不会改名。'
+        : '这是预览；确认后用 dryRun=false 应用。',
+    }
+  }
+  if (plan.errors.length > 0) {
+    throw new Error(`file rename plan has ${plan.errors.length} problem(s); run with dryRun=true to inspect them first`)
+  }
+  const renamed = []
+  for (const item of plan.plans) {
+    try {
+      if (item.caseOnly) {
+        const temporary = `${item.from}.dsh-rename-tmp-${process.pid}`
+        renameSync(item.from, temporary)
+        renameSync(temporary, item.to)
+      } else {
+        renameSync(item.from, item.to)
+      }
+      renamed.push({ from: item.from, to: item.to, fromName: item.fromName, toName: item.toName, ok: true })
+    } catch (error) {
+      renamed.push({ from: item.from, to: item.to, fromName: item.fromName, toName: item.toName, ok: false, error: error.message })
+    }
+  }
+  return {
+    ok: renamed.every(item => item.ok),
+    scope: 'files',
+    dryRun: false,
+    directory: plan.directory,
+    extensions: plan.extensions,
+    recursive: plan.recursive,
+    files: plan.fileCount,
+    planned: plan.plans.length,
+    changed: renamed.filter(item => item.ok).length,
+    renamed,
+    errors: plan.errors,
+  }
+}
+
+
+// ---------------------------------------------------------- data & archive
+
+/** Parse "1-3,5" into page groups; empty spec means one group per page. */
+function parsePageGroups(spec, pageCount) {
+  const text = typeof spec === 'string' ? spec.trim() : ''
+  if (!text) return Array.from({ length: pageCount }, (_, index) => [index])
+  const groups = []
+  for (const part of text.split(',')) {
+    const piece = part.trim()
+    if (!piece) continue
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(piece)
+    if (range) {
+      const start = Number(range[1])
+      const end = Number(range[2])
+      if (start < 1 || end < start || end > pageCount) {
+        throw new Error(`页码范围 "${piece}" 超出 1-${pageCount}`)
+      }
+      const indexes = []
+      for (let page = start; page <= end; page += 1) indexes.push(page - 1)
+      groups.push(indexes)
+    } else if (/^\d+$/.test(piece)) {
+      const page = Number(piece)
+      if (page < 1 || page > pageCount) throw new Error(`页码 "${piece}" 超出 1-${pageCount}`)
+      groups.push([page - 1])
+    } else {
+      throw new Error(`无法解析页码 "${piece}"，请用 1-3,5 这样的格式`)
+    }
+  }
+  if (groups.length === 0) throw new Error('页码列表为空')
+  return groups
+}
+
+function csvCell(value) {
+  const text = value === null || value === undefined ? '' : String(value)
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+/** Write a CSV Excel can open directly: UTF-8 BOM, CRLF row endings. */
+function writeCsvFile(targetPath, header, rows) {
+  const lines = [header, ...rows].map(row => row.map(csvCell).join(','))
+  writeFileSync(targetPath, `\uFEFF${lines.join('\r\n')}\r\n`, 'utf8')
+}
+
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = (value & 1) ? (0xedb88320 ^ (value >>> 1)) : (value >>> 1)
+    }
+    table[index] = value
+  }
+  return table
+})()
+
+function crc32(buffer) {
+  let crc = 0xffffffff
+  for (let index = 0; index < buffer.length; index += 1) {
+    crc = CRC_TABLE[(crc ^ buffer[index]) & 0xff] ^ (crc >>> 8)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/** Minimal ZIP writer (deflate) so a deliverable folder becomes one archive. */
+function createZip(entries, targetPath) {
+  const now = new Date()
+  const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2)) & 0xffff
+  const dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff
+  const chunks = []
+  const central = []
+  let offset = 0
+  for (const entry of entries) {
+    const nameBuffer = Buffer.from(entry.name, 'utf8')
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data ?? ''), 'utf8')
+    const compressed = deflateRawSync(data)
+    const checksum = crc32(data)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(8, 8)
+    local.writeUInt16LE(dosTime, 10)
+    local.writeUInt16LE(dosDate, 12)
+    local.writeUInt32LE(checksum, 14)
+    local.writeUInt32LE(compressed.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(nameBuffer.length, 26)
+    local.writeUInt16LE(0, 28)
+    const localOffset = offset
+    chunks.push(local, nameBuffer, compressed)
+    offset += local.length + nameBuffer.length + compressed.length
+    const directory = Buffer.alloc(46)
+    directory.writeUInt32LE(0x02014b50, 0)
+    directory.writeUInt16LE(20, 4)
+    directory.writeUInt16LE(20, 6)
+    directory.writeUInt16LE(0x0800, 8)
+    directory.writeUInt16LE(8, 10)
+    directory.writeUInt16LE(dosTime, 12)
+    directory.writeUInt16LE(dosDate, 14)
+    directory.writeUInt32LE(checksum, 16)
+    directory.writeUInt32LE(compressed.length, 20)
+    directory.writeUInt32LE(data.length, 24)
+    directory.writeUInt16LE(nameBuffer.length, 28)
+    directory.writeUInt16LE(0, 30)
+    directory.writeUInt16LE(0, 32)
+    directory.writeUInt16LE(0, 34)
+    directory.writeUInt16LE(0, 36)
+    directory.writeUInt32LE(0, 38)
+    directory.writeUInt32LE(localOffset, 42)
+    central.push(directory, nameBuffer)
+  }
+  const centralOffset = offset
+  let centralSize = 0
+  for (const part of central) {
+    chunks.push(part)
+    centralSize += part.length
+  }
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(0x06054b50, 0)
+  end.writeUInt16LE(0, 4)
+  end.writeUInt16LE(0, 6)
+  end.writeUInt16LE(entries.length, 8)
+  end.writeUInt16LE(entries.length, 10)
+  end.writeUInt32LE(centralSize, 12)
+  end.writeUInt32LE(centralOffset, 16)
+  end.writeUInt16LE(0, 20)
+  chunks.push(end)
+  writeFileSync(targetPath, Buffer.concat(chunks))
+}
+
+/** Host-only PDF tool: info / merge / extract / split, no AutoCAD involved. */
+/**
+ * Build a PDF with cover and/or table-of-contents pages prepended. Used by the
+ * cad_pdf cover action and by cad_package so a package gets a complete title
+ * sheet without a second command. Page size follows the source's first page.
+ */
+function buildCoverPdf(buffer, { title = '', subtitle = '', author = '', date = '', cover = true, toc = true } = {}) {
+  const pageCount = readPdfPageCount(buffer)
+  if (pageCount < 1) throw new Error('源 PDF 没有页面')
+  if (!cover && !toc) throw new Error('cover 需要 cover 或 toc 至少一个为 true')
+  let pageSize = { widthMm: 210, heightMm: 297 }
+  try {
+    const box = readPdfPageBox(buffer)
+    pageSize = { widthMm: box.widthMm, heightMm: box.heightMm }
+  } catch { /* keep A4 fallback */ }
+  const widthPt = (pageSize.widthMm / 25.4) * 72
+  const heightPt = (pageSize.heightMm / 25.4) * 72
+  const titleText = title && String(title).trim() ? String(title).trim() : 'Document'
+  const subtitleText = subtitle && String(subtitle).trim() ? String(subtitle).trim() : ''
+  const authorText = author && String(author).trim() ? String(author).trim() : ''
+  const dateText = date && String(date).trim() ? String(date).trim() : new Date().toLocaleDateString('zh-CN')
+  const frontPages = []
+  const frontTitles = []
+  if (cover) {
+    const coverItems = [
+      { text: titleText, size: Math.min(34, Math.max(20, widthPt / 18)), x: widthPt / 2, y: heightPt * 0.62, align: 'center' },
+      subtitleText ? { text: subtitleText, size: 16, x: widthPt / 2, y: heightPt * 0.55, align: 'center', rgb: [0.32, 0.36, 0.42] } : null,
+      { type: 'rule', x1: widthPt * 0.18, y1: heightPt * 0.5, x2: widthPt * 0.82, y2: heightPt * 0.5, width: 1, rgb: [0.62, 0.66, 0.72] },
+      authorText ? { text: authorText, size: 13, x: widthPt / 2, y: heightPt * 0.42, align: 'center' } : null,
+      { text: dateText, size: 12, x: widthPt / 2, y: heightPt * 0.36, align: 'center', rgb: [0.32, 0.36, 0.42] },
+      { text: '由 dsh-auto-cad 生成', size: 9, x: widthPt / 2, y: heightPt * 0.08, align: 'center', rgb: [0.55, 0.58, 0.63] },
+    ].filter(Boolean)
+    frontPages.push(createTextPdfPage(coverItems, { widthPt, heightPt }))
+    frontTitles.push('封面')
+  }
+  let tocEntries = []
+  if (toc) {
+    const outlines = readPdfOutlines(buffer)
+    tocEntries = outlines.length > 0
+      ? outlines
+      : Array.from({ length: pageCount }, (_, index) => ({ title: `第 ${index + 1} 页`, pageIndex: index }))
+    const offset = (cover ? 1 : 0) + 1
+    const headingY = heightPt - 90
+    const tocItems = [
+      { text: '目录', size: 26, x: widthPt / 2, y: headingY, align: 'center' },
+      { type: 'rule', x1: 60, y1: headingY - 22, x2: widthPt - 60, y2: headingY - 22, width: 1, rgb: [0.62, 0.66, 0.72] },
+    ]
+    const lineHeight = 24
+    const startY = headingY - 60
+    const maxEntries = Math.max(1, Math.floor((startY - 80) / lineHeight))
+    const shown = tocEntries.slice(0, maxEntries)
+    shown.forEach((entry, index) => {
+      const y = startY - index * lineHeight
+      tocItems.push({ text: entry.title, size: 12, x: 70, y, align: 'left' })
+      if (entry.pageIndex !== null && entry.pageIndex !== undefined) {
+        tocItems.push({ text: String(entry.pageIndex + 1 + offset), size: 12, x: widthPt - 70, y, align: 'right' })
+      }
+    })
+    if (tocEntries.length > shown.length) {
+      tocItems.push({ text: `… 共 ${tocEntries.length} 条，仅列出前 ${shown.length} 条`, size: 10, x: widthPt / 2, y: 70, align: 'center', rgb: [0.5, 0.53, 0.58] })
+    }
+    frontPages.push(createTextPdfPage(tocItems, { widthPt, heightPt }))
+    frontTitles.push('目录')
+  }
+  const mainOutlines = readPdfOutlines(buffer)
+  const mainTitles = Array.from({ length: pageCount }, (_, index) => {
+    const match = mainOutlines.find(entry => entry.pageIndex === index)
+    return match ? match.title : `Page ${index + 1}`
+  })
+  const mergedBuffer = mergePdfs([...frontPages, buffer], { titles: [...frontTitles, ...mainTitles] })
+  return {
+    buffer: mergedBuffer,
+    pages: pageCount + frontPages.length,
+    contentPages: pageCount,
+    frontPages: frontPages.length,
+    tocEntries: tocEntries.length,
+    cover: Boolean(cover),
+    toc: Boolean(toc),
+    pageSizeMm: [Math.round(pageSize.widthMm * 100) / 100, Math.round(pageSize.heightMm * 100) / 100],
+  }
+}
+
+async function runPdfTool(args, exec) {
+  const action = String(args.action ?? '').toLowerCase()
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const resolveInput = (raw) => {
+    const text = typeof raw === 'string' ? raw.trim() : ''
+    if (!text) throw new Error('PDF 路径不能为空')
+    return path.isAbsolute(text) ? text : path.resolve(workspaceDir, text)
+  }
+  const readSource = (raw) => {
+    const target = resolveInput(raw)
+    if (!existsSync(target)) throw new Error(`PDF 不存在：${target}`)
+    return { target, buffer: readFileSync(target) }
+  }
+  const stamp = timestampName()
+  if (action === 'info') {
+    const raws = Array.isArray(args.paths) && args.paths.length > 0
+      ? args.paths
+      : (typeof args.path === 'string' && args.path ? [args.path] : [])
+    if (raws.length === 0) throw new Error('info 需要 paths（要检查的 PDF 列表）')
+    const files = []
+    for (const raw of raws) {
+      const { target, buffer } = readSource(raw)
+      let pageSizeMm = null
+      try {
+        const box = readPdfPageBox(buffer)
+        pageSizeMm = [Math.round(box.widthMm * 100) / 100, Math.round(box.heightMm * 100) / 100]
+      } catch { pageSizeMm = null }
+      files.push({
+        path: target,
+        name: path.basename(target),
+        bytes: buffer.length,
+        pages: readPdfPageCount(buffer),
+        firstPageSizeMm: pageSizeMm,
+      })
+    }
+    return { ok: true, action, files, count: files.length }
+  }
+  if (action === 'merge') {
+    const raws = Array.isArray(args.paths) ? args.paths.filter(item => typeof item === 'string' && item.trim()) : []
+    if (raws.length === 0) throw new Error('merge 需要 paths（至少一份 PDF）')
+    const inputs = []
+    const titles = []
+    for (const raw of raws) {
+      const { target, buffer } = readSource(raw)
+      const index = inputs.length
+      inputs.push(buffer)
+      const customTitle = Array.isArray(args.titles) ? args.titles[index] : undefined
+      titles.push(typeof customTitle === 'string' && customTitle.trim()
+        ? customTitle.trim()
+        : path.basename(target, path.extname(target)))
+    }
+    const mergedBuffer = mergePdfs(inputs, { titles })
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `合并-${stamp}.pdf`
+    const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+    const output = await resolveOutputPath(finalName, 'deliverable', exec)
+    mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+    writeFileSync(output.absolutePath, mergedBuffer)
+    return {
+      ok: true,
+      action,
+      path: output.absolutePath,
+      bytes: mergedBuffer.length,
+      pages: readPdfPageCount(mergedBuffer),
+      inputs: raws.length,
+    }
+  }
+  if (action === 'extract' || action === 'split') {
+    const { target: sourcePath, buffer } = readSource(args.path)
+    const pageCount = readPdfPageCount(buffer)
+    const groups = parsePageGroups(args.pages, pageCount)
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    if (action === 'extract') {
+      if (groups.length !== 1) {
+        throw new Error('extract 只接受一个连续页码范围（如 "1-3" 或 "5"）；要拆成多个文件请用 split')
+      }
+      const extracted = extractPdfPages(buffer, groups[0], {})
+      const requestedName = typeof args.name === 'string' && args.name.trim()
+        ? args.name.trim()
+        : `${base}-抽取-${stamp}.pdf`
+      const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+      const output = await resolveOutputPath(finalName, 'deliverable', exec)
+      mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+      writeFileSync(output.absolutePath, extracted)
+      return {
+        ok: true,
+        action,
+        path: output.absolutePath,
+        bytes: extracted.length,
+        pages: groups[0].length,
+        source: sourcePath,
+        pageNumbers: groups[0].map(index => index + 1),
+      }
+    }
+    const probe = await resolveOutputPath(path.join(`${base}-拆页-${stamp}`, '_probe.pdf'), 'deliverable', exec)
+    const outputDir = path.dirname(probe.absolutePath)
+    mkdirSync(outputDir, { recursive: true })
+    const files = []
+    groups.forEach((indexes) => {
+      const first = indexes[0] + 1
+      const last = indexes[indexes.length - 1] + 1
+      const fileName = indexes.length === 1 ? `${base}-p${first}.pdf` : `${base}-p${first}-${last}.pdf`
+      const extracted = extractPdfPages(buffer, indexes, {})
+      const targetPath = path.join(outputDir, fileName)
+      writeFileSync(targetPath, extracted)
+      files.push({
+        path: targetPath,
+        name: fileName,
+        bytes: extracted.length,
+        pages: indexes.length,
+        pageNumbers: indexes.map(index => index + 1),
+      })
+    })
+    return { ok: true, action, source: sourcePath, directory: outputDir, files, count: files.length }
+  }
+  if (action === 'stamp') {
+    const { target: sourcePath, buffer } = readSource(args.path)
+    const watermark = typeof args.watermark === 'string' ? args.watermark : ''
+    const pageNumbers = args.pageNumbers === true
+    if (!watermark.trim() && !pageNumbers) throw new Error('stamp 需要 watermark（水印文字）或 pageNumbers=true（页码）')
+    const stamped = stampPdf(buffer, {
+      watermark,
+      pageNumbers,
+      fontSize: args.fontSize,
+      numberSize: args.numberSize,
+    })
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `${base}-水印-${stamp}.pdf`
+    const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+    const output = await resolveOutputPath(finalName, 'deliverable', exec)
+    mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+    writeFileSync(output.absolutePath, stamped)
+    return {
+      ok: true,
+      action,
+      path: output.absolutePath,
+      bytes: stamped.length,
+      pages: readPdfPageCount(stamped),
+      source: sourcePath,
+      watermark: watermark.trim() || null,
+      pageNumbers,
+    }
+  }
+  if (action === 'cover') {
+    const { target: sourcePath, buffer } = readSource(args.path)
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    const built = buildCoverPdf(buffer, {
+      title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : base,
+      subtitle: typeof args.subtitle === 'string' ? args.subtitle : '',
+      author: typeof args.author === 'string' ? args.author : '',
+      date: typeof args.date === 'string' ? args.date : '',
+      cover: args.cover !== false,
+      toc: args.toc !== false,
+    })
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `${base}-封面.pdf`
+    const finalName = requestedName.toLowerCase().endsWith('.pdf') ? requestedName : `${requestedName}.pdf`
+    const output = await resolveOutputPath(finalName, 'deliverable', exec)
+    mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+    writeFileSync(output.absolutePath, built.buffer)
+    return {
+      ok: true,
+      action,
+      path: output.absolutePath,
+      bytes: built.buffer.length,
+      pages: built.pages,
+      source: sourcePath,
+      cover: built.cover,
+      toc: built.toc,
+      tocEntries: built.tocEntries,
+      frontPages: built.frontPages,
+      firstPageSizeMm: built.pageSizeMm,
+    }
+  }
+  throw new Error('action 必须是 info、merge、extract、split、stamp 或 cover')
+}
+
+/** One-click deliverable package: merged PDF + lower-version DWGs (+DXF) + report + zip. */
+async function runPackage(args, exec) {
+  const started = Date.now()
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const rawPaths = Array.isArray(args.paths) ? args.paths : []
+  const paths = rawPaths
+    .filter(item => typeof item === 'string' && item.trim())
+    .map(item => {
+      const trimmed = item.trim()
+      return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
+    })
+  if (paths.length === 0) throw new Error('cad_package 需要 paths（DWG 路径列表）')
+  for (const source of paths) {
+    if (!existsSync(source)) throw new Error(`DWG 不存在：${source}`)
+  }
+  const stamp = timestampName()
+  const requestedName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : `交付包-${stamp}`
+  const safeName = requestedName.replace(/[\\/:*?"<>|]/g, '_').replace(/[.\s]+$/g, '').trim() || `交付包-${stamp}`
+  const base = await resolveOutputPath(safeName, 'deliverable', exec)
+  const packageDir = base.absolutePath
+  mkdirSync(packageDir, { recursive: true })
+  const versionRaw = typeof args.dwgVersion === 'string' && args.dwgVersion.trim() ? args.dwgVersion.trim() : '2013'
+  const nativeCopy = ['native', 'keep', 'copy'].includes(versionRaw.toLowerCase())
+  const version = nativeCopy ? 'native' : versionRaw
+  const wantPdf = args.pdf !== false
+  const wantDxf = args.dxf === true
+  const wantZip = args.zip !== false
+  const wantFonts = args.fontsCheck !== false
+  const wantCover = args.cover !== false
+  const watermark = typeof args.watermark === 'string' && args.watermark.trim() ? args.watermark.trim() : ''
+  const wantPageNumbers = args.pageNumbers === true
+  const failures = []
+  const dwgs = []
+  const dxfs = []
+  let pdf = null
+  let plotIntermediate = null
+
+  if (wantPdf) {
+    try {
+      const batchTool = tools.find(tool => tool.name === 'cad_batch_plot')
+      if (!batchTool) throw new Error('cad_batch_plot 工具不可用')
+      const plot = await batchTool.execute({ paths, name: path.join(packageDir, `${safeName}.pdf`), merge: true }, exec)
+      pdf = {
+        path: plot.merged?.path ?? null,
+        pages: plot.merged?.pages ?? null,
+        bytes: plot.merged?.bytes ?? null,
+        drawings: Array.isArray(plot.items) ? plot.items.length : 0,
+      }
+      plotIntermediate = plot.workspace?.outputDir ?? null
+      if (wantCover && pdf?.path && existsSync(pdf.path)) {
+        try {
+          const contentBuffer = readFileSync(pdf.path)
+          const built = buildCoverPdf(contentBuffer, {
+            title: typeof args.coverTitle === 'string' && args.coverTitle.trim() ? args.coverTitle.trim() : safeName,
+            subtitle: args.coverSubtitle,
+            author: args.coverAuthor,
+            date: args.coverDate,
+            cover: true,
+            toc: args.toc !== false,
+          })
+          writeFileSync(pdf.path, built.buffer)
+          pdf.pages = built.pages
+          pdf.bytes = built.buffer.length
+          pdf.cover = { frontPages: built.frontPages, tocEntries: built.tocEntries }
+        } catch (error) {
+          failures.push({ stage: 'cover', error: error.message })
+        }
+      }
+      if ((watermark || wantPageNumbers) && pdf?.path && existsSync(pdf.path)) {
+        try {
+          const stamped = stampPdf(readFileSync(pdf.path), { watermark, pageNumbers: wantPageNumbers })
+          writeFileSync(pdf.path, stamped)
+          pdf.bytes = stamped.length
+          pdf.pages = readPdfPageCount(stamped)
+          pdf.stamp = { watermark: watermark || null, pageNumbers: wantPageNumbers }
+          if (watermark && /[^\x20-\x7e]/.test(watermark)) {
+            pdf.stampWarning = 'stamp 水印只支持 Latin-1，非 ASCII 字符会变成 ?'
+          }
+        } catch (error) {
+          failures.push({ stage: 'stamp', error: error.message })
+        }
+      }
+      if (Array.isArray(plot.failures)) {
+        for (const failure of plot.failures) failures.push({ stage: 'pdf', target: failure.target, error: failure.error })
+      }
+    } catch (error) {
+      failures.push({ stage: 'pdf', error: error.message })
+    } finally {
+      if (plotIntermediate) {
+        try { rmSync(plotIntermediate, { recursive: true, force: true }) } catch { }
+      }
+    }
+  }
+
+  const dwgDirName = nativeCopy ? 'DWG' : `DWG-${version}`
+  const dwgDir = path.join(packageDir, dwgDirName)
+  const dxfDir = path.join(packageDir, 'DXF')
+  mkdirSync(dwgDir, { recursive: true })
+  if (wantDxf) mkdirSync(dxfDir, { recursive: true })
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-cad-package-'))
+  for (let index = 0; index < paths.length; index += 1) {
+    const source = paths[index]
+    const stem = path.basename(source, path.extname(source))
+    const copyPath = path.join(tempRoot, `${stem}-${index + 1}.dwg`)
+    const dxfPath = wantDxf ? path.join(dxfDir, `${stem}.dxf`) : null
+    try {
+      copyFileSync(source, copyPath)
+      await callCad('file', { action: 'open', path: copyPath }, exec)
+      let fonts = null
+      if (wantFonts) {
+        try {
+          const fontReport = await callCad('fonts', { fix: false }, exec)
+          fonts = {
+            missingCount: fontReport.missingCount ?? 0,
+            missingStyles: (Array.isArray(fontReport.styles) ? fontReport.styles : [])
+              .filter(style => style.missing)
+              .map(style => style.name),
+          }
+        } catch (error) {
+          fonts = { error: error.message }
+        }
+      }
+      let dwgPath = null
+      try {
+        if (nativeCopy) {
+          dwgPath = path.join(dwgDir, `${stem}.dwg`)
+          copyFileSync(source, dwgPath)
+          if (wantDxf) {
+            const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
+            dxfs.push({ source, path: dxf.path ?? dxfPath })
+          }
+          await callCad('file', { action: 'close', discard: true }, exec)
+        } else {
+          const saved = await callCad('file', {
+            action: 'save_as',
+            path: path.join(dwgDir, `${stem}-${version}.dwg`),
+            version,
+          }, exec)
+          dwgPath = saved.path ?? null
+          if (wantDxf) {
+            try {
+              const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
+              dxfs.push({ source, path: dxf.path ?? dxfPath })
+            } catch (error) {
+              failures.push({ stage: 'dxf', target: source, error: error.message })
+            }
+          }
+          await callCad('file', { action: 'close', discard: false }, exec)
+        }
+      } finally {
+        dwgs.push({ source, name: stem, dwgPath, fonts })
+      }
+    } catch (error) {
+      failures.push({ stage: 'dwg', target: source, error: error.message })
+      try { await callCad('file', { action: 'close', discard: true }, exec) } catch { }
+    }
+  }
+  try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
+  // AutoCAD save_as leaves a .bak beside an existing target; keep the package clean.
+  try {
+    for (const entry of readdirSync(dwgDir)) {
+      const lower = entry.toLowerCase()
+      if (lower.endsWith('.bak') || lower.endsWith('.dwl') || lower.endsWith('.dwl2')) {
+        rmSync(path.join(dwgDir, entry), { force: true })
+      }
+    }
+  } catch { }
+
+  const created = new Date()
+  const reportLines = [
+    `交付包：${safeName}`,
+    `生成时间：${created.toLocaleString('zh-CN', { hour12: false })}`,
+    `源图纸：${paths.length} 张`,
+    '',
+    '== 输出清单 ==',
+    pdf?.path ? `- 合并 PDF：${path.basename(pdf.path)}（${pdf.pages ?? '?'} 页，${pdf.bytes ?? 0} 字节）` : '- 合并 PDF：未生成',
+    pdf?.cover ? `- 封面/目录：已生成（前置 ${pdf.cover.frontPages} 页，目录 ${pdf.cover.tocEntries} 条）` : null,
+    pdf?.stamp ? `- 水印/页码：${pdf.stamp.watermark ? `水印「${pdf.stamp.watermark}」` : ''}${pdf.stamp.watermark && pdf.stamp.pageNumbers ? ' + ' : ''}${pdf.stamp.pageNumbers ? '页码' : ''}` : null,
+    nativeCopy ? `- DWG：${dwgDirName}/（原始版本副本）` : `- DWG ${version}：${dwgDirName}/`,
+    wantDxf ? '- DXF：DXF/' : '- DXF：未生成',
+    '',
+    '== 逐图结果 ==',
+  ]
+  for (const item of dwgs) {
+    reportLines.push(`- ${item.name}`)
+    reportLines.push(`    源文件：${item.source}`)
+    reportLines.push(`    DWG：${item.dwgPath ?? '未生成'}`)
+    if (item.fonts) {
+      if (item.fonts.error) reportLines.push(`    字体检查：失败（${item.fonts.error}）`)
+      else if (item.fonts.missingCount > 0) {
+        reportLines.push(`    字体检查：缺 ${item.fonts.missingCount} 个字体，涉及样式 ${item.fonts.missingStyles.join('、')}`)
+      } else reportLines.push('    字体检查：全部字体可用')
+    }
+  }
+  if (failures.length > 0) {
+    reportLines.push('', '== 失败 ==')
+    for (const failure of failures) {
+      reportLines.push(`- [${failure.stage}] ${failure.target ?? ''} ${failure.error}`)
+    }
+  }
+  const reportPath = path.join(packageDir, '清单.txt')
+  writeFileSync(reportPath, `${reportLines.join('\r\n')}\r\n`, 'utf8')
+
+  let zip = null
+  if (wantZip) {
+    const files = []
+    const walk = (current) => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const full = path.join(current, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile() && !entry.name.toLowerCase().endsWith('.bak')) files.push(full)
+      }
+    }
+    walk(packageDir)
+    const zipPath = path.join(path.dirname(packageDir), `${safeName}.zip`)
+    createZip(files.map(file => ({
+      name: path.relative(packageDir, file).split(path.sep).join('/'),
+      data: readFileSync(file),
+    })), zipPath)
+    zip = { path: zipPath, bytes: readFileSync(zipPath).length, files: files.length }
+  }
+
+  if (!pdf && dwgs.length === 0) {
+    const detail = failures.map(failure => `${failure.stage}: ${failure.error}`).join('；')
+    throw new Error(`交付包没有生成任何文件：${detail || '未知错误'}`)
+  }
+  return {
+    ok: true,
+    name: safeName,
+    folder: packageDir,
+    pdf,
+    dwgs,
+    dxfs,
+    report: reportPath,
+    zip,
+    failures,
+    counts: { pdf: pdf ? 1 : 0, dwg: dwgs.length, dxf: dxfs.length },
+    elapsedMs: Date.now() - started,
+  }
+}
+
+// ---------------------------------------------------------------- xlsx out
+// A dependency-free .xlsx writer: one workbook, inline strings, a bold header
+// row and frozen top row. Enough for the BOM sheets Excel users need; no
+// sharedStrings/styles catalog beyond the two cell formats.
+
+function xmlEscapeText(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+}
+
+function excelColumnName(index) {
+  let name = ''
+  let value = index
+  while (value >= 0) {
+    name = String.fromCharCode(65 + (value % 26)) + name
+    value = Math.floor(value / 26) - 1
+  }
+  return name
+}
+
+function looksNumericCell(value) {
+  const text = String(value ?? '').trim()
+  if (!text) return false
+  // Keep identifiers such as 01 / 0001 / ZJ-00 as text.
+  return /^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(text)
+}
+
+function xlsxDisplayWidth(value) {
+  const text = String(value ?? '')
+  let width = 0
+  for (const char of text) width += char.codePointAt(0) > 0x2e7f ? 2 : 1
+  return width
+}
+
+function buildXlsxSheetXml(rows, textColumns = []) {
+  const textColumnSet = new Set(textColumns)
+  const columnCount = rows.reduce((max, row) => Math.max(max, row.length), 0)
+  const widths = []
+  for (let column = 0; column < columnCount; column += 1) {
+    let maxWidth = 8
+    for (const row of rows) maxWidth = Math.max(maxWidth, xlsxDisplayWidth(row[column]))
+    widths.push(Math.min(60, maxWidth + 2))
+  }
+  const rowXml = rows.map((row, rowIndex) => {
+    const cells = row.map((value, columnIndex) => {
+      const ref = `${excelColumnName(columnIndex)}${rowIndex + 1}`
+      const style = rowIndex === 0 ? ' s="1"' : ''
+      if (rowIndex > 0 && !textColumnSet.has(columnIndex) && looksNumericCell(value)) {
+        return `<c r="${ref}"${style}><v>${String(value).trim()}</v></c>`
+      }
+      const text = String(value ?? '')
+      return `<c r="${ref}" t="inlineStr"${style}><is><t xml:space="preserve">${xmlEscapeText(text)}</t></is></c>`
+    }).join('')
+    return `<row r="${rowIndex + 1}">${cells}</row>`
+  }).join('')
+  const colXml = widths.length > 0
+    ? `<cols>${widths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join('')}</cols>`
+    : ''
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    + '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+    + colXml
+    + `<sheetData>${rowXml}</sheetData></worksheet>`
+}
+
+function sanitizeSheetName(rawName, used) {
+  let name = String(rawName ?? 'Sheet').replace(/[\\/:*?[\]]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 31)
+  if (!name) name = 'Sheet'
+  let candidate = name
+  let index = 2
+  while (used.has(candidate.toLowerCase())) {
+    const suffix = ` (${index})`
+    candidate = `${name.slice(0, 31 - suffix.length)}${suffix}`
+    index += 1
+  }
+  used.add(candidate.toLowerCase())
+  return candidate
+}
+
+/** Write one .xlsx workbook; sheets = [{name, rows}] with rows of cell values. */
+function writeXlsxFile(targetPath, sheets) {
+  const used = new Set()
+  const prepared = sheets.map(sheet => ({
+    name: sanitizeSheetName(sheet.name, used),
+    rows: sheet.rows ?? [],
+    textColumns: Array.isArray(sheet.textColumns) ? sheet.textColumns : [],
+  }))
+  const entries = []
+  const contentTypes = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+  ]
+  const workbookSheets = []
+  const workbookRels = []
+  prepared.forEach((sheet, index) => {
+    const sheetId = index + 1
+    workbookSheets.push(`<sheet name="${xmlEscapeText(sheet.name)}" sheetId="${sheetId}" r:id="rId${sheetId}"/>`)
+    workbookRels.push(`<Relationship Id="rId${sheetId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sheetId}.xml"/>`)
+    contentTypes.push(`<Override PartName="/xl/worksheets/sheet${sheetId}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`)
+    entries.push({ name: `xl/worksheets/sheet${sheetId}.xml`, data: Buffer.from(buildXlsxSheetXml(sheet.rows, sheet.textColumns ?? []), 'utf8') })
+  })
+  contentTypes.push('</Types>')
+  const stylesRelationshipId = prepared.length + 1
+  workbookRels.push(`<Relationship Id="rId${stylesRelationshipId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`)
+  const workbook = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    + `<sheets>${workbookSheets.join('')}</sheets></workbook>`
+  const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    + '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+    + '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+    + '<borders count="1"><border/></borders>'
+    + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+    + '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+    + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+    + '</styleSheet>'
+  entries.unshift({
+    name: '[Content_Types].xml',
+    data: Buffer.from(contentTypes.join(''), 'utf8'),
+  })
+  entries.push({ name: '_rels/.rels', data: Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>', 'utf8') })
+  entries.push({ name: 'xl/workbook.xml', data: Buffer.from(workbook, 'utf8') })
+  entries.push({ name: 'xl/_rels/workbook.xml.rels', data: Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + workbookRels.join('') + '</Relationships>', 'utf8') })
+  entries.push({ name: 'xl/styles.xml', data: Buffer.from(styles, 'utf8') })
+  createZip(entries, targetPath)
+  return { sheets: prepared.map(sheet => sheet.name), bytes: readFileSync(targetPath).length }
+}
+
+// --------------------------------------------------------- xlsx read-back
+// Minimal read-only .xlsx support (zip + sheet XML) so a BOM edited in Excel can
+// be written straight back without exporting CSV first.
+
+function decodeXmlText(text) {
+  return String(text)
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, decimal) => String.fromCodePoint(Number(decimal)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function readZipEntries(buffer) {
+  let eocd = -1
+  const lowest = Math.max(0, buffer.length - 65558)
+  for (let offset = buffer.length - 22; offset >= lowest; offset -= 1) {
+    if (buffer.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break }
+  }
+  if (eocd < 0) throw new Error('不是有效的 zip/xlsx 文件（找不到目录结尾）')
+  const count = buffer.readUInt16LE(eocd + 10)
+  const centralOffset = buffer.readUInt32LE(eocd + 16)
+  const entries = new Map()
+  let pointer = centralOffset
+  for (let index = 0; index < count; index += 1) {
+    if (pointer + 46 > buffer.length || buffer.readUInt32LE(pointer) !== 0x02014b50) {
+      throw new Error('zip 中央目录损坏')
+    }
+    const method = buffer.readUInt16LE(pointer + 10)
+    const compressedSize = buffer.readUInt32LE(pointer + 20)
+    const nameLength = buffer.readUInt16LE(pointer + 28)
+    const extraLength = buffer.readUInt16LE(pointer + 30)
+    const commentLength = buffer.readUInt16LE(pointer + 32)
+    const localOffset = buffer.readUInt32LE(pointer + 42)
+    const entryName = buffer.toString('utf8', pointer + 46, pointer + 46 + nameLength)
+    const localNameLength = buffer.readUInt16LE(localOffset + 26)
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength
+    const raw = buffer.subarray(dataStart, dataStart + compressedSize)
+    if (method === 0) entries.set(entryName, Buffer.from(raw))
+    else if (method === 8) entries.set(entryName, inflateRawSync(raw))
+    else throw new Error(`xlsx 使用了不支持的压缩方式 ${method}`)
+    pointer += 46 + nameLength + extraLength + commentLength
+  }
+  return entries
+}
+
+function xlsxColumnIndexFromRef(ref) {
+  let index = 0
+  for (const char of ref.replace(/\d+/g, '')) {
+    index = index * 26 + (char.charCodeAt(0) - 64)
+  }
+  return index - 1
+}
+
+/** Read the first worksheet of an .xlsx into rows of strings. */
+function readXlsxSheetRows(buffer) {
+  const entries = readZipEntries(buffer)
+  const sharedStrings = []
+  const sharedBuffer = entries.get('xl/sharedStrings.xml')
+  if (sharedBuffer) {
+    const sharedText = sharedBuffer.toString('utf8')
+    for (const item of sharedText.match(/<si>[\s\S]*?<\/si>/g) ?? []) {
+      const parts = [...item.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(match => decodeXmlText(match[1]))
+      sharedStrings.push(parts.join(''))
+    }
+  }
+  const workbook = entries.get('xl/workbook.xml')?.toString('utf8') ?? ''
+  const sheetRefs = [...workbook.matchAll(/<sheet\b[^>]*?name="([^"]*)"[^>]*?r:id="([^"]*)"/g)]
+    .map(match => ({ name: decodeXmlText(match[1]), rel: match[2] }))
+  let sheetPath = null
+  if (sheetRefs.length > 0) {
+    const rels = entries.get('xl/_rels/workbook.xml.rels')?.toString('utf8') ?? ''
+    const relMatch = new RegExp(`<Relationship[^>]*Id="${sheetRefs[0].rel}"[^>]*Target="([^"]+)"`).exec(rels)
+    if (relMatch) sheetPath = relMatch[1].replace(/^\/?xl\//, '').replace(/^\//, '')
+  }
+  const candidates = []
+  if (sheetPath) candidates.push(`xl/${sheetPath}`, sheetPath)
+  for (const candidate of candidates) {
+    if (entries.has(candidate)) { sheetPath = candidate; break }
+  }
+  if (!sheetPath || !entries.has(sheetPath)) {
+    for (const entryName of entries.keys()) {
+      if (/^xl\/worksheets\/sheet\d+\.xml$/.test(entryName)) { sheetPath = entryName; break }
+    }
+  }
+  if (!sheetPath) throw new Error('xlsx 里找不到工作表')
+  const sheetXml = entries.get(sheetPath).toString('utf8')
+  const rows = []
+  for (const rowMatch of sheetXml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) ?? []) {
+    const rowBody = rowMatch.replace(/^<row\b[^>]*>/, '').replace(/<\/row>$/, '')
+    const cells = []
+    for (const cellMatch of rowBody.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g) ?? []) {
+      const attrs = cellMatch[1]
+      const body = cellMatch[2]
+      const refMatch = /\br="([A-Z]+\d+)"/.exec(attrs)
+      const columnIndex = refMatch ? xlsxColumnIndexFromRef(refMatch[1]) : cells.length
+      const typeMatch = /\bt="([^"]+)"/.exec(attrs)
+      const type = typeMatch ? typeMatch[1] : ''
+      let value = ''
+      if (type === 'inlineStr') {
+        value = [...body.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(match => decodeXmlText(match[1])).join('')
+      } else {
+        const valueMatch = /<v>([\s\S]*?)<\/v>/.exec(body)
+        const rawValue = valueMatch ? decodeXmlText(valueMatch[1]) : ''
+        if (type === 's') value = sharedStrings[Number(rawValue)] ?? ''
+        else if (type === 'b') value = rawValue === '1' ? 'TRUE' : 'FALSE'
+        else value = rawValue
+      }
+      if (columnIndex < 0 || columnIndex > 16383) continue
+      while (cells.length < columnIndex) cells.push('')
+      cells[columnIndex] = value
+    }
+    rows.push(cells)
+  }
+  return rows.map(row => Array.from({ length: row.length }, (_, index) => row[index] ?? ''))
+}
+
+// --------------------------------------------------------- batch by layout
+// Plot every paper-space layout of one or more drawings to PDF and merge them
+// with bookmarks. Model-space drawings keep using the model batch plot path.
+async function runLayoutBatchPlot(args, exec) {
+  const started = Date.now()
+  const drawings = Array.isArray(args.drawings)
+    ? args.drawings.filter(item => typeof item === 'string' && item.trim())
+    : []
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const paths = (Array.isArray(args.paths) ? args.paths : [])
+    .filter(item => typeof item === 'string' && item.trim())
+    .map(item => {
+      const trimmed = item.trim()
+      return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
+    })
+  if (paths.length === 0 && drawings.length === 0) {
+    throw new Error('布局出图需要 paths（DWG 路径）或 drawings（已打开图纸名）')
+  }
+  const rawLayouts = args.layouts
+  const includeAll = rawLayouts === 'all'
+    || (Array.isArray(rawLayouts) && rawLayouts.some(value => typeof value === 'string' && value.trim().toLowerCase() === 'all'))
+  const requested = Array.isArray(rawLayouts)
+    ? rawLayouts
+      .filter(value => typeof value === 'string' && value.trim() && value.trim().toLowerCase() !== 'all')
+      .map(value => value.trim())
+    : []
+  const scale = typeof args.scale === 'string' && args.scale.trim() ? args.scale.trim() : '1:1'
+  const mergeOutput = args.merge !== false
+  const stamp = timestampName()
+  const mergedName = typeof args.name === 'string' && args.name.trim()
+    ? args.name.trim()
+    : `布局出图-${stamp}.pdf`
+  const merged = await resolveOutputPath(mergedName, 'deliverable', exec)
+  const workProbe = await resolveOutputPath(path.join(`布局出图-${stamp}`, '_probe.pdf'), 'test', exec)
+  const workingDir = path.dirname(workProbe.absolutePath)
+  mkdirSync(workingDir, { recursive: true })
+  const deliverableDir = merged.routed ? merged.deliverableDir : path.dirname(merged.absolutePath)
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-cad-layouts-'))
+  const items = []
+  const buffers = []
+  const failures = []
+  const inventory = []
+  try {
+    const sources = [
+      ...paths.map(target => ({ kind: 'path', target, label: path.basename(target, path.extname(target)) })),
+      ...drawings.map(target => ({
+        kind: 'drawing',
+        target,
+        label: String(target).replace(/\.(dwg|dxf|dwt)$/i, '').replace(/\\/g, '/').split('/').pop(),
+      })),
+    ]
+    for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex += 1) {
+      const source = sources[sourceIndex]
+      let copyPath = null
+      try {
+        if (source.kind === 'path') {
+          if (!existsSync(source.target)) throw new Error(`DWG 不存在：${source.target}`)
+          copyPath = path.join(tempRoot, `${safePdfBase(source.label)}-${sourceIndex + 1}.dwg`)
+          copyFileSync(source.target, copyPath)
+          await callCad('file', { action: 'open', path: copyPath }, exec)
+        }
+        const layoutInfo = await callCad('layouts', source.kind === 'path' ? {} : { drawing: source.target }, exec)
+        const allLayouts = Array.isArray(layoutInfo.layouts) ? layoutInfo.layouts : []
+        const sheetLayouts = allLayouts.filter(layout => layout && layout.isModel !== true)
+        inventory.push({ drawing: source.label, layouts: sheetLayouts.map(layout => layout.name) })
+        let selected = sheetLayouts
+        if (!includeAll && requested.length > 0) {
+          selected = sheetLayouts.filter(layout => requested.some(name => name.toLowerCase() === String(layout.name).toLowerCase()))
+          for (const name of requested) {
+            if (!sheetLayouts.some(layout => String(layout.name).toLowerCase() === name.toLowerCase())) {
+              failures.push({
+                drawing: source.label,
+                layout: name,
+                error: `layout not found; available: ${sheetLayouts.map(layout => layout.name).join(', ') || '(none)'}`,
+              })
+            }
+          }
+        }
+        if (selected.length === 0) {
+          if (sheetLayouts.length === 0) failures.push({ drawing: source.label, error: 'drawing has no paper-space layouts' })
+          continue
+        }
+        for (const layout of selected) {
+          const layoutName = String(layout.name)
+          const pdfPath = path.join(tempRoot, `${safePdfBase(source.label)}-${safePdfBase(layoutName)}-${items.length + 1}.pdf`)
+          try {
+            const plotted = await callCad('file', {
+              action: 'export_pdf',
+              path: pdfPath,
+              layout: layoutName,
+              scale,
+              plotArea: 'layout',
+              drawing: source.kind === 'path' ? undefined : source.target,
+            }, exec)
+            if (!existsSync(pdfPath)) throw new Error('export_pdf reported success but no PDF was written')
+            const buffer = readFileSync(pdfPath)
+            let pageSizeMm = null
+            try {
+              const box = readPdfPageBox(buffer)
+              pageSizeMm = [Math.round(box.widthMm * 100) / 100, Math.round(box.heightMm * 100) / 100]
+            } catch { pageSizeMm = null }
+            items.push({
+              drawing: source.label,
+              layout: layoutName,
+              media: plotted.media ?? null,
+              pageSizeMm,
+              bytes: buffer.length,
+              pdfPath,
+            })
+            buffers.push({ buffer, title: `${source.label} - ${layoutName}` })
+          } catch (error) {
+            failures.push({ drawing: source.label, layout: layoutName, error: error.message })
+          }
+        }
+      } catch (error) {
+        failures.push({ drawing: source.label, error: error.message })
+      } finally {
+        if (copyPath) {
+          try { await callCad('file', { action: 'close', discard: true }, exec) } catch { }
+        }
+      }
+    }
+    if (items.length === 0) {
+      const detail = failures.map(failure => `${failure.drawing}${failure.layout ? ` / ${failure.layout}` : ''}: ${failure.error}`).join('；')
+      throw new Error(`所有布局都没有成功出图：${detail || '未知错误'}`)
+    }
+    let mergedResult = null
+    if (mergeOutput) {
+      const mergedBuffer = mergePdfs(buffers.map(entry => entry.buffer), { titles: buffers.map(entry => entry.title) })
+      writeFileSync(merged.absolutePath, mergedBuffer)
+      mergedResult = { path: merged.absolutePath, pages: readPdfPageCount(mergedBuffer), bytes: mergedBuffer.length }
+    } else {
+      for (const item of items) {
+        const target = uniqueOutputPath(deliverableDir, safePdfBase(`${item.drawing}-${item.layout}`), '.pdf')
+        copyFileSync(item.pdfPath, target)
+        item.deliverablePath = target
+      }
+    }
+    return jsonSafe({
+      ok: true,
+      mode: 'layouts',
+      scale,
+      count: items.length,
+      merged: mergedResult,
+      items: items.map(item => ({
+        drawing: item.drawing,
+        layout: item.layout,
+        media: item.media,
+        pageSizeMm: item.pageSizeMm,
+        bytes: item.bytes,
+        deliverablePath: item.deliverablePath,
+      })),
+      layouts: inventory,
+      failures,
+      workspace: { outputDir: workingDir, deliverableDir },
+      elapsedMs: Date.now() - started,
+    })
+  } finally {
+    try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
+  }
+}
+
+/** Small CSV reader for the BOM write-back path (quoted fields supported). */
+function parseCsvText(text) {
+  const content = String(text).replace(/^\uFEFF/, '')
+  const rows = []
+  let row = []
+  let field = ''
+  let quoted = false
+  for (let index = 0; index < content.length; index += 1) {
+    const character = content[index]
+    if (quoted) {
+      if (character === '"') {
+        if (content[index + 1] === '"') { field += '"'; index += 1 }
+        else quoted = false
+      } else {
+        field += character
+      }
+    } else if (character === '"') {
+      quoted = true
+    } else if (character === ',') {
+      row.push(field)
+      field = ''
+    } else if (character === '\n') {
+      row.push(field)
+      field = ''
+      rows.push(row)
+      row = []
+    } else if (character !== '\r') {
+      field += character
+    }
+  }
+  if (field || row.length > 0) {
+    row.push(field)
+    rows.push(row)
+  }
+  return rows.filter(cells => cells.some(cell => String(cell).trim() !== ''))
+}
+
+/** Write BOM attribute rows from a cad_bom CSV back to block references by handle. */
+async function runBomWriteback(args, exec) {
+  const csvRaw = typeof args.csv === 'string' && args.csv.trim()
+    ? args.csv.trim()
+    : (typeof args.name === 'string' && args.name.trim() ? args.name.trim() : '')
+  if (!csvRaw) throw new Error('writeback 需要 csv（cad_bom 导出的 CSV 或 XLSX 路径）')
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const csvPath = path.isAbsolute(csvRaw) ? csvRaw : path.resolve(workspaceDir, csvRaw)
+  if (!existsSync(csvPath)) throw new Error(`文件不存在：${csvPath}`)
+  const isXlsx = /\.(xlsx|xlsm)$/i.test(csvPath)
+  let rows
+  if (isXlsx) {
+    try {
+      rows = readXlsxSheetRows(readFileSync(csvPath))
+    } catch (error) {
+      throw new Error(`无法读取 Excel 文件：${error.message}`)
+    }
+  } else {
+    rows = parseCsvText(readFileSync(csvPath, 'utf8'))
+  }
+  if (rows.length < 2) throw new Error(isXlsx ? 'Excel 明细表里没有数据行' : 'CSV 里没有数据行')
+  const header = rows[0].map(cell => String(cell).trim())
+  const handleIndex = header.findIndex(cell => cell === '句柄' || cell.toLowerCase() === 'handle')
+  const blockIndex = header.findIndex(cell => cell === '块名' || cell.toLowerCase() === 'block')
+  const keyTag = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : ''
+  const keyIndex = keyTag ? header.findIndex(cell => cell.toLowerCase() === keyTag.toLowerCase()) : -1
+  if (keyTag && keyIndex < 0) throw new Error(`表格缺少「${keyTag}」列；无法按该属性匹配`)
+  if (!keyTag && handleIndex < 0) {
+    throw new Error('表格缺少“句柄”列；没有句柄时请传 key:"DWGNO" 之类的属性名，按属性值匹配')
+  }
+  const blockFilter = typeof args.block === 'string' && args.block.trim() ? args.block.trim() : ''
+  const tagColumns = header
+    .map((name, index) => ({ name, index }))
+    .filter(column => column.name
+      && column.index !== handleIndex
+      && column.index !== blockIndex
+      && column.index !== keyIndex)
+  if (tagColumns.length === 0) throw new Error('表格没有可写回的属性列')
+  const planRows = []
+  for (const row of rows.slice(1)) {
+    const attributes = {}
+    for (const column of tagColumns) attributes[column.name] = String(row[column.index] ?? '')
+    if (keyTag) {
+      const matchValue = String(row[keyIndex] ?? '').trim()
+      if (!matchValue) continue
+      planRows.push({
+        matchTag: keyTag,
+        matchValue,
+        block: blockIndex >= 0 ? String(row[blockIndex] ?? '') : blockFilter,
+        attributes,
+      })
+    } else {
+      const handle = String(row[handleIndex] ?? '').trim()
+      if (!handle) continue
+      planRows.push({
+        handle,
+        block: blockIndex >= 0 ? String(row[blockIndex] ?? '') : '',
+        attributes,
+      })
+    }
+  }
+  if (planRows.length === 0) {
+    throw new Error(keyTag ? `表格没有带有效「${keyTag}」值的数据行` : '表格没有带句柄的数据行')
+  }
+  const dryRun = args.dryRun !== false
+  const mode = keyTag ? `key:${keyTag}` : 'handle'
+  if (dryRun) {
+    return jsonSafe({
+      ok: true,
+      action: 'writeback',
+      dryRun: true,
+      mode,
+      inputFormat: isXlsx ? 'xlsx' : 'csv',
+      input: csvPath,
+      csv: csvPath,
+      columns: tagColumns.map(column => column.name),
+      rows: planRows.length,
+      preview: planRows.slice(0, 20),
+      hint: keyTag
+        ? `这是预览：将按「${keyTag}」的值匹配块并写回；确认后用 dryRun=false（自动备份并保存）`
+        : '这是预览；确认后用 dryRun=false 写回（每个文件自动备份并保存）',
+    })
+  }
+  const backupDir = await resolveBackupDir(exec)
+  const raw = await callCad('bom_apply', {
+    rows: planRows,
+    backupDir,
+    save: args.save !== false,
+    drawing: args.drawing,
+  }, exec)
+  const results = Array.isArray(raw.results) ? raw.results : []
+  return jsonSafe({
+    ok: true,
+    action: 'writeback',
+    dryRun: false,
+    mode,
+    inputFormat: isXlsx ? 'xlsx' : 'csv',
+    input: csvPath,
+    csv: csvPath,
+    columns: tagColumns.map(column => column.name),
+    rows: planRows.length,
+    changed: raw.changed ?? 0,
+    matched: results.filter(item => item.status === 'ok').length,
+    missing: results.filter(item => item.status === 'missing').length,
+    results,
+    backup: raw.backup ?? null,
+    saved: raw.saved === true,
+    saveSkipped: raw.saveSkipped ?? '',
+    elapsedMs: raw.elapsedMs,
+  })
+}
+
+// ------------------------------------------------------------- GB symbols
+// Symbol geometry is generated in local coordinates (origin = insertion point),
+// rotated/translated here and drawn through the normal cad_draw op, so every
+// symbol stays ordinary editable entities. Closed shapes that need filling are
+// drawn as closed polylines first, then filled with a solid hatch.
+
+const SYMBOL_TYPES = ['roughness', 'datum', 'viewArrow', 'sectionArrow', 'centerMark']
+
+function symbolLayerFor(type, override) {
+  if (typeof override === 'string' && override.trim()) return override.trim()
+  switch (type) {
+    case 'viewArrow':
+    case 'sectionArrow':
+      return 'OUTLINE'
+    case 'centerMark':
+      return 'CENTER'
+    default:
+      return 'THIN'
+  }
+}
+
+function rotateSymbolPoint(point, angleDeg) {
+  const angle = (angleDeg * Math.PI) / 180
+  const cos = Math.cos(angle)
+  const sin = Math.sin(angle)
+  return [point[0] * cos - point[1] * sin, point[0] * sin + point[1] * cos]
+}
+
+/** Build local symbol geometry; fillIndexes point at closed polylines to hatch solid. */
+function buildSymbolGeometry(type, options) {
+  const h = options.height
+  const entities = []
+  const fillIndexes = []
+  const line = (from, to, lineweight) => {
+    const entity = { type: 'line', start: from, end: to }
+    if (lineweight) entity.lineweight = lineweight
+    entities.push(entity)
+  }
+  const polyline = (points, lineweight) => {
+    const entity = { type: 'polyline', points, closed: true }
+    if (lineweight) entity.lineweight = lineweight
+    entities.push(entity)
+    return entities.length - 1
+  }
+  const text = (value, position, height, align) => {
+    entities.push({ type: 'text', text: value, position, height, align })
+  }
+  const circle = (center, radius) => {
+    entities.push({ type: 'circle', center, radius })
+  }
+
+  if (type === 'roughness') {
+    // GB/T 131 simplified: 60-degree bottom angle, short left leg, long right leg;
+    // symbol height H = 1.4 x text height.
+    const H = 1.4 * h
+    const apex = [0, 0]
+    const shortEnd = [-0.25 * H, 0.4330127 * H]
+    const longEnd = [0.5 * H, 0.8660254 * H]
+    line(apex, shortEnd)
+    line(apex, longEnd)
+    if (options.variant === 'removed') line(apex, [0.5 * H, 0])
+    else if (options.variant === 'none') circle([0.3 * H, 0.4 * H], 0.16 * H)
+    if (options.annotate) {
+      line(longEnd, [longEnd[0] + 1.35 * H, longEnd[1]])
+      if (options.value) text(options.value, [longEnd[0] + 0.06 * H, longEnd[1] + 0.3 * h], h, 'left')
+    }
+  } else if (type === 'datum') {
+    // GB/T 1182 simplified datum symbol: triangle + leader + framed letter.
+    const half = h / Math.sqrt(3)
+    const triangle = polyline([[0, 0], [-half, h], [half, h]])
+    if (options.filled) fillIndexes.push(triangle)
+    line([0, h], [0, 3 * h], 50)
+    polyline([[-h, 3 * h], [h, 3 * h], [h, 5 * h], [-h, 5 * h]])
+    text(options.label, [0, 4 * h], h, 'middle')
+  } else if (type === 'viewArrow') {
+    // GB/T 17451 direction-of-view arrow: thick shaft + filled head + letter.
+    line([-3 * h, 0], [-0.9 * h, 0], 50)
+    fillIndexes.push(polyline([[0, 0], [-0.9 * h, 0.35 * h], [-0.9 * h, -0.35 * h]]))
+    text(options.label, [-3.2 * h, -0.5 * h], h, 'right')
+  } else if (type === 'sectionArrow') {
+    // Cutting-plane symbol: thick cut line, arrow for the viewing direction, letter.
+    const length = 4 * h
+    line([0, 0], [0, -length], 50)
+    line([0, -length], [2 * h, -length], 50)
+    fillIndexes.push(polyline([[2.2 * h, -length], [1.4 * h, -length + 0.35 * h], [1.4 * h, -length - 0.35 * h]]))
+    text(options.label, [0.25 * h, -length + 0.6 * h], h, 'left')
+  } else if (type === 'centerMark') {
+    line([-1.5 * h, 0], [1.5 * h, 0])
+    line([0, -1.5 * h], [0, 1.5 * h])
+  } else {
+    throw new Error(`未知符号类型 ${type}；可用：${SYMBOL_TYPES.join('、')}`)
+  }
+  return { entities, fillIndexes }
+}
+
+/** Rotate + translate local geometry and stamp the target layer. */
+function placeSymbolGeometry(type, options, built) {
+  const layer = symbolLayerFor(type, options.layer)
+  const origin = options.position
+  const rotation = options.rotation
+  const place = (point) => {
+    const rotated = rotateSymbolPoint(point, rotation)
+    return [rotated[0] + origin[0], rotated[1] + origin[1]]
+  }
+  const entities = built.entities.map((local) => {
+    if (local.type === 'line') {
+      return { ...local, start: place(local.start), end: place(local.end), layer }
+    }
+    if (local.type === 'polyline') {
+      return { ...local, points: local.points.map(place), layer }
+    }
+    if (local.type === 'text') {
+      // GB letters/numbers stay horizontal regardless of the symbol rotation.
+      return { ...local, position: place(local.position), rotation: 0, layer }
+    }
+    if (local.type === 'circle') {
+      return { ...local, center: place(local.center), layer }
+    }
+    return { ...local, layer }
+  })
+  return { entities, layer, fillIndexes: built.fillIndexes }
+}
+
+const tools = [
+  {
+    name: 'cad_connect',
+    description:
+      '连接本机 AutoCAD 2026。默认只附着到正在运行的实例；传 start=true 才在找不到实例时启动 AutoCAD（约 20-40 秒）。'
+      + '成功时返回应用版本、当前图纸信息、已打开图纸列表和常用系统变量。其他 cad_* 工具都要求已连接。'
+      + '如果其他 cad_* 工具报"不接受自动化调用"（AutoCAD 停在命令提示符上），插件会在下一次调用时自动尝试按 Esc 恢复；recover=true 仍可手动强制解卡。',
+    parameters: {
+      start: {
+        type: 'boolean',
+        description: '为 true 时在没有运行实例的情况下启动 AutoCAD；默认 false。',
+      },
+      recover: {
+        type: 'boolean',
+        description: '为 true 时先把 AutoCAD 窗口切到前台并按 Esc，结束卡住的命令或对话框，再连接。会短暂抢占前台焦点。',
+      },
+      acadPath: {
+        type: 'string',
+        description: '可选的 acad.exe 完整路径，用于指定安装位置启动，例如 D:\\Program Files\\AutoCAD 2026\\acad.exe。不传则通过 COM 启动。',
+      },
+      visible: {
+        type: 'boolean',
+        description: '启动的实例是否显示窗口，默认 true。',
+      },
+      timeoutSeconds: {
+        type: 'integer',
+        description: '启动等待上限，默认 180 秒。',
+      },
+    },
+    output,
+    timeoutMs: 240000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => callCad('connect', {
+      start: args.start === true,
+      recover: args.recover === true,
+      acadPath: args.acadPath,
+      visible: args.visible,
+      timeoutSeconds: args.timeoutSeconds,
+    }, exec),
+  },
+  {
+    name: 'cad_status',
+    description:
+      '读取 AutoCAD 当前状态并做环境自检，只读不改图。已连接时返回：版本、活动图纸的名称/路径/是否已保存、'
+      + '模型空间与图纸空间图元数、图层/块/样式数量、布局列表、所有已打开的图纸、常用系统变量和图形范围。'
+      + 'environment 字段给出运行环境结论：ok、issues（每项含 level/code/message）、host（系统/PowerShell/插件文件/临时目录）、'
+      + 'os、autocad（是否安装、安装记录、ProgID、是否在运行）。'
+      + 'AutoCAD 没运行或没安装时本工具不报错，而是返回 connected=false 以及具体问题与处理建议——排查环境先调它。',
+    parameters: {},
+    output,
+    timeoutMs: 60000,
+    isConcurrencySafe: () => false,
+    execute: async (_args, exec) => {
+      const host = probeHostEnvironment()
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const root = path.join(workspaceDir, outputRootName())
+      const state = readWorkspaceState(root)
+      const current = typeof state?.current === 'string' ? state.current : null
+      const workspace = current
+        ? { dir: workspaceDir, ...workspacePaths(workspaceDir, current) }
+        : { dir: workspaceDir, root, current: null }
+      const disconnected = { ok: true, connected: false, environment: mergeEnvironment(null, host), workspace }
+      if (!host.ok) return disconnected
+      try {
+        const value = await callCad('status', {}, exec)
+        return { ...value, environment: mergeEnvironment(value.environment, host), workspace }
+      } catch (error) {
+        const environment = mergeEnvironment(
+          { issues: [{ level: 'error', code: 'connect', message: error.message }] },
+          host,
+        )
+        return { ...disconnected, environment }
+      }
+    },
+  },
+  {
+    name: 'cad_query',
+    description:
+      '读取图纸内容。what 决定返回什么：layers（图层属性，含 ACI 颜色、线型、线宽 lineweight/lineweightMm、冻结/锁定/关闭/打印）、'
+      + 'entities（图元及其几何，含 handle 与 index）、count（按类型和图层统计数量）、'
+      + 'text（按关键字查文字，含 handle 和位置）、blocks（块定义）、styles（文字/标注/线型样式）、variables（系统变量）、extents（图形范围）。'
+      + 'entities 默认返回 100 条，用 limit/offset 翻页，结果里 truncated 与 nextOffset 表示还有更多；'
+      + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。',
+    parameters: {
+      what: {
+        type: 'string',
+        required: true,
+        enum: ['layers', 'entities', 'count', 'text', 'blocks', 'styles', 'variables', 'extents'],
+        description: '要读取的数据种类。',
+      },
+      layer: {
+        type: 'string',
+        description: 'entities 的图层过滤，精确匹配图层名。',
+      },
+      type: {
+        type: 'string',
+        enum: ['line', 'circle', 'arc', 'polyline', 'text', 'mtext', 'block', 'point', 'dimension'],
+        description: 'entities 的图元类型过滤。',
+      },
+      contains: {
+        type: 'string',
+        description: 'what=text 时的关键字，忽略大小写；省略则返回所有文字。',
+      },
+      names: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'what=variables 时要读取的系统变量名列表；省略则读一组常用变量。',
+      },
+      layout: {
+        type: 'string',
+        description: '查询的布局名，默认 Model（模型空间）。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      limit: {
+        type: 'integer',
+        description: 'entities/text 返回条数上限，默认 100，最大 1000。',
+      },
+      offset: {
+        type: 'integer',
+        description: 'entities 的起始偏移，用于翻页，默认 0。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => callCad('query', args, exec),
+  },
+  {
+    name: 'cad_draw',
+    description:
+      '在模型空间或指定布局批量创建图元，返回每个图元的句柄；单个图元失败不会中断同批其他图元。坐标为图纸单位（机械图通常为毫米）。\n'
+      + '每个 entity 用 type 区分其余字段：\n'
+      + '- line {start:[x,y], end:[x,y]}\n'
+      + '- circle {center:[x,y], radius}\n'
+      + '- arc {center:[x,y], radius, startAngle, endAngle, angleUnit:"deg"|"rad"}\n'
+      + '- polyline {points:[[x,y],…], closed?, width?}\n'
+      + '- text {text, position:[x,y], height, rotation?(度), style?, align?:"left"|"center"|"right"|"middle"}\n'
+      + '- mtext {text, position:[x,y], width, height?, rotation?(度)}\n'
+      + '- point {position:[x,y]}\n'
+      + '- block {name, position:[x,y], scale?, rotation?(度)}\n'
+      + '- dim {kind, …}：aligned 用 p1,p2,textPosition；linear 用 p1,p2,dimLinePoint,rotation?（度）；'
+      + 'radial 用 center,chordPoint,leaderLength?；diametric 用 chordPoint,farChordPoint,leaderLength?；'
+      + 'angular 用 vertex,p1,p2,textPosition；arc 用 center,p1,p2,textPosition。可选 dimStyle。\n'
+      + '通用可选字段：layer（图层，不存在会自动创建）、layerColor（新图层 ACI 颜色 1-255）、color（图元 ACI 颜色）、linetype、lineweight。'
+      + SERIAL_RULE,
+    parameters: {
+      entities: {
+        type: 'array',
+        required: true,
+        items: { type: 'object' },
+        description: '图元定义数组，每项必须含 type。',
+      },
+      layout: {
+        type: 'string',
+        description: '目标布局名，默认 Model（模型空间）。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 180000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => callCad('draw', { entities: args.entities, layout: args.layout, drawing: args.drawing }, exec),
+  },
+  {
+    name: 'cad_command',
+    description:
+      '向 AutoCAD 命令行发送一个或多个命令并等待其执行结束（轮询 CMDACTIVE）。命令名用英文并加下划线前缀以避开中文版命令别名，'
+      + '例如 "_.ZOOM _E"、"_.PURGE _A"、"_.REGEN"。'
+      + '发送前会做交互命令预检：不带参数的 "_.ZOOM"、"_.PLINE"、会弹对话框的 "_.EXPORT"/"_.LAYER" 等会直接报错并给出替代方案，'
+      + '不会再干等超时。如果命令仍然卡在提示符上，调用会在超时后被中止并留下恢复标记，下一次 cad_* 调用会自动按 Esc 恢复。'
+      + '要执行多步绘图逻辑，用 cad_lisp，而不是把命令串起来。'
+      + '能不用命令就不用：优先 cad_draw 与 cad_file。'
+      + 'variables 可在执行期间临时设置系统变量（如 {"FILEDIA":0,"CMDECHO":0}），结束后自动恢复原值。' + SERIAL_RULE,
+    parameters: {
+      commands: {
+        type: 'array',
+        required: true,
+        items: { type: 'string' },
+        description: '要按顺序发送的命令行文本，不需要自己加换行。',
+      },
+      variables: {
+        type: 'object',
+        description: '执行期间临时设置的系统变量，结束后恢复。',
+      },
+      timeoutSeconds: {
+        type: 'integer',
+        description: '单条命令的等待上限，默认 20 秒，范围 5-90 秒；整次调用的硬上限是本值再加 15 秒。超过后脚本会发 Esc 取消该命令并报错。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const seconds = Math.min(Math.max(Number(args.timeoutSeconds) || 20, 5), 90)
+      const backupDir = await resolveBackupDir(exec)
+      return callCad('command', {
+        commands: args.commands,
+        variables: args.variables,
+        drawing: args.drawing,
+        ...(backupDir ? { backupDir } : {}),
+        timeoutMs: seconds * 1000,
+      }, exec, seconds * 1000 + 15000)
+    },
+  },
+  {
+    name: 'cad_lisp',
+    description:
+      '在当前图纸里执行一段 AutoLISP 并取回结果。比 cad_command 可靠：源码写成临时文件后由 LISP 的 `load` 执行，'
+      + '脚本会临时把 SECURELOAD 设为 0 并在执行后立刻还原（AutoCAD 的 Document.SetVariable 改不了这个变量，只有 LISP 的 setvar 可以）；'
+      + '整段代码用一个 `vl-catch-all-apply` 包住，语法或运行时错误会作为工具错误返回具体信息和行位置，而不是静默失败。\n'
+      + '源码以 GBK(ANSI_936) 写入，中文注释和字符串可以正常使用。多步绘图、批量改属性、遍历实体等一次就能做完，'
+      + '比逐条发命令快得多。注意：代码里不要调用需要用户输入的命令（如不带参数的 `zoom`、`pline`），那会让 AutoCAD 停在提示符上直到调用被中止。' + SERIAL_RULE,
+    parameters: {
+      code: {
+        type: 'string',
+        required: true,
+        description: '要执行的 AutoLISP 源码，可以包含多个顶层表达式；最后一个表达式的值会作为 result 返回。',
+      },
+      timeoutSeconds: {
+        type: 'integer',
+        description: '等待执行完成的上限，默认 30 秒。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 150000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => {
+      const seconds = Math.min(Math.max(Number(args.timeoutSeconds) || 30, 5), 120)
+      return callCad('lisp', { code: args.code, drawing: args.drawing, timeoutMs: seconds * 1000 }, exec, seconds * 1000 + 20000)
+    },
+  },
+  {
+    name: 'cad_preview',
+    description:
+      '把图纸渲染成 PNG 预览图并返回文件路径，用来“看”画得对不对。默认渲染当前模型空间的图形范围（自动缩放），'
+      + '也可以 view="display" 渲染当前视图；目前只支持模型空间（layout 参数只接受 Model）。PNG 由 AutoCAD 自带的 PublishToWeb PNG.pc3 出图，不依赖外部工具。\n'
+      + '预览是只读的：不改图形内容，也不会把已保存的图纸标记成已修改（走命令行 -PLOT 且不保存页面设置）。\n'
+      + '拿到 path 后，用 read_image 工具打开这个 PNG 查看。默认 1600×1280（size="preview"），可选 hd/fhd/qhd/4k/8k。\n'
+      + '相对路径会落到当前任务的 中间/（kind="deliverable" 时进 交付/）；不传 path 时自动命名为 预览-<时间>.png。' + SERIAL_RULE,
+    parameters: {
+      view: {
+        type: 'string',
+        enum: ['extents', 'display', 'limits'],
+        description: '渲染范围：extents 图形范围（默认）、display 当前视图、limits 图形界限（仅模型空间）。',
+      },
+      layout: {
+        type: 'string',
+        description: '要出图的布局名，默认当前布局；目前仅支持 Model（模型空间），图纸空间预览暂不支持。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      path: {
+        type: 'string',
+        description: 'PNG 输出路径；相对路径落到当前任务文件夹，绝对路径原样使用。省略时自动命名。',
+      },
+      size: {
+        type: 'string',
+        enum: ['preview', 'hd', 'fhd', 'qhd', '4k', '8k'],
+        description: '预览分辨率档位，默认 preview（1600×1280）。',
+      },
+      media: {
+        type: 'string',
+        description: '直接指定 AutoCAD 的 canonical media 名称（高级用法，优先用 size）。',
+      },
+      rotation: {
+        type: 'integer',
+        enum: [0, 90, 180, 270],
+        description: '页面旋转角度，默认 0。',
+      },
+      kind: {
+        type: 'string',
+        enum: ['deliverable', 'test'],
+        description: '相对路径的归类：test（默认）进 中间/，deliverable 进 交付/。',
+      },
+    },
+    output,
+    timeoutMs: 150000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const requested = typeof args.path === 'string' && args.path.trim()
+        ? args.path.trim()
+        : `预览-${timestampName()}.png`
+      const kind = args.kind === 'deliverable' ? 'deliverable' : 'test'
+      const resolved = await resolveOutputPath(requested, kind, exec)
+      const value = await callCad('preview', {
+        path: resolved.absolutePath,
+        view: args.view ?? 'extents',
+        layout: args.layout,
+        size: args.size,
+        media: args.media,
+        rotation: args.rotation,
+        drawing: args.drawing,
+      }, exec)
+      const workspace = resolved.routed
+        ? { routed: true, root: resolved.root, task: resolved.task, taskDir: resolved.taskDir, folder: kind === 'test' ? '中间' : '交付' }
+        : { routed: false }
+      return { ...value, workspace }
+    },
+  },
+  {
+    name: 'cad_edit',
+    description:
+      '编辑或删除已有图元（按句柄或按图层/类型筛选）。修改图纸优先用这个工具，而不是重画；句柄来自 cad_query 的 handle 或 cad_review 的 samples。\n'
+      + 'action：set（改属性）、delete、move、copy、rotate、scale、mirror。\n'
+      + '- set：props 可含 layer、color（ACI 颜色；256=ByLayer、0=ByBlock）、linetype、lineweight、text（文字内容）、height、rotation（度）。\n'
+      + '- move / copy：displacement=[dx,dy]；copy 会返回新句柄。\n'
+      + '- rotate：base=[x,y]、angle（度）；scale：base、factor；mirror：p1、p2、keepSource（默认 true）。\n'
+      + 'handles 与 filter 二选一；filter={layer,type,limit}（limit 默认 500，超过会报错，需要缩小范围）。\n'
+      + '同一次调用里的修改会合并成一个撤销步，改错了用 cad_undo 一步回退。修改前会自动把当前 DWG 备份到 中间/备份/（可用 DSH_AUTO_CAD_NO_BACKUP=1 关闭）。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['set', 'delete', 'move', 'copy', 'rotate', 'scale', 'mirror'],
+        description: '要执行的编辑动作。',
+      },
+      handles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '要编辑的图元句柄数组（来自 cad_query / cad_review）。与 filter 二选一。',
+      },
+      filter: {
+        type: 'object',
+        description: '按条件选择图元：{layer?, type?, limit?}；type 用 line/circle/arc/polyline/text/mtext/block/dimension 等。',
+        properties: {
+          layer: { type: 'string' },
+          type: { type: 'string' },
+          limit: { type: 'integer' },
+        },
+      },
+      layout: {
+        type: 'string',
+        description: 'filter 搜索的布局，默认 Model。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      props: {
+        type: 'object',
+        description: 'set 动作要修改的属性；只改传入的字段。',
+        properties: {
+          layer: { type: 'string' },
+          layerColor: { type: 'integer' },
+          color: { type: 'integer' },
+          linetype: { type: 'string' },
+          lineweight: { type: 'integer' },
+          text: { type: 'string' },
+          height: { type: 'number' },
+          rotation: { type: 'number' },
+        },
+      },
+      displacement: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'move/copy 的位移 [dx,dy]。',
+      },
+      base: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'rotate/scale 的基点 [x,y]，默认 [0,0]。',
+      },
+      angle: {
+        type: 'number',
+        description: 'rotate 的角度（度）。',
+      },
+      factor: {
+        type: 'number',
+        description: 'scale 的比例因子。',
+      },
+      p1: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'mirror 镜像线的第一个点。',
+      },
+      p2: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'mirror 镜像线的第二个点。',
+      },
+      keepSource: {
+        type: 'boolean',
+        description: 'mirror 是否保留原图元，默认 true。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const backupDir = await resolveBackupDir(exec)
+      return callCad('edit', { ...args, ...(backupDir ? { backupDir } : {}) }, exec)
+    },
+  },
+  {
+    name: 'cad_undo',
+    description:
+      '撤销最近的 AutoCAD 操作。每次 cad_edit 调用会合并成一个撤销步，所以 steps=1 可以整体撤回上一次编辑。'
+      + '只影响当前图纸的撤销栈，不会保存或关闭文件；如果 AutoCAD 停在命令提示符上，下一次调用会自动尝试按 Esc 恢复。' + SERIAL_RULE,
+    parameters: {
+      steps: {
+        type: 'integer',
+        description: '撤销步数，默认 1，范围 1-20。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 60000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => callCad('undo', { steps: args.steps, drawing: args.drawing }, exec),
+  },
+  {
+    name: 'cad_review',
+    description:
+      '只读图纸体检：一次扫描当前布局的全部图元，检查 0 层图元、长度≈0 的线、完全重合的重复图元、文字高度过小/空文字、'
+      + '块属性为空、标注与 DIMASSOC、图形单位、空图层与隐藏图层、图幅范围等，返回按严重程度排序的问题清单。\n'
+      + '每条问题含 count、samples（示例句柄）和处理建议；拿到句柄后用 cad_edit 修正。不会修改图纸。\n'
+      + 'minTextHeight 默认 2.5 mm；minSize 默认 0.01 mm（小于它的线长/半径视为过小）。',
+    parameters: {
+      layout: {
+        type: 'string',
+        description: '要检查的布局，默认 Model。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      minTextHeight: {
+        type: 'number',
+        description: '文字最小高度（mm），默认 2.5。',
+      },
+      minSize: {
+        type: 'number',
+        description: '最小线长/半径（mm），默认 0.01。',
+      },
+      maxSamples: {
+        type: 'integer',
+        description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
+      },
+    },
+    output,
+    timeoutMs: 150000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const raw = await callCad('review', { layout: args.layout, drawing: args.drawing }, exec)
+      const analysis = analyzeDrawing(raw, args)
+      const { counts } = analysis.summary
+      return {
+        ok: true,
+        layout: analysis.summary.layout,
+        healthy: counts.error === 0,
+        issueCount: analysis.issues.length,
+        counts,
+        issues: analysis.issues,
+        summary: analysis.summary,
+        variables: raw.variables,
+        timings: raw.timings,
+        hint: analysis.issues.length === 0
+          ? '没有发现问题。'
+          : `共 ${counts.error} 个错误、${counts.warning} 个警告、${counts.info} 个提示；用 cad_edit 按 samples 中的句柄修正。`,
+      }
+    },
+  },
+  {
+    name: 'cad_batch_plot',
+    description:
+      '批量出图：把一张或多张图纸按 1:1 出成 PDF，自动选比图幅大一号的图纸避免 DWG To PDF 的打印边距裁切，'
+      + '再按图形范围（EXTMIN/EXTMAX）裁掉白边，最后合并成一份带书签的交付 PDF。\n'
+      + 'drawings 传**已打开**图纸的名字（不需要扩展名）；paths 传 DWG 文件路径（会在临时副本上出图，不碰原文件）。两者可以混用。\n'
+      + '每张图先出到 中间/出图-<时间>/（原始 PDF 与 裁切/ 下的单张裁切 PDF），合并结果写入 交付/<name>（默认 批量出图-<时间>.pdf）。\n'
+      + '图幅自动识别：按图形范围匹配 A4–A0（2% 容差），出图时用大一号的图纸；裁切后页面就是图形范围本身。大于 A0 可打印区的图会报错。\n'
+      + 'merge=false 时只出单张裁切 PDF 到 交付/。marginMm 可在裁切时额外留边（默认 0）。\n'
+      + '只支持模型空间；出图过程不会保存或修改原图纸（临时副本 + 命令行 -PLOT 不保存页面设置）。',
+    parameters: {
+      drawings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '已打开图纸的名字或路径，例如 ["01_输入轴", "07_低速级大齿轮"]。与 paths 至少传一个。',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'DWG 文件路径列表；每张图复制到临时目录后在副本上出图，原文件不会被改动。',
+      },
+      name: {
+        type: 'string',
+        description: '合并后的 PDF 文件名，默认 批量出图-<时间>.pdf；相对路径落在当前任务的 交付/。',
+      },
+      merge: {
+        type: 'boolean',
+        description: '是否合并成一份 PDF，默认 true；false 时只输出单张裁切 PDF 到 交付/。',
+      },
+      marginMm: {
+        type: 'number',
+        description: '裁切时在图形范围外额外保留的边距（mm），默认 0，最大 20。',
+      },
+      media: {
+        type: 'string',
+        description: '高级用法：强制指定 DWG To PDF 的图纸名（如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
+      },
+      layout: {
+        type: 'string',
+        description: '布局名，目前仅支持 Model（模型空间）。布局空间出图请用 layouts。',
+      },
+      layouts: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '布局空间批量出图：传 ["all"] 出所有图纸空间布局，或 ["A3-装配图","A4-明细表"] 指定布局名。每张图每个布局一页，合并时按「图纸名 - 布局名」加书签；布局页不做白边裁切（页面就是布局图纸尺寸）。与 model 模式互斥。',
+      },
+      scale: {
+        type: 'string',
+        description: 'layouts 模式下的布局打印比例，默认 1:1（视口比例已在布局里设好时用 1:1）。',
+      },
+    },
+    output,
+    timeoutMs: 600000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      if (Array.isArray(args.layouts) && args.layouts.length > 0) {
+        return runLayoutBatchPlot(args, exec)
+      }
+      const drawings = Array.isArray(args.drawings) ? args.drawings : []
+      const paths = Array.isArray(args.paths) ? args.paths : []
+      if (drawings.length === 0 && paths.length === 0) {
+        throw new Error('请至少传 drawings（已打开图纸名）或 paths（DWG 路径）之一。')
+      }
+      const layout = typeof args.layout === 'string' && args.layout ? args.layout : 'Model'
+      if (layout !== 'Model') {
+        throw new Error('cad_batch_plot 目前只支持 Model（模型空间）；图纸空间请用 cad_file export_pdf。')
+      }
+      const marginMm = Number.isFinite(args.marginMm) ? Math.min(Math.max(Number(args.marginMm), 0), 20) : 0
+      const stamp = timestampName()
+      const mergedName = typeof args.name === 'string' && args.name.trim()
+        ? args.name.trim()
+        : `批量出图-${stamp}.pdf`
+      const probe = await resolveOutputPath('批量出图探针.pdf', 'test', exec)
+      const outputDir = path.join(probe.testDir, `出图-${stamp}`)
+      const croppedDir = path.join(outputDir, '裁切')
+      mkdirSync(croppedDir, { recursive: true })
+      const merged = await resolveOutputPath(mergedName, 'deliverable', exec)
+
+      const raw = await callCad('batch_plot', { drawings, paths, outputDir, media: args.media, layout }, exec)
+      const workerFailures = Array.isArray(raw.failures) ? raw.failures : []
+      const failures = [...workerFailures]
+      const items = []
+      const mergeInputs = []
+      for (const result of Array.isArray(raw.results) ? raw.results : []) {
+        const item = { ...result }
+        try {
+          const source = readFileSync(result.pdfPath)
+          const cropped = cropPdf(source, {
+            widthMm: result.widthMm,
+            heightMm: result.heightMm,
+            marginMm,
+          })
+          const croppedPath = uniqueOutputPath(croppedDir, safePdfBase(result.name), '.pdf')
+          writeFileSync(croppedPath, cropped.buffer)
+          item.croppedPath = croppedPath
+          item.pageSizeMm = [Math.round(cropped.widthMm * 100) / 100, Math.round(cropped.heightMm * 100) / 100]
+          item.cropped = cropped.cropped
+          const title = String(result.name ?? '').replace(/\.(dwg|dxf|dwt)$/i, '')
+          mergeInputs.push({ buffer: cropped.buffer, title })
+          items.push(item)
+        } catch (error) {
+          failures.push({ target: result.name, error: error.message })
+        }
+      }
+      if (items.length === 0) {
+        throw new Error(`所有图纸都没有成功出图：${failures.map(failure => `${failure.target}: ${failure.error}`).join('；') || '未知错误'}`)
+      }
+
+      const deliverableDir = merged.routed ? merged.deliverableDir : path.dirname(merged.absolutePath)
+      let mergedResult = null
+      if (args.merge !== false) {
+        const mergedBuffer = mergePdfs(mergeInputs.map(input => input.buffer), {
+          titles: mergeInputs.map(input => input.title),
+        })
+        writeFileSync(merged.absolutePath, mergedBuffer)
+        mergedResult = {
+          path: merged.absolutePath,
+          bytes: mergedBuffer.length,
+          pages: readPdfPageCount(mergedBuffer),
+        }
+      } else {
+        for (const item of items) {
+          const target = uniqueOutputPath(deliverableDir, safePdfBase(item.name), '.pdf')
+          copyFileSync(item.croppedPath, target)
+          item.deliverablePath = target
+        }
+      }
+      return jsonSafe({
+        ok: true,
+        count: items.length,
+        merged: mergedResult,
+        items: items.map(item => ({
+          drawing: item.name,
+          sheet: item.sheet,
+          plotSheet: item.plotSheet,
+          media: item.media,
+          pageSizeMm: item.pageSizeMm,
+          cropped: item.cropped,
+          deliverablePath: item.deliverablePath,
+          croppedPath: item.croppedPath,
+          pdfPath: item.pdfPath,
+          bytes: item.bytes,
+          scale: item.scale,
+          sourceUntouched: item.sourceUntouched,
+        })),
+        failures,
+        workspace: {
+          root: probe.root,
+          task: probe.task,
+          taskDir: probe.taskDir,
+          testDir: probe.testDir,
+          deliverableDir,
+          outputDir,
+        },
+        elapsedMs: raw.elapsedMs,
+      })
+    },
+  },
+  {
+    name: 'cad_selftest',
+    description:
+      '在临时图纸里跑一遍插件能力自检：新建、批量绘图、读取图元/句柄、编辑、撤销、执行 AutoLISP、'
+      + 'PNG 预览、（可选）另存 DWG；每步返回 ok/detail，最后关闭临时图纸并切回你原来的图纸。\n'
+      + '不修改、不保存你的任何图纸；测试文件写在临时目录并在结束后删除。环境变动、装完新版本后可用它确认没坏；'
+      + '新建临时图纸在这版 AutoCAD 上约需 30 秒，所以整轮自检通常要 30–40 秒。',
+    parameters: {
+      includePreview: {
+        type: 'boolean',
+        description: '是否测试 PNG 预览（会多花约 4 秒），默认 true。',
+      },
+      includeSave: {
+        type: 'boolean',
+        description: '是否测试另存 DWG，默认 false。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const raw = await callCad('selftest', {
+        includePreview: args.includePreview !== false,
+        includeSave: args.includeSave === true,
+      }, exec)
+      const names = {
+        create: '新建临时图纸',
+        draw: '批量绘图',
+        query: '读取图元与句柄',
+        edit: '编辑图元',
+        undo: '撤销',
+        lisp: '执行 AutoLISP',
+        preview: 'PNG 预览',
+        save: '另存 DWG',
+      }
+      const steps = (Array.isArray(raw.steps) ? raw.steps : []).map(step => ({
+        step: names[step.code] ?? step.code,
+        code: step.code,
+        ok: step.ok === true,
+        detail: step.detail,
+      }))
+      const failed = steps.filter(step => !step.ok)
+      return {
+        ok: raw.ok === true,
+        passed: raw.passed ?? steps.filter(step => step.ok).length,
+        failedCount: raw.failed ?? failed.length,
+        elapsedMs: raw.elapsedMs,
+        steps,
+        hint: failed.length === 0
+          ? '自检全部通过。'
+          : `自检失败：${failed.map(step => `${step.step}（${step.detail}）`).join('；')}`,
+      }
+    },
+  },
+  {
+    name: 'cad_frame',
+    description:
+      '在当前图纸的模型空间生成 GB 图框和标题栏（A0–A4，横向/纵向），按 scale 自动换算模型尺寸，文字高度也按比例缩放。'
+      + '默认插入点在 (0,0)，线框放在 FRAME 层、文字放在 TEXT 层；标题栏可填图名、图号、设计、日期、比例、审核、材料、学校、张次。\n'
+      + '例如 A3 图幅、1:2 比例会在模型空间画 840×594 的框（打印时正好是 A3）。不修改已有图元，只新增；可以先在空白图纸或副本上试。',
+    parameters: {
+      paper: {
+        type: 'string',
+        enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
+        description: '图幅，默认 A3。',
+      },
+      scale: {
+        type: 'string',
+        description: '打印比例，如 1:1、1:2、1:5、2:1；模型尺寸 = 图纸尺寸 × 分母/分子，默认 1:1。',
+      },
+      insertion: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '图框左下角在模型空间的插入点 [x,y]，默认 [0,0]。',
+      },
+      landscape: {
+        type: 'boolean',
+        description: '是否横向，默认 true。',
+      },
+      titleBlock: {
+        type: 'boolean',
+        description: '是否绘制右下角标题栏，默认 true。',
+      },
+      fields: {
+        type: 'object',
+        description: '标题栏内容；只填传入的字段。',
+        properties: {
+          title: { type: 'string' },
+          drawingNo: { type: 'string' },
+          designer: { type: 'string' },
+          date: { type: 'string' },
+          scaleText: { type: 'string' },
+          reviewer: { type: 'string' },
+          material: { type: 'string' },
+          school: { type: 'string' },
+          sheetCount: { type: 'string' },
+        },
+      },
+      marginLeft: { type: 'number', description: '左边距（mm，图纸单位），默认 A0/A1/A2/A3/A4 为 25。' },
+      marginRight: { type: 'number', description: '右边距（mm），默认 A0/A1 为 10，其它为 5。' },
+      marginTop: { type: 'number', description: '上边距（mm），默认 A0/A1 为 10，其它为 5。' },
+      marginBottom: { type: 'number', description: '下边距（mm），默认 A0/A1 为 10，其它为 5。' },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const labels = {
+        title: '图 名',
+        drawingNo: '图 号',
+        designer: '设 计',
+        date: '日 期',
+        scale: '比 例',
+        reviewer: '审 核',
+        material: '材 料',
+        school: '学校/单位',
+        sheet: '共 张 第 张',
+      }
+      const today = new Date()
+      const pad = value => String(value).padStart(2, '0')
+      const fields = {
+        ...(args.fields ?? {}),
+        scaleText: args.fields?.scaleText ?? (args.scale ?? '1:1'),
+        date: args.fields?.date ?? `${today.getFullYear()}.${pad(today.getMonth() + 1)}.${pad(today.getDate())}`,
+      }
+      return callCad('frame', {
+        paper: args.paper ?? 'A3',
+        scale: args.scale ?? '1:1',
+        insertion: args.insertion ?? [0, 0],
+        landscape: args.landscape !== false,
+        titleBlock: args.titleBlock !== false,
+        labels,
+        fields,
+        marginLeft: args.marginLeft,
+        marginRight: args.marginRight,
+        marginTop: args.marginTop,
+        marginBottom: args.marginBottom,
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_diff',
+    description:
+      '对比两版 DWG 的模型空间几何/文字差异，用于改图后核对：新增、删除、修改分别列出，按句柄匹配；只读，先把两份图复制到临时目录再比较，不修改原文件。\n'
+      + '典型用法：改图前先另存旧版，改完后调用 before=旧图、after=新图；返回摘要、变更实体、文字增删改和图层增删。',
+    parameters: {
+      before: {
+        type: 'string',
+        description: '旧版 DWG 路径（磁盘文件）。相对路径按当前工作区解析。',
+      },
+      after: {
+        type: 'string',
+        description: '新版 DWG 路径（磁盘文件）。相对路径按当前工作区解析。',
+      },
+      layout: {
+        type: 'string',
+        description: '要比较的布局，默认 Model；当前仅支持 Model。',
+      },
+      tolerance: {
+        type: 'number',
+        description: '坐标比较容差（mm），默认 0.001。',
+      },
+      detailLimit: {
+        type: 'integer',
+        description: '每类最多返回多少条明细，默认 50，最大 500。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      if (!args.before || !args.after) throw new Error('before 和 after 都是必填的 DWG 路径')
+      const workspace = resolveWorkspaceDir(exec)
+      const resolvePath = value => (path.isAbsolute(value) ? value : path.resolve(workspace, value))
+      const beforePath = resolvePath(args.before)
+      const afterPath = resolvePath(args.after)
+      const raw = await callCad('diff', {
+        before: beforePath,
+        after: afterPath,
+        layout: args.layout ?? 'Model',
+      }, exec)
+      const tolerance = Number(args.tolerance ?? 0.001)
+      const detailLimit = Math.max(1, Math.min(500, Number(args.detailLimit ?? 50)))
+      const analysis = analyzeDrawingDiff(raw.before, raw.after, { tolerance, detailLimit })
+      const entityCount = side => (Array.isArray(side?.entities) ? side.entities.length : 0)
+      return {
+        ok: true,
+        layout: raw.layout,
+        before: { path: raw.before?.path, entities: entityCount(raw.before) },
+        after: { path: raw.after?.path, entities: entityCount(raw.after) },
+        summary: analysis.summary,
+        added: analysis.added,
+        removed: analysis.removed,
+        changed: analysis.changed,
+        textAdded: analysis.textAdded,
+        textRemoved: analysis.textRemoved,
+        textChanged: analysis.textChanged,
+        truncated: analysis.truncated,
+        hint: analysis.summary.added + analysis.summary.removed + analysis.summary.changed === 0
+          ? '两版在模型空间没有检测到差异（按句柄比较；如果两次是不同文件且句柄全变，会出现大量新增/删除）。'
+          : '按句柄比较；改图时保留原实体句柄的修改会显示为 changed，复制出来的实体会显示为 added。',
+      }
+    },
+  },
+  {
+    name: 'cad_layout',
+    description:
+      '管理图纸空间布局与视口，并从布局出 PDF。action=list 查看布局/图纸/打印设备；create 按 A0–A4 新建布局（自动设置 DWG To PDF 和图纸尺寸）；'
+      + 'viewport 在布局里按比例建视口（默认铺满可打印区，目标点为模型范围中心，可锁定）；export 把指定布局按 1:1 出成 PDF。\n'
+      + '视口比例用 scale=1:2 表示打印时模型缩小一半；create 之后通常再调用 viewport，最后 export。当前预览只支持模型空间，布局出图走 export。',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['list', 'create', 'viewport', 'export'],
+        description: '要执行的操作：list、create、viewport、export。',
+        required: true,
+      },
+      layout: {
+        type: 'string',
+        description: '布局名。create 时作为新布局名（省略则用 CAD-<paper>）；viewport/export 时必填。',
+      },
+      paper: {
+        type: 'string',
+        enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
+        description: 'create 的图幅，默认 A3；viewport 时可用于推导默认视口范围。',
+      },
+      landscape: {
+        type: 'boolean',
+        description: 'create 是否横向，默认 true。',
+      },
+      scale: {
+        type: 'string',
+        description: 'viewport 的视口比例：1:1、1:2、1:5、2:1 等，默认 1:1。',
+      },
+      bounds: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'viewport 的图纸范围 [x0,y0,x1,y1]（mm，左下角原点）；省略则按 margin 铺满。',
+      },
+      margin: {
+        type: 'number',
+        description: 'viewport 默认范围距纸边的边距（mm），默认 10。',
+      },
+      viewCenter: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '视口目标点 [x,y]（模型坐标）；省略则用模型范围中心。',
+      },
+      clear: {
+        type: 'boolean',
+        description: 'viewport 前是否删除布局里已有视口，默认 true。',
+      },
+      path: {
+        type: 'string',
+        description: 'export 的 PDF 路径；相对路径落到当前任务的 交付/ 或 中间/。',
+      },
+      paperSize: {
+        type: 'string',
+        description: 'export 的图纸名（可省略，默认沿用布局当前设置），例如 ISO_A3_(420.00_x_297.00_MM)。',
+      },
+      plotScale: {
+        type: 'string',
+        description: 'export 的打印比例，默认 1:1。',
+      },
+    },
+    output,
+    timeoutMs: 180000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      if (args.action === 'export') {
+        if (!args.layout) throw new Error('export 需要 layout')
+        if (!args.path) throw new Error('export 需要 path')
+        const result = await callCad('file', {
+          action: 'export_pdf',
+          path: args.path,
+          layout: args.layout,
+          paperSize: args.paperSize,
+          plotArea: 'layout',
+          scale: args.plotScale ?? '1:1',
+        }, exec)
+        return result
+      }
+      const payload = {
+        action: args.action,
+        paper: args.paper,
+        landscape: args.landscape,
+        scale: args.scale,
+        bounds: args.bounds,
+        margin: args.margin,
+        viewCenter: args.viewCenter,
+        clear: args.clear,
+      }
+      if (args.action === 'create') payload.name = args.layout ?? args.name
+      if (args.action === 'viewport') payload.layout = args.layout
+      return callCad('layout', payload, exec)
+    },
+  },
+  {
+    name: 'cad_rename',
+    description:
+      '批量重命名。scope="drawing" 重命名当前图纸里的图层/块/文字样式/标注样式/布局；scope="files" 重命名磁盘上的 DWG/DXF/PDF 文件。\n'
+      + '支持两种规则：mapping={旧名:新名} 精确映射，或 rule={find,replace,prefix,suffix} 对名字做字面替换/前后缀。\n'
+      + '默认 dryRun=true，只返回计划不修改；确认后传 dryRun=false 才真正执行。图纸重命名前会自动备份当前 DWG；文件重命名遇到目标已存在、非法文件名或重复目标会拒绝，不会覆盖。\n'
+      + '图纸内重命名不支持名称互换/链式改名（A→B 且 B→C）；先改成临时名再分两步做。文件 scope 的 directory 默认当前工作区，recursive=true 可递归子目录。',
+    parameters: {
+      scope: {
+        type: 'string',
+        enum: ['drawing', 'files'],
+        description: 'drawing（图纸内名称，默认）或 files（磁盘文件）。',
+      },
+      target: {
+        type: 'string',
+        enum: ['layers', 'blocks', 'textstyles', 'dimstyles', 'layouts'],
+        description: 'scope=drawing 时要重命名的对象类型；scope=files 时忽略。',
+      },
+      mapping: {
+        type: 'object',
+        description: '精确映射 {旧名: 新名}。图纸内用对象名；文件用文件名（含扩展名）或去扩展名的文件名，新名字不带扩展名时沿用原扩展名。',
+      },
+      rule: {
+        type: 'object',
+        description: '规则改名；与 mapping 二选一。',
+        properties: {
+          find: { type: 'string', description: '要查找的字面文本；省略时只加前后缀。' },
+          replace: { type: 'string', description: '替换文本，默认空。' },
+          prefix: { type: 'string', description: '加在名字前面的前缀。' },
+          suffix: { type: 'string', description: '加在名字后面的后缀。' },
+        },
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '默认 true：只预览计划；传 false 才真正改名。',
+      },
+      directory: {
+        type: 'string',
+        description: 'scope=files 的目录；相对路径按当前工作区解析，默认工作区根目录。',
+      },
+      extensions: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'scope=files 的文件扩展名过滤，默认 ["dwg","dxf","pdf"]。',
+      },
+      recursive: {
+        type: 'boolean',
+        description: 'scope=files 是否递归子目录，默认 false。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const scope = args.scope ?? 'drawing'
+      if (scope === 'files') {
+        const started = Date.now()
+        try {
+          const value = runFileRename(args, exec)
+          recordPanelOperation('rename', args, true, Date.now() - started, value, null, exec)
+          return value
+        } catch (error) {
+          recordPanelOperation('rename', args, false, Date.now() - started, null, error, exec)
+          throw error
+        }
+      }
+      if (scope !== 'drawing') throw new Error('scope 必须是 drawing 或 files')
+      if (!args.target) throw new Error('scope=drawing 需要 target（layers/blocks/textstyles/dimstyles/layouts）')
+      const dryRun = args.dryRun !== false
+      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      return callCad('rename', {
+        target: args.target,
+        mapping: args.mapping,
+        rule: args.rule,
+        dryRun,
+        backupDir,
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_clean',
+    description:
+      '清理当前图纸（只处理模型空间）：删除完全重合的重复图元、零长度直线、零半径圆/圆弧、空文字（MTEXT 会先去掉格式码），'
+      + '再执行 PURGE（清除未使用的图层、块、线型、文字样式等）和 AUDIT（修复图纸错误）。\n'
+      + '默认直接清理并保存当前 DWG（修改前自动备份到当前任务的 中间/备份/，结果里回传 backup 路径）；'
+      + 'dryRun=true 只统计将删除的数量、不修改图纸；save=false 改内存但不落盘（之后用 cad_file save）。\n'
+      + 'steps 可只跑部分步骤，默认 ["duplicates","zero","text","purge","audit"]。'
+      + '重复判定是严格的：类型、图层、几何（TEXT/MTEXT 还比较内容与字高）都一致才删除，块定义内部与图纸空间不参与。'
+      + '返回清理前后图元数、命名对象数、每类删除数、示例句柄和 purge/audit 结果。' + SERIAL_RULE,
+    parameters: {
+      steps: {
+        type: 'array',
+        items: { type: 'string', enum: ['duplicates', 'zero', 'text', 'purge', 'audit'] },
+        description: '要执行的清理步骤，默认全部；传子集可只做其中几项，例如 ["purge","audit"]。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '默认 false（直接清理）；true 只统计将删除的数量，不修改、不保存图纸。',
+      },
+      save: {
+        type: 'boolean',
+        description: '默认 true：清理完保存当前 DWG（清理前会自动备份）；false 只改内存，之后可用 cad_file action=save 落盘。',
+      },
+    },
+    output,
+    timeoutMs: 240000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const dryRun = args.dryRun === true
+      const save = args.save !== false
+      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const steps = Array.isArray(args.steps) ? args.steps : undefined
+      return callCad('clean', { steps, dryRun, save, backupDir }, exec)
+    },
+  },
+  {
+    name: 'cad_hatch',
+    description:
+      '在模型空间创建剖面线/填充，只新增图元，不改已有几何。两种定位方式（二选一）：\n'
+      + 'point=[x,y] 内部点：AutoCAD 自动识别闭合边界，支持由多条线围成的边界和内部孤岛，画剖视图首选；\n'
+      + 'boundary=[句柄] 用一个闭合实体（闭合多段线/圆/椭圆/样条/面域）作边界。\n'
+      + 'pattern 默认 ANSI31（可用 ANSI31/ANSI32/ANSI37/SOLID 等），solid=true 用实体填充（覆盖 pattern）；'
+      + 'scale 图案比例默认 1，angle 角度默认 0（度）；layer 默认 HATCH（不存在自动创建）；color 传 ACI 颜色，省略随层。\n'
+      + 'point 不在任何闭合区域内会直接报错且不改图纸；返回新填充的句柄、数量、图案/比例/角度/图层和模型空间图元数。' + SERIAL_RULE,
+    parameters: {
+      point: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '闭合边界内部的一个点 [x,y]；与 boundary 二选一。',
+      },
+      boundary: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '一个闭合实体的句柄；与 point 二选一。由多条线组成的边界请改用 point。',
+      },
+      pattern: {
+        type: 'string',
+        description: '剖面线图案名，默认 ANSI31；机械图常用 ANSI31（45°斜线）、ANSI32、ANSI37。',
+      },
+      solid: {
+        type: 'boolean',
+        description: 'true 时用实体填充，默认 false。',
+      },
+      scale: {
+        type: 'number',
+        description: '图案比例，默认 1；图幅大或图元小可以调大/调小。',
+      },
+      angle: {
+        type: 'number',
+        description: '图案角度（度），默认 0。',
+      },
+      layer: {
+        type: 'string',
+        description: '填充图层，默认 HATCH；不存在会自动创建。',
+      },
+      color: {
+        type: 'integer',
+        description: '填充的 ACI 颜色（1-255）；省略则随层。',
+      },
+    },
+    output,
+    timeoutMs: 150000,
+    isConcurrencySafe: () => false,
+    execute: (args, exec) => {
+      const point = Array.isArray(args.point) ? args.point : undefined
+      const boundary = Array.isArray(args.boundary) ? args.boundary : undefined
+      if (!point && (!boundary || boundary.length === 0)) {
+        throw new Error('请传 point（内部点）或 boundary（闭合实体句柄）之一。')
+      }
+      if (point && boundary) throw new Error('point 与 boundary 只能传一个。')
+      return callCad('hatch', {
+        point,
+        boundary,
+        pattern: args.pattern,
+        solid: args.solid === true,
+        scale: args.scale,
+        angle: args.angle,
+        layer: args.layer,
+        color: args.color,
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_symbol',
+    description:
+      '在模型空间插入 GB 常用符号（简化画法，全部是普通可编辑图元）：\n'
+      + '- roughness：表面粗糙度符号（60° 底部尖角、左短右长，符号高 = 1.4 × 文字高）。variant="removed"（默认，去除材料，加底部短划线）| "basic"（基本符号）| "none"（不去除材料，加小圆）；value 写数值（默认 "Ra 6.3"，如 "Rz 3.2"）；annotate=true（默认）时在长边加横线并写数值。\n'
+      + '- datum：基准符号（三角形 + 引出线 + 方框字母），label 默认 "A"；filled=true 时三角形用实体填充，默认空白三角形（GB 允许）。\n'
+      + '- viewArrow：向视图箭头（粗箭杆 + 实心箭头 + 字母）。\n'
+      + '- sectionArrow：剖切符号（粗剖切短线 + 投射方向箭头 + 字母）。\n'
+      + '- centerMark：中心线交叉标记。\n'
+      + 'position 是插入点（符号局部原点），rotation 逆时针角度（度），height 是文字高度（mm，默认 3.5；粗糙度符号按 1.4 倍自动放大）。'
+      + '默认图层：粗糙度/基准 → THIN，箭头/剖切 → OUTLINE，中心标记 → CENTER，可用 layer 覆盖。文字始终保持水平。' + SERIAL_RULE,
+    parameters: {
+      type: {
+        type: 'string',
+        required: true,
+        enum: SYMBOL_TYPES,
+        description: '符号类型：roughness（表面粗糙度）、datum（基准）、viewArrow（向视图箭头）、sectionArrow（剖切符号）、centerMark（中心线标记）。',
+      },
+      position: {
+        type: 'array',
+        items: { type: 'number' },
+        description: '插入点 [x,y]，默认 [0,0]；粗糙度符号的尖点、基准三角形的尖端、箭头的箭头尖都在这个点上。',
+      },
+      height: {
+        type: 'number',
+        description: '文字高度（mm），默认 3.5，范围 0.5-50；粗糙度符号总高 = 1.4 × height。',
+      },
+      rotation: {
+        type: 'number',
+        description: '逆时针旋转角度（度），默认 0。',
+      },
+      layer: {
+        type: 'string',
+        description: '覆盖默认图层。',
+      },
+      label: {
+        type: 'string',
+        description: '基准/箭头/剖切符号里的字母，默认 "A"。',
+      },
+      value: {
+        type: 'string',
+        description: '粗糙度数值文字，默认 "Ra 6.3"，例如 "Ra 3.2"、"Rz 6.3"；传 "" 可只画符号不写字。',
+      },
+      variant: {
+        type: 'string',
+        enum: ['removed', 'basic', 'none'],
+        description: '粗糙度符号变形：removed 去除材料（默认）、basic 基本符号、none 不去除材料。',
+      },
+      annotate: {
+        type: 'boolean',
+        description: '粗糙度是否画标注横线并写数值，默认 true。',
+      },
+      filled: {
+        type: 'boolean',
+        description: '基准三角形是否实心填充，默认 false（空白三角形）。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const type = typeof args.type === 'string' ? args.type.trim() : ''
+      if (!SYMBOL_TYPES.includes(type)) {
+        throw new Error(`type 必须是 ${SYMBOL_TYPES.join('、')} 之一。`)
+      }
+      const height = Number.isFinite(args.height) ? Math.min(Math.max(Number(args.height), 0.5), 50) : 3.5
+      const rotation = Number.isFinite(args.rotation) ? Number(args.rotation) : 0
+      const position = Array.isArray(args.position) && args.position.length >= 2
+        ? [Number(args.position[0]), Number(args.position[1])]
+        : [0, 0]
+      if (!Number.isFinite(position[0]) || !Number.isFinite(position[1])) throw new Error('position 必须是 [x,y] 数字数组。')
+      const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'A'
+      const symbolText = typeof args.value === 'string' ? args.value : 'Ra 6.3'
+      const variant = ['removed', 'basic', 'none'].includes(args.variant) ? args.variant : 'removed'
+      const annotate = args.annotate !== false
+      const filled = args.filled === true
+      const started = Date.now()
+      const built = buildSymbolGeometry(type, { height, variant, annotate, value: symbolText, label, filled })
+      const placed = placeSymbolGeometry(type, { position, rotation, layer: args.layer }, built)
+      const draw = await callCad('draw', { entities: placed.entities, layout: 'Model' }, exec)
+      const created = Array.isArray(draw.created) ? draw.created : []
+      const failed = Array.isArray(draw.failed) ? draw.failed : []
+      const warnings = []
+      const fillHandles = []
+      if (failed.length > 0) {
+        warnings.push(`有 ${failed.length} 个图元创建失败，已跳过实心填充：${JSON.stringify(failed.slice(0, 3))}`)
+      } else {
+        for (const index of placed.fillIndexes) {
+          const handle = created[index]?.handle
+          if (!handle) continue
+          try {
+            const hatched = await callCad('hatch', { boundary: [handle], solid: true, layer: placed.layer }, exec)
+            if (Array.isArray(hatched.handles)) fillHandles.push(...hatched.handles)
+          } catch (error) {
+            warnings.push(`实心填充失败（${handle}）：${error.message}`)
+          }
+        }
+      }
+      const value = {
+        type,
+        position,
+        height,
+        rotation,
+        layer: placed.layer,
+        entities: created.length,
+        handles: created.map(item => item.handle),
+        fills: fillHandles.length,
+        fillHandles,
+        elapsedMs: Date.now() - started,
+      }
+      if (warnings.length > 0) value.warnings = warnings
+      return value
+    },
+  },
+  {
+    name: 'cad_fonts',
+    description:
+      '检查当前图纸的文字样式引用的字体是否存在于本机，并报告每个样式的字体文件、类型（SHX/TrueType/默认）、解析到的路径、是否缺失、'
+      + '以及缺失样式被多少图元引用。查找顺序：AutoCAD 支持路径（含 AutoCAD fonts 目录）→ Windows Fonts → 注册表字体族名；'
+      + 'SHX 无扩展名（如 "txt"）会按 .shx 解析。\n'
+      + '默认只读（fix=false）。fix=true 时可替换缺失字体：mapping={"缺失字体文件名或族名":"替换字体"} 精确指定，'
+      + '未指定时自动回退（SHX→FONTALT/simplex/txt，大字体→gbcbig/chineset，TrueType→simsun/arial）；'
+      + '修改前自动备份当前 DWG，save 默认 true 会保存（save=false 只改内存）。\n'
+      + '这是图纸换电脑后文字变“问号”的最常见原因：先跑一次只读检查，确认后再 fix=true。' + SERIAL_RULE,
+    parameters: {
+      fix: {
+        type: 'boolean',
+        description: '默认 false（只检查）；true 时把缺失字体替换为 mapping 指定或内置回退字体。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'fix=true 时默认 true：替换后保存当前 DWG；false 只改内存。',
+      },
+      mapping: {
+        type: 'object',
+        description: '精确替换表 {缺失字体: 替换字体}，例如 {"hztxt.shx":"gbcbig.shx","宋体":"simsun.ttc"}；键大小写不敏感。',
+      },
+    },
+    output,
+    timeoutMs: 180000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const fix = args.fix === true
+      const save = args.save !== false
+      const backupDir = fix ? await resolveBackupDir(exec) : undefined
+      return callCad('fonts', { fix, save, mapping: args.mapping, backupDir }, exec)
+    },
+  },
+  {
+    name: 'cad_batch_attr',
+    description:
+      '批量修改多张 DWG 的标题栏/明细表块属性（模型空间）。paths 传 DWG 文件路径（相对路径按当前工作区解析），'
+      + 'drawings 传已打开的图纸名；两者可混用。attributes 是 {属性tag: 新值} 映射，值支持占位符：'
+      + '{filename} 文件名（含扩展名）、{stem} 去扩展名、{index} 第几个文件（1 起）、{date} yyyy-MM-dd、{time} HHmmss、'
+      + '{datetime} yyyyMMdd-HHmmss、{dir} 所在文件夹名。\n'
+      + 'block 可指定块名；省略时自动识别“含任一目标属性”的块，若一张图里有多个候选块会报错并列出候选，需要显式传 block。\n'
+      + '默认 dryRun=true：只扫描每个文件的块、属性旧值和新值；dryRun=false 才写入并保存，每个文件修改前自动备份到当前任务的 中间/备份/。'
+      + '工具自己打开的图纸在保存后自动关闭；如果文件已经在 AutoCAD 中打开且有未保存修改，保存时会连同这些修改一起保存（会给出警告）。' + SERIAL_RULE,
+    parameters: {
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'DWG 文件路径列表；相对路径按会话工作区解析。与 drawings 至少传一个。',
+      },
+      drawings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '已打开图纸的名字或路径。',
+      },
+      block: {
+        type: 'string',
+        description: '块名（大小写不敏感）；省略时自动识别标题栏块。',
+      },
+      attributes: {
+        type: 'object',
+        required: true,
+        description: '要修改的属性 {tag: 新值}，例如 {"TITLE":"减速器装配图","DWGNO":"ZJ-00","DATE":"{date}"}。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '默认 true：只预览每个文件的旧值→新值；false 才写入并保存。',
+      },
+    },
+    output,
+    timeoutMs: 900000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const dryRun = args.dryRun !== false
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const rawPaths = Array.isArray(args.paths) ? args.paths : []
+      const paths = rawPaths
+        .filter(item => typeof item === 'string' && item.trim())
+        .map(item => {
+          const trimmed = item.trim()
+          return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
+        })
+      const drawings = Array.isArray(args.drawings) ? args.drawings : []
+      if (paths.length === 0 && drawings.length === 0) {
+        throw new Error('请至少传 paths（DWG 路径）或 drawings（已打开图纸名）之一。')
+      }
+      if (!args.attributes || typeof args.attributes !== 'object' || Array.isArray(args.attributes)) {
+        throw new Error('attributes 必须是 {属性tag: 新值} 对象。')
+      }
+      if (Object.keys(args.attributes).length === 0) throw new Error('attributes 至少需要一个属性。')
+      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      return callCad('batch_attr', {
+        paths,
+        drawings,
+        block: args.block,
+        attributes: args.attributes,
+        dryRun,
+        backupDir,
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_text',
+    description:
+      '批量查找/替换文字（模型空间的 TEXT、MTEXT、块属性 ATTRIB），也可以统一字高和文字样式。\n'
+      + '不传 paths/drawings 时只处理当前图纸；传 paths 时逐个打开 DWG，逐文件备份后保存，处理完自动关闭；drawings 用已打开图纸。\n'
+      + 'find 是字面文本（默认不区分大小写）或正则（regex=true）；省略 find 表示匹配所有文字。replace 是替换文本；regex=true 时可用 $1 引用分组。\n'
+      + 'height 统一字高（mm），style 统一文字样式名。find/replace 基于存储的原始内容，MTEXT 的格式码（如 \\P、\\f...;）也参与匹配，改文字前建议先 dryRun 预览。\n'
+      + '默认 dryRun=true：只返回匹配到的文字和将发生的修改；dryRun=false 才写入，save 默认 true。types 默认 ["text","mtext","attrib"]，layer 可按图层过滤。' + SERIAL_RULE,
+    parameters: {
+      find: {
+        type: 'string',
+        description: '要查找的文本；regex=true 时按正则处理。省略表示匹配所有文字（例如统一字高）。',
+      },
+      replace: {
+        type: 'string',
+        description: '替换文本；只有传了它才会改文字内容。可以传空字符串表示删除匹配片段。',
+      },
+      regex: {
+        type: 'boolean',
+        description: 'find 是否按正则表达式处理，默认 false（字面查找）。',
+      },
+      matchCase: {
+        type: 'boolean',
+        description: '是否区分大小写，默认 false。',
+      },
+      height: {
+        type: 'number',
+        description: '把匹配到的文字统一改成这个字高（mm）。',
+      },
+      style: {
+        type: 'string',
+        description: '把匹配到的文字统一改成这个文字样式（样式必须已存在）。',
+      },
+      types: {
+        type: 'array',
+        items: { type: 'string', enum: ['text', 'mtext', 'attrib'] },
+        description: '要处理的文字类型，默认 ["text","mtext","attrib"]。',
+      },
+      layer: {
+        type: 'string',
+        description: '只处理这个图层上的文字；省略表示所有图层。',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'DWG 文件路径列表；相对路径按会话工作区解析。与 drawings、当前图纸三选一。',
+      },
+      drawings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '已打开图纸的名字或路径。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '默认 true：只预览匹配结果和将发生的修改；false 才真正写入。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'dryRun=false 时默认 true：修改后保存图纸；false 只改内存。',
+      },
+    },
+    output,
+    timeoutMs: 900000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const dryRun = args.dryRun !== false
+      const save = args.save !== false
+      const hasReplace = typeof args.replace === 'string'
+      const height = Number.isFinite(args.height) ? Number(args.height) : undefined
+      const style = typeof args.style === 'string' && args.style.trim() ? args.style.trim() : undefined
+      if (!dryRun && !hasReplace && height === undefined && style === undefined) {
+        throw new Error('dryRun=false 时需要传 replace、height 或 style 至少一个；只想检查请保持 dryRun=true。')
+      }
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const rawPaths = Array.isArray(args.paths) ? args.paths : []
+      const paths = rawPaths
+        .filter(item => typeof item === 'string' && item.trim())
+        .map(item => {
+          const trimmed = item.trim()
+          return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
+        })
+      const drawings = Array.isArray(args.drawings) ? args.drawings : []
+      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      return callCad('text', {
+        paths,
+        drawings,
+        find: args.find,
+        replace: hasReplace ? args.replace : undefined,
+        regex: args.regex === true,
+        matchCase: args.matchCase === true,
+        types: args.types,
+        layer: args.layer,
+        height,
+        style,
+        dryRun,
+        save,
+        backupDir,
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_pdf',
+    description:
+      'PDF 工具（纯 JavaScript，不需要 AutoCAD）：\n'
+      + '- info：读取 PDF 页数、文件大小和第一页的页面尺寸；\n'
+      + '- merge：把多份 PDF 合并成一份，每份按文件名生成书签（可用 titles 覆盖）；\n'
+      + '- extract：从一份 PDF 抽取一个连续页码范围（如 pages:"1-3" 或 "5"），可选加书签；\n'
+      + '- split：按 pages 里的每段范围各生成一个 PDF（省略 pages 时逐页拆分），输出到 交付/<文件名>-拆页-<时间>/。\n'
+      + '- stamp：给每页叠加水印文字和/或「n / N」页码（内置 Helvetica，只支持英文/数字等 Latin-1 字符；原图层和书签保留）。\n'
+      + '- cover：给图册加封面页和/或目录页。封面写标题/副标题/作者/日期；目录按源 PDF 的书签生成（没有书签时按「第 n 页」列出）并标注新页码，中文用内置 STSong-Light 显示，不嵌入字体。\n'
+      + '输入路径用 paths 或 path（相对路径按会话工作区解析），输出用 name（相对路径落到当前任务的 交付/）。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover'],
+        description: '要执行的操作。',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'info/merge 的 PDF 路径列表；相对路径按会话工作区解析。',
+      },
+      path: {
+        type: 'string',
+        description: 'extract/split 的源 PDF 路径；info 也可只传它。',
+      },
+      pages: {
+        type: 'string',
+        description: '页码或范围，从 1 开始，例如 "1-3,5"。extract 只接受一个连续范围；split 会按每段各拆一个文件；省略 pages 时 split 逐页拆。',
+      },
+      name: {
+        type: 'string',
+        description: 'merge/extract 的输出文件名，默认自动命名并落到 交付/。',
+      },
+      titles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'merge 时每份 PDF 的书签标题，与 paths 顺序对应；省略用文件名。',
+      },
+      watermark: {
+        type: 'string',
+        description: 'stamp 的水印文字（如 "DRAFT"、"SAMPLE"；只支持 Latin-1 字符，含中文会被替换成 ?）。',
+      },
+      pageNumbers: {
+        type: 'boolean',
+        description: 'stamp 是否在页面底部居中加「n / N」页码，默认 false。',
+      },
+      fontSize: {
+        type: 'number',
+        description: 'stamp 水印字号，默认 56。',
+      },
+      numberSize: {
+        type: 'number',
+        description: 'stamp 页码字号，默认 10。',
+      },
+      title: {
+        type: 'string',
+        description: 'cover 的封面标题，默认用源 PDF 文件名。',
+      },
+      subtitle: {
+        type: 'string',
+        description: 'cover 的封面副标题。',
+      },
+      author: {
+        type: 'string',
+        description: 'cover 的封面作者/单位。',
+      },
+      date: {
+        type: 'string',
+        description: 'cover 的封面日期文字，默认今天。',
+      },
+      toc: {
+        type: 'boolean',
+        description: 'cover 是否生成目录页，默认 true。',
+      },
+      cover: {
+        type: 'boolean',
+        description: 'cover 是否生成封面页，默认 true。',
+      },
+    },
+    output,
+    timeoutMs: 300000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const started = Date.now()
+      try {
+        const value = await runPdfTool(args, exec)
+        recordPanelOperation('pdf', args, true, Date.now() - started, value, null, exec)
+        return value
+      } catch (error) {
+        recordPanelOperation('pdf', args, false, Date.now() - started, null, error, exec)
+        throw error
+      }
+    },
+  },
+  {
+    name: 'cad_bom',
+    description:
+      '明细表工具，两种用法：\n'
+      + 'action="extract"（默认）：把当前图纸（或 drawing 指定的另一张已打开图纸）里的明细表数据抽成 CSV——\n'
+      + '  · 模型空间里所有带属性的块（零件序号、标题栏等）逐实例一行，属性 tag 作为列；\n'
+      + '  · 模型空间里的 AutoCAD 表格（TABLE）逐表导出为单独的 CSV。\n'
+      + '  block 可只看某个块名，tags 可只看指定属性 tag；includeTables=false 可跳过表格。\n'
+      + '  format="csv"（默认，Excel 可直接打开）或 "xlsx"（直接生成 Excel 工作簿：明细表 sheet + 每个 AutoCAD 表格一个 sheet）。\n'
+      + 'action="writeback"：读回 cad_bom 导出的 CSV 或 XLSX（Excel 里改完直接写回），把每行的属性列写回块参照；默认按「句柄」列匹配，'
+      + '也可以传 key="DWGNO" 按某个属性的值反向匹配（表格里要有该列，不必带句柄）；\n'
+      + '  默认 dryRun=true 只预览，dryRun=false 才写入（会先备份并保存）。\n'
+      + 'CSV 用 UTF-8 BOM + CRLF 写入，Excel 双击打开中文不乱码；默认落到当前任务的 交付/。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['extract', 'writeback'],
+        description: 'extract 导出明细表（默认）；writeback 把 CSV 写回图纸。',
+      },
+      block: {
+        type: 'string',
+        description: 'extract：只导这个块名的实例（大小写不敏感）；省略导出所有带属性的块。',
+      },
+      tags: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'extract：只导这些属性 tag；省略导出全部属性。',
+      },
+      includeTables: {
+        type: 'boolean',
+        description: 'extract：是否同时导出 AutoCAD 表格（TABLE），默认 true。',
+      },
+      format: {
+        type: 'string',
+        enum: ['csv', 'xlsx'],
+        description: 'extract 的输出格式：csv（默认，Excel 能打开）或 xlsx（真正的 Excel 工作簿，明细表和各表格分 sheet）。',
+      },
+      name: {
+        type: 'string',
+        description: 'extract：输出文件名，默认按格式用 明细表-<时间>.csv 或 .xlsx；相对路径落到当前任务的 交付/。',
+      },
+      csv: {
+        type: 'string',
+        description: 'writeback：要写回的 CSV 或 XLSX 路径（相对路径按会话工作区解析）；xlsx 读取第一个工作表。',
+      },
+      key: {
+        type: 'string',
+        description: 'writeback：按这个属性 tag 的值反向匹配块（如 "DWGNO"、"TITLE"），CSV 里必须有该列；省略则用「句柄」列精确匹配。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: 'writeback：默认 true 只预览计划；false 才写入。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'writeback：写入后是否保存当前 DWG，默认 true。',
+      },
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 240000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      if (args.action === 'writeback') return runBomWriteback(args, exec)
+      const raw = await callCad('bom', {
+        block: args.block,
+        tags: args.tags,
+        includeTables: args.includeTables !== false,
+        drawing: args.drawing,
+      }, exec)
+      const blocks = Array.isArray(raw.blocks) ? raw.blocks : []
+      const tables = Array.isArray(raw.tables) ? raw.tables : []
+      const stamp = timestampName()
+      const format = args.format === 'xlsx' ? 'xlsx' : 'csv'
+      const defaultExtension = format === 'xlsx' ? 'xlsx' : 'csv'
+      const requested = typeof args.name === 'string' && args.name.trim()
+        ? args.name.trim()
+        : `明细表-${stamp}.${defaultExtension}`
+      const lowerRequested = requested.toLowerCase()
+      const fileName = lowerRequested.endsWith('.csv') || lowerRequested.endsWith('.xlsx')
+        ? requested
+        : `${requested}.${defaultExtension}`
+      const output = await resolveOutputPath(fileName, 'deliverable', exec)
+      mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+      const tagColumns = []
+      for (const row of blocks) {
+        for (const tag of Object.keys(row.attributes ?? {})) {
+          if (!tagColumns.includes(tag)) tagColumns.push(tag)
+        }
+      }
+      const header = ['块名', '句柄', ...tagColumns]
+      const rows = blocks.map(row => [
+        row.block ?? '',
+        row.handle ?? '',
+        ...tagColumns.map(tag => row.attributes?.[tag] ?? ''),
+      ])
+      const baseName = path.basename(fileName, path.extname(fileName))
+      const tableSheets = tables.map((table, index) => {
+        const cells = Array.isArray(table.cells) ? table.cells : []
+        const width = cells.reduce((max, row) => Math.max(max, row.length), 0)
+        return {
+          name: tables.length === 1 ? '表格' : `表格${index + 1}`,
+          handle: table.handle,
+          width,
+          rows: cells.map(row => Array.from({ length: width }, (_, column) => row[column] ?? '')),
+        }
+      })
+      const tableFiles = []
+      let workbook = null
+      if (format === 'xlsx') {
+        const sheets = [{ name: '明细表', rows: [header, ...rows], textColumns: [1] }]
+        for (const table of tableSheets) {
+          sheets.push({ name: table.name, rows: table.rows })
+          tableFiles.push({ sheet: table.name, rows: table.rows.length, columns: table.width, handle: table.handle })
+        }
+        workbook = writeXlsxFile(output.absolutePath, sheets)
+      } else {
+        writeCsvFile(output.absolutePath, header, rows)
+        tableSheets.forEach((table, index) => {
+          const tableHeader = Array.from({ length: table.width }, (_, column) => `第${column + 1}列`)
+          const tableName = tables.length === 1 ? `${baseName}-表格.csv` : `${baseName}-表格-${index + 1}.csv`
+          const tablePath = path.join(path.dirname(output.absolutePath), tableName)
+          writeCsvFile(tablePath, tableHeader, table.rows)
+          tableFiles.push({ path: tablePath, rows: table.rows.length, columns: table.width, handle: table.handle })
+        })
+      }
+      return jsonSafe({
+        ok: true,
+        action: 'extract',
+        format,
+        path: output.absolutePath,
+        bytes: (() => { try { return readFileSync(output.absolutePath).length } catch { return null } })(),
+        sheets: workbook ? workbook.sheets : undefined,
+        columns: header,
+        rows: rows.length,
+        blocks: raw.blockCount ?? blocks.length,
+        tags: tagColumns,
+        tableFiles,
+        tables: raw.tableCount ?? tables.length,
+        preview: rows.slice(0, 20),
+        routedTo: raw.routedTo,
+        elapsedMs: raw.elapsedMs,
+      })
+    },
+  },
+  {
+    name: 'cad_standard',
+    description:
+      'GB 机械制图模板：图层、线型、标注样式、文字样式。action=check 只检查（只读）；action=apply 套用并修复（修改前自动备份，默认保存）。\n'
+      + '图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色与线宽按 GB 习惯设置，CENTER/DASHED 线型会自动从 acadiso.lin 载入。\n'
+      + '标注样式：创建/更新 GB 样式；scale="1:2" 时文字、箭头、间距按模型比例放大（1:2 → 尺寸×2）；文字/箭头 3.5mm、尺寸界线偏移 0、文字在尺寸线上方、颜色随层。\n'
+      + '文字样式：GB（gbenor.shx + gbcbig.shx）、SONG（simsun.ttc），缺失才创建。\n'
+      + 'check 返回每个图层/样式当前值与期望值的对比；apply 返回逐项结果、备份与是否保存。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['check', 'apply'],
+        description: 'check 只检查（默认）；apply 套用模板并保存。',
+      },
+      scale: {
+        type: 'string',
+        description: '出图比例，用于标注样式尺寸，默认 1:1；支持 1:2、2:1、1:5 等。',
+      },
+      dimStyleName: {
+        type: 'string',
+        description: '标注样式名，默认 GB。',
+      },
+      save: {
+        type: 'boolean',
+        description: 'apply 时是否保存当前 DWG，默认 true。',
+      },
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 240000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = args.action === 'apply' ? 'apply' : 'check'
+      const backupDir = action === 'apply' ? await resolveBackupDir(exec) : undefined
+      const raw = await callCad('standard', {
+        action,
+        scale: args.scale,
+        dimStyleName: args.dimStyleName,
+        save: args.save !== false,
+        backupDir,
+        drawing: args.drawing,
+      }, exec)
+      return raw
+    },
+  },
+  {
+    name: 'cad_package',
+    description:
+      '一键生成交付包：把若干 DWG 合并出 PDF（默认再自动加封面和目录页）、另外存成低版本 DWG（默认 2013）、'
+      + '可选导出 DXF、逐张做字体检查，再写一份 清单.txt 并打包成 zip。全部在临时副本上操作，源 DWG 不会被修改。\n'
+      + '输出目录是当前任务的 交付/<包名>/：<包名>.pdf、DWG-2013/、DXF/（可选）、清单.txt；'
+      + 'zip 写到 交付/<包名>.zip（可用 zip=false 关闭）。name 省略时用 交付包-<时间>。\n'
+      + '封面默认标题=包名，可用 coverTitle/coverSubtitle/coverAuthor/coverDate 填写；cover=false 关闭封面，toc=false 关闭目录。\n'
+      + '可再加水印/页码（watermark="DRAFT"、pageNumbers=true），加在封面目录之后的最终 PDF 上。\n'
+      + 'dwgVersion 可传 2013/2000/2018 或 native（native 直接复制原文件）；path 列表的相对路径按会话工作区解析。'
+      + 'PDF 失败或某张图转换失败不会中断整个包，失败项会写进 清单.txt 并在 failures 里返回。' + SERIAL_RULE,
+    parameters: {
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '要打包的 DWG 路径列表；相对路径按会话工作区解析。',
+      },
+      name: {
+        type: 'string',
+        description: '交付包名，默认 交付包-<时间>；同时用作 PDF/zip 文件名和文件夹名。',
+      },
+      dwgVersion: {
+        type: 'string',
+        description: 'DWG 版本：2013（默认）、2018、2000 或 native（直接复制原文件）。',
+      },
+      pdf: {
+        type: 'boolean',
+        description: '是否生成合并 PDF，默认 true。',
+      },
+      cover: {
+        type: 'boolean',
+        description: '是否为合并 PDF 生成封面页，默认 true。',
+      },
+      toc: {
+        type: 'boolean',
+        description: '封面是否带目录页，默认 true。',
+      },
+      watermark: {
+        type: 'string',
+        description: '给最终 PDF 每页叠加的水印文字（只支持英文/数字等 Latin-1 字符）。',
+      },
+      pageNumbers: {
+        type: 'boolean',
+        description: '是否在最终 PDF 每页底部加「n / N」页码，默认 false。',
+      },
+      coverTitle: {
+        type: 'string',
+        description: '封面标题，默认用包名。',
+      },
+      coverSubtitle: {
+        type: 'string',
+        description: '封面副标题。',
+      },
+      coverAuthor: {
+        type: 'string',
+        description: '封面作者/单位。',
+      },
+      coverDate: {
+        type: 'string',
+        description: '封面日期文字，默认今天。',
+      },
+      dxf: {
+        type: 'boolean',
+        description: '是否同时导出 DXF，默认 false。',
+      },
+      fontsCheck: {
+        type: 'boolean',
+        description: '是否逐张检查缺失字体并写进清单，默认 true。',
+      },
+      zip: {
+        type: 'boolean',
+        description: '是否把交付包打成 zip，默认 true。',
+      },
+    },
+    output,
+    timeoutMs: 1800000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const started = Date.now()
+      try {
+        const value = await runPackage(args, exec)
+        recordPanelOperation('package', args, true, Date.now() - started, value, null, exec)
+        return value
+      } catch (error) {
+        recordPanelOperation('package', args, false, Date.now() - started, null, error, exec)
+        throw error
+      }
+    },
+  },
+  {
+    name: 'cad_file',
+    description:
+      '图纸文件操作。action：new（新建）、open（打开 path）、save（保存到当前路径）、save_as（另存为 .dwg 或 .dxf）、'
+      + 'export_pdf（按 DWG To PDF 出图）、export_dxf（导出 DXF，默认 2018，可 version=2013/2000）、close（关闭图纸）、list（列出已打开图纸）。\n'
+      + 'export_pdf 可用参数：layout（布局名，默认当前布局）、paperSize（AutoCAD 的图纸名，例如 ISO_A4_(210.00_x_297.00_MM)、'
+      + 'ISO_A3_(420.00_x_297.00_MM)）、scale（"fit" 或 "1:1"、"1:2" 等；1:1 用 StandardScale 枚举 16，需传 scale）、'
+      + 'rotation（0/90/180/270）、center（默认 true）、plotArea（extents/display/limits/layout）、plotConfig（默认 DWG To PDF.pc3）。'
+      + '出图时模型空间用后台打印，图纸空间布局改用同步打印以避免空白 PDF；脚本都会等文件写完再返回；结果里会带回实际使用的 standardScale、rotation、media，便于核对。\n'
+      + 'save_as / export_dxf 支持 version=2018/2013/2000/native，并回传 fileVersion 与 validDxf（DXF 完整性检查）。\n'
+      + 'close 默认关闭当前图纸；传 path 关闭指定图纸（按完整路径或文件名匹配），传 all=true 关闭除当前外的所有图纸。'
+      + '遇到未保存的图纸会报错，需要 discard=true 才丢弃修改。save_as 遇到目标文件已在 AutoCAD 中打开时，会明确指出是哪个图纸占用了它。\n'
+      + '相对路径会自动落到当前任务文件夹里：默认进 交付/，传 kind="test" 则进 中间/；绝对路径原样使用。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'close', 'list'],
+        description: '要执行的文件操作。',
+      },
+      path: {
+        type: 'string',
+        description: 'open/save_as/export_pdf/export_dxf 的路径。相对路径会解析到当前任务文件夹的 交付/ 或 中间/ 下；绝对路径原样使用。new 时作为模板路径。',
+      },
+      version: {
+        type: 'string',
+        description: 'save_as / export_dxf 的文件版本：2018、2013、2000 或 native。DWG 默认 native，DXF 默认 2018；结果里会回传 fileVersion（AC1032/AC1027/AC1015 等）和 validDxf。',
+      },
+      layout: {
+        type: 'string',
+        description: 'export_pdf 要出图的布局名，默认当前布局。',
+      },
+      paperSize: {
+        type: 'string',
+        description: 'export_pdf 的图纸尺寸名，必须是 DWG To PDF.pc3 里的规范名称。',
+      },
+      scale: {
+        type: 'string',
+        description: 'export_pdf 的比例："fit"（默认，自适应图纸）或 "1:1"、"1:2"、"2:1" 这样的比值。'
+          + '比例通过 Layout.StandardScale 枚举实现（该构建没有 CustomScale 属性）；支持 1:1、1:2、1:4、1:5、1:8、1:10、1:16、1:20、1:30、1:40、1:50、1:100、2:1、4:1、8:1、10:1、16:1、20:1、30:1、40:1、50:1、100:1。',
+      },
+      scaleEnum: {
+        type: 'integer',
+        description: '直接指定 Layout.StandardScale 的枚举值，覆盖 scale。用于本机构建的比例枚举与标准值不一致时。',
+      },
+      plotArea: {
+        type: 'string',
+        enum: ['extents', 'display', 'limits', 'layout'],
+        description: 'export_pdf 的打印范围，默认 extents（图形范围）。模型空间有效；layout 使用布局自带的设置。',
+      },
+      rotation: {
+        type: 'integer',
+        description: 'export_pdf 的页面方向：0（默认）、90、180、270 度。',
+      },
+      center: {
+        type: 'boolean',
+        description: 'export_pdf 是否居中打印，默认 true。',
+      },
+      plotConfig: {
+        type: 'string',
+        description: 'export_pdf 的打印设备，默认 DWG To PDF.pc3。',
+      },
+      discard: {
+        type: 'boolean',
+        description: 'close 时是否丢弃未保存的修改，默认 false。',
+      },
+      all: {
+        type: 'boolean',
+        description: 'close 时关闭除当前图纸外的所有图纸；配合 discard 清理批量操作留下的测试图纸。',
+      },
+      kind: {
+        type: 'string',
+        enum: ['deliverable', 'test'],
+        description: '相对路径的归类：deliverable（默认）进 交付/，test 进 中间/。仅对相对路径有效。',
+      },      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 240000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const request = { ...args }
+      delete request.kind
+      if (String(args.action) === 'close' && args.discard === true) {
+        const backupDir = await resolveBackupDir(exec)
+        if (backupDir) request.backupDir = backupDir
+      }
+      const routable = ['open', 'save', 'save_as', 'export_pdf', 'export_dxf'].includes(String(args.action))
+      let routed = null
+      if (routable && typeof request.path === 'string' && request.path.trim()) {
+        const resolved = await resolveOutputPath(request.path.trim(), args.kind, exec)
+        request.path = resolved.absolutePath
+        if (resolved.routed) {
+          routed = {
+            root: resolved.root,
+            task: resolved.task,
+            taskDir: resolved.taskDir,
+            folder: args.kind === 'test' ? '中间' : '交付',
+          }
+        }
+      }
+      const value = await callCad('file', request, exec)
+      return routed ? { ...value, workspace: routed } : value
+    },
+  },
+  {
+    name: 'cad_workspace',
+    description:
+      '管理本次工作的输出目录：会在会话工作区下建 <根目录>/<任务>/ 两层，任务文件夹里再分 交付/（最终交付文件）与 中间/（测试、草稿）。'
+      + 'action：begin（开始一个任务并设为当前，省略 task 时用当前图纸名）、current（查看当前任务与已落盘文件数）、'
+      + 'list（列出所有任务文件夹及文件数）、forget（只清除"当前任务"标记，不删文件）。'
+      + 'cad_file 的相对路径会自动存进当前任务的 交付/ 或 中间/，所以通常只需在开工时 begin 一次。'
+      + '根目录默认是工作区下的 CAD输出，可用环境变量 DSH_AUTO_CAD_OUTPUT_DIR 改名。',
+    parameters: {
+      action: {
+        type: 'string',
+        required: true,
+        enum: ['begin', 'current', 'list', 'forget'],
+        description: '要执行的目录操作。',
+      },
+      task: {
+        type: 'string',
+        description: 'begin 的任务名，会作为文件夹名（自动清理 Windows 非法字符）。省略时用当前图纸名，没有图纸则用"任务"。',
+      },
+    },
+    output,
+    timeoutMs: 30000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const root = path.join(workspaceDir, outputRootName())
+      if (args.action === 'begin') {
+        const task = ensureTask(workspaceDir, args.task ? String(args.task) : await deriveTaskName(exec))
+        setPanelCurrentTask(task.task)
+        return {
+          action: 'begin',
+          workspace: workspaceDir,
+          root: task.root,
+          task: task.task,
+          taskDir: task.taskDir,
+          deliverableDir: task.deliverableDir,
+          testDir: task.testDir,
+          created: task.created,
+        }
+      }
+      if (args.action === 'forget') {
+        const state = readWorkspaceState(root)
+        if (state) {
+          state.current = null
+          writeWorkspaceState(root, state)
+        }
+        setPanelCurrentTask(null)
+        return { action: 'forget', workspace: workspaceDir, root, current: null }
+      }
+      const state = readWorkspaceState(root)
+      if (args.action === 'current') {
+        const current = typeof state?.current === 'string' ? state.current : null
+        if (!current) return { action: 'current', workspace: workspaceDir, root, current: null }
+        const paths = workspacePaths(workspaceDir, current)
+        return {
+          action: 'current',
+          workspace: workspaceDir,
+          ...paths,
+          current,
+          deliverables: countFiles(paths.deliverableDir),
+          tests: countFiles(paths.testDir),
+        }
+      }
+      const entries = Object.values(state?.tasks ?? {})
+      const tasks = entries.map((entry) => {
+        const paths = workspacePaths(workspaceDir, entry?.dir ?? '')
+        return {
+          task: paths.task,
+          taskDir: paths.taskDir,
+          deliverables: countFiles(paths.deliverableDir),
+          tests: countFiles(paths.testDir),
+          updatedAt: entry?.updatedAt ?? null,
+        }
+      })
+      return {
+        action: 'list',
+        workspace: workspaceDir,
+        root,
+        current: state?.current ?? null,
+        tasks,
+        count: tasks.length,
+      }
+    },
+  },
+]
+
+/**
+ * Register every cad_* tool on the Host tool registry.
+ *
+ * The host half of the environment check runs here so a broken setup is visible
+ * in the Host log at load time; the full check (including AutoCAD installation)
+ * needs PowerShell and runs on the first cad_status / cad_connect call.
+ * @param ctx - plugin context carrying the tool service.
+ */
+export function apply(ctx) {
+  pluginCtx = ctx
+  // A bundle re-enable can re-run apply() on the already imported module, so
+  // refresh the panel cache from disk here instead of relying on module load.
+  panelState = loadPanelState()
+  const environment = probeHostEnvironment()
+  if (!environment.ok) {
+    console.warn(`[dsh-auto-cad] 运行环境不满足要求，cad_* 工具会直接报错：\n${describeBlockingIssues(environment.issues)}`)
+  }
+  // Only Windows PowerShell 5.1 present: offer the official PowerShell 7 page.
+  if (shouldShowPwsh7Notice()) {
+    const timer = setTimeout(() => {
+      try { showPwsh7Notice() } catch { /* a failed notice must never break the plugin */ }
+    }, NOTICE_DELAY_MS)
+    timer.unref?.()
+  }
+  // Stop the warm worker when the plugin is unloaded so a reload does not leave
+  // an orphaned PowerShell process behind. Both lifecycle styles are attempted
+  // because older Hosts expose only one of them.
+  try {
+    if (typeof ctx.effect === 'function') ctx.effect(() => () => stopDaemon())
+    ctx.on?.('dispose', () => stopDaemon())
+  } catch { /* disposal is best-effort */ }
+  for (const tool of tools) {
+    ctx.tools.register({ ...tool, parameters: toParameterSchema(tool.parameters) })
+  }
+  registerPanelRoutes(ctx)
+}

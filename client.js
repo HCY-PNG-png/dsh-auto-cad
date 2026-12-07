@@ -1,0 +1,649 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-auto-cad',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    const PANEL_ID = 'dsh-auto-cad'
+    const PANEL_ENDPOINT = '/dsh-auto-cad/panel'
+    const FILE_ENDPOINT = '/dsh-auto-cad/file'
+    const RELOAD_ENDPOINT = '/dsh-auto-cad/reload'
+
+    const KIND_LABEL = {
+      preview: '预览 PNG',
+      batch: '批量出图 PDF',
+      pdf: '单张 PDF',
+    }
+
+    // The desktop shell loads the page in Electron and cannot open a new window
+    // for this app: `target="_blank"` was the reason clicking a plot looked
+    // dead. Detect the shell so the UI does not offer an action that cannot work.
+    const IS_DESKTOP_APP = (() => {
+      try {
+        return String(window.location.protocol) === 'dsh-app:'
+          || /Electron/i.test(String(window.navigator?.userAgent ?? ''))
+      } catch {
+        return false
+      }
+    })()
+
+    // Every colour is a host theme token: the skin/theme decides the value, and
+    // a token the installation does not define falls back to the light value.
+    // Text never sits on a token-derived brand fill with a hard-coded #fff
+    // label: in this theme `--dsw-alias-brand-primary` is a near-white colour
+    // (measured #f9fafb under the maid-atelier skin), which made the old
+    // "重载插件" button white-on-white and look like an empty white box.
+    const PANEL_CSS = `
+.cadp-root{font:13px/1.5 var(--dsh-font-family-text,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif);color:var(--dsw-alias-label-primary,#111827);background:var(--dsw-alias-bg-base,transparent);height:100%;min-height:100%;box-sizing:border-box;padding:22px 26px 40px;overflow-y:auto;overscroll-behavior:contain}
+.cadp-wrap{max-width:1040px;margin:0 auto}
+.cadp-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;flex-wrap:wrap}
+.cadp-brand{display:flex;align-items:center;gap:10px;min-width:0}
+.cadp-brand-icon{width:34px;height:34px;border-radius:9px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;color:var(--dsw-alias-brand-primary,#2563eb);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 14%,transparent)}
+.cadp-title{margin:0;font-size:18px;font-weight:650;letter-spacing:.1px}
+.cadp-sub{margin-top:3px;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:3px;flex-wrap:wrap}
+.cadp-updated{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;margin-right:2px}
+.cadp-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:12px;line-height:1.4;text-decoration:none;cursor:pointer;transition:background .15s ease,border-color .15s ease,box-shadow .15s ease,opacity .15s ease}
+.cadp-btn:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2,#d1d5db))}
+.cadp-btn:active{background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#f5f6f8))}
+.cadp-btn:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-btn[disabled]{opacity:.6;cursor:default}
+.cadp-btn-accent{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 55%,var(--dsw-alias-border-l2,#d1d5db));background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 10%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-btn-accent:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 18%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-spin{animation:cadp-spin .9s linear infinite}
+@keyframes cadp-spin{to{transform:rotate(360deg)}}
+.cadp-banner{margin-top:12px;padding:8px 11px;border-radius:8px;font-size:12px;display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-banner-error{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-section{margin-top:22px}
+.cadp-section + .cadp-section{margin-top:26px}
+.cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.cadp-h2{margin:0;font-size:14px;font-weight:650}
+.cadp-count{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-current-task{font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:14px 0 8px}
+.cadp-group-head:first-child{margin-top:0}
+.cadp-group-name{font-size:12px;font-weight:650}
+.cadp-group-count{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-taskbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px}
+.cadp-group-left{display:flex;align-items:center;gap:8px;min-width:0}
+.cadp-group-thumb{width:44px;height:30px;object-fit:cover;border-radius:4px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-layer-1,#fff);flex:0 0 auto}
+.cadp-dialog-frame{width:100%;height:min(70vh,720px);border:0;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-taskchip{appearance:none;-webkit-appearance:none;padding:4px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:11px;line-height:1.4;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease}
+.cadp-taskchip:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-taskchip:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-taskchip-active{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 14%,var(--dsw-alias-bg-layer-1,#fff));border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 45%,var(--dsw-alias-border-l2,#d1d5db));color:var(--dsw-alias-label-primary,#111827);font-weight:600}
+.cadp-row-task{font-size:10px;padding:1px 7px;border-radius:999px;background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;max-width:130px;overflow:hidden;text-overflow:ellipsis}
+.cadp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
+.cadp-card{appearance:none;-webkit-appearance:none;display:flex;flex-direction:column;min-width:0;margin:0;padding:0;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;text-align:left;overflow:hidden;cursor:zoom-in;transition:border-color .16s ease,box-shadow .16s ease,transform .16s ease}
+.cadp-card-doc{cursor:pointer}
+.cadp-card:hover{border-color:var(--dsw-alias-border-l2,#d1d5db);box-shadow:0 8px 20px rgba(15,23,42,.18);transform:translateY(-1px)}
+.cadp-card:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-thumb{width:100%;height:118px;object-fit:contain;display:block;background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-thumb-doc{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--dsw-alias-label-secondary,#6b7280);font-size:11px}
+.cadp-card-body{padding:9px 11px 10px;min-width:0}
+.cadp-card-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cadp-card-meta{display:flex;justify-content:space-between;gap:8px;margin-top:5px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-card-extra{margin-top:3px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cadp-empty{padding:26px 18px;text-align:center;color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);border-radius:10px}
+.cadp-timeline{background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;padding:2px 13px}
+.cadp-row{display:grid;grid-template-columns:74px minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-row:last-child{border-bottom:0}
+.cadp-row-time{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-row-main{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.cadp-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto}
+.cadp-row-tool{font-size:12px;font-weight:600}
+.cadp-row-summary{font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.cadp-row-ms{font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-row-ms-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(6,9,20,.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
+.cadp-dialog{display:flex;flex-direction:column;width:min(1120px,94vw);max-height:90vh;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#e5e7eb));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#fff));color:var(--dsw-alias-label-primary,#111827);box-shadow:0 28px 70px rgba(3,7,18,.5)}
+.cadp-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-dialog-titles{min-width:0}
+.cadp-dialog-title{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-dialog-sub{margin-top:3px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-close{appearance:none;-webkit-appearance:none;width:30px;height:30px;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;padding:0;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);cursor:pointer;transition:background .15s ease,color .15s ease}
+.cadp-close:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-close:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-dialog-body{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;padding:14px;overflow:auto;background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-dialog-img{display:block;margin:0 auto;max-width:100%;max-height:calc(90vh - 200px);width:auto;height:auto;object-fit:contain;background:#fff;box-shadow:0 2px 14px rgba(3,7,18,.2)}
+.cadp-dialog-note{display:flex;flex-direction:column;align-items:center;gap:8px;padding:34px 20px;text-align:center;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);max-width:420px}
+.cadp-dialog-note-main{font-size:13px;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-dialog-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb);flex-wrap:wrap}
+`
+
+    function formatTime(value) {
+      if (!value) return ''
+      const date = new Date(value)
+      if (Number.isNaN(date.getTime())) return ''
+      return date.toLocaleString('zh-CN', { hour12: false })
+    }
+
+    function formatClock(date) {
+      if (!date) return ''
+      try {
+        return date.toLocaleTimeString('zh-CN', { hour12: false })
+      } catch {
+        return ''
+      }
+    }
+
+    function formatBytes(bytes) {
+      if (!bytes || bytes < 1024) return bytes ? `${bytes} B` : ''
+      if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+      return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    }
+
+    function fileUrl(id) {
+      return `${FILE_ENDPOINT}?id=${encodeURIComponent(id)}`
+    }
+
+    function isImagePlot(plot) {
+      return Boolean(plot?.thumbnail)
+    }
+
+    function plotMeta(plot) {
+      const meta = []
+      if (plot.width && plot.height) meta.push(`${plot.width}×${plot.height}`)
+      if (plot.pages) meta.push(`${plot.pages} 页`)
+      if (plot.bytes) meta.push(formatBytes(plot.bytes))
+      if (plot.layout) meta.push(plot.layout)
+      if (plot.cover) meta.push(`含封面/目录（${plot.frontPages ?? 2} 页前置）`)
+      if (plot.task) meta.push(`任务 ${plot.task}`)
+      return meta
+    }
+
+    function usePanelData() {
+      const [data, setData] = React.useState(null)
+      const [error, setError] = React.useState('')
+      const [loading, setLoading] = React.useState(true)
+      const [manual, setManual] = React.useState(false)
+      const [refreshedAt, setRefreshedAt] = React.useState(null)
+      const [flash, setFlash] = React.useState(false)
+      const [reloading, setReloading] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+      const [confirming, setConfirming] = React.useState(false)
+      const flashTimer = React.useRef(0)
+      const confirmTimer = React.useRef(0)
+      const loadSeq = React.useRef(0)
+
+      const load = React.useCallback(async (isManual) => {
+        const seq = ++loadSeq.current
+        if (isManual) setManual(true)
+        try {
+          const response = await fetch(PANEL_ENDPOINT, { cache: 'no-store' })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const payload = await response.json()
+          if (!payload?.ok) throw new Error(payload?.error || '面板数据不可用')
+          if (seq !== loadSeq.current) return
+          setData(payload)
+          setError('')
+          setRefreshedAt(new Date())
+          if (isManual) {
+            setFlash(true)
+            if (flashTimer.current) window.clearTimeout(flashTimer.current)
+            flashTimer.current = window.setTimeout(() => setFlash(false), 1500)
+          }
+        } catch (loadError) {
+          if (seq !== loadSeq.current) return
+          setError(loadError?.message || '无法连接插件面板接口')
+        } finally {
+          // Reset the manual spinner on whichever request is the latest, not
+          // only the one that started it: an auto poll can supersede a manual
+          // refresh, and the button must not stay disabled forever.
+          if (seq === loadSeq.current) {
+            setLoading(false)
+            setManual(false)
+          }
+        }
+      }, [])
+
+      React.useEffect(() => {
+        load(false)
+        const timer = setInterval(() => load(false), 5000)
+        return () => clearInterval(timer)
+      }, [load])
+
+      React.useEffect(() => () => {
+        if (flashTimer.current) window.clearTimeout(flashTimer.current)
+        if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
+      }, [])
+
+      const reloadPlugin = React.useCallback(async () => {
+        setConfirming(false)
+        if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
+        setReloading(true)
+        setError('')
+        setNotice('正在重载插件…')
+        try {
+          const response = await fetch(RELOAD_ENDPOINT, { method: 'POST', cache: 'no-store' })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) throw new Error(payload?.error || `HTTP ${response.status}`)
+          setNotice('插件已重载，正在刷新页面…')
+          window.setTimeout(() => {
+            try { window.location.reload() } catch { /* 页面刷新被阻止时保留提示，用户可手动刷新 */ }
+          }, 1000)
+          window.setTimeout(() => {
+            setReloading(false)
+            setNotice('插件已重载。如果页面没有自动刷新，请按 Ctrl+R 手动刷新。')
+          }, 4000)
+        } catch (reloadError) {
+          setNotice(`重载失败：${reloadError?.message || '未知错误'}`)
+          setReloading(false)
+        }
+      }, [])
+
+      // Two-step confirmation instead of window.confirm(): the desktop shell may
+      // disable native dialogs, and a button that silently does nothing is worse
+      // than one that asks again.
+      const requestReload = React.useCallback(() => {
+        if (confirming) {
+          if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
+          reloadPlugin()
+          return
+        }
+        setConfirming(true)
+        if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
+        confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
+      }, [confirming, reloadPlugin])
+
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, notice, load, requestReload }
+    }
+
+    function RefreshIcon({ spinning }) {
+      return h('svg', {
+        width: 13,
+        height: 13,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        className: spinning ? 'cadp-spin' : undefined,
+      },
+      h('path', { d: 'M20 11a8 8 0 1 0-2.3 5.6' }),
+      h('path', { d: 'M20 4v7h-7' }))
+    }
+
+    function ReloadIcon({ spinning }) {
+      return h('svg', {
+        width: 13,
+        height: 13,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        className: spinning ? 'cadp-spin' : undefined,
+      },
+      h('path', { d: 'M21 12a9 9 0 1 1-2.6-6.4' }),
+      h('path', { d: 'M21 3v6h-6' }))
+    }
+
+    function DocGlyph({ size }) {
+      const px = typeof size === 'number' ? size : 30
+      return h('svg', {
+        width: px,
+        height: px,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+      },
+      h('path', { d: 'M6 2.5h7l5 5v14H6z' }),
+      h('path', { d: 'M13 2.5v5h5' }),
+      h('path', { d: 'M8.5 13h7M8.5 16.5h7' }))
+    }
+
+    function PlotCard({ plot, onOpen }) {
+      const meta = plotMeta(plot)
+      const image = isImagePlot(plot)
+      return h('button', {
+        type: 'button',
+        className: image ? 'cadp-card' : 'cadp-card cadp-card-doc',
+        title: image ? `在面板内查看 ${plot.name}` : `查看 ${plot.name} 的打开方式`,
+        'aria-label': `查看 ${plot.name}`,
+        onClick: () => onOpen(plot),
+      },
+      image
+        ? h('img', {
+          className: 'cadp-thumb',
+          src: fileUrl(plot.id),
+          alt: plot.name,
+          loading: 'lazy',
+          onError: event => { event.currentTarget.style.visibility = 'hidden' },
+        })
+        : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
+          h(DocGlyph, null),
+          h('span', null, KIND_LABEL[plot.kind] || 'PDF')),
+      h('div', { className: 'cadp-card-body' },
+        h('div', { className: 'cadp-card-name' }, plot.name),
+        h('div', { className: 'cadp-card-meta' },
+          h('span', null, KIND_LABEL[plot.kind] || '出图'),
+          h('span', null, formatTime(plot.at))),
+        meta.length > 0 ? h('div', { className: 'cadp-card-extra' }, meta.join(' · ')) : null,
+      ))
+    }
+
+    function PreviewDialog({ plot, onClose }) {
+      const [broken, setBroken] = React.useState(false)
+      const plotId = plot?.id ?? ''
+      const closeRef = React.useRef(null)
+      const dialogRef = React.useRef(null)
+      const restoreFocusRef = React.useRef(null)
+
+      React.useEffect(() => { setBroken(false) }, [plotId])
+
+      // Esc closes the dialog, Tab cycles inside it, and closing puts focus
+      // back on the card that opened the preview.
+      React.useEffect(() => {
+        if (!plotId) return undefined
+        try { restoreFocusRef.current = document.activeElement } catch { }
+        const onKeyDown = event => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const dialog = dialogRef.current
+          if (!dialog) return
+          const focusables = Array.from(dialog.querySelectorAll('a[href],button:not([disabled]),[tabindex]:not([tabindex="-1"])'))
+            .filter(node => node.offsetParent !== null || node === document.activeElement)
+          if (focusables.length === 0) {
+            event.preventDefault()
+            return
+          }
+          const first = focusables[0]
+          const last = focusables[focusables.length - 1]
+          if (!dialog.contains(document.activeElement)) {
+            event.preventDefault()
+            first.focus()
+          } else if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault()
+            first.focus()
+          }
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        try { closeRef.current?.focus() } catch { }
+        return () => {
+          window.removeEventListener('keydown', onKeyDown, true)
+          try { restoreFocusRef.current?.focus?.() } catch { }
+        }
+      }, [plotId, onClose])
+
+      if (!plot) return null
+      const image = isImagePlot(plot) && !broken
+      const pdfPreview = !IS_DESKTOP_APP && !image && !broken && /\.pdf$/i.test(plot.name ?? '')
+      const meta = [KIND_LABEL[plot.kind] || '出图', formatTime(plot.at)].concat(plotMeta(plot)).filter(Boolean)
+      const noteText = broken ? '图片加载失败，文件可能已被移动或删除。' : 'PDF 无法在面板内直接预览。'
+      const noteHint = IS_DESKTOP_APP
+        ? '用「下载」保存到本地后再打开。'
+        : '用「下载」保存，或用「在浏览器中打开」。'
+
+      return h('div', {
+        className: 'cadp-overlay',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': `查看 ${plot.name}`,
+        onMouseDown: event => { if (event.target === event.currentTarget) onClose() },
+      },
+      h('div', { className: 'cadp-dialog', ref: dialogRef },
+        h('div', { className: 'cadp-dialog-head' },
+          h('div', { className: 'cadp-dialog-titles' },
+            h('div', { className: 'cadp-dialog-title', title: plot.name }, plot.name),
+            h('div', { className: 'cadp-dialog-sub' }, meta.join(' · '))),
+          h('button', {
+            type: 'button',
+            className: 'cadp-close',
+            title: '关闭（Esc）',
+            'aria-label': '关闭预览',
+            onClick: onClose,
+            ref: closeRef,
+          }, h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', 'aria-hidden': true },
+            h('path', { d: 'M6 6l12 12M18 6L6 18' })))),
+        h('div', { className: 'cadp-dialog-body' },
+          image
+            ? h('img', {
+              className: 'cadp-dialog-img',
+              src: fileUrl(plot.id),
+              alt: plot.name,
+              onError: () => setBroken(true),
+            })
+            : pdfPreview
+              ? h('iframe', {
+                className: 'cadp-dialog-frame',
+                src: fileUrl(plot.id),
+                title: plot.name,
+              })
+              : h('div', { className: 'cadp-dialog-note' },
+                h(DocGlyph, { size: 34 }),
+                h('div', { className: 'cadp-dialog-note-main' }, noteText),
+                h('div', null, noteHint))),
+        h('div', { className: 'cadp-dialog-foot' },
+          h('a', { className: 'cadp-btn cadp-btn-accent', href: `${fileUrl(plot.id)}&download=1`, download: plot.name }, '下载'),
+          IS_DESKTOP_APP ? null : h('a', { className: 'cadp-btn', href: fileUrl(plot.id), target: '_blank', rel: 'noreferrer' }, '在浏览器中打开'),
+          h('button', { type: 'button', className: 'cadp-btn', onClick: onClose }, '关闭'))))
+    }
+
+    function TimelineRow({ operation }) {
+      const status = operation.ok ? '成功' : '失败'
+      return h('div', { className: 'cadp-row', title: `${status} · ${operation.tool} · ${operation.ms} ms` },
+        h('span', { className: 'cadp-row-time' }, formatTime(operation.at).split(' ').pop()),
+        h('div', { className: 'cadp-row-main' },
+          h('span', {
+            className: 'cadp-dot',
+            role: 'img',
+            'aria-label': status,
+            style: { background: operation.ok ? 'var(--dsw-alias-state-success-primary,#16a34a)' : 'var(--dsw-alias-state-error-primary,#dc2626)' },
+          }),
+          h('span', { className: 'cadp-row-tool' }, operation.tool),
+          operation.task ? h('span', { className: 'cadp-row-task', title: `任务：${operation.task}` }, operation.task) : null,
+          h('span', { className: 'cadp-row-summary', title: operation.summary }, operation.summary)),
+        h('span', {
+          className: operation.ok ? 'cadp-row-ms' : 'cadp-row-ms cadp-row-ms-bad',
+        }, `${operation.ms} ms`))
+    }
+
+    function EmptyState({ text }) {
+      return h('div', { className: 'cadp-empty' }, text)
+    }
+
+    function CadPanel() {
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, notice, load, requestReload } = usePanelData()
+      const [preview, setPreview] = React.useState(null)
+      const [taskFilter, setTaskFilter] = React.useState('all')
+      const closePreview = React.useCallback(() => setPreview(null), [])
+      const rootRef = React.useRef(null)
+      const plots = data?.plots ?? []
+      const operations = data?.operations ?? []
+      const tasks = React.useMemo(() => {
+        const seen = []
+        const source = Array.isArray(data?.tasks) ? data.tasks : []
+        for (const name of source) {
+          if (typeof name === 'string' && name && !seen.includes(name)) seen.push(name)
+        }
+        return seen
+      }, [data])
+      const matchesTask = React.useCallback(item => {
+        if (taskFilter === 'all') return true
+        return (item?.task ?? '') === taskFilter
+      }, [taskFilter])
+      const visiblePlots = React.useMemo(() => plots.filter(matchesTask), [plots, matchesTask])
+      const visibleOperations = React.useMemo(() => operations.filter(matchesTask), [operations, matchesTask])
+      const plotGroups = React.useMemo(() => {
+        const groups = []
+        const byTask = new Map()
+        for (const plot of visiblePlots) {
+          const key = plot?.task || ''
+          if (!byTask.has(key)) {
+            const group = { task: key, plots: [] }
+            byTask.set(key, group)
+            groups.push(group)
+          }
+          byTask.get(key).plots.push(plot)
+        }
+        return groups
+      }, [visiblePlots])
+      const showPlotGroups = plotGroups.length > 1 || plotGroups.some(group => group.task)
+      const taskCounts = React.useMemo(() => {
+        const counts = new Map()
+        for (const operation of operations) {
+          const name = operation?.task ?? ''
+          if (!name) continue
+          counts.set(name, (counts.get(name) || 0) + 1)
+        }
+        return counts
+      }, [operations])
+      React.useEffect(() => {
+        if (taskFilter !== 'all' && tasks.length > 0 && !tasks.includes(taskFilter)) setTaskFilter('all')
+      }, [tasks, taskFilter])
+      const updatedText = flash ? '已刷新' : refreshedAt ? `更新于 ${formatClock(refreshedAt)}` : (loading ? '读取中…' : '')
+
+      // Keep the list behind the preview from scrolling under the dialog.
+      React.useEffect(() => {
+        const root = rootRef.current
+        if (!root) return undefined
+        if (!preview) return undefined
+        const previous = root.style.overflowY
+        root.style.overflowY = 'hidden'
+        return () => { root.style.overflowY = previous }
+      }, [preview])
+
+      return h(React.Fragment, null,
+        h('style', { key: 'cadp-style' }, PANEL_CSS),
+        h('div', { className: 'cadp-root', ref: rootRef },
+          h('div', { className: 'cadp-wrap' },
+            h('div', { className: 'cadp-head' },
+              h('div', { className: 'cadp-brand' },
+                h('div', { className: 'cadp-brand-icon' },
+                  h('svg', { width: 21, height: 21, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+                    h('rect', { x: 2.8, y: 4.8, width: 18.4, height: 14.4, rx: 2 }),
+                    h('path', { d: 'M7 15.5v-7h3.1l2.2 2.7 2.2-2.7H18v7M7 11.6h3.1M13.9 11.6H18' }))),
+                h('div', { style: { minWidth: 0 } },
+                  h('h1', { className: 'cadp-title' }, 'CAD 出图面板'),
+                  h('div', { className: 'cadp-sub' },
+                    `dsh-auto-cad v${data?.version ?? '…'} · 常驻 worker ${data?.daemon === 'running' ? '运行中' : '空闲'}`,
+                    data?.currentTask
+                      ? h('span', null, ' · 当前任务 ', h('span', { className: 'cadp-current-task' }, data.currentTask))
+                      : null))),
+              h('div', { className: 'cadp-actions' },
+                updatedText ? h('span', { className: 'cadp-updated' }, updatedText) : null,
+                h('button', {
+                  type: 'button',
+                  className: 'cadp-btn',
+                  onClick: () => load(true),
+                  disabled: manual,
+                  title: '重新读取面板数据',
+                }, h(RefreshIcon, { spinning: manual }), h('span', null, manual ? '刷新中…' : '刷新')),
+                h('button', {
+                  type: 'button',
+                  className: 'cadp-btn cadp-btn-accent',
+                  onClick: requestReload,
+                  disabled: reloading,
+                  title: confirming
+                    ? '会短暂停用插件并中断正在执行的 CAD 调用：再点一次确认'
+                    : '停用并重新启用 dsh-auto-cad，然后刷新页面',
+                }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
+            notice ? h('div', { className: 'cadp-banner', role: 'status', 'aria-live': 'polite' },
+              h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-business-primary,#2563eb)', marginTop: '5px' } }),
+              h('span', null, notice)) : null,
+            error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
+              h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null,
+            tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
+              h('button', {
+                type: 'button',
+                className: taskFilter === 'all' ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
+                onClick: () => setTaskFilter('all'),
+                title: '显示所有任务的操作和出图',
+              }, `全部 ${operations.length} 条`),
+              tasks.map(task => h('button', {
+                key: task,
+                type: 'button',
+                className: taskFilter === task ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
+                onClick: () => setTaskFilter(task),
+                title: `只看任务「${task}」的操作和出图`,
+              }, `${task} ${taskCounts.get(task) || 0}`))) : null,
+            h('div', { className: 'cadp-section' },
+              h('div', { className: 'cadp-section-head' },
+                h('h2', { className: 'cadp-h2' }, '最近出图'),
+                h('span', { className: 'cadp-count' }, visiblePlots.length ? `最近 ${visiblePlots.length} 条` : '')),
+              loading && visiblePlots.length === 0 ? h(EmptyState, { text: '正在读取面板数据…' })
+                : visiblePlots.length === 0 ? h(EmptyState, {
+                  text: error ? '暂时读不到出图记录，点「刷新」重试。'
+                    : taskFilter === 'all'
+                      ? '还没有出图记录。调用 cad_preview、cad_batch_plot 或 cad_file export_pdf 后会出现在这里。'
+                      : `任务「${taskFilter}」下还没有出图记录。`,
+                })
+                  : showPlotGroups
+                    ? plotGroups.map(group => {
+                      const thumb = group.plots.find(item => item.thumbnail)
+                      return h(React.Fragment, { key: group.task || '__none__' },
+                        h('div', { className: 'cadp-group-head' },
+                          h('div', { className: 'cadp-group-left' },
+                            thumb ? h('img', { className: 'cadp-group-thumb', src: fileUrl(thumb.id), alt: '' }) : null,
+                            h('span', { className: 'cadp-group-name' }, group.task ? `任务：${group.task}` : '未分组')),
+                          h('span', { className: 'cadp-group-count' }, `${group.plots.length} 条`)),
+                        h('div', { className: 'cadp-grid' }, group.plots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview }))))
+                    })
+                    : h('div', { className: 'cadp-grid' }, visiblePlots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview })))),
+            h('div', { className: 'cadp-section' },
+              h('div', { className: 'cadp-section-head' },
+                h('h2', { className: 'cadp-h2' }, '操作时间线'),
+                h('span', { className: 'cadp-count' }, visibleOperations.length ? `最近 ${visibleOperations.length} 条` : '')),
+              loading && visibleOperations.length === 0 ? h(EmptyState, { text: '正在读取调用记录…' })
+                : visibleOperations.length === 0 ? h(EmptyState, {
+                  text: error ? '暂时读不到调用记录，点「刷新」重试。'
+                    : taskFilter === 'all' ? '还没有 CAD 调用记录。' : `任务「${taskFilter}」下还没有调用记录。`,
+                })
+                  : h('div', { className: 'cadp-timeline' }, visibleOperations.map(operation => h(TimelineRow, { key: operation.id, operation })))))),
+        h(PreviewDialog, { plot: preview, onClose: closePreview }))
+    }
+
+    function CadIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 18
+      const color = props?.active ? 'var(--dsw-alias-brand-primary,#2563eb)' : 'var(--dsw-alias-label-secondary,#6b7280)'
+      return h('svg', {
+        width: size,
+        height: size,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: color,
+        strokeWidth: 1.8,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        style: { display: 'block' },
+      },
+      h('rect', { x: 2.8, y: 4.8, width: 18.4, height: 14.4, rx: 2 }),
+      h('path', { d: 'M7 15.5v-7h3.1l2.2 2.7 2.2-2.7H18v7M7 11.6h3.1M13.9 11.6H18' }))
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const disposers = [
+          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, CadPanel)),
+          ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+            name: 'sidebar.panellist', id: PANEL_ID, order: 30, label: () => 'CAD',
+          }, CadIcon)),
+        ]
+        return () => {
+          for (const dispose of disposers) {
+            try { dispose() } catch { }
+          }
+        }
+      },
+    }
+  },
+})
