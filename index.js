@@ -1961,6 +1961,207 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
   }
 }
 
+// ------------------------------------------------------- diff report / marking
+/** Representative point of a diff entity (entityBrief keeps it as position). */
+function diffEntityPoint(entity) {
+  if (!entity) return null
+  const x = Number(Array.isArray(entity.position) ? entity.position[0] : entity.x1)
+  const y = Number(Array.isArray(entity.position) ? entity.position[1] : entity.y1)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  return [x, y]
+}
+
+/** Circle radius used to ring a changed/added entity on the marked copy. */
+function diffMarkerRadius(entity) {
+  const radius = Number(entity?.radius)
+  if (Number.isFinite(radius) && radius > 0) return Math.min(80, Math.max(6, radius * 1.4))
+  return 12
+}
+
+/** Build worker-side markers from an analysis section (added + changed + removed). */
+function collectDiffMarkers(analysis, limit = 300) {
+  const markers = []
+  const push = (entity, kind) => {
+    if (markers.length >= limit) return
+    const point = diffEntityPoint(entity)
+    if (!point) return
+    markers.push({ x: point[0], y: point[1], r: diffMarkerRadius(entity), kind })
+  }
+  for (const entity of analysis.added ?? []) push(entity, 'added')
+  for (const record of analysis.changed ?? []) {
+    if (markers.length >= limit) break
+    const x = record.changes?.x1?.after ?? record.changes?.x2?.after
+    const y = record.changes?.y1?.after ?? record.changes?.y2?.after
+    if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) continue
+    markers.push({ x: Number(x), y: Number(y), r: 12, kind: 'changed' })
+  }
+  for (const entity of analysis.removed ?? []) push(entity, 'removed')
+  return markers
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function diffEntityRow(entity) {
+  const point = diffEntityPoint(entity)
+  const where = point ? ` @ (${point[0].toFixed(2)}, ${point[1].toFixed(2)})` : ''
+  const text = entity?.text ? ` · 文字「${escapeHtml(entity.text)}」` : ''
+  return `<li><b>${escapeHtml(entity?.type)}</b> 层 ${escapeHtml(entity?.layer)} · 句柄 ${escapeHtml(entity?.handle)}${text}${where}</li>`
+}
+
+function diffChangedRow(record) {
+  const changes = record?.changes ?? {}
+  const fields = Object.keys(changes)
+    .map(field => `${field}: ${JSON.stringify(changes[field].before)} → ${JSON.stringify(changes[field].after)}`)
+  return `<li><b>${escapeHtml(record?.type)}</b> 层 ${escapeHtml(record?.layer)} · 句柄 ${escapeHtml(record?.handle)}`
+    + `<br><span class="dim">${escapeHtml(fields.join('；'))}</span></li>`
+}
+
+function diffSectionHtml(section) {
+  const title = section.label ?? section.layout
+  if (section.error) {
+    return `<section><h2>${escapeHtml(title)}</h2><p class="err">${escapeHtml(section.error)}</p></section>`
+  }
+  const summary = section.summary ?? {}
+  const missing = [
+    section.missingBefore ? '<span class="del">旧版没有这个布局</span>' : '',
+    section.missingAfter ? '<span class="add">新版没有这个布局</span>' : '',
+  ].filter(Boolean).join('；')
+  return `<section><h2>${escapeHtml(title)}</h2>
+  <p>图元 ${summary.beforeEntities ?? 0} → ${summary.afterEntities ?? 0}；新增 ${summary.added ?? 0}、删除 ${summary.removed ?? 0}、修改 ${summary.changed ?? 0}、未变 ${summary.unchanged ?? 0}；`
+    + `文字 增 ${summary.textAdded ?? 0} / 删 ${summary.textRemoved ?? 0} / 改 ${summary.textChanged ?? 0}${missing ? `；${missing}` : ''}</p>
+  ${(section.added ?? []).length > 0 ? `<h3 class="add">新增（${summary.added}）</h3><ul>${section.added.map(diffEntityRow).join('')}</ul>` : ''}
+  ${(section.removed ?? []).length > 0 ? `<h3 class="del">删除（${summary.removed}）</h3><ul>${section.removed.map(diffEntityRow).join('')}</ul>` : ''}
+  ${(section.changed ?? []).length > 0 ? `<h3 class="chg">修改（${summary.changed}）</h3><ul>${section.changed.map(diffChangedRow).join('')}</ul>` : ''}
+  </section>`
+}
+
+function buildDiffReportHtml({ title, before, after, mode, sections, missingBefore = [], missingAfter = [], generatedAt = new Date() }) {
+  const missing = (missingBefore.length > 0 || missingAfter.length > 0)
+    ? `<section><h2>只在一边的文件</h2>`
+      + `${missingBefore.length ? `<p class="del">仅旧版：${missingBefore.map(escapeHtml).join('、')}</p>` : ''}`
+      + `${missingAfter.length ? `<p class="add">仅新版：${missingAfter.map(escapeHtml).join('、')}</p>` : ''}`
+      + '<p class="dim">这些文件没有配对的另一版，未做差异比较。</p></section>'
+    : ''
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+<style>
+body{font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:24px;color:#111827;max-width:1100px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:22px 0 6px;border-bottom:1px solid #e5e7eb;padding-bottom:4px}
+h3{font-size:13px;margin:12px 0 4px}.add{color:#15803d}.del{color:#b91c1c}.chg{color:#b45309}.err{color:#b91c1c}
+ul{margin:4px 0 0;padding-left:22px}li{margin:2px 0}.dim{color:#6b7280}.meta{color:#6b7280;font-size:12px}
+</style></head><body>
+<h1>${escapeHtml(title)}</h1>
+<p class="meta">生成时间：${escapeHtml(generatedAt.toLocaleString('zh-CN', { hour12: false }))} · 模式：${escapeHtml(mode)}<br>`
+    + `旧版：${escapeHtml(before)}<br>新版：${escapeHtml(after)}</p>
+${sections.map(diffSectionHtml).join('\n')}
+${missing}
+</body></html>`
+}
+
+/** Recursively map a relative lower-case path -> absolute DWG path. */
+function collectDwgMap(root, prefix = '') {
+  const map = new Map()
+  let entries = []
+  try { entries = readdirSync(root, { withFileTypes: true }) } catch { return map }
+  for (const entry of entries) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name
+    const full = path.join(root, entry.name)
+    if (entry.isDirectory()) {
+      for (const [key, value] of collectDwgMap(full, relative)) map.set(key, value)
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.dwg')) {
+      map.set(relative.toLowerCase(), full)
+    }
+  }
+  return map
+}
+
+function diffSectionPayload(layout, analysis, extra = {}) {
+  return {
+    layout,
+    ...extra,
+    summary: analysis.summary,
+    added: analysis.added,
+    removed: analysis.removed,
+    changed: analysis.changed,
+    textAdded: analysis.textAdded,
+    textRemoved: analysis.textRemoved,
+    textChanged: analysis.textChanged,
+    truncated: analysis.truncated,
+  }
+}
+
+/** Compare one layout (or every layout with layout="all") of two DWGs. */
+async function compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec) {
+  if (layout === 'all') {
+    const raw = await callCad('diff', { before: beforePath, after: afterPath, layout: 'all' }, exec)
+    const sections = (Array.isArray(raw.layouts) ? raw.layouts : []).map((section) => {
+      const before = section.before ?? {}
+      const after = section.after ?? {}
+      const analysis = analyzeDrawingDiff(before, after, { tolerance, detailLimit })
+      return diffSectionPayload(section.name ?? 'Model', analysis, {
+        missingBefore: Boolean(before.missing),
+        missingAfter: Boolean(after.missing),
+        beforeEntities: Number(before.count ?? 0),
+        afterEntities: Number(after.count ?? 0),
+      })
+    })
+    return { mode: 'all', sections, availableLayouts: raw.availableLayouts ?? null }
+  }
+  const raw = await callCad('diff', { before: beforePath, after: afterPath, layout }, exec)
+  const analysis = analyzeDrawingDiff(raw.before, raw.after, { tolerance, detailLimit })
+  return {
+    mode: 'single',
+    sections: [diffSectionPayload(raw.layout ?? layout, analysis, {
+      beforeEntities: Array.isArray(raw.before?.entities) ? raw.before.entities.length : 0,
+      afterEntities: Array.isArray(raw.after?.entities) ? raw.after.entities.length : 0,
+    })],
+    availableLayouts: raw.availableLayouts ?? null,
+  }
+}
+
+/** Generate marked copies of the "after" drawing, one per changed layout. */
+async function generateDiffMarkedCopies(afterPath, sections, exec, stamp, prefix) {
+  const marked = []
+  const warnings = []
+  const probe = await resolveOutputPath(path.join(`差异标记-${stamp}`, '_probe.dwg'), 'test', exec)
+  const outDir = path.dirname(probe.absolutePath)
+  for (const section of sections) {
+    if (section.error || section.missingAfter) continue
+    const markers = collectDiffMarkers(section)
+    if (markers.length === 0) continue
+    mkdirSync(outDir, { recursive: true })
+    const suffix = section.layout === 'Model' ? '' : `-${safePdfBase(section.layout)}`
+    const output = path.join(outDir, `${safePdfBase(prefix ?? path.basename(afterPath, path.extname(afterPath)))}${suffix}-差异标记.dwg`)
+    try {
+      const result = await callCad('diff_mark', {
+        after: afterPath,
+        output,
+        markers,
+        layout: section.layout,
+      }, exec)
+      marked.push({ layout: section.layout, path: result.output ?? output, count: result.count ?? markers.length })
+    } catch (error) {
+      warnings.push(`差异标记生成失败（${section.layout}）：${error.message}`)
+    }
+  }
+  return { marked, warnings, dir: outDir }
+}
+
+/** Write the HTML report into the task's 中间/ folder. */
+async function writeDiffReport({ mode, before, after, sections, missingBefore = [], missingAfter = [], name }, exec, stamp) {
+  const html = buildDiffReportHtml({ title: `图纸差异报告${name ? ` · ${name}` : ''}`, mode, before, after, sections, missingBefore, missingAfter })
+  const fileName = typeof name === 'string' && name.trim() ? name.trim() : `差异报告-${stamp}.html`
+  const output = await resolveOutputPath(fileName, 'test', exec)
+  mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+  writeFileSync(output.absolutePath, html, 'utf8')
+  return output.absolutePath
+}
+
 
 // --------------------------------------------------------------- rename helpers
 
@@ -4366,20 +4567,34 @@ const tools = [
   {
     name: 'cad_diff',
     description:
-      '对比两版 DWG 的模型空间几何/文字差异，用于改图后核对：新增、删除、修改分别列出，按句柄匹配；只读，先把两份图复制到临时目录再比较，不修改原文件。\n'
-      + '典型用法：改图前先另存旧版，改完后调用 before=旧图、after=新图；返回摘要、变更实体、文字增删改和图层增删。',
+      '对比两版 DWG 的几何/文字差异，用于改图后核对：新增、删除、修改分别列出，按句柄匹配；只读，先把两份图复制到临时目录再比较，不修改原文件。\n'
+      + 'layout 可传 Model、任意图纸空间布局名，或 "all"（逐个布局对比）；before 与 after 传**文件夹**时按相对文件名成对比较，返回每对摘要、只在一边的文件和差异合计。\n'
+      + 'report=true 生成 HTML 差异报告（目录模式默认生成，单文件默认不生成），mark=true 额外生成 *-差异标记.dwg（在 after 副本上用红色圆/叉标出新增、修改、删除位置，图层 DIF_MARK）。\n'
+      + '典型用法：改图前先另存旧版，改完后调用 before=旧图、after=新图；或 before=旧版目录、after=新版目录。',
     parameters: {
       before: {
         type: 'string',
-        description: '旧版 DWG 路径（磁盘文件）。相对路径按当前工作区解析。',
+        description: '旧版 DWG 路径或整个文件夹。相对路径按当前工作区解析。',
       },
       after: {
         type: 'string',
-        description: '新版 DWG 路径（磁盘文件）。相对路径按当前工作区解析。',
+        description: '新版 DWG 路径或整个文件夹（与 before 同为文件或同为文件夹）。',
       },
       layout: {
         type: 'string',
-        description: '要比较的布局，默认 Model；当前仅支持 Model。',
+        description: '要比较的布局：Model（默认）、图纸空间布局名（如 "布局1"）或 "all"；布局不存在会报错并列出可用布局。',
+      },
+      report: {
+        type: 'boolean',
+        description: '是否生成 HTML 差异报告；目录模式默认 true，单文件模式默认 false。',
+      },
+      reportName: {
+        type: 'string',
+        description: 'HTML 报告文件名（落到当前任务 中间/），默认 差异报告-<时间>.html。',
+      },
+      mark: {
+        type: 'boolean',
+        description: '是否生成差异标记 DWG（红色圆标新增/修改、叉标删除，DIF_MARK 层）；目录模式每对一张，默认 false。',
       },
       tolerance: {
         type: 'number',
@@ -4391,39 +4606,149 @@ const tools = [
       },
     },
     output,
-    timeoutMs: 300000,
+    timeoutMs: 900000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      if (!args.before || !args.after) throw new Error('before 和 after 都是必填的 DWG 路径')
+      if (!args.before || !args.after) throw new Error('before 和 after 都是必填的 DWG 路径或文件夹')
       const workspace = resolveWorkspaceDir(exec)
       const resolvePath = value => (path.isAbsolute(value) ? value : path.resolve(workspace, value))
       const beforePath = resolvePath(args.before)
       const afterPath = resolvePath(args.after)
-      const raw = await callCad('diff', {
-        before: beforePath,
-        after: afterPath,
-        layout: args.layout ?? 'Model',
-      }, exec)
+      for (const [label, value] of [['before', beforePath], ['after', afterPath]]) {
+        if (!existsSync(value)) throw new Error(`${label} 路径不存在：${value}`)
+      }
+      const isDirectory = (value) => {
+        try { return statSync(value).isDirectory() } catch { return false }
+      }
+      const beforeDir = isDirectory(beforePath)
+      const afterDir = isDirectory(afterPath)
+      if (beforeDir !== afterDir) throw new Error('before 与 after 必须同为 DWG 文件或同为文件夹。')
+      const layoutText = typeof args.layout === 'string' && args.layout.trim() ? args.layout.trim() : 'Model'
+      const layout = layoutText.toLowerCase() === 'all' ? 'all' : layoutText
       const tolerance = Number(args.tolerance ?? 0.001)
       const detailLimit = Math.max(1, Math.min(500, Number(args.detailLimit ?? 50)))
-      const analysis = analyzeDrawingDiff(raw.before, raw.after, { tolerance, detailLimit })
-      const entityCount = side => (Array.isArray(side?.entities) ? side.entities.length : 0)
+      const wantMark = args.mark === true
+      const stamp = timestampName()
+      const reportName = typeof args.reportName === 'string' && args.reportName.trim() ? args.reportName.trim() : undefined
+
+      if (!beforeDir) {
+        const comparison = await compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec)
+        const markedResult = wantMark
+          ? await generateDiffMarkedCopies(afterPath, comparison.sections, exec, stamp)
+          : { marked: [], warnings: [] }
+        const reportPath = args.report === true
+          ? await writeDiffReport({ mode: comparison.mode, before: beforePath, after: afterPath, sections: comparison.sections, name: reportName }, exec, stamp)
+          : undefined
+        const base = {
+          ok: true,
+          before: { path: beforePath },
+          after: { path: afterPath },
+          availableLayouts: comparison.availableLayouts,
+          marked: markedResult.marked,
+          ...(markedResult.warnings.length > 0 ? { warnings: markedResult.warnings } : {}),
+          ...(reportPath ? { reportPath } : {}),
+        }
+        if (comparison.mode === 'single') {
+          const section = comparison.sections[0]
+          return {
+            ...base,
+            mode: 'file',
+            layout: section.layout,
+            before: { path: beforePath, entities: section.beforeEntities },
+            after: { path: afterPath, entities: section.afterEntities },
+            summary: section.summary,
+            added: section.added,
+            removed: section.removed,
+            changed: section.changed,
+            textAdded: section.textAdded,
+            textRemoved: section.textRemoved,
+            textChanged: section.textChanged,
+            truncated: section.truncated,
+            hint: section.summary.added + section.summary.removed + section.summary.changed === 0
+              ? '两版在该布局没有检测到差异（按句柄比较；如果是两份不同文件、句柄全变，会显示为大量新增/删除）。'
+              : '按句柄比较；保留原句柄的修改显示为 changed，复制出来的实体显示为 added。',
+          }
+        }
+        const aggregate = comparison.sections.reduce((acc, section) => {
+          for (const key of ['added', 'removed', 'changed', 'textAdded', 'textRemoved', 'textChanged']) {
+            acc[key] += Number(section.summary?.[key] ?? 0)
+          }
+          return acc
+        }, { added: 0, removed: 0, changed: 0, textAdded: 0, textRemoved: 0, textChanged: 0 })
+        return {
+          ...base,
+          mode: 'all-layouts',
+          summary: aggregate,
+          layouts: comparison.sections,
+          hint: aggregate.added + aggregate.removed + aggregate.changed === 0
+            ? '两版所有布局都没有检测到差异。'
+            : '按布局分别对账；某侧缺少的布局会在该条目的 missingBefore/missingAfter 标出。',
+        }
+      }
+
+      // Directory mode: pair DWGs by relative path.
+      const beforeMap = collectDwgMap(beforePath)
+      const afterMap = collectDwgMap(afterPath)
+      const keys = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort()
+      const missingBefore = keys.filter(key => !beforeMap.has(key)).map(key => afterMap.get(key))
+      const missingAfter = keys.filter(key => !afterMap.has(key)).map(key => beforeMap.get(key))
+      const pairs = []
+      const failures = []
+      const allSections = []
+      const allMarked = []
+      const allWarnings = []
+      for (const key of keys) {
+        const beforeFile = beforeMap.get(key)
+        const afterFile = afterMap.get(key)
+        if (!beforeFile || !afterFile) continue
+        try {
+          const comparison = await compareDiffLayouts(beforeFile, afterFile, layout, tolerance, detailLimit, exec)
+          const sections = comparison.sections.map(section => ({ ...section, label: `${key} · ${section.layout}` }))
+          allSections.push(...sections)
+          const summary = sections.reduce((acc, section) => {
+            for (const summaryKey of ['added', 'removed', 'changed', 'textAdded', 'textRemoved', 'textChanged']) {
+              acc[summaryKey] += Number(section.summary?.[summaryKey] ?? 0)
+            }
+            return acc
+          }, { added: 0, removed: 0, changed: 0, textAdded: 0, textRemoved: 0, textChanged: 0 })
+          const pair = { key, before: beforeFile, after: afterFile, status: 'compared', summary }
+          if (wantMark) {
+            const markResult = await generateDiffMarkedCopies(afterFile, sections, exec, stamp, key.replace(/[\\/]/g, '-'))
+            pair.marked = markResult.marked
+            allMarked.push(...markResult.marked.map(item => ({ ...item, key })))
+            allWarnings.push(...markResult.warnings)
+          }
+          pairs.push(pair)
+        } catch (error) {
+          failures.push({ key, before: beforeFile, after: afterFile, error: error.message })
+          pairs.push({ key, before: beforeFile, after: afterFile, status: 'error', error: error.message })
+        }
+      }
+      const totals = allSections.reduce((acc, section) => {
+        for (const summaryKey of ['added', 'removed', 'changed', 'textAdded', 'textRemoved', 'textChanged']) {
+          acc[summaryKey] += Number(section.summary?.[summaryKey] ?? 0)
+        }
+        return acc
+      }, { added: 0, removed: 0, changed: 0, textAdded: 0, textRemoved: 0, textChanged: 0 })
+      const reportPath = args.report !== false
+        ? await writeDiffReport({ mode: 'directory', before: beforePath, after: afterPath, sections: allSections, missingBefore, missingAfter, name: reportName }, exec, stamp)
+        : undefined
       return {
         ok: true,
-        layout: raw.layout,
-        before: { path: raw.before?.path, entities: entityCount(raw.before) },
-        after: { path: raw.after?.path, entities: entityCount(raw.after) },
-        summary: analysis.summary,
-        added: analysis.added,
-        removed: analysis.removed,
-        changed: analysis.changed,
-        textAdded: analysis.textAdded,
-        textRemoved: analysis.textRemoved,
-        textChanged: analysis.textChanged,
-        truncated: analysis.truncated,
-        hint: analysis.summary.added + analysis.summary.removed + analysis.summary.changed === 0
-          ? '两版在模型空间没有检测到差异（按句柄比较；如果两次是不同文件且句柄全变，会出现大量新增/删除）。'
-          : '按句柄比较；改图时保留原实体句柄的修改会显示为 changed，复制出来的实体会显示为 added。',
+        mode: 'directory',
+        before: beforePath,
+        after: afterPath,
+        pairs,
+        missingBefore,
+        missingAfter,
+        totals,
+        ...(reportPath ? { reportPath } : {}),
+        marked: allMarked,
+        ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+        failures,
+        hint: pairs.length === 0
+          ? '两个目录里没有可配对的 DWG。'
+          : `共配对 ${pairs.length} 对；差异合计 新增 ${totals.added}、删除 ${totals.removed}、修改 ${totals.changed}。`,
       }
     },
   },

@@ -4036,27 +4036,113 @@ function Op-Frame {
 
 # --------------------------------------------------------------- drawing diff
 
+# Drawing-comparison helpers. Switching the active document or touching another
+# document's layout collection occasionally fails with a generic COM error on a
+# busy AutoCAD, so these helpers retry instead of reporting a false "missing".
+function Invoke-CadRetry {
+    param([scriptblock]$Block, [int]$Attempts = 5, [int]$DelayMs = 250)
+    $attempt = 0
+    while ($true) {
+        $attempt += 1
+        try { return (& $Block) }
+        catch {
+            if ($attempt -ge $Attempts) { throw }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+}
+
+function Get-DocumentLayoutNames {
+    param($Document)
+    $names = New-Object System.Collections.Generic.List[string]
+    $layouts = (Com { $Document.Layouts }).Value
+    $count = [int](Com { $layouts.Count }).Value
+    for ($i = 0; $i -lt $count; $i++) {
+        $layout = (Com { $layouts.Item($i) }).Value
+        $name = ''
+        try { $name = [string](Com { $layout.Name }).Value } catch { }
+        if ($name) { $names.Add($name) }
+    }
+    return $names
+}
+
+function Find-LayoutName {
+    param([string]$Requested, $Available)
+    if (-not $Requested) { return $null }
+    foreach ($name in $Available) {
+        if ([string]$name -eq $Requested) { return [string]$name }
+    }
+    return $null
+}
+
+# Layouts are looked up by walking the collection with numeric indices (that form
+# is reliable even while AutoCAD settles after a document switch); Item(name) is
+# only a fast path with a retry around it.
+function Get-DocumentLayoutObject {
+    param($Document, [string]$Name)
+    $lookup = {
+        try {
+            $fast = (Com { $Document.Layouts.Item($Name) }).Value
+            $fastName = ''
+            try { $fastName = [string](Com { $fast.Name }).Value } catch { }
+            if ($fastName -eq $Name) { return $fast }
+        } catch { }
+        $layouts = (Com { $Document.Layouts }).Value
+        $count = [int](Com { $layouts.Count }).Value
+        for ($i = 0; $i -lt $count; $i++) {
+            $candidate = (Com { $layouts.Item($i) }).Value
+            $candidateName = ''
+            try { $candidateName = [string](Com { $candidate.Name }).Value } catch { }
+            if ($candidateName -eq $Name) { return $candidate }
+        }
+        return $null
+    }
+    return (Invoke-CadRetry -Block $lookup)
+}
+
+# review.lsp selects entities by their 410 (layout) value, so the layout never has
+# to be made active. Activating a paper layout that was never initialized makes
+# AutoCAD create its default viewport entities, which would show up as fake diffs
+# and would change the drawing being reviewed, so no layout is activated here.
+function Get-LayoutReview {
+    param($App, $Document, [string]$Name, [string]$SourcePath)
+    $null = Invoke-CadRetry -Block { (Com { $App.ActiveDocument = $Document }).Value }
+    $null = Wait-ModelSpace -Document $Document -TimeoutMs 5000
+    $dump = Op-Review -App $App -a ([pscustomobject]@{ layout = $Name })
+    return [ordered]@{
+        path      = $SourcePath
+        count     = $dump.count
+        entities  = $dump.entities
+        layers    = $dump.layers
+        variables = $dump.variables
+    }
+}
+
 function Op-Diff {
     param($App, $a)
     $beforePath = [System.IO.Path]::GetFullPath([string]$a.before)
     $afterPath = [System.IO.Path]::GetFullPath([string]$a.after)
     if (-not (Test-Path -LiteralPath $beforePath)) { throw ("before file not found: " + $beforePath) }
     if (-not (Test-Path -LiteralPath $afterPath)) { throw ("after file not found: " + $afterPath) }
-    $layoutName = 'Model'
-    if ($a.layout) { $layoutName = [string]$a.layout }
-    if ($layoutName -ne 'Model') { throw 'drawing diff currently supports the Model layout only' }
+    $requestedLayout = 'Model'
+    if ($null -ne $a.layout -and ([string]$a.layout).Trim()) { $requestedLayout = ([string]$a.layout).Trim() }
+    $allLayouts = ($requestedLayout -ieq 'all')
 
     $previous = $null
     try { $previous = $App.ActiveDocument } catch { }
     $tempRoot = Join-Path $env:TEMP ('dsh-cad-diff-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
-    $results = [ordered]@{}
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $docs = [ordered]@{}
+    $sources = [ordered]@{ before = $beforePath; after = $afterPath }
+    $available = [ordered]@{ before = @(); after = @() }
     try {
         $items = @(
             [ordered]@{ key = 'before'; path = $beforePath },
             [ordered]@{ key = 'after'; path = $afterPath }
         )
+        # Each drawing is copied to TEMP and opened exactly once; every layout of
+        # the request is reviewed on that same open copy, then both copies close.
         foreach ($item in $items) {
             $copyName = $item.key + '-' + [System.IO.Path]::GetFileNameWithoutExtension($item.path) + '.dwg'
             $copyPath = Join-Path $tempRoot $copyName
@@ -4065,28 +4151,236 @@ function Op-Diff {
             $doc = $opened.Document
             $null = Com { $App.ActiveDocument = $doc }
             $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
-            $dump = Op-Review -App $App -a ([pscustomobject]@{ layout = $layoutName })
-            $results[$item.key] = [ordered]@{
-                path      = $item.path
-                count     = $dump.count
-                entities  = $dump.entities
-                layers    = $dump.layers
-                variables = $dump.variables
+            $docs[$item.key] = $doc
+            $available[$item.key] = @(Get-DocumentLayoutNames -Document $doc)
+        }
+
+        $layoutNames = New-Object System.Collections.Generic.List[string]
+        if ($allLayouts) {
+            foreach ($name in $available['before']) { if (-not $layoutNames.Contains([string]$name)) { $layoutNames.Add([string]$name) } }
+            foreach ($name in $available['after']) { if (-not $layoutNames.Contains([string]$name)) { $layoutNames.Add([string]$name) } }
+        } else {
+            $resolvedBefore = Find-LayoutName -Requested $requestedLayout -Available $available['before']
+            $resolvedAfter = Find-LayoutName -Requested $requestedLayout -Available $available['after']
+            if ($null -eq $resolvedBefore -and $null -eq $resolvedAfter) {
+                throw ("layout '" + $requestedLayout + "' does not exist in either drawing; before layouts: " + (@($available['before']) -join ', ') + '; after layouts: ' + (@($available['after']) -join ', '))
             }
-            try { $null = (Com -TimeoutMs 15000 -Block { $doc.Close($false) }).Value } catch { Warn ('diff: could not close the temporary drawing: ' + $_.Exception.Message) }
-            Start-Sleep -Milliseconds 300
+            if ($null -eq $resolvedBefore) {
+                throw ("layout '" + $requestedLayout + "' does not exist in the before drawing; available layouts: " + (@($available['before']) -join ', '))
+            }
+            if ($null -eq $resolvedAfter) {
+                throw ("layout '" + $requestedLayout + "' does not exist in the after drawing; available layouts: " + (@($available['after']) -join ', '))
+            }
+            $layoutNames.Add([string]$resolvedBefore)
+        }
+
+        # Review one drawing at a time (one document activation per side) and keep
+        # the per-layout results in a lookup; the per-layout entries are assembled
+        # afterwards so both sides stay aligned by name.
+        $sideReviews = [ordered]@{ before = @{}; after = @{} }
+        foreach ($key in @('before', 'after')) {
+            $doc = $docs[$key]
+            $sideMap = $sideReviews[$key]
+            $null = Invoke-CadRetry -Block { (Com { $App.ActiveDocument = $doc }).Value }
+            $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
+            foreach ($layoutName in $layoutNames) {
+                $resolved = Find-LayoutName -Requested ([string]$layoutName) -Available $available[$key]
+                if ($null -eq $resolved) { $sideMap[[string]$layoutName] = $null; continue }
+                $sideMap[[string]$layoutName] = Get-LayoutReview -App $App -Document $doc -Name ([string]$resolved) -SourcePath ([string]$sources[$key])
+            }
+        }
+
+        $layoutEntries = New-Object System.Collections.Generic.List[object]
+        foreach ($layoutName in $layoutNames) {
+            $entry = [ordered]@{ name = [string]$layoutName }
+            foreach ($key in @('before', 'after')) {
+                $review = $sideReviews[$key][[string]$layoutName]
+                if ($null -eq $review) {
+                    # A layout that only one side has: report it as missing so the
+                    # host can tell an added layout from a deleted one.
+                    $entry[$key] = [ordered]@{
+                        path     = [string]$sources[$key]
+                        missing  = $true
+                        count    = 0
+                        entities = @()
+                        layers   = @()
+                    }
+                } else {
+                    $entry[$key] = $review
+                }
+            }
+            $layoutEntries.Add($entry)
+        }
+
+        $availablePayload = [ordered]@{
+            before = @($available['before'])
+            after  = @($available['after'])
+        }
+        if ($allLayouts) {
+            return [ordered]@{
+                layout           = 'all'
+                availableLayouts = $availablePayload
+                layouts          = $layoutEntries
+                elapsedMs        = [int]$clock.ElapsedMilliseconds
+            }
+        }
+        $single = $layoutEntries[0]
+        return [ordered]@{
+            layout           = [string]$single.name
+            before           = $single['before']
+            after            = $single['after']
+            availableLayouts = $availablePayload
+            elapsedMs        = [int]$clock.ElapsedMilliseconds
         }
     } finally {
+        foreach ($key in @('before', 'after')) {
+            if ($docs.Contains($key) -and $null -ne $docs[$key]) {
+                try { $null = (Com -TimeoutMs 15000 -Block { $docs[$key].Close($false) }).Value }
+                catch { Warn ('diff: could not close the temporary drawing: ' + $_.Exception.Message) }
+                Start-Sleep -Milliseconds 300
+            }
+        }
         if ($null -ne $previous) {
             try { $null = Com { $App.ActiveDocument = $previous } } catch { }
         }
         Start-Sleep -Milliseconds 300
         try { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
+}
+
+# ------------------------------------------------------------ diff markers
+# Draw the difference markers onto a copy of the after drawing: 'removed' items
+# become red crosses, everything else a red circle, all on the DIF_MARK layer.
+# The after DWG itself is only ever read (copied), never opened or saved.
+
+function Op-DiffMark {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $afterPath = ''
+    if ($null -ne $a.after -and ([string]$a.after).Trim()) { $afterPath = [System.IO.Path]::GetFullPath(([string]$a.after).Trim()) }
+    if (-not $afterPath) { throw 'after is required: the path of the DWG the markers belong to' }
+    if (-not (Test-Path -LiteralPath $afterPath)) { throw ("after file not found: " + $afterPath) }
+    $outputPath = ''
+    if ($null -ne $a.output -and ([string]$a.output).Trim()) { $outputPath = [System.IO.Path]::GetFullPath(([string]$a.output).Trim()) }
+    if (-not $outputPath) { throw 'output is required: the full path of the marker DWG to write' }
+    if ([System.IO.Path]::GetExtension($outputPath).ToLowerInvariant() -ne '.dwg') { $outputPath = $outputPath + '.dwg' }
+    if ($outputPath.Equals($afterPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw 'output must be a new file, not the after drawing itself (the after file is never modified)'
+    }
+    $outDir = [System.IO.Path]::GetDirectoryName($outputPath)
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+    $layoutName = 'Model'
+    if ($null -ne $a.layout -and ([string]$a.layout).Trim()) { $layoutName = ([string]$a.layout).Trim() }
+
+    $markers = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $a.markers) {
+        foreach ($value in @($a.markers)) { if ($null -ne $value) { $markers.Add($value) } }
+    }
+    if ($markers.Count -eq 0) { throw 'markers must contain at least one {x, y} object' }
+    if ($markers.Count -gt 500) { throw ('markers accepts at most 500 items (got ' + $markers.Count + ')') }
+
+    $layerName = 'DIF_MARK'
+    $previous = $null
+    try { $previous = $App.ActiveDocument } catch { }
+    $doc = $null
+    $created = 0
+    $failed = 0
+    $saved = $false
+    $outputWritten = $false
+    try {
+        # The file is rebuilt from the after drawing, so a stale in-memory copy of
+        # the output path must be closed instead of reused.
+        $openOutput = Find-OpenDocument -App $App -Name $outputPath
+        if ($null -ne $openOutput) {
+            try { $null = (Com -TimeoutMs 15000 -Block { $openOutput.Close($false) }).Value }
+            catch { Warn ('diff_mark: could not close the previous copy of the output drawing: ' + $_.Exception.Message) }
+            Start-Sleep -Milliseconds 300
+        }
+        Copy-Item -LiteralPath $afterPath -Destination $outputPath -Force
+        $outputWritten = $true
+        $opened = Open-DocumentByPath -App $App -Path $outputPath
+        $doc = $opened.Document
+        if ($null -eq $doc) { throw ('could not activate the marker drawing ' + $outputPath) }
+        $null = Com { $App.ActiveDocument = $doc }
+        $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
+
+        $layoutNames = @(Get-DocumentLayoutNames -Document $doc)
+        $resolved = Find-LayoutName -Requested $layoutName -Available $layoutNames
+        if ($null -eq $resolved) {
+            throw ("layout '" + $layoutName + "' does not exist in " + [System.IO.Path]::GetFileName($outputPath) + '; available layouts: ' + ($layoutNames -join ', '))
+        }
+        $layoutName = [string]$resolved
+        # Entities are added through New-Entity (the tested path). The space object
+        # is read with plain property access: sending a block object through the Com
+        # helper enumerates it into its entity list, which loses the Add* methods.
+        $space = $null
+        if ($layoutName -ieq 'Model') {
+            $space = $doc.ModelSpace
+        } else {
+            $layout = Get-DocumentLayoutObject -Document $doc -Name $layoutName
+            if ($null -eq $layout) { throw ('layout not found: ' + $layoutName) }
+            $space = $layout.Block
+        }
+        if ($null -eq $space) { throw ('could not open the target space of layout ' + $layoutName) }
+
+        # Markers live on a dedicated red 0.50 mm layer; an existing layer is reused.
+        $layer = $null
+        try { $layer = (Com { $doc.Layers.Item($layerName) }).Value } catch { $layer = $null }
+        if ($null -eq $layer) { $layer = (Com { $doc.Layers.Add($layerName) }).Value }
+        try { $null = Com { $layer.color = 1 } } catch { Warn ('DIF_MARK color: ' + $_.Exception.Message) }
+        try { $null = Com { $layer.Lineweight = 50 } } catch { Warn ('DIF_MARK lineweight: ' + $_.Exception.Message) }
+
+        for ($mi = 0; $mi -lt $markers.Count; $mi++) {
+            try {
+                $marker = $markers[$mi]
+                $x = [double]$marker.x
+                $y = [double]$marker.y
+                $r = 8.0
+                if ($null -ne $marker.r) { $r = [double]$marker.r }
+                if ($r -le 0) { throw 'r must be greater than 0' }
+                $kind = 'circle'
+                if ($null -ne $marker.kind -and ([string]$marker.kind).Trim()) { $kind = ([string]$marker.kind).Trim().ToLowerInvariant() }
+                if (@('removed', 'cross', 'x') -contains $kind) {
+                    $half = $r / [math]::Sqrt(2.0)
+                    $specA = [pscustomobject]@{ type = 'line'; start = @(($x - $half), ($y - $half), 0.0); end = @(($x + $half), ($y + $half), 0.0); layer = $layerName }
+                    $specB = [pscustomobject]@{ type = 'line'; start = @(($x - $half), ($y + $half), 0.0); end = @(($x + $half), ($y - $half), 0.0); layer = $layerName }
+                    $null = New-Entity -Document $doc -Space $space -Spec $specA
+                    $null = New-Entity -Document $doc -Space $space -Spec $specB
+                } else {
+                    $specC = [pscustomobject]@{ type = 'circle'; center = @($x, $y, 0.0); radius = $r; layer = $layerName }
+                    $null = New-Entity -Document $doc -Space $space -Spec $specC
+                }
+                $created += 1
+            } catch {
+                $failed += 1
+                Warn ('diff marker ' + ($mi + 1) + ' failed: ' + $_.Exception.Message)
+            }
+        }
+        if ($created -eq 0) { throw ('no diff marker could be drawn (' + $failed + ' failed); check the coordinates and the layout') }
+        try { $null = (Com -TimeoutMs 60000 -Block { $doc.Save() }).Value; $saved = $true }
+        catch { throw ('the marker drawing was built but could not be saved: ' + $_.Exception.Message) }
+    } finally {
+        if ($null -ne $doc) {
+            try { $null = (Com -TimeoutMs 15000 -Block { $doc.Close($false) }).Value }
+            catch { Warn ('diff_mark: could not close the marker drawing: ' + $_.Exception.Message) }
+            Start-Sleep -Milliseconds 300
+        }
+        if ($null -ne $previous) {
+            try { $null = Com { $App.ActiveDocument = $previous } } catch { }
+        }
+        # A failed run must not leave a marker DWG that looks like a valid result.
+        if (-not $saved -and $outputWritten -and (Test-Path -LiteralPath $outputPath)) {
+            try { Remove-Item -LiteralPath $outputPath -Force -ErrorAction Stop } catch { Warn ('diff_mark: could not remove the incomplete output ' + $outputPath + ': ' + $_.Exception.Message) }
+        }
+    }
     return [ordered]@{
+        action    = 'diff_mark'
+        output    = $outputPath
+        count     = $created
+        failed    = $failed
+        layer     = $layerName
         layout    = $layoutName
-        before    = $results['before']
-        after     = $results['after']
+        saved     = $saved
         elapsedMs = [int]$clock.ElapsedMilliseconds
     }
 }
@@ -6827,6 +7121,7 @@ function Invoke-CadRequest {
             'selftest' { $data = Op-Selftest $app $a }
             'frame' { $data = Op-Frame $app $a }
             'diff' { $data = Op-Diff $app $a }
+            'diff_mark' { $data = Op-DiffMark $app $a }
             'layout' { $data = Op-Layout $app $a }
             'rename' { $data = Op-Rename $app $a }
             'clean' { $data = Op-Clean $app $a }

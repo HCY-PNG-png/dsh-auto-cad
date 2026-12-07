@@ -19,7 +19,7 @@
 | `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局、按比例建视口、从图纸空间出 PDF |
 | `cad_frame` | 生成 GB 图框和标题栏（A0–A4），按打印比例自动缩放 |
-| `cad_diff` | 对比两版 DWG 的几何/文字差异（新增、删除、修改、图层增删） |
+| `cad_diff` | 对比两版 DWG 的几何/文字差异（Model/任意布局/all），支持文件夹成对比较、HTML 报告与差异标记 DWG |
 | `cad_rename` | 批量重命名图层/块/文字样式/标注样式/布局，或磁盘上的 DWG/DXF/PDF 文件；默认先预览 |
 | `cad_clean` | 清理模型空间：删重复图元、零长度线、空文字，再 PURGE + AUDIT；默认自动备份、执行并保存 |
 | `cad_snapshot` | 版本快照：自动快照带元数据，可列历史、按时间点回滚、按数量清理 |
@@ -296,7 +296,10 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - 只读：把两份图复制到临时目录，分别打开、跑只读体检脚本、关闭并删除副本；不修改原文件。
 - 按**句柄**匹配：新增/删除/修改分别列出，修改会给出每个字段的 before/after（坐标按 `tolerance`，默认 0.001mm）。
 - 同时返回文字增删改、图层增删；`detailLimit` 控制每类明细条数（默认 50，最大 500）。
-- 目前只比较模型空间。两次文件若句柄完全不同（例如重新导出/复制实体），会呈现为大量新增/删除，这是预期行为。
+- `layout` 支持 Model、任意图纸空间布局名或 `"all"`（逐个布局对账，某侧缺少的布局会标 `missingBefore`/`missingAfter`）。
+- `before`/`after` 传**文件夹**时按相对文件名成对比较，返回每对摘要、只在一边的文件和差异合计；目录模式默认生成 HTML 报告。
+- `report=true` 生成 HTML 差异报告（单文件默认不生成）；`mark=true` 生成 `*-差异标记.dwg`：after 副本上用红色圆标新增/修改、叉标删除，图层 `DIF_MARK`。
+- 两次文件若句柄完全不同（例如重新导出/复制实体），会呈现为大量新增/删除，这是预期行为。
 
 ## CAD 出图面板
 
@@ -634,6 +637,19 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 面板 API：`GET /dsh-auto-cad/panel` 新增 `activeJob` 字段（`null` 表示空闲）；`POST /dsh-auto-cad/cancel` 取消当前长任务（没有进行中的任务时返回 409）。
 - 限制：取消不是强杀当前打印任务，正在打印的那一张会完成（通常 4–6 秒）；取消标记是临时文件，调用结束自动清理；一次性 worker 模式（`DSH_AUTO_CAD_NO_DAEMON=1`）没有进度帧，但取消仍生效（模型模式由 worker 检查标记、布局模式由 host 检查）。
 
+## 两版对比增强：布局 / 目录 / 报告（v0.16）
+
+```text
+cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg", layout:"布局1"}
+cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg", layout:"all", report:true, mark:true}
+cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          # 目录模式，默认出 HTML 报告
+```
+- 布局空间：`layout` 传布局名即对图纸空间图元做同样的句柄对比；`layout:"all"` 一次返回各布局的独立摘要与明细。
+- 目录对比：两个文件夹按**相对路径**配对 DWG，返回每对摘要、`missingBefore`/`missingAfter`（只在一边的文件）和差异合计；`report` 默认开启。
+- HTML 报告：写到当前任务 `中间/差异报告-<时间>.html`，含新旧路径、每对/每布局的增删改列表（颜色区分）；报告只列 `detailLimit` 条明细。
+- 差异标记 DWG（`mark:true`）：在 after 的副本上用红色图层 `DIF_MARK` 画圆标新增/修改、叉标删除，输出到 `中间/差异标记-<时间>/`；坐标取图元的参考点（review.lsp 的 x1/y1），复杂图元是近似位置。
+- 目录模式逐对调用 worker（每对都要打开两份图），文件多时较慢；`layout:"all"` 比单布局多花一次遍历时间。
+
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
@@ -652,7 +668,7 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - `save_as` 遇到目标文件已被 AutoCAD 打开时会指出占用它的图纸名；其他占用（只读、被别的程序锁定）也会带上路径与原因。
 - `DIMASSOC=0` 时该构建的尺寸命令会把标注炸开成散件（环境问题，不是插件缺陷）。
 - `cad_layout` 的视口目标点/位置按模型范围和默认边距自动计算，复杂图可能仍需在布局里微调；视口比例用 `CustomScale`，与布局打印比例相互独立。
-- `cad_diff` 目前只比较模型空间；按句柄匹配，跨文件复制/重新导出的图元会显示为新增/删除。
+- `cad_diff` 按句柄匹配，跨文件复制/重新导出的图元会显示为新增/删除；`layout:"all"` 与目录模式会逐对打开图纸，文件多时较慢；差异标记位置取图元参考点，复杂图元（多段线、块、标注）的圆圈是近似位置；标记只画在 after 副本上，不做三维/文字逐字对比。
 - `cad_rename` 默认 dry-run，必须显式 `dryRun:false` 才改；图纸内名称不支持互换/链式改，文件改名不会更新 DWG 内部标题或已保存的引用。
 - `cad_clean` 只处理模型空间，重复判定只覆盖 LINE/CIRCLE/ARC/TEXT/MTEXT/POINT/LWPOLYLINE（块定义内部、INSERT、标注、填充不参与）；PURGE/AUDIT 会真正改图，默认 `save=true`，建议先 `dryRun=true` 核对或确认备份文件可用。
 - `cad_fonts` 依赖本机支持路径与 Windows 字体注册表；`fix` 只改文字样式的字体引用，不嵌入字体、不改已有文字内容，自动回退字体可能改变字形观感；样式被多少图元引用按 TEXT/MTEXT/ATTRIB 等实体统计，块定义内部的文字不计入。
