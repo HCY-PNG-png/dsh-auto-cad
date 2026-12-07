@@ -8461,7 +8461,7 @@ const tools = [
   {
     name: 'cad_snapshot',
     description:
-      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/standard/rename/plot_style/draw/hatch/frame），'
+      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/layer/dim/bom 写表格/standard/rename/plot_style/draw/hatch/frame），'
       + '并在 .dwg 旁写一份 .json 元数据（源路径、时间、是否有未保存修改、触发工具）；同一个未保存状态不会重复拍快照。\n'
       + 'action="list"：列出当前任务的快照，按图纸分组（含时间、工具、大小）；action="capture"：立即给当前图纸拍一份快照（可带 label）。\n'
       + 'action="restore"：把某份快照恢复回源 DWG。默认 dryRun=true 只预览；dryRun:false 才执行——会先把当前文件再备份一份（label=restore-before），'

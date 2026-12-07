@@ -2902,7 +2902,7 @@ function Op-Layer {
                 frozen     = [bool](Com { $layer.Freeze }).Value
                 locked     = [bool](Com { $layer.Lock }).Value
                 off        = -not [bool](Com { $layer.LayerOn }).Value
-                plot       = [bool](Com { $layer.Plot }).Value
+                plot       = [bool](Com { $layer.Plottable }).Value
                 description = [string](Com { $layer.Description }).Value
             }
         }
@@ -3009,7 +3009,7 @@ function Op-Layer {
         if ($props.frozen -ne $null) { & $set 'Freeze' ([bool]$props.frozen) 'frozen' }
         if ($props.locked -ne $null) { & $set 'Lock' ([bool]$props.locked) 'locked' }
         if ($props.off -ne $null) { & $set 'LayerOn' (-not [bool]$props.off) 'off' }
-        if ($props.plot -ne $null) { & $set 'Plot' ([bool]$props.plot) 'plot' }
+        if ($props.plot -ne $null) { & $set 'Plottable' ([bool]$props.plot) 'plot' }
         if ($props.description -ne $null) { & $set 'Description' ([string]$props.description) 'description' }
         if ($props.makeCurrent -eq $true -and -not $dryRun) {
             try { $doc.ActiveLayer = $layer; $record.current = $true } catch { Warn ('could not make layer current: ' + $_.Exception.Message) }
@@ -7846,6 +7846,18 @@ function Ensure-LinetypeLoaded {
     return $false
 }
 
+function Test-TextStyleFontMatch {
+    param([string]$Actual, [string]$Expected)
+    if ($Actual -ieq $Expected) { return $true }
+    if (-not $Actual -or -not $Expected) { return $false }
+    $actualBase = [System.IO.Path]::GetFileNameWithoutExtension($Actual)
+    $expectedBase = [System.IO.Path]::GetFileNameWithoutExtension($Expected)
+    $actualExt = [System.IO.Path]::GetExtension($Actual).ToLowerInvariant()
+    $expectedExt = [System.IO.Path]::GetExtension($Expected).ToLowerInvariant()
+    if ($actualBase -ieq $expectedBase -and $actualExt -in @('.ttf', '.ttc') -and $expectedExt -in @('.ttf', '.ttc')) { return $true }
+    return $false
+}
+
 function Get-StandardCheck {
     param($Document, $LayerSpecs, $DimStyleName, $TextStyleSpecs, [string]$ScaleText, $DimSizes)
     $layerResults = New-Object System.Collections.Generic.List[object]
@@ -7904,7 +7916,7 @@ function Get-StandardCheck {
             expectedFont = $spec.font
             bigFontFile = $bigFontFile
             expectedBigFont = $spec.bigFont
-            ok = ($null -ne $style -and $fontFile -ieq $spec.font -and $bigFontFile -ieq $spec.bigFont)
+            ok = ($null -ne $style -and (Test-TextStyleFontMatch $fontFile ([string]$spec.font)) -and $bigFontFile -ieq $spec.bigFont)
         })
     }
     $overallOk = (@($layerResults | Where-Object { -not $_.ok }).Count -eq 0) -and $dimResult.ok -and (@($textStyleResults | Where-Object { -not $_.ok }).Count -eq 0)
@@ -8032,8 +8044,21 @@ function Op-Standard {
                 $currentBig = ''
                 try { $currentFont = [string](Com { $style.FontFile }).Value } catch { }
                 try { $currentBig = [string](Com { $style.BigFontFile }).Value } catch { }
-                if ($currentFont -ine [string]$spec.font) {
-                    try { $style.FontFile = [string]$spec.font } catch { $errors.Add('font: ' + $_.Exception.Message) }
+                $expectedFont = [string]$spec.font
+                $isTrueType = $expectedFont -match '\.(ttf|ttc)$'
+                if ($isTrueType) {
+                    if (-not (Test-TextStyleFontMatch $currentFont $expectedFont)) {
+                        $typeface = [System.IO.Path]::GetFileNameWithoutExtension($expectedFont)
+                        if ($typeface -ieq 'simsun') { $typeface = 'SimSun' }
+                        elseif ($typeface -ieq 'simhei') { $typeface = 'SimHei' }
+                        try {
+                            (Com { $style.SetFont($typeface, $false, $false, 134, 2) }).Value
+                        } catch {
+                            $errors.Add('font: ' + $_.Exception.Message)
+                        }
+                    }
+                } elseif ($currentFont -ine $expectedFont) {
+                    try { $style.FontFile = $expectedFont } catch { $errors.Add('font: ' + $_.Exception.Message) }
                 }
                 if ($spec.bigFont -and $currentBig -ine [string]$spec.bigFont) {
                     try { $style.BigFontFile = [string]$spec.bigFont } catch { $errors.Add('bigFont: ' + $_.Exception.Message) }
