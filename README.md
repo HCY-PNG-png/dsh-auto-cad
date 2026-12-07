@@ -310,12 +310,12 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 
 插件启用后，左侧栏多一个 **CAD** 图标，点开是出图面板：
 
-- **最近出图**：`cad_preview`、`cad_batch_plot`、`cad_file export_pdf` / `cad_layout export` 产生的文件。PNG 显示缩略图，**点击卡片在面板内打开大图预览**（`Esc`、点遮罩或「关闭」退出，预览里可下载）；PDF 显示占位卡，点开提供下载（浏览器页面里还能在新窗口打开，桌面端不提供——被桌面壳拦截）。
+- **最近出图**：`cad_preview`、`cad_batch_plot`、`cad_file export_pdf` / `cad_layout export` 产生的文件。PNG 与 PDF 都显示首页缩略图，**点击卡片在面板内打开预览**（PNG 大图；PDF 为服务端渲染的逐页图片，可上一页/下一页；`Esc`、点遮罩或「关闭」退出，预览里可下载）。
 - **操作时间线**：最近 50 条 CAD 调用，含工具名、摘要、耗时、成功/失败；每条带任务名，顶部**任务筛选**按钮可以只看某个任务（如「减速器装配图」）的操作和出图，默认「全部」。
 - **任务常用命令一键重跑**：选中任务后，筛选条下方出现「常用命令」chips（该任务最常用的可重放命令，使用最近一次参数），点一下直接重跑；时间线里可重放的行尾也有 ↻。重跑只对读/出图类工具开放（预览、查询、体检、批量出图、交付包、BOM 导出、字体检查等），绘图/编辑/命令/LISP 不开放；有长任务进行中时按钮禁用。
 - **删除任务**：选中任务后任务条上出现「删除任务」，点击后在下方弹出二次确认，可选「仅移除记录」（只清面板历史）或「连同输出文件删除」（再删掉 `CAD输出/<任务>/` 整个文件夹）；删除不可撤销，若它是当前任务会一并清除当前任务标记。
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
-- PDF 出图（`cad_pdf` / `cad_package` / `cad_batch_plot`）在浏览器里点开时**内嵌预览**（iframe），桌面壳可能不支持内嵌，仍可用「下载 / 在浏览器中打开」；带封面/目录的 PDF 会标注「含封面/目录（N 页前置）」。
+- PDF 出图（`cad_pdf` / `cad_package` / `cad_batch_plot`）点开时在面板内直接看首页并可翻页（服务端用 Windows 自带 `Windows.Data.Pdf` 把页面渲染成 PNG，桌面壳不依赖浏览器 PDF 插件）；带封面/目录的 PDF 会标注「含封面/目录（N 页前置）」。
 - **刷新**：重新拉数据，按钮左侧显示「更新于 时:分:秒」，手动刷新成功后短暂显示「已刷新」；面板空闲时每 5 秒自动刷新一次，有长任务在跑时每 1 秒刷新（看进度）。
 - **当前图纸缩略图**：面板顶部显示当前 AutoCAD 活动图纸的 PNG 缩略图（后台用临时副本生成并缓存 5 分钟，不打开/保存你的图纸；图纸名和生成时间一并显示，生成中显示占位）。
 - **导出操作报告**：点「导出操作报告」把最近 100 条操作和 40 条出图记录写成 Markdown，落到当前任务 `交付/操作报告-<时间>.md`，页面用 notice 显示保存路径。
@@ -590,7 +590,7 @@ cad_package {paths:[...], name:"减速器-交付", coverTitle:"减速器课程�
 - 清单里会写「水印/页码：…」；水印只支持 Latin-1（中文会变 ?），页码不受影响。
 
 ### 面板内嵌 PDF 预览 + 任务缩略图
-- 浏览器里点开 PDF 出图卡片时，面板内用 `iframe` 直接预览（封面或图纸首页）；桌面壳不支持时保留「下载 / 在浏览器中打开」。
+- 浏览器里点开 PDF 出图卡片时，面板内用 `iframe` 直接预览（封面或图纸首页）；桌面壳不支持时保留「下载 / 在浏览器中打开」。v0.21.4 起改为**服务端逐页渲染 PNG**（`Windows.Data.Pdf`），桌面壳里也能直接看首页和翻页。
 - 每个任务分组标题左侧显示该组第一张预览图缩略图；带封面的 PDF 显示「含封面/目录（N 页前置）」。
 - 改的是 `client.js`，需要**刷新页面**。
 
@@ -745,6 +745,12 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 实现：host 在操作记录里保存参数快照（≤12KB），`POST /dsh-auto-cad/rerun {operationId}` 执行并返回摘要；长任务进行中返回 409。
 - 旧操作记录没有参数快照，不会出现重跑按钮；刷新面板后新产生的操作即可重跑。
 
+### 面板内直接预览 PDF（v0.21.4）
+
+- 出图卡片里的 PDF 现在**直接显示首页缩略图**，点开是面板内的逐页预览（上一页/下一页、页码），不再依赖浏览器 PDF 插件，桌面壳里也能看。
+- 实现：宿主的 `/dsh-auto-cad/pdf-preview` 路由用 Windows 自带的 `Windows.Data.Pdf`（Windows PowerShell 5.1）把指定页渲染成 PNG，首次约 0.5–1.5 秒，之后按文件 mtime 缓存；同时最多渲染 2 页，避免一次打开很多卡片时卡顿。
+- 预览是图片，不能选中文字；需要文字/打印时用「下载」。Windows 缺少 PowerShell 5.1 或被策略禁用时，PDF 预览会显示失败，仍可下载。
+
 ## 问题修复与体验增强（v0.20）
 
 针对旧版《dsh-auto-cad 使用问题总结》P1–P10 与复核发现逐项修复：
@@ -831,8 +837,8 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板的「当前任务」来自最近一次 `cad_workspace begin` 或操作记录；改 `client.js` 后需要刷新页面才能看到分组界面。
 - `cad_bom` 的 xlsx **回写只读第一个工作表**，不支持老式 `.xls`；合并单元格按左上首个单元格读取；xlsx 导出仍是基础格式（无公式/图片）。
 - `cad_package` 的 `watermark` 只支持 Latin-1 字符；页码/水印会叠加到最终 PDF 的所有页（含封面和目录页）。
-- 面板内嵌 PDF 预览依赖浏览器自带 PDF 查看器：桌面壳或部分环境不显示时，用「下载」或「在浏览器中打开」；面板本身不生成 PDF 缩略图。
-- 面板缩略图只对 `cad_preview` 的 PNG 可直接显示；`cad_batch_plot` / `export_pdf` 的 PDF 不能在面板内渲染，卡片里提供下载（`?download=1` 走 attachment），桌面端不提供新窗口。面板依赖 Web GUI，桌面端 file:// 页面不适用。
+- 面板内嵌 PDF 预览由宿主调用 Windows 自带的 `Windows.Data.Pdf`（通过 Windows PowerShell 5.1）把页面渲染成 PNG：首次打开某页约 0.5–1.5 秒，之后按文件修改时间缓存；渲染结果是图片，**不能选中文字/搜索**；文件被移动或损坏时显示「渲染失败」，可改用下载。仅 Windows 10/11（含 PowerShell 5.1）可用，`powershell.exe` 被禁用时 PDF 卡片退回下载。
+- 面板缩略图：PNG 直接显示；PDF 显示服务端渲染的首页，`cad_batch_plot` / `export_pdf` 的 PDF 也可以点开翻页。`?download=1` 仍走 attachment；桌面端不提供新窗口。
 - `cad_pdf` 的 `rotate`/`reorder` 只做页面级变换：页面注释不深拷贝、不支持加密 PDF、重排会重建 `/Info`；书签层级会压平为一级。
 - `cad_plot_style` 的 `style` 只改布局页面设置，不改图层/图元的打印样式名；`PSTYLEMODE` 不匹配（CTB 图套 STB）时 COM 会逐布局拒绝，需先 `CONVERTPSTYLES`；`paper` 需要布局的打印设备支持对应 ISO 图幅，否则只在结果里 warning。
 - `cad_snapshot` 的快照是磁盘上最后一次保存的版本：未保存修改进不了快照；`restore` 会关闭已打开的目标图纸并丢弃其未保存修改（有 warning）；打开中的目标可能留下两份内容相同的 `restore-before`；旧版无 `.json` 的备份需要显式 `target` 才能恢复；`prune` 只清理当前任务的 `中间/备份`。
@@ -846,6 +852,6 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`parts/`、`cad-worker.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`parts/`、`cad-worker.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

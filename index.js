@@ -9,6 +9,7 @@
  */
 
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   accessSync,
   constants as FsConstants,
@@ -916,6 +917,7 @@ const PANEL_ROUTES = {
   report: '/dsh-auto-cad/report',
   rerun: '/dsh-auto-cad/rerun',
   taskDelete: '/dsh-auto-cad/task-delete',
+  pdfPreview: '/dsh-auto-cad/pdf-preview',
 }
 
 let pluginVersion = '0.12.0'
@@ -1297,11 +1299,16 @@ function collectPanelPlot(op, args, value) {  if (!value || value.ok !== true) r
       thumbnail: false,
     }
   } else if (op === 'file' && a.action === 'export_pdf' && value.path) {
+    let pages = value.pages ?? null
+    if (pages === null || pages === undefined || !Number.isFinite(Number(pages)) || Number(pages) <= 0) {
+      try { pages = readPdfPageCount(readFileSync(value.path)) } catch { pages = null }
+    }
     plot = {
       kind: 'pdf',
       path: value.path,
       name: panelBaseName(value.path),
       bytes: value.bytes ?? null,
+      pages,
       layout: value.layout ?? null,
       thumbnail: false,
     }
@@ -1545,6 +1552,7 @@ function panelPayload() {
     reportEndpoint: PANEL_ROUTES.report,
     rerunEndpoint: PANEL_ROUTES.rerun,
     taskDeleteEndpoint: PANEL_ROUTES.taskDelete,
+    pdfPreviewEndpoint: PANEL_ROUTES.pdfPreview,
     taskCommands: panelTaskCommands(),
     tasks: panelTaskList(),
     operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
@@ -1602,6 +1610,138 @@ function panelFileResponse(request) {
         'content-type': contentType,
         'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(panelBaseName(plot.path))}`,
         'cache-control': 'no-store',
+      },
+    })
+  } catch (error) {
+    return panelJson({ ok: false, error: error.message }, 500)
+  }
+}
+
+// -------------------------------------------------- panel PDF page rendering
+// The desktop shell has no embedded PDF viewer, so the host renders PDF pages
+// to PNG with the Windows.Data.Pdf WinRT API (Windows PowerShell 5.1 ships the
+// projection; pwsh 7 does not). Results are cached per file mtime/size.
+const panelPdfCacheDir = path.join(panelDir, 'pdf-preview')
+const pdfPreviewInflight = new Map()
+// Rendering spawns Windows PowerShell 5.1 per page; a grid of PDF cards would
+// otherwise start a process per card at once. Two in flight is fast enough and
+// keeps the desktop responsive.
+const PDF_RENDER_CONCURRENCY = 2
+const pdfRenderQueue = []
+let pdfRenderActive = 0
+
+function pumpPdfRenderQueue() {
+  while (pdfRenderActive < PDF_RENDER_CONCURRENCY && pdfRenderQueue.length > 0) {
+    const job = pdfRenderQueue.shift()
+    pdfRenderActive += 1
+    runPdfPageRenderer(job.inputPath, job.outputPath, job.page, job.width)
+      .then(job.resolve, job.reject)
+      .finally(() => {
+        pdfRenderActive -= 1
+        pumpPdfRenderQueue()
+      })
+  }
+}
+
+function runPdfPageRendererQueued(inputPath, outputPath, page, width) {
+  return new Promise((resolve, reject) => {
+    pdfRenderQueue.push({ inputPath, outputPath, page, width, resolve, reject })
+    pumpPdfRenderQueue()
+  })
+}
+
+function pdfPreviewCacheKey(pdfPath, stat, page, width) {
+  return createHash('sha1')
+    .update(`${pdfPath}|${stat.size}|${stat.mtimeMs}|${page}|${width}`)
+    .digest('hex')
+}
+
+function runPdfPageRenderer(inputPath, outputPath, page, width) {
+  return new Promise((resolve, reject) => {
+    const script = path.join(packageDir, 'pdf-render.ps1')
+    if (!existsSync(script)) {
+      reject(new Error('pdf-render.ps1 is missing next to index.js'))
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const child = spawn('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy', 'Bypass',
+      '-File', script,
+      '-InputPath', inputPath,
+      '-OutputPath', outputPath,
+      '-Page', String(page),
+      '-Width', String(width),
+    ], { windowsHide: true })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch { }
+      reject(new Error('PDF 页面渲染超时'))
+    }, 30000)
+    child.stdout?.on('data', chunk => { stdout += chunk })
+    child.stderr?.on('data', chunk => { stderr += chunk })
+    child.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      const detail = stderr.trim() || stdout.trim()
+      if (code === 0 && existsSync(outputPath) && statSync(outputPath).size > 100) resolve()
+      else reject(new Error(detail || `PDF renderer exited with code ${code}`))
+    })
+  })
+}
+
+async function panelPdfPreviewResponse(request) {
+  try {
+    const url = new URL(request.url, 'http://127.0.0.1')
+    const id = url.searchParams.get('id') ?? ''
+    const plot = panelState.plots.find(entry => entry.id === id)
+    if (!plot || !plot.path) return panelJson({ ok: false, error: 'plot not found' }, 404)
+    if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
+    if (!/\.pdf$/i.test(plot.path)) return panelJson({ ok: false, error: 'not a PDF plot' }, 400)
+    const page = Math.max(1, Math.min(200, Math.trunc(Number(url.searchParams.get('page')) || 1)))
+    const width = Math.max(320, Math.min(2400, Math.trunc(Number(url.searchParams.get('width')) || 1200)))
+    let pageCount = null
+    try { pageCount = readPdfPageCount(readFileSync(plot.path)) } catch { pageCount = null }
+    if (pageCount && page > pageCount) {
+      return panelJson({ ok: false, error: `PDF 只有 ${pageCount} 页`, pages: pageCount }, 404)
+    }
+    const stat = statSync(plot.path)
+    const key = pdfPreviewCacheKey(plot.path, stat, page, width)
+    const cachePath = path.join(panelPdfCacheDir, `${key}.png`)
+    if (!existsSync(cachePath)) {
+      let task = pdfPreviewInflight.get(key)
+      if (!task) {
+        mkdirSync(panelPdfCacheDir, { recursive: true })
+        const tempPath = `${cachePath}.${process.pid}-${Date.now()}.tmp.png`
+        task = runPdfPageRendererQueued(plot.path, tempPath, page, width)
+          .then(() => {
+            try { renameSync(tempPath, cachePath) } catch {
+              try { copyFileSync(tempPath, cachePath) } catch { /* serve nothing below */ }
+              try { rmSync(tempPath, { force: true }) } catch { }
+            }
+          })
+          .finally(() => pdfPreviewInflight.delete(key))
+        pdfPreviewInflight.set(key, task)
+      }
+      await task
+    }
+    if (!existsSync(cachePath)) return panelJson({ ok: false, error: 'PDF 页面渲染失败（文件可能损坏或系统不支持）' }, 500)
+    return new Response(readFileSync(cachePath), {
+      status: 200,
+      headers: {
+        'content-type': 'image/png',
+        'cache-control': 'private, max-age=86400',
       },
     })
   } catch (error) {
@@ -1719,6 +1859,13 @@ function registerPanelRoutes(ctx) {
         resource: async () => panelThumbResponse(),
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板缩略图路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.pdfPreview,
+        resource: async request => panelPdfPreviewResponse(request),
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板 PDF 预览路由注册失败：${error.message}`) }
     try {
       disposers.push(webServer.register({
         kind: 'exact',

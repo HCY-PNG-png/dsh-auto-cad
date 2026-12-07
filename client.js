@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
     const THUMB_ENDPOINT = '/dsh-auto-cad/thumb'
     const REPORT_ENDPOINT = '/dsh-auto-cad/report'
     const TASK_DELETE_ENDPOINT = '/dsh-auto-cad/task-delete'
+    const PDF_PREVIEW_ENDPOINT = '/dsh-auto-cad/pdf-preview'
 
     const KIND_LABEL = {
       preview: '预览 PNG',
@@ -83,6 +84,16 @@ window.__ModuleLoader__.load({
 .cadp-group-left{display:flex;align-items:center;gap:8px;min-width:0}
 .cadp-group-thumb{width:44px;height:30px;object-fit:cover;border-radius:4px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-layer-1,#fff);flex:0 0 auto}
 .cadp-dialog-frame{width:100%;height:min(70vh,720px);border:0;border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+/* In-panel PDF page preview (host-rendered PNG per page). */
+.cadp-pdf{display:flex;flex-direction:column;align-items:center;gap:10px;width:100%;min-height:200px}
+.cadp-pdf-stage{position:relative;display:flex;justify-content:center;align-items:flex-start;width:100%;min-height:220px}
+.cadp-pdf-page{display:block;margin:0 auto;max-width:100%;max-height:calc(90vh - 220px);width:auto;height:auto;object-fit:contain;background:#fff;box-shadow:0 2px 14px rgba(3,7,18,.2)}
+.cadp-pdf-loading{position:absolute;top:10px;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);font-size:11px;white-space:nowrap;pointer-events:none}
+.cadp-pdf-pager{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-pdf-pager button{appearance:none;padding:4px 9px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer}
+.cadp-pdf-pager button:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-pdf-pager button[disabled]{opacity:.5;cursor:default}
+.cadp-pdf-pageinfo{font-variant-numeric:tabular-nums;white-space:nowrap}
 .cadp-taskchip{appearance:none;-webkit-appearance:none;padding:4px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:11px;line-height:1.4;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease}
 .cadp-taskchip:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-taskchip:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
@@ -234,6 +245,16 @@ window.__ModuleLoader__.load({
 
     function isImagePlot(plot) {
       return Boolean(plot?.thumbnail)
+    }
+
+    function isPdfPlot(plot) {
+      return /\.pdf$/i.test(plot?.name ?? '')
+    }
+
+    // PDF pages are rasterized by the host (WinRT) and cached per page/width;
+    // the URL is stable for a given file mtime, so <img> caching is safe.
+    function pdfPageUrl(id, page, width) {
+      return `${PDF_PREVIEW_ENDPOINT}?id=${encodeURIComponent(id)}&page=${encodeURIComponent(page)}&width=${encodeURIComponent(width)}`
     }
 
     function plotMeta(plot) {
@@ -689,10 +710,14 @@ window.__ModuleLoader__.load({
     function PlotCard({ plot, onOpen }) {
       const meta = plotMeta(plot)
       const image = isImagePlot(plot)
+      const pdf = isPdfPlot(plot)
+      const [pdfThumbBroken, setPdfThumbBroken] = React.useState(false)
+      React.useEffect(() => { setPdfThumbBroken(false) }, [plot?.id])
+      const canPreviewInline = image || (pdf && !pdfThumbBroken)
       return h('button', {
         type: 'button',
         className: image ? 'cadp-card' : 'cadp-card cadp-card-doc',
-        title: image ? `在面板内查看 ${plot.name}` : `查看 ${plot.name} 的打开方式`,
+        title: canPreviewInline ? `在面板内查看 ${plot.name}` : `查看 ${plot.name} 的打开方式`,
         'aria-label': `查看 ${plot.name}`,
         onClick: () => onOpen(plot),
       },
@@ -704,9 +729,17 @@ window.__ModuleLoader__.load({
           loading: 'lazy',
           onError: event => { event.currentTarget.style.visibility = 'hidden' },
         })
-        : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
-          h(DocGlyph, null),
-          h('span', null, KIND_LABEL[plot.kind] || 'PDF')),
+        : pdf && !pdfThumbBroken
+          ? h('img', {
+            className: 'cadp-thumb',
+            src: pdfPageUrl(plot.id, 1, 480),
+            alt: plot.name,
+            loading: 'lazy',
+            onError: () => setPdfThumbBroken(true),
+          })
+          : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
+            h(DocGlyph, null),
+            h('span', null, KIND_LABEL[plot.kind] || 'PDF')),
       h('div', { className: 'cadp-card-body' },
         h('div', { className: 'cadp-card-name' }, plot.name),
         h('div', { className: 'cadp-card-meta' },
@@ -714,6 +747,52 @@ window.__ModuleLoader__.load({
           h('span', null, formatTime(plot.at))),
         meta.length > 0 ? h('div', { className: 'cadp-card-extra' }, meta.join(' · ')) : null,
       ))
+    }
+
+    // Host-rendered PDF page viewer: one PNG per page from the pdf-preview
+    // route, with a pager. Works in the desktop shell (no PDF plugin needed).
+    function PdfPageViewer({ plot }) {
+      const pages = Math.max(1, Math.trunc(Number(plot?.pages) || 1))
+      const [page, setPage] = React.useState(1)
+      const [loading, setLoading] = React.useState(true)
+      const [failed, setFailed] = React.useState(false)
+      React.useEffect(() => {
+        setPage(1)
+        setLoading(true)
+        setFailed(false)
+      }, [plot?.id])
+      React.useEffect(() => {
+        setLoading(true)
+        setFailed(false)
+      }, [page])
+      const go = next => {
+        if (next === page) return
+        setPage(Math.max(1, Math.min(pages, next)))
+      }
+      return h('div', { className: 'cadp-pdf' },
+        failed
+          ? h('div', { className: 'cadp-dialog-note' },
+            h(DocGlyph, { size: 34 }),
+            h('div', { className: 'cadp-dialog-note-main' }, 'PDF 页面渲染失败（文件可能已被移动或损坏）。'),
+            h('div', null, '可以先「下载」到本地再打开。'))
+          : h('div', { className: 'cadp-pdf-stage' },
+            loading
+              ? h('div', { className: 'cadp-pdf-loading' },
+                h(RefreshIcon, { spinning: true }),
+                h('span', null, `正在渲染第 ${page} 页…`))
+              : null,
+            h('img', {
+              className: 'cadp-pdf-page',
+              src: pdfPageUrl(plot.id, page, 1600),
+              alt: `${plot.name} 第 ${page} 页`,
+              style: loading ? { visibility: 'hidden' } : undefined,
+              onLoad: () => setLoading(false),
+              onError: () => { setLoading(false); setFailed(true) },
+            })),
+        h('div', { className: 'cadp-pdf-pager' },
+          pages > 1 ? h('button', { type: 'button', disabled: page <= 1, onClick: () => go(page - 1) }, '‹ 上一页') : null,
+          h('span', { className: 'cadp-pdf-pageinfo' }, `第 ${page} / ${pages} 页`),
+          pages > 1 ? h('button', { type: 'button', disabled: page >= pages, onClick: () => go(page + 1) }, '下一页 ›') : null))
     }
 
     function PreviewDialog({ plot, onClose }) {
@@ -769,9 +848,9 @@ window.__ModuleLoader__.load({
 
       if (!plot) return null
       const image = isImagePlot(plot) && !broken
-      const pdfPreview = !IS_DESKTOP_APP && !image && !broken && /\.pdf$/i.test(plot.name ?? '')
+      const pdf = isPdfPlot(plot)
       const meta = [KIND_LABEL[plot.kind] || '出图', formatTime(plot.at)].concat(plotMeta(plot)).filter(Boolean)
-      const noteText = broken ? '图片加载失败，文件可能已被移动或删除。' : 'PDF 无法在面板内直接预览。'
+      const noteText = broken ? '图片加载失败，文件可能已被移动或删除。' : '这个文件无法在面板内直接预览。'
       const noteHint = IS_DESKTOP_APP
         ? '用「下载」保存到本地后再打开。'
         : '用「下载」保存，或用「在浏览器中打开」。'
@@ -805,12 +884,8 @@ window.__ModuleLoader__.load({
               alt: plot.name,
               onError: () => setBroken(true),
             })
-            : pdfPreview
-              ? h('iframe', {
-                className: 'cadp-dialog-frame',
-                src: fileUrl(plot.id),
-                title: plot.name,
-              })
+            : pdf
+              ? h(PdfPageViewer, { plot })
               : h('div', { className: 'cadp-dialog-note' },
                 h(DocGlyph, { size: 34 }),
                 h('div', { className: 'cadp-dialog-note-main' }, noteText),
