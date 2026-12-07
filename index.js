@@ -1394,6 +1394,9 @@ function panelSummary(op, args) {
     case 'query': summary = `查询 ${a.what ?? ''}${a.type ? ` ${a.type}` : ''}`; break
     case 'review': summary = '图纸体检'; break
     case 'inspect': summary = '图纸概览'; break
+    case 'layer': summary = `图层 ${a.action ?? 'list'}${a.name ? ` ${a.name}` : ''}${a.to ? ` → ${a.to}` : ''}`.trim(); break
+    case 'dim': summary = `标注 ${a.action ?? 'list'}`; break
+    case 'title_scan': summary = '图名识别'; break
     case 'batch_plot': {
       const targetCount = (Array.isArray(a.drawings) ? a.drawings.length : 0)
         + (Array.isArray(a.paths) ? a.paths.length : 0)
@@ -1411,7 +1414,9 @@ function panelSummary(op, args) {
     case 'batch_attr': summary = `批量属性 ${Array.isArray(a.paths) ? a.paths.length : Array.isArray(a.drawings) ? a.drawings.length : 0} 张`; break
     case 'hatch': summary = `剖面线 ${a.solid ? 'SOLID' : (a.pattern ?? 'ANSI31')}${a.point ? ' @点' : ''}${Array.isArray(a.boundary) ? ' 边界' : ''}`; break
     case 'text': summary = `文字 ${a.find ? `查找 ${a.find}` : '扫描'}${a.replace !== undefined ? ' + 替换' : ''}${a.dryRun ? '（预览）' : ''}`; break
-    case 'bom': summary = `明细表 ${a.block ? `块 ${a.block}` : '全部块'}`; break
+    case 'bom': summary = a.action === 'write-table'
+      ? `明细表 写 TABLE${a.dryRun !== false ? '（预览）' : ''}`
+      : `明细表 ${a.block ? `块 ${a.block}` : '全部块'}`; break
     case 'standard': summary = `GB 标准 ${a.action === 'apply' ? '套用' : '检查'}${a.scale ? ` ${a.scale}` : ''}`; break
     case 'pdf': summary = `PDF ${a.action ?? ''}${Array.isArray(a.paths) ? ` ${a.paths.length} 份` : ''}`; break
     case 'package': summary = `交付包 ${a.name ? panelBaseName(a.name) : ''}`.trim(); break
@@ -1438,6 +1443,9 @@ const RERUN_POLICIES = {
   cad_query: () => true,
   cad_review: () => true,
   cad_inspect: () => true,
+  cad_title: () => true,
+  cad_layer: args => String(args?.action ?? 'list') === 'list',
+  cad_dim: args => String(args?.action ?? 'list') === 'list',
   cad_bench: () => true,
   cad_diff: () => true,
   cad_batch_plot: () => true,
@@ -4207,6 +4215,54 @@ function buildXlsxSheetXml(rows, textColumns = []) {
     + `<sheetData>${rowXml}</sheetData></worksheet>`
 }
 
+/** Formatted BOM sheet: merged title, meta line, bordered header/data rows. */
+function buildBomSheetXml({ title = '明细表', meta = '', header = [], rows = [], textColumns = [] }) {
+  const columnCount = Math.max(header.length, ...rows.map(row => row.length), 1)
+  const lastColumn = excelColumnName(columnCount - 1)
+  const titleRow = `<row r="1" ht="30" customHeight="1"><c r="A1" t="inlineStr" s="2"><is><t xml:space="preserve">${xmlEscapeText(title)}</t></is></c></row>`
+  const metaRow = meta
+    ? `<row r="2" ht="18" customHeight="1"><c r="A2" t="inlineStr"><is><t xml:space="preserve">${xmlEscapeText(meta)}</t></is></c></row>`
+    : ''
+  const headerRowNumber = meta ? 3 : 2
+  const headerCells = header.map((value, columnIndex) => {
+    const ref = `${excelColumnName(columnIndex)}${headerRowNumber}`
+    return `<c r="${ref}" t="inlineStr" s="3"><is><t xml:space="preserve">${xmlEscapeText(String(value ?? ''))}</t></is></c>`
+  }).join('')
+  const headerRow = `<row r="${headerRowNumber}" ht="22" customHeight="1">${headerCells}</row>`
+  const textColumnSet = new Set(textColumns)
+  const dataRows = rows.map((row, rowIndex) => {
+    const cells = row.map((value, columnIndex) => {
+      const ref = `${excelColumnName(columnIndex)}${headerRowNumber + rowIndex + 1}`
+      if (!textColumnSet.has(columnIndex) && looksNumericCell(value)) {
+        return `<c r="${ref}" s="4"><v>${String(value).trim()}</v></c>`
+      }
+      return `<c r="${ref}" t="inlineStr" s="4"><is><t xml:space="preserve">${xmlEscapeText(String(value ?? ''))}</t></is></c>`
+    }).join('')
+    return `<row r="${headerRowNumber + rowIndex + 1}">${cells}</row>`
+  }).join('')
+  const widths = []
+  for (let column = 0; column < columnCount; column += 1) {
+    let maxWidth = 8
+    for (const value of [header[column], ...rows.map(row => row[column])]) {
+      maxWidth = Math.max(maxWidth, xlsxDisplayWidth(value))
+    }
+    widths.push(Math.min(60, maxWidth + 2))
+  }
+  const colXml = `<cols>${widths.map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`).join('')}</cols>`
+  const titleMerge = `<mergeCells count="1"><mergeCell ref="A1:${lastColumn}1"/></mergeCells>`
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    + '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>'
+    + `<sheetViews><sheetView workbookViewId="0"><pane ySplit="${headerRowNumber}" topLeftCell="A${headerRowNumber + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`
+    + '<sheetFormatPr defaultRowHeight="15"/>'
+    + colXml
+    + `<sheetData>${titleRow}${metaRow}${headerRow}${dataRows}</sheetData>`
+    + titleMerge
+    + '<pageMargins left="0.3" right="0.3" top="0.4" bottom="0.4" header="0.2" footer="0.2"/>'
+    + '<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>'
+    + '</worksheet>'
+}
+
 function sanitizeSheetName(rawName, used) {
   let name = String(rawName ?? 'Sheet').replace(/[\\/:*?[\]]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 31)
   if (!name) name = 'Sheet'
@@ -4228,6 +4284,7 @@ function writeXlsxFile(targetPath, sheets) {
     name: sanitizeSheetName(sheet.name, used),
     rows: sheet.rows ?? [],
     textColumns: Array.isArray(sheet.textColumns) ? sheet.textColumns : [],
+    xml: typeof sheet.xml === 'string' ? sheet.xml : null,
   }))
   const entries = []
   const contentTypes = [
@@ -4245,7 +4302,7 @@ function writeXlsxFile(targetPath, sheets) {
     workbookSheets.push(`<sheet name="${xmlEscapeText(sheet.name)}" sheetId="${sheetId}" r:id="rId${sheetId}"/>`)
     workbookRels.push(`<Relationship Id="rId${sheetId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sheetId}.xml"/>`)
     contentTypes.push(`<Override PartName="/xl/worksheets/sheet${sheetId}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`)
-    entries.push({ name: `xl/worksheets/sheet${sheetId}.xml`, data: Buffer.from(buildXlsxSheetXml(sheet.rows, sheet.textColumns ?? []), 'utf8') })
+    entries.push({ name: `xl/worksheets/sheet${sheetId}.xml`, data: Buffer.from(sheet.xml ?? buildXlsxSheetXml(sheet.rows, sheet.textColumns ?? []), 'utf8') })
   })
   contentTypes.push('</Types>')
   const stylesRelationshipId = prepared.length + 1
@@ -4255,11 +4312,17 @@ function writeXlsxFile(targetPath, sheets) {
     + `<sheets>${workbookSheets.join('')}</sheets></workbook>`
   const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    + '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
-    + '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
-    + '<borders count="1"><border/></borders>'
+    + '<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="16"/><name val="SimSun"/></font></fonts>'
+    + '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEFEFEF"/><bgColor indexed="64"/></patternFill></fill></fills>'
+    + '<borders count="2"><border/><border><left style="thin"><color indexed="64"/></left><right style="thin"><color indexed="64"/></right><top style="thin"><color indexed="64"/></top><bottom style="thin"><color indexed="64"/></bottom></border></borders>'
     + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-    + '<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>'
+    + '<cellXfs count="5">'
+    + '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+    + '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+    + '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>'
+    + '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>'
+    + '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>'
+    + '</cellXfs>'
     + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
     + '</styleSheet>'
   entries.unshift({
@@ -4603,6 +4666,109 @@ function parseCsvText(text) {
     rows.push(row)
   }
   return rows.filter(cells => cells.some(cell => String(cell).trim() !== ''))
+}
+
+/** Read a BOM CSV/XLSX as a rectangular array of strings for TABLE writing. */
+function readBomTableFile(filePath, args = {}) {
+  const isXlsx = /\.(xlsx|xlsm)$/i.test(filePath)
+  if (isXlsx) {
+    const buffer = readFileSync(filePath)
+    const sheetName = typeof args.sheet === 'string' && args.sheet.trim() ? args.sheet.trim() : undefined
+    const sheetIndex = Number.isFinite(Number(args.sheetIndex)) && Number(args.sheetIndex) >= 1
+      ? Math.trunc(Number(args.sheetIndex))
+      : undefined
+    const parsed = readXlsxSheet(buffer, { sheet: sheetName ?? sheetIndex, fillMerged: args.fillMerged !== false })
+    return parsed.rows
+  }
+  let text = readFileSync(filePath, 'utf8')
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
+  return parseCsvText(text)
+}
+
+function bomTableColumnWidths(rows, count) {
+  const widths = []
+  for (let column = 0; column < count; column += 1) {
+    let maxWidth = 4
+    for (const row of rows) maxWidth = Math.max(maxWidth, xlsxDisplayWidth(row[column] ?? ''))
+    widths.push(Math.min(80, Math.max(15, Math.round(maxWidth * 3))))
+  }
+  return widths
+}
+
+/** Create a real AutoCAD TABLE from a BOM CSV/XLSX. */
+async function runBomWriteTable(args, exec) {
+  const sourceRaw = typeof args.csv === 'string' && args.csv.trim()
+    ? args.csv.trim()
+    : (typeof args.name === 'string' && args.name.trim() ? args.name.trim() : '')
+  if (!sourceRaw) throw new Error('write-table 需要 csv（CSV 或 XLSX 路径）')
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const sourcePath = path.isAbsolute(sourceRaw) ? sourceRaw : path.resolve(workspaceDir, sourceRaw)
+  if (!existsSync(sourcePath)) throw new Error(`文件不存在：${sourcePath}`)
+  let rows = readBomTableFile(sourcePath, args)
+  rows = rows
+    .map(row => (Array.isArray(row) ? row.map(cell => String(cell ?? '')) : []))
+    .filter(row => row.some(cell => cell.trim() !== ''))
+  if (rows.length === 0) throw new Error('表格文件里没有可用行')
+  const columns = rows.reduce((max, row) => Math.max(max, row.length), 0)
+  if (args.headerRow !== undefined) {
+    const headerRow = Math.trunc(Number(args.headerRow))
+    if (Number.isFinite(headerRow) && headerRow > 1) rows = rows.slice(headerRow - 1)
+  }
+  if (args.title && String(args.title).trim()) rows.unshift([String(args.title).trim()])
+  const insertion = Array.isArray(args.insertion) && args.insertion.length >= 2
+    && args.insertion.every(value => Number.isFinite(Number(value)))
+    ? args.insertion.map(Number)
+    : [0, 0]
+  const rowHeight = Number.isFinite(Number(args.rowHeight)) ? Math.max(1, Number(args.rowHeight)) : 8
+  const colWidth = Number.isFinite(Number(args.colWidth)) ? Math.max(1, Number(args.colWidth)) : 30
+  const columnWidths = Array.isArray(args.columnWidths) && args.columnWidths.length
+    ? args.columnWidths.map(value => Number(value)).filter(value => Number.isFinite(value) && value > 0)
+    : bomTableColumnWidths(rows, columns)
+  const layer = typeof args.layer === 'string' && args.layer.trim() ? args.layer.trim() : '0'
+  const dryRun = args.dryRun !== false
+  const result = {
+    ok: true,
+    action: 'write-table',
+    source: sourcePath,
+    rows: rows.length,
+    columns,
+    insertion,
+    rowHeight,
+    columnWidths,
+    layer,
+    style: typeof args.style === 'string' ? args.style.trim() : '',
+    dryRun,
+    preview: rows.slice(0, 12),
+  }
+  if (dryRun) return { ...result, hint: 'dryRun=true，未创建 TABLE；确认预览后传 dryRun=false。' }
+  const backupDir = await resolveBackupDir(exec)
+  if (layer !== '0') {
+    try {
+      await callCad('layer', {
+        action: 'create',
+        layers: [{ name: layer }],
+        drawing: args.drawing,
+        ...(backupDir ? { backupDir } : {}),
+      }, exec)
+    } catch { /* the TABLE layer assignment will report if missing */ }
+  }
+  const written = await callCad('bom_table', {
+    rows,
+    insertion,
+    rowHeight,
+    colWidth,
+    columnWidths,
+    layer,
+    style: result.style || undefined,
+    drawing: args.drawing,
+    ...(backupDir ? { backupDir } : {}),
+  }, exec)
+  return {
+    ...result,
+    ok: true,
+    table: written,
+    hint: '已在模型空间创建 AutoCAD TABLE；需要保存时调用 cad_file action=save。',
+  }
 }
 
 /** Write BOM attribute rows from a cad_bom CSV back to block references by handle. */
@@ -5715,6 +5881,206 @@ const tools = [
     },
   },
   {
+    name: 'cad_layer',
+    description:
+      '图层批量管理：列表、批量新建/修改颜色/线宽/线型/冻结/锁定/关闭/打印，或把某一层的对象整体迁到另一层（装配图最常用：把 0 层对象迁到 OUTLINE/THIN 等规范层）。\n'
+      + 'action="list" 列出图层；action="create"/"update" 用 layers 数组逐项改属性（不存在则创建）；'
+      + 'action="move" 用 from（默认 "0"）和 to 迁层，可用 handles 只迁指定对象、layout 指定模型/布局。\n'
+      + 'dryRun=true 只统计不修改。修改前自动备份，但不自动保存；需要落盘时再调用 cad_file action=save。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['list', 'create', 'update', 'move'],
+        description: 'list（默认）、create/update（批量改图层属性）、move（对象迁层）。',
+      },
+      layers: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: '图层名。' },
+            color: { type: 'integer', description: 'ACI 颜色 1-255。' },
+            lineweight: { type: 'integer', description: '线宽枚举值，例如 25=0.25、35=0.35、50=0.50；-3=默认。' },
+            linetype: { type: 'string', description: '线型名，例如 Continuous、CENTER、DASHED。' },
+            frozen: { type: 'boolean', description: '是否冻结。' },
+            locked: { type: 'boolean', description: '是否锁定。' },
+            off: { type: 'boolean', description: '是否关闭。' },
+            plot: { type: 'boolean', description: '是否打印。' },
+            description: { type: 'string', description: '图层说明。' },
+            makeCurrent: { type: 'boolean', description: '是否设为当前层。' },
+          },
+          required: ['name'],
+        },
+        description: 'create/update 的图层属性数组。',
+      },
+      from: {
+        type: 'string',
+        description: 'move：源图层，默认 "0"。',
+      },
+      to: {
+        type: 'string',
+        description: 'move：目标图层（必须已存在）。',
+      },
+      handles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'move：只迁这些句柄；省略迁源图层上的全部对象。',
+      },
+      layout: {
+        type: 'string',
+        description: 'move/list 的布局，默认 Model。',
+      },
+      dryRun: {
+        type: 'boolean',
+        description: '为 true 时只返回将修改/迁层的数量，不写入。',
+      },
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = String(args.action ?? 'list').toLowerCase()
+      if (!['list', 'create', 'update', 'move'].includes(action)) {
+        throw new Error('cad_layer action 必须是 list、create、update 或 move。')
+      }
+      if ((action === 'create' || action === 'update') && (!Array.isArray(args.layers) || args.layers.length === 0)) {
+        throw new Error('cad_layer create/update 需要 layers 数组。')
+      }
+      if (action === 'move' && (typeof args.to !== 'string' || !args.to.trim())) {
+        throw new Error('cad_layer move 需要 to（目标图层名）。')
+      }
+      const backupDir = action === 'list' ? null : await resolveBackupDir(exec)
+      return callCad('layer', {
+        action,
+        layers: args.layers,
+        from: args.from,
+        to: args.to,
+        handles: args.handles,
+        layout: args.layout,
+        dryRun: args.dryRun === true,
+        drawing: args.drawing,
+        ...(backupDir ? { backupDir } : {}),
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_dim',
+    description:
+      '编辑已有标注（DIMENSION），不用重画：改文字覆盖值、改标注样式、改全局 DIMSCALE 比例、改箭头样式、更新标注，或设置 DIMASSOC=2 后更新。\n'
+      + 'action="list" 列出标注；action="text" 改文字（text="" 清除覆盖）；action="style" 换标注样式；'
+      + 'action="scale" 设 DIMSCALE（全局，影响未单独覆盖的标注）；action="arrow" 改 Arrowhead1/2Type；'
+      + 'action="update" 重建标注显示；action="associate" 设 DIMASSOC=2 并更新。\n'
+      + '翻转箭头位置属于 AutoCAD 交互命令 DIMFLIPARROW，COM 未开放；需要时可先用本工具改样式/文字，再在 AutoCAD 里执行 DIMFLIPARROW。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['list', 'text', 'style', 'scale', 'arrow', 'update', 'associate'],
+        description: '要执行的操作，默认 list。',
+      },
+      handles: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '要修改的标注句柄（来自 cad_dim list 或 cad_query）。',
+      },
+      text: {
+        type: 'string',
+        description: 'text：覆盖显示值；传空字符串清除覆盖。',
+      },
+      style: {
+        type: 'string',
+        description: 'style：目标标注样式名（必须已存在）。',
+      },
+      scale: {
+        type: 'number',
+        description: 'scale：DIMSCALE，正数；全局生效。',
+      },
+      arrow1: {
+        type: 'integer',
+        description: 'arrow：Arrowhead1Type 的枚举值。',
+      },
+      arrow2: {
+        type: 'integer',
+        description: 'arrow：Arrowhead2Type 的枚举值。',
+      },
+      layout: {
+        type: 'string',
+        description: 'list 的布局，默认 Model。',
+      },
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+    },
+    output,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = String(args.action ?? 'list').toLowerCase()
+      if (!['list', 'text', 'style', 'scale', 'arrow', 'update', 'associate'].includes(action)) {
+        throw new Error('cad_dim action 必须是 list、text、style、scale、arrow、update 或 associate。')
+      }
+      if (action === 'style' && (typeof args.style !== 'string' || !args.style.trim())) {
+        throw new Error('cad_dim style 需要 style（标注样式名）。')
+      }
+      if (action === 'scale' && (!Number.isFinite(Number(args.scale)) || Number(args.scale) <= 0)) {
+        throw new Error('cad_dim scale 需要正数。')
+      }
+      const backupDir = action === 'list' ? null : await resolveBackupDir(exec)
+      return callCad('dim', {
+        action,
+        handles: args.handles,
+        text: args.text,
+        style: args.style,
+        scale: args.scale,
+        arrow1: args.arrow1,
+        arrow2: args.arrow2,
+        layout: args.layout,
+        drawing: args.drawing,
+        ...(backupDir ? { backupDir } : {}),
+      }, exec)
+    },
+  },
+  {
+    name: 'cad_title',
+    description:
+      '识别标题栏里的图名，专门处理“线+文字”标题栏（没有属性块，titleMap 只能手填的情况）：扫描所有布局里的块属性，'
+      + '没有属性时在 TEXT/MTEXT 中按“图名/图纸名称/名称”等标签、标题关键词、字高和位置打分，返回候选及来源。\n'
+      + '返回 title（建议图名）、titleSource（block-attr 或 text-heuristic）、titleCandidates（含 value/handle/layer/height/reason）。\n'
+      + 'cad_batch_plot/cad_package 的 titleFromTitleBlock=true 已复用这套逻辑，可直接把图名写进 PDF 书签和封面目录。' + SERIAL_RULE,
+    parameters: {
+      drawing: {
+        type: 'string',
+        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      tag: {
+        type: 'string',
+        description: '可选：只按这个属性 tag 找图名（有属性块时有效）。',
+      },
+    },
+    output,
+    timeoutMs: 90000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const raw = await callCad('title_scan', {
+        drawing: args.drawing,
+        ...(typeof args.tag === 'string' && args.tag.trim() ? { tag: args.tag.trim() } : {}),
+      }, exec)
+      const candidates = Array.isArray(raw.titleCandidates) ? raw.titleCandidates : []
+      return {
+        ...raw,
+        title: typeof raw.title === 'string' ? raw.title.trim() : '',
+        titleCandidates: candidates,
+        hint: raw.title
+          ? `建议图名：${raw.title}（来源：${raw.titleSource || 'unknown'}）。可在 cad_package 里用 titleMap 覆盖，或直接把候选值传给 package。`
+          : '没有识别到图名；可以传 tag 指定块属性，或继续用 titleMap 手填。',
+      }
+    },
+  },
+  {
     name: 'cad_undo',
     description:
       '撤销最近的 AutoCAD 操作。每次 cad_edit 调用会合并成一个撤销步，所以 steps=1 可以整体撤回上一次编辑。'
@@ -5892,7 +6258,7 @@ const tools = [
       + 'merge=false 时只出单张裁切 PDF 到 交付/。marginMm 可在裁切时额外留边（默认 0）。\n'
       + 'previewPng=true 时每张图在出 PDF 后再出一张 PNG（默认 fhd），放在 中间/出图-*/预览/ 下并在结果里返回预览路径，用于目视核对交付件。\n'
       + 'layouts 模式忽略 previewPng（布局页要 PNG 请用 cad_file export_pdf previewPng 单张出）。\n'
-      + 'titles（数组按顺序）或 titleMap（{文件名或去扩展名: 图名}）可按图纸指定书签/目录标题；titleFromTitleBlock=true 时自动读标题栏块属性图名。\n'
+      + 'titles（数组按顺序）或 titleMap（{文件名或去扩展名: 图名}）可按图纸指定书签/目录标题；titleFromTitleBlock=true 时先读标题栏块属性，读不到再对“线+文字”标题栏做就近图名识别。\n'
       + '只支持模型空间；出图过程不会保存或修改原图纸（临时副本 + 命令行 -PLOT 不保存页面设置）。',
     parameters: {
       drawings: {
@@ -5953,7 +6319,7 @@ const tools = [
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从临时副本的标题栏块属性读图名（默认 false；读不到回退文件名）。',
+        description: '是否从临时副本识别图名（默认 false；先读块属性，再按线+文字标题栏启发式；读不到回退文件名）。',
       },
       titleTag: {
         type: 'string',
@@ -6032,7 +6398,7 @@ const tools = [
           const blockTitle = typeof result.title === 'string' ? result.title.trim() : ''
           const title = overrideTitle || blockTitle || fallbackTitle
           item.title = title
-          item.titleSource = overrideTitle ? 'titles' : blockTitle ? 'title-block' : 'filename'
+          item.titleSource = overrideTitle ? 'titles' : blockTitle ? (result.titleSource || 'title-block') : 'filename'
           item.titleBlock = result.titleBlock ?? ''
           mergeInputs.push({ buffer: cropped.buffer, title })
           items.push(item)
@@ -7497,12 +7863,14 @@ const tools = [
       + '也可以传 key="DWGNO" 按某个属性的值反向匹配（表格里要有该列，不必带句柄）；\n'
       + '  xlsx 会自动识别表头行（可跳过合并的标题行/空行）并展开合并单元格，可用 sheet/sheetIndex 选工作表、headerRow 指定表头行；\n'
       + '  默认 dryRun=true 只预览，dryRun=false 才写入（会先备份并保存）。\n'
+      + 'action="write-table"：读 CSV/XLSX，在模型空间创建真正的 AutoCAD TABLE（可指定插入点、行高、列宽、图层、表格样式和标题）；'
+      + '默认 dryRun=true 只预览，dryRun=false 才创建；创建后按需 cad_file save。\n'
       + 'CSV 用 UTF-8 BOM + CRLF 写入，Excel 双击打开中文不乱码；默认落到当前任务的 交付/。' + SERIAL_RULE,
     parameters: {
       action: {
         type: 'string',
-        enum: ['extract', 'writeback'],
-        description: 'extract 导出明细表（默认）；writeback 把 CSV 写回图纸。',
+        enum: ['extract', 'writeback', 'write-table'],
+        description: 'extract 导出明细表（默认）；writeback 把 CSV 写回块属性；write-table 把 CSV/XLSX 写成 AutoCAD TABLE。',
       },
       block: {
         type: 'string',
@@ -7522,13 +7890,56 @@ const tools = [
         enum: ['csv', 'xlsx'],
         description: 'extract 的输出格式：csv（默认，Excel 能打开）或 xlsx（真正的 Excel 工作簿，明细表和各表格分 sheet）。',
       },
+      template: {
+        type: 'string',
+        enum: ['gb', 'plain'],
+        description: 'extract 的 xlsx 排版：gb（默认，标题/表头/边框/打印设置）或 plain（旧版简单表）。',
+      },
+      title: {
+        type: 'string',
+        description: 'extract 的 xlsx 标题，默认“明细表”。',
+      },
+      drawingNo: {
+        type: 'string',
+        description: 'extract 的 xlsx 图号（写在标题下方）。',
+      },
       name: {
         type: 'string',
         description: 'extract：输出文件名，默认按格式用 明细表-<时间>.csv 或 .xlsx；相对路径落到当前任务的 交付/。',
       },
       csv: {
         type: 'string',
-        description: 'writeback：要写回的 CSV 或 XLSX 路径（相对路径按会话工作区解析）。',
+        description: 'writeback/write-table：要读取的 CSV 或 XLSX 路径（相对路径按会话工作区解析）。',
+      },
+      insertion: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'write-table：TABLE 插入点 [x,y]（模型单位），默认 [0,0]。',
+      },
+      rowHeight: {
+        type: 'number',
+        description: 'write-table：行高（mm），默认 8。',
+      },
+      colWidth: {
+        type: 'number',
+        description: 'write-table：默认列宽（mm），默认 30；columnWidths 可逐列覆盖。',
+      },
+      columnWidths: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'write-table：逐列宽度数组；省略按内容自动计算。',
+      },
+      layer: {
+        type: 'string',
+        description: 'write-table：TABLE 所在图层，默认 0；不存在会自动创建。',
+      },
+      style: {
+        type: 'string',
+        description: 'write-table：AutoCAD TABLE 样式名（可选，默认当前表格样式）。',
+      },
+      title: {
+        type: 'string',
+        description: 'extract：xlsx 标题，默认“明细表”；write-table：可选，在表格最上方插入一行标题。',
       },
       sheet: {
         type: 'string',
@@ -7567,6 +7978,7 @@ const tools = [
     timeoutMs: 240000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
+      if (args.action === 'write-table') return runBomWriteTable(args, exec)
       if (args.action === 'writeback') return runBomWriteback(args, exec)
       const raw = await callCad('bom', {
         block: args.block,
@@ -7613,8 +8025,27 @@ const tools = [
       })
       const tableFiles = []
       let workbook = null
+      let usedTemplate = null
       if (format === 'xlsx') {
-        const sheets = [{ name: '明细表', rows: [header, ...rows], textColumns: [1] }]
+        usedTemplate = args.template === 'plain' ? 'plain' : 'gb'
+        const bomTitle = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : '明细表'
+        const bomDrawingNo = typeof args.drawingNo === 'string' ? args.drawingNo.trim() : ''
+        const meta = bomDrawingNo ? `图号：${bomDrawingNo}` : ''
+        const sheet = usedTemplate === 'gb'
+          ? {
+            name: '明细表',
+            rows: [header, ...rows],
+            textColumns: [1],
+            xml: buildBomSheetXml({
+              title: bomTitle,
+              meta,
+              header,
+              rows,
+              textColumns: [1],
+            }),
+          }
+          : { name: '明细表', rows: [header, ...rows], textColumns: [1] }
+        const sheets = [sheet]
         for (const table of tableSheets) {
           sheets.push({ name: table.name, rows: table.rows })
           tableFiles.push({ sheet: table.name, rows: table.rows.length, columns: table.width, handle: table.handle })
@@ -7634,6 +8065,7 @@ const tools = [
         ok: true,
         action: 'extract',
         format,
+        template: usedTemplate,
         path: output.absolutePath,
         bytes: (() => { try { return readFileSync(output.absolutePath).length } catch { return null } })(),
         sheets: workbook ? workbook.sheets : undefined,
@@ -7741,11 +8173,11 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射目录图名，例如 {"10_减速器装配图":"减速器装配图"}；最可靠（标题栏是线+文字的图纸用这个）。',
+        description: '按文件名/去扩展名映射目录图名，例如 {"10_减速器装配图":"减速器装配图"}；优先级高于标题栏识别。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否尝试从图纸标题栏块属性读图名进目录，默认 true；读不到回退显式 titles/titleMap 或文件名。',
+        description: '是否尝试从标题栏识别图名进目录，默认 true（先块属性，再线+文字启发式）；读不到回退显式 titles/titleMap 或文件名。',
       },
       titleTag: {
         type: 'string',

@@ -2875,6 +2875,284 @@ function Op-Edit {
     }
 }
 
+function Op-Layer {
+    param($App, $a)
+    $doc = Get-AcadDocument -App $App
+    $action = ([string]$a.action).ToLowerInvariant()
+    if (-not $action) { $action = 'list' }
+    if (@('list', 'create', 'update', 'move') -notcontains $action) {
+        throw "unknown layer action '$action' (list|create|update|move)"
+    }
+    $backup = $null
+    if ($action -ne 'list' -and -not [bool]$a.dryRun -and $a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+    }
+    $data = [ordered]@{ action = $action; backup = $backup }
+
+    if ($action -eq 'list') {
+        $layers = @()
+        $count = [int](Com { $doc.Layers.Count }).Value
+        for ($i = 0; $i -lt $count; $i++) {
+            $layer = (Com { $doc.Layers.Item($i) }).Value
+            $layers += [ordered]@{
+                name       = [string](Com { $layer.Name }).Value
+                color      = [int](Com { $layer.Color }).Value
+                linetype   = [string](Com { $layer.Linetype }).Value
+                lineweight = [int](Com { $layer.Lineweight }).Value
+                frozen     = [bool](Com { $layer.Freeze }).Value
+                locked     = [bool](Com { $layer.Lock }).Value
+                off        = -not [bool](Com { $layer.LayerOn }).Value
+                plot       = [bool](Com { $layer.Plot }).Value
+                description = [string](Com { $layer.Description }).Value
+            }
+        }
+        $data.layers = $layers
+        $data.count = $layers.Count
+        return $data
+    }
+
+    if ($action -eq 'move') {
+        $from = ([string]$a.from).Trim()
+        $to = ([string]$a.to).Trim()
+        if (-not $from) { $from = '0' }
+        if (-not $to) { throw 'layer move needs to (target layer name)' }
+        if ($from -eq $to) { return [ordered]@{ action = 'move'; from = $from; to = $to; moved = 0; unchanged = $true; backup = $backup } }
+        try { $null = (Com { $doc.Layers.Item($to) }).Value } catch { throw "target layer '$to' does not exist" }
+        $handles = $null
+        if ($null -ne $a.handles) {
+            $handles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($handle in @($a.handles)) {
+                $text = ([string]$handle).Trim()
+                if ($text) { $null = $handles.Add($text) }
+            }
+        }
+        $layoutName = 'Model'
+        if ($a.layout -and ([string]$a.layout).Trim()) { $layoutName = ([string]$a.layout).Trim() }
+        $space = $null
+        if ($layoutName -eq 'Model') {
+            $space = (Com { $doc.ModelSpace }).Value
+        } else {
+            $layout = (Com { $doc.Layouts.Item($layoutName) }).Value
+            $space = (Com { $layout.Block }).Value
+        }
+        $count = [int](Com { $space.Count }).Value
+        $matched = 0
+        $changed = 0
+        $dryRun = [bool]$a.dryRun
+        $movedHandles = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $count; $i++) {
+            $entity = (Com { $space.Item($i) }).Value
+            $entityLayer = [string](Com { $entity.Layer }).Value
+            if ($entityLayer -ne $from) { continue }
+            if ($null -ne $handles -and $handles.Count -gt 0) {
+                $handle = [string](Com { $entity.Handle }).Value
+                if (-not $handles.Contains($handle)) { continue }
+            }
+            $matched += 1
+            if (-not $dryRun) {
+                try {
+                    (Com { $entity.Layer = $to }).Value
+                    $changed += 1
+                } catch { Warn ('could not move an entity: ' + $_.Exception.Message) }
+            }
+        }
+        $data.from = $from
+        $data.to = $to
+        $data.layout = $layoutName
+        $data.matched = $matched
+        $data.moved = $changed
+        $data.dryRun = $dryRun
+        return $data
+    }
+    $items = @()
+    if ($null -ne $a.layers) { $items = @($a.layers) }
+    if ($items.Count -eq 0 -and $a.name) {
+        $items = @([pscustomobject]@{ name = [string]$a.name; props = $a.props })
+    }
+    if ($items.Count -eq 0) { throw 'layer create/update needs layers (array) or name' }
+    $dryRun = [bool]$a.dryRun
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $items) {
+        $name = ([string]$item.name).Trim()
+        if (-not $name) { throw 'layer name is empty' }
+        $props = $item
+        if ($null -ne $item.props) { $props = $item.props }
+        $layer = $null
+        $created = $false
+        try { $layer = (Com { $doc.Layers.Item($name) }).Value } catch { $layer = $null }
+        if ($null -eq $layer) {
+            if ($dryRun) {
+                $results.Add([ordered]@{ name = $name; exists = $false; wouldCreate = $true })
+                continue
+            }
+            $layer = (Com { $doc.Layers.Add($name) }).Value
+            $created = $true
+        }
+        $record = [ordered]@{ name = $name; exists = $true; created = $created; changed = @() }
+        $set = {
+            param([string]$propertyName, $value, [string]$label)
+            if ($null -eq $value) { return }
+            $old = $null
+            try { $old = (Com { $layer.$propertyName }).Value } catch { }
+            if ($dryRun) {
+                $record.changed += [ordered]@{ property = $label; old = $old; new = $value; dryRun = $true }
+                return
+            }
+            try {
+                (Com { $layer.$propertyName = $value }).Value
+                $record.changed += [ordered]@{ property = $label; old = $old; new = $value }
+            } catch { Warn ("layer $name $label could not be set: " + $_.Exception.Message) }
+        }
+        if ($props.color -ne $null) { & $set 'Color' ([int]$props.color) 'color' }
+        if ($props.lineweight -ne $null) { & $set 'Lineweight' ([int]$props.lineweight) 'lineweight' }
+        if ($props.linetype) { & $set 'Linetype' ([string]$props.linetype) 'linetype' }
+        if ($props.frozen -ne $null) { & $set 'Freeze' ([bool]$props.frozen) 'frozen' }
+        if ($props.locked -ne $null) { & $set 'Lock' ([bool]$props.locked) 'locked' }
+        if ($props.off -ne $null) { & $set 'LayerOn' (-not [bool]$props.off) 'off' }
+        if ($props.plot -ne $null) { & $set 'Plot' ([bool]$props.plot) 'plot' }
+        if ($props.description -ne $null) { & $set 'Description' ([string]$props.description) 'description' }
+        if ($props.makeCurrent -eq $true -and -not $dryRun) {
+            try { $doc.ActiveLayer = $layer; $record.current = $true } catch { Warn ('could not make layer current: ' + $_.Exception.Message) }
+        }
+        $results.Add($record)
+    }
+    $data.dryRun = $dryRun
+    $data.layers = $results.ToArray()
+    $data.created = @($results | Where-Object { $_.created }).Count
+    $data.updated = @($results | Where-Object { -not $_.created }).Count
+    return $data
+}
+
+function Op-TitleScan {
+    param($App, $a)
+    $doc = Get-AcadDocument -App $App
+    $wanted = ''
+    if ($a.tag) { $wanted = ([string]$a.tag).Trim() }
+    $info = Get-BatchPlotTitleInfo -Document $doc -WantedTag $wanted
+    return $info
+}
+
+function Op-Dim {
+    param($App, $a)
+    $doc = Get-AcadDocument -App $App
+    $action = ([string]$a.action).ToLowerInvariant()
+    if (-not $action) { $action = 'list' }
+    if (@('list', 'text', 'style', 'scale', 'arrow', 'update', 'associate') -notcontains $action) {
+        throw "unknown dim action '$action' (list|text|style|scale|arrow|update|associate)"
+    }
+    $data = [ordered]@{ action = $action }
+
+    if ($action -eq 'list') {
+        $layoutName = 'Model'
+        if ($a.layout -and ([string]$a.layout).Trim()) { $layoutName = ([string]$a.layout).Trim() }
+        if ($layoutName -eq 'Model') {
+            $space = (Com { $doc.ModelSpace }).Value
+        } else {
+            $layout = (Com { $doc.Layouts.Item($layoutName) }).Value
+            $space = (Com { $layout.Block }).Value
+        }
+        $count = [int](Com { $space.Count }).Value
+        $items = @()
+        for ($i = 0; $i -lt $count; $i++) {
+            $entity = (Com { $space.Item($i) }).Value
+            $objectName = [string](Com { $entity.ObjectName }).Value
+            if ($objectName -notmatch 'Dimension$') { continue }
+            $items += [ordered]@{
+                handle        = [string](Com { $entity.Handle }).Value
+                objectName    = $objectName
+                layer         = [string](Com { $entity.Layer }).Value
+                style         = [string](Com { $entity.StyleName }).Value
+                textOverride  = [string](Com { $entity.TextOverride }).Value
+                measurement   = [double](Com { $entity.Measurement }).Value
+            }
+        }
+        $data.layout = $layoutName
+        $data.dimensions = $items
+        $data.count = $items.Count
+        return $data
+    }
+
+    $handles = @()
+    foreach ($value in @($a.handles)) {
+        $handle = ([string]$value).Trim()
+        if ($handle) { $handles += $handle }
+    }
+    if ($handles.Count -eq 0) { throw "dim $action needs handles (one or more DIMENSION handles)" }
+    if ($action -eq 'style') {
+        $style = ([string]$a.style).Trim()
+        if (-not $style) { throw 'dim style needs style' }
+        try { $null = (Com { $doc.DimStyles.Item($style) }).Value } catch { throw "dim style '$style' does not exist" }
+    }
+    $arrow1 = $null
+    $arrow2 = $null
+    if ($a.arrow1 -ne $null) { $arrow1 = [int]$a.arrow1 }
+    if ($a.arrow2 -ne $null) { $arrow2 = [int]$a.arrow2 }
+
+    if ($a.backupDir) {
+        try { $null = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+    }
+
+    $results = New-Object System.Collections.Generic.List[object]
+    $failed = 0
+    foreach ($handle in $handles) {
+        $record = [ordered]@{ handle = $handle }
+        try {
+            $entity = (Com { $doc.HandleToObject($handle) }).Value
+            if ($null -eq $entity) { throw 'handle did not resolve to an entity' }
+            $objectName = [string](Com { $entity.ObjectName }).Value
+            if ($objectName -notmatch 'Dimension$') { throw "entity is $objectName, not a DIMENSION" }
+            $record.objectName = $objectName
+            $record.measurement = [double](Com { $entity.Measurement }).Value
+            switch ($action) {
+                'text' {
+                    if ($null -eq $a.text) { throw 'dim text needs text (empty string clears the override)' }
+                    $record.oldText = [string](Com { $entity.TextOverride }).Value
+                    (Com { $entity.TextOverride = [string]$a.text }).Value
+                    $record.newText = [string](Com { $entity.TextOverride }).Value
+                }
+                'style' {
+                    $record.oldStyle = [string](Com { $entity.StyleName }).Value
+                    (Com { $entity.StyleName = [string]$a.style }).Value
+                    $record.newStyle = [string](Com { $entity.StyleName }).Value
+                }
+                'arrow' {
+                    if ($arrow1 -eq $null -and $arrow2 -eq $null) { throw 'dim arrow needs arrow1 and/or arrow2' }
+                    $record.oldArrow1 = [int](Com { $entity.Arrowhead1Type }).Value
+                    $record.oldArrow2 = [int](Com { $entity.Arrowhead2Type }).Value
+                    if ($arrow1 -ne $null) { (Com { $entity.Arrowhead1Type = [int]$arrow1 }).Value }
+                    if ($arrow2 -ne $null) { (Com { $entity.Arrowhead2Type = [int]$arrow2 }).Value }
+                    $record.newArrow1 = [int](Com { $entity.Arrowhead1Type }).Value
+                    $record.newArrow2 = [int](Com { $entity.Arrowhead2Type }).Value
+                }
+                'scale' {
+                    $scale = [double]$a.scale
+                    if ($scale -le 0) { throw 'dim scale must be positive' }
+                    (Com { $doc.SetVariable('DIMSCALE', [double]$scale) }).Value
+                    (Com { $entity.Update() }).Value
+                    $record.scale = $scale
+                }
+                'associate' {
+                    (Com { $doc.SetVariable('DIMASSOC', 2) }).Value
+                    (Com { $entity.Update() }).Value
+                    $record.dimassoc = 2
+                    $record.note = 'DIMASSOC=2 and dimension updated; exact re-association may still require AutoCAD DIMREASSOCIATE.'
+                }
+                'update' {
+                    (Com { $entity.Update() }).Value
+                }
+            }
+            $results.Add($record)
+        } catch {
+            $failed += 1
+            $record.error = $_.Exception.Message
+            $results.Add($record)
+        }
+    }
+    $data.dimensions = $results.ToArray()
+    $data.failed = $failed
+    return $data
+}
+
 function Op-Undo {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
@@ -3195,29 +3473,59 @@ function Get-TitleScanCode {
     return @'
 (progn
   (defun dsh-bt-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
+  (defun dsh-bt-num (v) (if (numberp v) (rtos v 2 4) ""))
+  (defun dsh-bt-xy (pt / v)
+    (setq v (vl-catch-all-apply 'vlax-variant-value (list pt)))
+    (if (vl-catch-all-error-p v)
+      (list "" "")
+      (progn
+        (if (= (type v) 'safearray) (setq v (vlax-safearray->list v)))
+        (if (and (= (type v) 'list) (>= (length v) 2))
+          (list (dsh-bt-num (car v)) (dsh-bt-num (cadr v)))
+          (list "" "")))))
   (setq *dsh-bt-d* (vla-get-activedocument (vlax-get-acad-object)))
   (setq *dsh-bt-out* "")
-  (defun dsh-bt-scan (blk lname / o on bn at lst a)
+  (defun dsh-bt-scan (blk lname / o on bn at lst a txt hgt ins xy layer handle)
     (vlax-for o blk
-      (setq on (vl-catch-all-apply (quote vla-get-objectname) (list o)))
-      (if (and (not (vl-catch-all-error-p on))
-               (or (= (strcase on) "ACDBBLOCKREFERENCE") (= (strcase on) "ACDBMINSERTBLOCK")))
-        (progn
-          (setq bn (vl-catch-all-apply (quote vla-get-name) (list o)))
-          (if (not (vl-catch-all-error-p bn))
-            (progn
-              (setq at (vl-catch-all-apply (quote vla-getattributes) (list o)))
-              (if (not (vl-catch-all-error-p at))
-                (progn
-                  (setq lst (vl-catch-all-apply '(lambda () (vlax-safearray->list (vlax-variant-value at)))))
-                  (if (not (vl-catch-all-error-p lst))
-                    (foreach a lst
-                      (setq *dsh-bt-out* (strcat *dsh-bt-out* "A\t" (dsh-bt-esc lname) "\t" (dsh-bt-esc bn) "\t" (dsh-bt-esc (vla-get-tagstring a)) "\t" (dsh-bt-esc (vla-get-textstring a)) "\n"))
-                    )
-                  )
-                )
-              )
-            )
+      (setq on (vl-catch-all-apply 'vla-get-objectname (list o)))
+      (if (not (vl-catch-all-error-p on))
+        (cond
+          ((or (= (strcase on) "ACDBBLOCKREFERENCE") (= (strcase on) "ACDBMINSERTBLOCK"))
+           (setq bn (vl-catch-all-apply 'vla-get-name (list o)))
+           (if (not (vl-catch-all-error-p bn))
+             (progn
+               (setq at (vl-catch-all-apply 'vla-getattributes (list o)))
+               (if (not (vl-catch-all-error-p at))
+                 (progn
+                   (setq lst (vl-catch-all-apply '(lambda () (vlax-safearray->list (vlax-variant-value at)))))
+                   (if (not (vl-catch-all-error-p lst))
+                     (foreach a lst
+                       (setq *dsh-bt-out* (strcat *dsh-bt-out* "A\t" (dsh-bt-esc lname) "\t" (dsh-bt-esc bn) "\t" (dsh-bt-esc (vla-get-tagstring a)) "\t" (dsh-bt-esc (vla-get-textstring a)) "\n"))
+                     )
+                   )
+                 )
+               )
+             )
+           )
+          )
+          ((or (= (strcase on) "ACDBTEXT") (= (strcase on) "ACDBMTEXT"))
+           (setq txt (vl-catch-all-apply 'vla-get-textstring (list o)))
+           (if (not (vl-catch-all-error-p txt))
+             (progn
+               (setq hgt (vl-catch-all-apply 'vla-get-height (list o)))
+               (setq ins (vl-catch-all-apply 'vla-get-insertionpoint (list o)))
+               (setq xy (if (vl-catch-all-error-p ins) (list "" "") (dsh-bt-xy ins)))
+               (setq layer (vl-catch-all-apply 'vla-get-layer (list o)))
+               (setq handle (vl-catch-all-apply 'vla-get-handle (list o)))
+               (if (> (strlen txt) 0)
+                 (setq *dsh-bt-out* (strcat *dsh-bt-out* "T\t" (dsh-bt-esc lname) "\t"
+                   (dsh-bt-esc (if (vl-catch-all-error-p layer) "" layer)) "\t"
+                   (dsh-bt-esc (if (vl-catch-all-error-p handle) "" handle)) "\t"
+                   (dsh-bt-esc txt) "\t" (car xy) "\t" (cadr xy) "\t"
+                   (dsh-bt-num (if (vl-catch-all-error-p hgt) 0 hgt)) "\n"))
+               )
+             )
+           )
           )
         )
       )
@@ -3226,7 +3534,7 @@ function Get-TitleScanCode {
   (setq *dsh-bt-lays* (vla-get-layouts *dsh-bt-d*))
   (vlax-for *dsh-bt-lay* *dsh-bt-lays*
     (setq *dsh-bt-ln* (vla-get-name *dsh-bt-lay*))
-    (setq *dsh-bt-blk* (vl-catch-all-apply (quote vla-get-block) (list *dsh-bt-lay*)))
+    (setq *dsh-bt-blk* (vl-catch-all-apply 'vla-get-block (list *dsh-bt-lay*)))
     (if (not (vl-catch-all-error-p *dsh-bt-blk*))
       (dsh-bt-scan *dsh-bt-blk* *dsh-bt-ln*)
     )
@@ -3237,8 +3545,8 @@ function Get-TitleScanCode {
 
 function Get-BatchPlotTitleInfo {
     # Returns title/titleSource/titleTag/titleBlock/titleCandidates for one open
-    # drawing. Never throws for an empty drawing: the caller treats a scan
-    # failure as "no title" and keeps the PDF.
+    # drawing. Block attributes win when present; otherwise TEXT/MTEXT near a
+    # Text is scored heuristically near a title label (line+text title block).
     param($Document, [string]$WantedTag)
     $info = [ordered]@{
         title           = ''
@@ -3248,19 +3556,37 @@ function Get-BatchPlotTitleInfo {
         titleCandidates = @()
     }
     $scan = Invoke-LispCode -Document $Document -Code (Get-TitleScanCode) -TimeoutMs 30000
-    $rows = New-Object System.Collections.Generic.List[object]
+    $attrRows = New-Object System.Collections.Generic.List[object]
+    $textRows = New-Object System.Collections.Generic.List[object]
     foreach ($line in ([string]$scan.result -split "`n")) {
         $entry = $line.TrimEnd("`r")
         if (-not $entry) { continue }
         $parts = $entry.Split("`t")
-        if ($parts.Count -lt 5 -or $parts[0] -ne 'A') { continue }
-        $value = [string]$parts[4]
-        # An empty attribute value is not a title: the host falls back to the
-        # file name instead.
-        if (-not $value.Trim()) { continue }
-        $rows.Add([ordered]@{ layout = [string]$parts[1]; block = [string]$parts[2]; tag = [string]$parts[3]; value = $value })
+        if ($parts.Count -ge 5 -and $parts[0] -eq 'A') {
+            $value = [string]$parts[4]
+            if (-not $value.Trim()) { continue }
+            $attrRows.Add([ordered]@{ layout = [string]$parts[1]; block = [string]$parts[2]; tag = [string]$parts[3]; value = $value })
+        } elseif ($parts.Count -ge 8 -and $parts[0] -eq 'T') {
+            $text = ([string]$parts[4]).Trim()
+            if (-not $text) { continue }
+            # Strip common MTEXT formatting codes so the candidate is readable.
+            $text = [regex]::Replace($text, '\\[A-Za-z][^;]*;', '')
+            $text = $text -replace '\\P', ' ' -replace '\\~', ' '
+            $text = $text.Trim()
+            if (-not $text) { continue }
+            $x = 0.0; $y = 0.0; $height = 0.0
+            $null = [double]::TryParse([string]$parts[5], [ref]$x)
+            $null = [double]::TryParse([string]$parts[6], [ref]$y)
+            $null = [double]::TryParse([string]$parts[7], [ref]$height)
+            $textRows.Add([ordered]@{
+                layout = [string]$parts[1]
+                layer  = [string]$parts[2]
+                handle = [string]$parts[3]
+                value  = $text
+                x = $x; y = $y; height = $height
+            })
+        }
     }
-    if ($rows.Count -eq 0) { return $info }
 
     $priority = Get-TitleTagPriority
     $weightByTag = @{}
@@ -3272,10 +3598,8 @@ function Get-BatchPlotTitleInfo {
     $wanted = ([string]$WantedTag).Trim().ToUpperInvariant()
 
     $ranked = New-Object System.Collections.Generic.List[object]
-    foreach ($row in $rows) {
+    foreach ($row in $attrRows) {
         $tagUpper = ([string]$row.tag).Trim().ToUpperInvariant()
-        # An explicit titleTag restricts the pick to that tag; when it does not
-        # exist (or is empty) the result is an empty title, never a fallback.
         if ($wanted -and $tagUpper -ne $wanted) { continue }
         $score = 0
         if ($weightByTag.ContainsKey($tagUpper)) { $score = [int]$weightByTag[$tagUpper] }
@@ -3283,21 +3607,112 @@ function Get-BatchPlotTitleInfo {
         foreach ($hint in $hints) {
             if ($blockUpper.Contains($hint)) { $score += 5; break }
         }
-        $ranked.Add([ordered]@{ block = [string]$row.block; tag = [string]$row.tag; value = [string]$row.value; score = $score; order = $ranked.Count })
+        $ranked.Add([ordered]@{
+            block = [string]$row.block; tag = [string]$row.tag; value = [string]$row.value
+            score = $score; source = 'block-attr'
+        })
     }
-    if ($ranked.Count -eq 0) { return $info }
 
-    # Highest score first, discovery order as the tie-break so repeated runs on
-    # the same drawing report the same title.
-    $sorted = @($ranked | Sort-Object -Property @{ Expression = { [int]$_.score }; Descending = $true }, @{ Expression = { [int]$_.order }; Descending = $false })
+    # Heuristic TEXT/MTEXT candidates: prefer values near a title label and
+    # title-like words; ignore field labels, dimensions and pure numbers.
+    # If the title block exposes attributes, those are authoritative and the
+    # text heuristic is skipped.
+    if ($attrRows.Count -eq 0) {
+    $titleLabelList = @(
+        (Get-CjkText @(0x56FE, 0x540D)),
+        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x6807, 0x9898))
+    )
+    $fieldList = @(
+        (Get-CjkText @(0x8BBE, 0x8BA1)), (Get-CjkText @(0x5BA1, 0x6838)),
+        (Get-CjkText @(0x5DE5, 0x827A)), (Get-CjkText @(0x6807, 0x51C6, 0x5316)),
+        (Get-CjkText @(0x6279, 0x51C6)), (Get-CjkText @(0x6BD4, 0x4F8B)),
+        (Get-CjkText @(0x6750, 0x6599)), (Get-CjkText @(0x91CD, 0x91CF)),
+        (Get-CjkText @(0x65E5, 0x671F)), (Get-CjkText @(0x5355, 0x4F4D, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x56FE, 0x53F7)), (Get-CjkText @(0x56FE, 0x6837, 0x4EE3, 0x53F7)),
+        (Get-CjkText @(0x5236, 0x56FE)), (Get-CjkText @(0x6821, 0x6838)),
+        (Get-CjkText @(0x6807, 0x8BB0)), (Get-CjkText @(0x5904, 0x6570)),
+        (Get-CjkText @(0x5206, 0x533A)), (Get-CjkText @(0x7B7E, 0x540D)),
+        (Get-CjkText @(0x540D, 0x79F0)), (Get-CjkText @(0x5E8F, 0x53F7)),
+        (Get-CjkText @(0x6570, 0x91CF)), (Get-CjkText @(0x88C5, 0x7F6E, 0x540D, 0x79F0))
+    )
+    $nameSuffix = (Get-CjkText @(0x540D, 0x79F0))
+    $hintList = @(
+        (Get-CjkText @(0x88C5, 0x914D, 0x56FE)), (Get-CjkText @(0x96F6, 0x4EF6, 0x56FE)),
+        (Get-CjkText @(0x90E8, 0x4EF6, 0x56FE)), (Get-CjkText @(0x51CF, 0x901F, 0x5668)),
+        (Get-CjkText @(0x4F20, 0x52A8)), (Get-CjkText @(0x9F7F, 0x8F6E)),
+        (Get-CjkText @(0x7BB1, 0x4F53)), (Get-CjkText @(0x673A, 0x6784)),
+        (Get-CjkText @(0x603B, 0x88C5)), (Get-CjkText @(0x88C5, 0x914D))
+    )
+    $labelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($label in $titleLabelList) { $null = $labelSet.Add($label) }
+    $fieldSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($field in $fieldList) { $null = $fieldSet.Add($field) }
+
+    foreach ($row in $textRows) {
+        $text = ([string]$row.value).Trim()
+        if ($text.Length -lt 2) { continue }
+        if ($labelSet.Contains($text) -or $fieldSet.Contains($text)) { continue }
+        if ($text.EndsWith($nameSuffix)) { continue }
+        if ($text -match '^[\s\d.,:+\-/%=()RrXx]+$') { continue }
+        $score = 0
+        $reason = @()
+        foreach ($hint in $hintList) {
+            if ($text.Contains($hint)) { $score += 45; $reason += ('keyword:' + $hint); break }
+        }
+        if ($row.height -ge 5) { $score += 20; $reason += 'height>=5' }
+        elseif ($row.height -ge 3.5) { $score += 10; $reason += 'height>=3.5' }
+        $score += [int][math]::Round([double]$row.height * 3)
+        if (([string]$row.layer) -match '(?i)TEXT|TITLE|FRAME') { $score += 10; $reason += 'layer' }
+        if ($text.Length -ge 5) { $score += 8; $reason += 'length' }
+        # A title label (drawing name / sheet name / title) defines the
+        # title-block neighborhood. Values elsewhere (BOM material/quantity
+        # cells) are noise.
+        $nearTitle = $false
+        $hasTitleLabel = $false
+        foreach ($label in $textRows) {
+            if ($null -eq $label) { continue }
+            if ([string]$label.layout -ne [string]$row.layout) { continue }
+            if (-not $labelSet.Contains(([string]$label.value).Trim())) { continue }
+            $hasTitleLabel = $true
+            $dx = [double]$row.x - [double]$label.x
+            $dy = [double]$row.y - [double]$label.y
+            if ($dx -gt -80 -and $dx -lt 200 -and $dy -gt -120 -and $dy -lt 120) {
+                $nearTitle = $true
+                $score += 80
+                $reason += ('near-title-label:' + $label.value)
+                break
+            }
+        }
+        if ($hasTitleLabel -and -not $nearTitle) { continue }
+        if ($score -le 0) { continue }
+        $ranked.Add([ordered]@{
+            block = ''; tag = ''; value = $text; score = $score; source = 'text-heuristic'
+            handle = [string]$row.handle; layer = [string]$row.layer; height = $row.height
+            x = $row.x; y = $row.y
+            reason = ($reason -join ',')
+        })
+    }
+    }
+
+    if ($ranked.Count -eq 0) { return $info }
+    $sorted = @($ranked | Sort-Object -Property @{ Expression = { [int]$_.score }; Descending = $true }, @{ Expression = { [double]$_.height }; Descending = $true }, @{ Expression = { [string]$_.source }; Descending = $false })
     $candidates = New-Object System.Collections.Generic.List[object]
     foreach ($item in $sorted) {
-        if ($candidates.Count -ge 5) { break }
-        $candidates.Add([ordered]@{ block = [string]$item.block; tag = [string]$item.tag; value = [string]$item.value })
+        if ($candidates.Count -ge 8) { break }
+        $candidates.Add([ordered]@{
+            block = [string]$item.block; tag = [string]$item.tag; value = [string]$item.value
+            source = [string]$item.source; score = [int]$item.score
+            handle = [string]$item.handle; layer = [string]$item.layer; height = [double]$item.height
+            x = if ($null -ne $item.x) { [double]$item.x } else { $null }
+            y = if ($null -ne $item.y) { [double]$item.y } else { $null }
+            reason = [string]$item.reason
+        })
     }
     $best = $sorted[0]
     $info['title'] = [string]$best.value
-    $info['titleSource'] = 'block-attr'
+    $info['titleSource'] = [string]$best.source
     $info['titleTag'] = [string]$best.tag
     $info['titleBlock'] = [string]$best.block
     $info['titleCandidates'] = $candidates.ToArray()
@@ -7611,6 +8026,69 @@ function Op-Layouts {
 # parses a CSV exported by cad_bom and sends one row per block reference, so a
 # re-exported CSV can be edited in Excel and written back exactly.
 
+function Op-BomTable {
+    param($App, $a)
+    $doc = Get-AcadDocument -App $App
+    $rows = @()
+    foreach ($row in @($a.rows)) { $rows += ,@($row | ForEach-Object { [string]$_ }) }
+    if ($rows.Count -eq 0) { throw 'bom table needs rows (array of arrays)' }
+    $columns = 0
+    foreach ($row in $rows) { if ($row.Count -gt $columns) { $columns = $row.Count } }
+    if ($columns -eq 0) { throw 'bom table rows are empty' }
+    $insert = [double[]]@(0.0, 0.0, 0.0)
+    if ($null -ne $a.insertion -and @($a.insertion).Count -ge 2) { $insert = [double[]](Pt $a.insertion) }
+    $rowHeight = 8.0
+    if ($null -ne $a.rowHeight) { $rowHeight = [double]$a.rowHeight }
+    $defaultWidth = 30.0
+    if ($null -ne $a.colWidth) { $defaultWidth = [double]$a.colWidth }
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+    }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('(progn')
+    $lines.Add('  (setq *dsh-bt-space* (vla-get-modelspace (vla-get-activedocument (vlax-get-acad-object))))')
+    $lines.Add(('  (setq *dsh-bt-table* (vla-AddTable *dsh-bt-space* (vlax-3d-point {0} {1} 0.0) {2} {3} {4} {5}))' -f
+        $insert[0].ToString($inv), $insert[1].ToString($inv), $rows.Count, $columns,
+        $rowHeight.ToString($inv), $defaultWidth.ToString($inv)))
+    for ($r = 0; $r -lt $rows.Count; $r++) {
+        $lines.Add(('  (vla-SetRowHeight *dsh-bt-table* {0} {1})' -f $r, $rowHeight.ToString($inv)))
+        for ($c = 0; $c -lt $columns; $c++) {
+            $value = ''
+            if ($c -lt $rows[$r].Count) { $value = [string]$rows[$r][$c] }
+            $lines.Add(('  (vla-SetText *dsh-bt-table* {0} {1} {2})' -f $r, $c, (Format-LispString $value)))
+        }
+    }
+    $widths = @()
+    if ($null -ne $a.columnWidths) { $widths = @($a.columnWidths) }
+    for ($c = 0; $c -lt $columns; $c++) {
+        $width = $defaultWidth
+        if ($c -lt $widths.Count -and $null -ne $widths[$c]) { $width = [double]$widths[$c] }
+        $lines.Add(('  (vla-SetColumnWidth *dsh-bt-table* {0} {1})' -f $c, $width.ToString($inv)))
+    }
+    if ($a.layer) {
+        $lines.Add(('  (vl-catch-all-apply (quote vla-put-Layer) (list *dsh-bt-table* {0}))' -f (Format-LispString ([string]$a.layer))))
+    }
+    if ($a.style) {
+        $lines.Add(('  (vl-catch-all-apply (quote vla-put-StyleName) (list *dsh-bt-table* {0}))' -f (Format-LispString ([string]$a.style))))
+    }
+    $lines.Add('  (vla-get-handle *dsh-bt-table*))')
+    $code = $lines -join "`n"
+    $scan = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 60000
+    $handle = ([string]$scan.result).Trim()
+    if (-not $handle) { throw 'AutoCAD did not return a TABLE handle' }
+    return [ordered]@{
+        handle    = $handle
+        rows      = $rows.Count
+        columns   = $columns
+        rowHeight = $rowHeight
+        layer     = if ($a.layer) { [string]$a.layer } else { '0' }
+        style     = if ($a.style) { [string]$a.style } else { '' }
+        insertion = [double[]]@($insert[0], $insert[1])
+        backup    = $backup
+    }
+}
 function Op-BomApply {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
@@ -8389,7 +8867,7 @@ function Invoke-CadRequest {
     # run the operation against it, then restore the previously active drawing.
     $route = $null
     $drawingArg = [string]$a.drawing
-    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
+    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'layer', 'dim', 'title_scan', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'bom_table', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
     $allowRoute = [bool]($drawingArg -and ($routableOps -contains $op))
     if ($allowRoute -and $op -eq 'file') {
         $fileAction = ([string]$a.action).ToLowerInvariant()
@@ -8428,6 +8906,9 @@ function Invoke-CadRequest {
             'lisp' { $data = Op-Lisp $app $a }
             'preview' { $data = Op-Preview $app $a }
             'edit' { $data = Op-Edit $app $a }
+            'layer' { $data = Op-Layer $app $a }
+            'dim' { $data = Op-Dim $app $a }
+            'title_scan' { $data = Op-TitleScan $app $a }
             'undo' { $data = Op-Undo $app $a }
             'review' { $data = Op-Review $app $a }
             'batch_plot' { $data = Op-BatchPlot $app $a }
@@ -8443,6 +8924,7 @@ function Invoke-CadRequest {
             'hatch' { $data = Op-Hatch $app $a }
             'text' { $data = Op-Text $app $a }
             'bom' { $data = Op-Bom $app $a }
+            'bom_table' { $data = Op-BomTable $app $a }
             'standard' { $data = Op-Standard $app $a }
             'layouts' { $data = Op-Layouts $app $a }
             'plot_style' { $data = Op-PlotStyle $app $a }

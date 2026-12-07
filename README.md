@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：34 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：37 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -14,6 +14,9 @@
 | `cad_preview` | 把图纸渲染成 PNG 预览图并返回路径（只读；支持 window 局部裁切与 scale/origin 坐标换算，图纸未修改时相同参数复用缓存，配合 `read_image` 看效果） |
 | `cad_draw` | 一次批量画直线、圆、圆弧、多段线、文字、块、标注 |
 | `cad_edit` | 按句柄或按图层/类型筛选修改属性、移动、复制、旋转、缩放、镜像、删除；一次调用合并成一个撤销步 |
+| `cad_layer` | 批量建层/改色/线宽/线型/冻结锁定/关闭打印，或把 0 层对象整体迁到指定层；支持 dryRun |
+| `cad_dim` | 编辑已有标注：改文字覆盖、改样式、改 DIMSCALE、改箭头类型、更新、设 DIMASSOC=2 更新 |
+| `cad_title` | 识别“线+文字”标题栏里的图名：先块属性，再按图名标签/关键词/字高/位置打分返回候选 |
 | `cad_undo` | 撤销最近的编辑（`_.UNDO`） |
 | `cad_review` | 只读图纸体检，返回按严重程度排序、带示例句柄的问题清单（含文字压线、同半径圆重叠的近似检测；info 提示默认折叠；图纸未修改时复用缓存） |
 | `cad_inspect` | 一次调用返回图纸概览：文件状态、布局、图元/图层统计、图形范围/图幅、体检问题、下一步建议（复用 review 缓存，适合开工前/改图后快速核对） |
@@ -32,11 +35,11 @@
 | `cad_symbol` | 插入 GB 常用符号：表面粗糙度、基准、向视图箭头、剖切符号、中心线标记、形位公差框格、中心孔标记 |
 | `cad_part` | 参数化零件：齿轮、阶梯轴、螺栓/螺母/垫圈/键/销、滚动轴承、弹簧（GB 简化画法，一次出图） |
 | `cad_text` | 批量查找/替换文字（TEXT/MTEXT/块属性），支持正则、统一字高/样式、跨图纸 |
-| `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet），也可从 CSV/Excel 按句柄或图号回写；xlsx 自动识别表头行、展开合并单元格、选工作表 |
+| `cad_bom` | 导出块属性 / AutoCAD 表格为 CSV 或真正的 Excel 工作簿（xlsx，多 sheet，GB 明细表排版），可从 CSV/Excel 按句柄或图号回写，也可把 CSV/XLSX 写成 AutoCAD TABLE（`action=write-table`） |
 | `cad_standard` | GB 图层/线型/标注样式/文字样式模板：检查或一键套用 |
 | `cad_pdf` | PDF 工具（纯 JS）：info / merge / extract / split / rotate（旋转）/ reorder（重排）/ stamp（水印页码）/ cover（封面目录页） |
 | `cad_plot_style` | 打印样式与页面设置：列出/检查/套用 CTB/STB（monochrome 出黑白），可批量处理多张 DWG |
-| `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip；`titleMap`/`titles` 可把标题栏图名写进目录 |
+| `cad_package` | 一键交付包：合并 PDF（默认带封面/目录，可加水印/页码）+ 低版本 DWG（+DXF）+ 字体检查 + 清单 + zip；`titleMap`/`titles` 可覆盖目录，`titleFromTitleBlock` 支持线+文字标题栏启发式识别 |
 | `cad_selftest` | 在临时图纸里自测新建/绘图/查询/编辑/撤销/LISP/预览/另存，不碰你的图纸 |
 | `cad_lisp` | 在当前图纸执行一段 AutoLISP 并取回结果（多步绘图首选）；可传 `file` 直接加载 .lsp，返回真实执行耗时 `acadMs` |
 | `cad_command` | 发送命令行命令并等待执行完成（轮询 CMDACTIVE；只读命令不产生 DWG 备份） |
@@ -710,6 +713,30 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - `/panel` 新增 `drawingThumb`（当前活动图纸 PNG 缩略图）与 `reportEndpoint`；缩略图由后台 worker 用临时副本生成、缓存 5 分钟，`/dsh-auto-cad/thumb` 直接返回 PNG。
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
+
+## v0.24 新功能：图名识别、图层/标注编辑、BOM 表格
+
+针对机械设计流程补的 4 个能力：
+
+1. **标题栏图名自动识别**：`cad_title` 先找标题栏块属性；没有属性块时，扫描 TEXT/MTEXT，按“图名/图纸名称/图样名称”等标签附近、标题关键词（装配图/零件图/减速器/传动/齿轮/箱体…）、字高和长度打分，返回候选和来源。
+   `cad_batch_plot` / `cad_package` 的 `titleFromTitleBlock=true` 已复用这套启发式；对 `10_减速器装配图.dwg` 实测识别为“二级展开式圆柱齿轮减速器”，PDF 书签直接使用。
+2. **`cad_layer`**：批量新建/改色/线宽/线型/冻结/锁定/关闭/打印，或把 0 层对象整体迁层。装配图常用：
+   ```json
+   {"action":"move","from":"0","to":"OUTLINE","dryRun":true}
+   ```
+   确认后再 `dryRun=false`；修改前备份，不自动保存，最后用 `cad_file action=save`。
+3. **`cad_dim`**：编辑已有 DIMENSION，不用重画。支持 `list`、`text`（改值/清覆盖）、`style`（换样式）、`scale`（DIMSCALE）、`arrow`（箭头类型）、`update`、`associate`（DIMASSOC=2 并更新）。DIMFLIPARROW 是 AutoCAD 交互命令，COM 未开放，倒角/翻转箭头仍需在 AutoCAD 里点一次。
+4. **BOM 表格与模板**：
+   - `cad_bom action=extract format=xlsx template=gb` 生成带标题、表头、边框、冻结窗格和横向打印设置的明细表；
+   - `cad_bom action=write-table csv=... dryRun=false` 把 CSV/XLSX 写成真正的 AutoCAD TABLE（可指定插入点/行高/列宽/图层/样式/标题）；
+   - 写回块属性仍用 `action=writeback`。
+
+示例：
+```json
+{"action":"extract","format":"xlsx","template":"gb","title":"减速器明细表","drawingNo":"ZJ-00"}
+{"action":"write-table","csv":"明细表.xlsx","insertion":[20,20],"layer":"BOM","dryRun":true}
+{"action":"text","handles":["2CE"],"text":"100±0.05"}
+```
 
 ## 国标 A1–A4 图纸模板（v0.23）
 
