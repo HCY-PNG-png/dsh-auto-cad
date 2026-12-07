@@ -1,6 +1,6 @@
 # dsh-auto-cad
 
-让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：36 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
+让 DeepSeek Harness 直接操作本机 **AutoCAD 2026**：37 个 `cad_*` 工具覆盖图纸查看与体检、批量绘图与编辑、模型/布局出图与交付包、BOM 与图纸维护，并带一个显示当前任务、最近出图、进度取消和常用命令重跑的面板；另外内置并自动安装 **GB/T 14689 A1–A4 国标图纸模板**，不覆盖用户已有文件。仅支持 Windows，需安装 AutoCAD 2026。
 
 插件不依赖任何原生模块。每次调用把请求写成临时 JSON，用 PowerShell 5.1 或 7 跑 `cad-worker.ps1`，脚本通过 AutoCAD 的 COM 自动化接口（`GetActiveObject("AutoCAD.Application")`）操作图纸，最后输出一行 JSON 给 Host。COM 调用在 AutoCAD 忙时会被系统拒绝，脚本内部会按 `RPC_E_CALL_REJECTED` 自动重试。默认使用常驻 worker 复用进程；`DSH_AUTO_CAD_NO_DAEMON=1` 可退回一次性进程。
 
@@ -18,6 +18,7 @@
 | `cad_dim` | 编辑已有标注：改文字覆盖、改样式、改 DIMSCALE、改箭头类型、更新、设 DIMASSOC=2 更新 |
 | `cad_title` | 识别“线+文字”标题栏里的图名：先块属性，再按图名标签/关键词/字高/位置打分返回候选 |
 | `cad_undo` | 撤销最近的编辑（`_.UNDO`） |
+| `cad_transaction` | 事务式编辑：begin 建撤销标记+备份点，commit 保留，rollback 一次性回滚；工具报错自动 rollback |
 | `cad_inspect` | 一次调用返回图纸概览：文件状态、布局、图元/图层统计、图形范围/图幅、体检问题、下一步建议（体检 + 统计合一，复用 review 缓存，支持 verbose/overlapChecks 等参数） |
 | `cad_batch_plot` | 多图纸批量 1:1 出 PDF、自动裁白边、合并成带书签的交付 PDF（临时副本，不改原图）；`layouts` 可批量出图纸空间布局；`previewPng=true` 可顺带每张图 PNG；`titles`/`titleMap` 可指定书签图名；面板显示实时进度、可取消 |
 | `cad_layout` | 新建 A0–A4 布局（A4 默认纵向，其余横向）、按比例建视口、从图纸空间出 PDF |
@@ -715,6 +716,27 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## v0.26 新功能：事务、错误码、对话框看门狗、集成测试
+
+P2 可靠性/工程化：
+
+- **`cad_transaction`**：多步改图合成一个事务。
+  - `{"action":"begin"}`：创建 AutoCAD `UNDO _Mark` 撤销标记，并保存备份点；
+  - 后续 `cad_draw`/`cad_edit`/`cad_layer`/`cad_dim`/`cad_text` 等修改都在同一事务；
+  - `{"action":"commit"}` 保留修改；`{"action":"rollback"}` 回到 begin 标记；
+  - 事务中任意工具报错时，插件会自动 rollback，并把错误码写进结果；
+  - 同一时间只允许一个事务，事务不自动保存文件。
+- **结构化错误码**：工具错误统一带 `[CODE]` 前缀，例如 `NO_ACTIVE_DOC`、`AUTOCAD_BUSY`、`PDF_BUSY`、`DRAWING_LOCKED`、`LAYER_NOT_FOUND`、`FILE_LOCKED`、`FILE_NOT_FOUND`、`BRIDGE_UNAVAILABLE`、`CAD_ERROR`。Agent 可按 code 选择恢复动作。
+- **COM busy 重试 + 对话框看门狗**：
+  - 只读操作遇到 `AUTOCAD_BUSY` 时会自动执行一次 `recover`（Esc/Enter）再重试；
+  - 后台 `cad-watchdog.ps1` 每 2 秒扫描 AutoCAD 的 `#32770` 对话框，只对“已经在处理作业 / already processing / print job”这类消息框按 OK，不会向命令行发 Esc，避免打断用户正常操作；
+  - 看门狗随插件启动/卸载，父进程退出时也会自行结束。
+- **集成测试**：`scripts/test-worker.mjs` 直接启动 worker server，用临时 DWG 覆盖 connect/new/draw/save_as/query/review/BOM/preview/clear/close。
+  ```powershell
+  npm run test:unit
+  npm run test:worker
+  ```
+
 ## v0.24 新功能：图名识别、图层/标注编辑、BOM 表格
 
 针对机械设计流程补的 4 个能力：
@@ -934,6 +956,6 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 
 ## 安装与卸载
 
-插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`gb-templates.js`、`dsh-version.js`、`parts/`、`templates/`、`cad-worker.ps1`、`gb-uninstall-prompt.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.2（rc 版本不限，见上一节）。
+插件以本地目录形式安装（`plugin_manager` → `install_bundle`，目标为本目录），`index.js`、`client.js`、`pdf-tools.js`、`png-tools.js`、`bom-tools.js`、`gb-templates.js`、`dsh-version.js`、`parts/`、`templates/`、`cad-worker.ps1`、`cad-watchdog.ps1`、`gb-uninstall-prompt.ps1`、`pdf-render.ps1`、`review.lsp`、`notify-pwsh7.ps1`、`cordis.patch.yml`、`scripts/` 和 `locale/`、`icon.svg` 会一起打包。安装后目录被链接进 profile，**移动或删除本目录会让插件失效**。兼容 DSH 0.2.2（rc 版本不限，见上一节）。
 
 在 DSH 的「插件」页面可以停用或移除它；移除后 `cad_*` 工具立即消失，已打开的 AutoCAD 不受影响。

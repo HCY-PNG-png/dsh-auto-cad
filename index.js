@@ -891,8 +891,27 @@ async function callCad(op, args, exec, hardTimeoutMs) {
     recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
     return value
   } catch (error) {
-    recordPanelOperation(op, args, false, Date.now() - started, null, error, exec)
-    throw error
+    let coded = classifyCadError(error)
+    const busyReadOnly = coded.code === 'AUTOCAD_BUSY'
+      && ['query', 'status', 'fingerprint', 'review', 'title_scan', 'bom', 'preview', 'bench', 'thumb', 'template_dir'].includes(op)
+      && !(op === 'preview' && args?.drawingModified === true)
+    if (busyReadOnly) {
+      try {
+        await callCadSilent('recover', {}, exec, 30000)
+        const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
+        const value = { ok: true, ...(payload.data ?? {}) }
+        if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+        if (!Array.isArray(value.warnings)) value.warnings = []
+        value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
+        recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
+        return value
+      } catch (retryError) {
+        coded = classifyCadError(retryError)
+        coded.message += '（已尝试自动恢复并重试一次）'
+      }
+    }
+    recordPanelOperation(op, args, false, Date.now() - started, null, coded, exec)
+    throw coded
   }
 }
 
@@ -902,6 +921,115 @@ async function callCadSilent(op, args, exec, hardTimeoutMs) {
   const value = { ok: true, ...(payload.data ?? {}) }
   if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
   return value
+}
+
+// ----------------------------------------------------- structured CAD errors
+// Every public tool error gets a stable code prefix so an agent can choose a
+// recovery action without guessing from localized AutoCAD text.
+const CAD_ERROR_CODES = [
+  ['PDF_BUSY', /already\s+processing|print\/?publish|print\s+job|打印.*作业|发布.*作业|正在处理.*打印/i],
+  ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
+  ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
+  ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
+  ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
+  ['FILE_LOCKED', /being\s+used\s+by\s+another\s+process|cannot\s+access\s+the\s+file|文件被占用|另一个程序|正在使用/i],
+  ['FILE_NOT_FOUND', /file\s+not\s+found|does\s+not\s+exist|cannot\s+find|不存在|找不到/i],
+  ['BRIDGE_UNAVAILABLE', /DAEMON_UNAVAILABLE|无法启动常驻|worker\s+is\s+unavailable/i],
+  ['AUTOCAD_BUSY', /not\s+accepting\s+automation|CMDACTIVE|busy\s+with\s+an\s+active\s+command|RPC_E|0x80010001|0x8001010A|prompt|dialog|没有返回/i],
+]
+
+function classifyCadError(error) {
+  const message = String(error?.message ?? error ?? '未知错误')
+  let code = typeof error?.code === 'string' ? error.code : ''
+  if (code === 'DAEMON_UNAVAILABLE') code = 'BRIDGE_UNAVAILABLE'
+  if (!code) {
+    for (const [candidate, pattern] of CAD_ERROR_CODES) {
+      if (pattern.test(message)) { code = candidate; break }
+    }
+  }
+  if (!code) code = 'CAD_ERROR'
+  const result = error instanceof Error ? error : new Error(message)
+  result.code = code
+  if (!result.message.startsWith(`[${code}]`)) result.message = `[${code}] ${result.message}`
+  return result
+}
+
+// ----------------------------------------------------------- dialog watchdog
+// A separate tiny PowerShell process watches for AutoCAD's "already processing
+// a print/publish job" message box and presses OK. It only touches that dialog
+// (never the command line), so it cannot interrupt a user's normal command.
+let watchdogProcess = null
+
+function startDialogWatchdog() {
+  if (process.platform !== 'win32' || watchdogProcess) return
+  const script = path.join(packageDir, 'cad-watchdog.ps1')
+  if (!existsSync(script)) return
+  try {
+    watchdogProcess = spawn('powershell.exe', [
+      '-NoProfile',
+      '-ExecutionPolicy', 'Bypass',
+      '-File', script,
+      '-IntervalMs', '2000',
+      '-ParentPid', String(process.pid),
+    ], { stdio: 'ignore', windowsHide: true })
+    watchdogProcess.on?.('exit', () => { watchdogProcess = null })
+    watchdogProcess.on?.('error', () => { watchdogProcess = null })
+  } catch {
+    watchdogProcess = null
+  }
+}
+
+function stopDialogWatchdog() {
+  try { watchdogProcess?.kill() } catch { /* best effort */ }
+  watchdogProcess = null
+}
+// An open transaction is one AutoCAD undo mark. Every tool is wrapped at
+// registration so a failed tool rolls back to that mark automatically.
+const TRANSACTION_STATE_PATH = path.join(tmpdir(), 'dsh-cad-transaction.json')
+let activeTransaction = null
+
+function persistTransaction(tx) {
+  try {
+    if (!tx) {
+      rmSync(TRANSACTION_STATE_PATH, { force: true })
+    } else {
+      writeFileSync(TRANSACTION_STATE_PATH, `${JSON.stringify(tx, null, 2)}\n`, 'utf8')
+    }
+  } catch { /* best effort */ }
+}
+
+async function rollbackActiveTransaction(exec) {
+  const tx = activeTransaction
+  if (!tx) return { rolledBack: false, reason: 'no-active-transaction' }
+  try {
+    const result = await callCadSilent('transaction', {
+      action: 'rollback',
+      drawing: tx.document,
+    }, exec, 60000)
+    activeTransaction = null
+    persistTransaction(null)
+    return { rolledBack: true, result }
+  } catch (error) {
+    activeTransaction = null
+    persistTransaction(null)
+    return { rolledBack: false, error: error.message }
+  }
+}
+
+async function withTransactionGuard(tool, args, exec) {
+  try {
+    return await tool.execute(args, exec)
+  } catch (raw) {
+    const error = classifyCadError(raw)
+    if (activeTransaction && tool.name !== 'cad_transaction') {
+      const rollback = await rollbackActiveTransaction(exec)
+      error.message += rollback.rolledBack
+        ? '（事务已自动回滚到最后一次 begin 的标记）'
+        : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）`
+      error.transactionRolledBack = rollback.rolledBack
+    }
+    throw error
+  }
 }
 
 // ---------------------------------------------------------- drawing caches
@@ -1397,6 +1525,7 @@ function panelSummary(op, args) {
     case 'layer': summary = `图层 ${a.action ?? 'list'}${a.name ? ` ${a.name}` : ''}${a.to ? ` → ${a.to}` : ''}`.trim(); break
     case 'dim': summary = `标注 ${a.action ?? 'list'}`; break
     case 'title_scan': summary = '图名识别'; break
+    case 'transaction': summary = a.action === 'begin' ? '事务开始' : a.action === 'commit' ? '事务提交' : '事务回滚'; break
     case 'batch_plot': {
       const targetCount = (Array.isArray(a.drawings) ? a.drawings.length : 0)
         + (Array.isArray(a.paths) ? a.paths.length : 0)
@@ -6073,6 +6202,72 @@ const tools = [
     execute: (args, exec) => callCad('undo', { steps: args.steps, drawing: args.drawing }, exec),
   },
   {
+    name: 'cad_transaction',
+    description:
+      '事务式编辑：begin 在当前图纸创建一个撤销标记和备份点，之后多次 cad_edit/cad_draw/cad_layer/cad_dim/cad_text 等修改都处于同一事务；'
+      + 'commit 保留全部修改，rollback 一次性撤销到 begin 的标记。任何工具在事务中报错时，插件会自动 rollback，避免半成品修改留在图上。\n'
+      + '同一时间只允许一个事务；begin 已开启时再次 begin 会报错。事务只对当前 AutoCAD 文档有效，且不会自动保存文件。' + SERIAL_RULE,
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['begin', 'commit', 'rollback'],
+        description: 'begin 开启事务；commit 提交；rollback 回滚到 begin 的撤销标记。',
+        required: true,
+      },
+      drawing: {
+        type: 'string',
+        description: 'begin 的可选目标：另一张已打开图纸的名字或路径；commit/rollback 自动使用 begin 时的文档。',
+      },
+    },
+    output,
+    timeoutMs: 90000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      const action = String(args.action ?? '').toLowerCase()
+      if (!['begin', 'commit', 'rollback'].includes(action)) {
+        throw new Error('cad_transaction action 必须是 begin、commit 或 rollback。')
+      }
+      if (action === 'begin') {
+        if (activeTransaction) {
+          throw new Error(`已有进行中的事务（${activeTransaction.id}，文档 ${activeTransaction.document}）；先 commit 或 rollback。`)
+        }
+        const backupDir = await resolveBackupDir(exec)
+        const raw = await callCad('transaction', {
+          action: 'begin',
+          drawing: args.drawing,
+          ...(backupDir ? { backupDir } : {}),
+        }, exec)
+        activeTransaction = {
+          id: `tx-${Date.now()}`,
+          document: raw.document ?? '',
+          path: raw.path ?? '',
+          backup: raw.backup ?? null,
+          startedAt: new Date().toISOString(),
+        }
+        persistTransaction(activeTransaction)
+        return {
+          ...raw,
+          transaction: activeTransaction.id,
+          hint: '事务已开启：后续修改完成后调用 cad_transaction {action:"commit"}；失败可 rollback，工具报错会自动 rollback。',
+        }
+      }
+      if (!activeTransaction) throw new Error('当前没有进行中的事务；先调用 cad_transaction {action:"begin"}。')
+      const tx = activeTransaction
+      const raw = await callCad('transaction', {
+        action,
+        drawing: tx.document,
+      }, exec)
+      activeTransaction = null
+      persistTransaction(null)
+      return {
+        ...raw,
+        transaction: tx.id,
+        backup: tx.backup,
+        hint: action === 'commit' ? '事务已提交；需要落盘时再调用 cad_file action=save。' : '事务已回滚到 begin 的标记。',
+      }
+    },
+  },
+  {
     name: 'cad_inspect',
     description:
       '一次调用返回图纸概览：文件/保存状态、活动布局、图元与图层统计、图形范围/图幅、体检问题（默认复用缓存）和下一步建议。'
@@ -8406,7 +8601,7 @@ const tools = [
   {
     name: 'cad_snapshot',
     description:
-      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/layer/dim/bom 写表格/standard/rename/plot_style/draw/hatch/frame），'
+      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/layer/dim/bom 写表格/transaction/standard/rename/plot_style/draw/hatch/frame），'
       + '并在 .dwg 旁写一份 .json 元数据（源路径、时间、是否有未保存修改、触发工具）；同一个未保存状态不会重复拍快照。\n'
       + 'action="list"：列出当前任务的快照，按图纸分组（含时间、工具、大小）；action="capture"：立即给当前图纸拍一份快照（可带 label）。\n'
       + 'action="restore"：把某份快照恢复回源 DWG。默认 dryRun=true 只预览；dryRun:false 才执行——会先把当前文件再备份一份（label=restore-before），'
@@ -8602,6 +8797,7 @@ export function apply(ctx) {
   // always wins. Installing from the filesystem works even before AutoCAD is
   // started; the profile registry path is added again on cad_status/connect.
   installGbTemplatesFromFilesystem()
+  startDialogWatchdog()
   // Only Windows PowerShell 5.1 present: offer the official PowerShell 7 page.
   if (shouldShowPwsh7Notice()) {
     const timer = setTimeout(() => {
@@ -8618,13 +8814,19 @@ export function apply(ctx) {
   try {
     const dispose = () => {
       stopDaemon()
+      stopDialogWatchdog()
       scheduleGbUninstallPrompt()
     }
     if (typeof ctx.effect === 'function') ctx.effect(() => dispose)
     ctx.on?.('dispose', dispose)
   } catch { /* disposal is best-effort */ }
   for (const tool of tools) {
-    ctx.tools.register({ ...tool, parameters: toParameterSchema(tool.parameters) })
+    const execute = tool.execute
+    ctx.tools.register({
+      ...tool,
+      execute: (args, exec) => withTransactionGuard({ ...tool, execute }, args, exec),
+      parameters: toParameterSchema(tool.parameters),
+    })
   }
   registerPanelRoutes(ctx)
 }

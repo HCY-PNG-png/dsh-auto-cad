@@ -3153,6 +3153,48 @@ function Op-Dim {
     return $data
 }
 
+function Op-Transaction {
+    param($App, $a)
+    $doc = Get-AcadDocument -App $App
+    $action = ([string]$a.action).ToLowerInvariant()
+    if (@('begin', 'commit', 'rollback') -notcontains $action) {
+        throw "transaction action must be begin, commit or rollback (got '$action')"
+    }
+    $backup = $null
+    if ($action -eq 'begin' -and $a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+    }
+    if ($action -eq 'begin') {
+        $code = '(progn (command "_.UNDO" "_Mark") "OK")'
+        $scan = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
+        if (([string]$scan.result).Trim() -ne 'OK') { throw 'AutoCAD did not create the undo mark' }
+        return [ordered]@{
+            action    = 'begin'
+            document  = [string](Com { $doc.Name }).Value
+            path      = [string](Com { $doc.FullName }).Value
+            backup    = $backup
+            undoMark  = $true
+        }
+    }
+    if ($action -eq 'rollback') {
+        $code = '(progn (command "_.UNDO" "_Back") "OK")'
+        $scan = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
+        if (([string]$scan.result).Trim() -ne 'OK') { throw 'AutoCAD did not roll back the undo mark' }
+        return [ordered]@{
+            action    = 'rollback'
+            document  = [string](Com { $doc.Name }).Value
+            path      = [string](Com { $doc.FullName }).Value
+            rolledBack = $true
+        }
+    }
+    return [ordered]@{
+        action    = 'commit'
+        document  = [string](Com { $doc.Name }).Value
+        path      = [string](Com { $doc.FullName }).Value
+        committed = $true
+    }
+}
+
 function Op-Undo {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
@@ -8986,7 +9028,7 @@ function Invoke-CadRequest {
     # run the operation against it, then restore the previously active drawing.
     $route = $null
     $drawingArg = [string]$a.drawing
-    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'layer', 'dim', 'title_scan', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'bom_table', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
+    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'layer', 'dim', 'title_scan', 'transaction', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'bom_table', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
     $allowRoute = [bool]($drawingArg -and ($routableOps -contains $op))
     if ($allowRoute -and $op -eq 'file') {
         $fileAction = ([string]$a.action).ToLowerInvariant()
@@ -9028,6 +9070,7 @@ function Invoke-CadRequest {
             'layer' { $data = Op-Layer $app $a }
             'dim' { $data = Op-Dim $app $a }
             'title_scan' { $data = Op-TitleScan $app $a }
+            'transaction' { $data = Op-Transaction $app $a }
             'undo' { $data = Op-Undo $app $a }
             'review' { $data = Op-Review $app $a }
             'batch_plot' { $data = Op-BatchPlot $app $a }

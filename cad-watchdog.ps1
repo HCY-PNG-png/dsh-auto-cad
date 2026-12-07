@@ -1,0 +1,110 @@
+#requires -Version 5.1
+# dsh-auto-cad dialog watchdog.
+# Every 2 s (default) it looks for an AutoCAD message box whose text says a
+# print/publish job is already processing and presses its OK button through
+# Windows UI Automation. It never sends Esc to the command line, so normal user
+# commands are not interrupted.
+param(
+    [int]$IntervalMs = 2000,
+    [switch]$Once,
+    [string]$ProcessName = 'acad',
+    [string]$LogFile = '',
+    [int]$ParentPid = 0,
+    [switch]$DebugWindows
+)
+
+$ErrorActionPreference = 'SilentlyContinue'
+if (-not $LogFile) { $LogFile = Join-Path $env:TEMP 'dsh-cad-watchdog.log' }
+
+try {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+} catch {
+    exit 0
+}
+
+# Build localized phrases from code points so this script stays ASCII-only.
+$cjkAlreadyProcessing = [string]([char]0x5DF2 + [char]0x7ECF + [char]0x5728 + [char]0x5904 + [char]0x7406)
+$cjkProcessing = [string]([char]0x6B63 + [char]0x5728 + [char]0x5904 + [char]0x7406)
+$cjkPrintJob = [string]([char]0x6253 + [char]0x5370 + [char]0x4F5C + [char]0x4E1A)
+$dialogPattern = '(?i)already\s+processing|print\s+job|' + [regex]::Escape($cjkAlreadyProcessing) + '|' + [regex]::Escape($cjkProcessing) + '|' + [regex]::Escape($cjkPrintJob)
+$cjkOk = [string]([char]0x786E + [char]0x5B9A)
+$cjkYes = [string]([char]0x662F)
+$okPattern = '(?i)^(ok|' + [regex]::Escape($cjkOk) + '|' + [regex]::Escape($cjkYes) + ')$'
+
+function Get-ElementName($element) {
+    try { return [string]$element.Current.Name } catch { return '' }
+}
+
+function Test-Once {
+    $targets = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+    if ($DebugWindows) { Write-Host ("watch targets=" + ($targets -join ',')) }
+    if ($targets.Count -eq 0) { return 0 }
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    if ($null -eq $root) { return 0 }
+    $dismissed = 0
+    $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    if ($DebugWindows) { Write-Host ("watch root windows=" + $windows.Count) }
+    foreach ($window in $windows) {
+        try {
+            $processId = [int]$window.Current.ProcessId
+            if ($DebugWindows) { Write-Host ("watch window pid=$processId class=$($window.Current.ClassName) name=$($window.Current.Name)") }
+            if ($processId -notin $targets) { continue }
+            $className = [string]$window.Current.ClassName
+            if ($className -ne '#32770') { continue }
+            if ($DebugWindows) { Write-Host ("watch dialog pid=$processId class=$className name=$(Get-ElementName $window)") }
+            $texts = New-Object System.Collections.Generic.List[string]
+            $texts.Add((Get-ElementName $window))
+            $descendants = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $actionable = New-Object System.Collections.Generic.List[object]
+            foreach ($item in $descendants) {
+                $name = Get-ElementName $item
+                if ($name) { $texts.Add($name) }
+                if ($name -match $okPattern) { $actionable.Add($item) }
+            }
+            $joined = $texts -join ' '
+            if ($DebugWindows) { Write-Host ("pid=$processId class=$className text=$joined") }
+            if ($joined -notmatch $dialogPattern) { continue }
+            $clicked = $false
+            foreach ($element in $actionable) {
+                try {
+                    $pattern = $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                    $pattern.Invoke()
+                    $clicked = $true
+                    break
+                } catch { }
+                try {
+                    $pattern = $element.GetCurrentPattern([System.Windows.Automation.LegacyIAccessiblePattern]::Pattern)
+                    $pattern.DoDefaultAction()
+                    $clicked = $true
+                    break
+                } catch { }
+            }
+            if (-not $clicked) {
+                try {
+                    $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
+                    $pattern.Close()
+                    $clicked = $true
+                } catch { }
+            }
+            if ($clicked) {
+                $dismissed += 1
+                $line = "$(Get-Date -Format o) dismissed AutoCAD dialog pid=$processId text=$joined"
+                Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+            }
+        } catch {
+            if ($DebugWindows) { Write-Host ("watch error: " + $_.Exception.Message) }
+        }
+    }
+    return $dismissed
+}
+
+if ($Once) {
+    $null = Test-Once
+    exit 0
+}
+while ($true) {
+    $null = Test-Once
+    if ($ParentPid -gt 0 -and $null -eq (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds ([math]::Max(200, $IntervalMs))
+}
