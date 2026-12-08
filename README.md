@@ -129,4 +129,4 @@ node scripts/release.mjs patch --yes   # 真正执行：改版本 → npm test �
 
 ## 许可证
 
-MIT
+本项目采用 **MIT** 许可证开源：可以自由使用、修改、分发和商用，只需保留版权声明与许可声明。完整条款见仓库根目录的 [LICENSE](LICENSE)；`package.json` 的 `"license": "MIT"` 与 GitHub/CNB 两个仓库的许可证设置均为 MIT。
