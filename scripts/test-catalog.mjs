@@ -77,6 +77,9 @@ checkTrue('release helper has no hardcoded GitHub token', !/gh[pousr]_[A-Za-z0-9
 checkTrue('release helper attaches the npm pack tarball', releaseScript.includes('npm pack'))
 checkTrue('release helper uploads the raw tarball (no multipart wrapper)', releaseScript.includes('uploadReleaseAsset') && !releaseScript.includes('FormData'))
 checkTrue('release helper verifies the uploaded asset digest', releaseScript.includes('附件上传校验失败'))
+checkTrue('release helper publishes to GitHub and CNB', releaseScript.includes('cnbApi') && releaseScript.includes('uploadCnbReleaseAsset') && releaseScript.includes('cnb.cool'))
+checkTrue('release helper documents both token sources', releaseScript.includes('CNB_TOKEN') && releaseScript.includes('GITHUB_TOKEN'))
+checkTrue('release helper supports a download verification switch', releaseScript.includes('--verify-download') && releaseScript.includes('下载校验失败'))
 checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
 
 // ------------------------------------------------------------ toolset switch

@@ -114,18 +114,20 @@ npm run test:all              # 离线 + 集成
 - `DSH_AUTO_CAD_WORKER` 可指向别的 worker 脚本（测试/开发用）；`DSH_AUTO_CAD_NO_DAEMON=1` 退回一次性进程；`DSH_AUTO_CAD_SHELL` 可强制 pwsh/powershell。
 - 软件架构速览：[docs/architecture.html](docs/architecture.html)（分层拓扑 + 9 条关键链路，可切浅色/深色，悬停高亮）。
 
-### 发版（tag + GitHub Release 一键完成）
+### 发版（GitHub + CNB 双远端，一条命令同步）
 
 ```powershell
 # 1) 先在 CHANGELOG.md 写好 "## vX.Y.Z ..." 段落并提交（脚本要求工作区干净）
 node scripts/release.mjs patch         # 预演：只做检查（干净树/标签冲突/CHANGELOG/令牌）并打印计划
-node scripts/release.mjs patch --yes   # 真正执行：改版本 → npm test → 提交 → 打 tag → 推送 → npm pack → GitHub Release
+node scripts/release.mjs patch --yes   # 执行：改版本 → npm test → 提交 → 打 tag → 推送两边 → npm pack → 两边各建 Release
 ```
 
-- 版本参数：`patch` / `minor` / `major` / 明确的 `X.Y.Z`。常用开关：`--skip-tests`、`--integration`（额外跑需要 AutoCAD 的集成测试）、`--no-push`（只做本地提交 + tag）、`--no-release`（推送但不建 Release）、`--resume`（推送失败后接着完成）、`--allow-missing-changelog`（用 git log 兜底发布说明）。
-- Release 附件是 `npm pack` 的 tarball（同时打印 SHA256）；令牌优先 `GITHUB_TOKEN` / `GH_TOKEN`，否则复用 `git credential fill`（Git Credential Manager），令牌不落盘、不写进 `.git/config`。
-- 失败不会留下半成品：测试失败会自动还原 `package.json`；提交/标签已建但推送失败时会打印恢复命令，之后跑 `--resume --yes` 即可。
-- 仓库地址从 `git remote get-url origin` 解析（GitHub HTTPS/SSH 均可）；脚本零依赖，Node 20+ 直接运行。
+- 自动识别远端：`github.com` 的remote 发到 GitHub Release，`cnb.cool` 的 remote 发到 CNB Release；只在一边时只发一边。用 `--remote=<name>` 可以只对某个远端发版。
+- 同一份 `npm pack` tarball 上传到所有远端（SHA256 相同），上传后自动比对两边返回的摘要；`--verify-download` 会再把附件下载回来逐个校验字节。
+- 版本参数：`patch` / `minor` / `major` / 明确的 `X.Y.Z`。常用开关：`--skip-tests`、`--integration`（额外跑需要 AutoCAD 的集成测试）、`--no-push`（只做本地提交 + tag）、`--no-release`（推送但不建 Release）、`--resume`（某个远端推送失败后接着完成）、`--allow-missing-changelog`（用 git log 兜底发布说明）。
+- 令牌：GitHub 用 `GITHUB_TOKEN` / `GH_TOKEN`，CNB 用 `CNB_TOKEN`，都没有时复用 `git credential fill`（Git Credential Manager）；令牌不落盘、不写进 `.git/config`。
+- 失败不会留下半成品：测试失败会自动还原 `package.json`；某个远端推送/发版失败只影响它自己，其余远端继续，最后打印恢复命令，`--resume --yes` 可补完。
+- 脚本零依赖，Node 20+ 直接运行；远端地址支持 HTTPS/SSH。
 
 ## 许可证
 
