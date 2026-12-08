@@ -69,8 +69,8 @@ flowchart LR
 
 架构细节（分层拓扑 + 9 条关键链路）见 [docs/architecture.html](docs/architecture.html)：
 
-<p align="center"><img src="docs/architecture-light.png" width="760" alt="dsh-auto-cad 架构图"></p>
-<p align="center"><sub>图片为当前版本 HTML 的静态快照；架构细节与最新版本以 <a href="docs/architecture.html">docs/architecture.html</a> 为准。</sub></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/architecture.png"><img src="docs/architecture-light.png" width="760" alt="dsh-auto-cad 架构图"></picture></p>
+<p align="center"><sub>图片为当前版本 HTML 的静态快照（深色模式自动换用深色版）；架构细节与最新版本以 <a href="docs/architecture.html">docs/architecture.html</a> 为准。</sub></p>
 
 ## 快速开始
 

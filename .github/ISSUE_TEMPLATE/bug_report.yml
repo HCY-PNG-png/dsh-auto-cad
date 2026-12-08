@@ -1,0 +1,70 @@
+name: 问题反馈
+description: 插件报错、工具行为与预期不符、出图/交付结果异常
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请先确认不在 [已知限制](https://github.com/HCY-PNG-png/dsh-auto-cad/blob/master/docs/limits.md) 里。
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本
+      placeholder: v0.38.2
+    validations:
+      required: true
+  - type: input
+    id: dsh
+    attributes:
+      label: DeepSeek Harness 版本
+      placeholder: 0.2.2
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: 系统
+      options:
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+  - type: input
+    id: autocad
+    attributes:
+      label: AutoCAD 版本
+      placeholder: 2026
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 尽量写出完整的工具调用（含参数），以及调用时图纸的状态。
+      placeholder: |
+        1. cad_connect {start:true}
+        2. cad_inspect
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 期望结果与实际结果
+      validations:
+        required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 错误信息或诊断导出
+      description: 面板右上角「导出诊断」可下载环境/worker/最近错误的 JSON；结构化错误码（如 BACKUP_FAILED）请一并贴上。
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我已搜索现有 Issue，确认不是重复问题
+          required: true
+        - label: 反馈内容不包含未脱敏的图纸或客户信息
+          required: true
