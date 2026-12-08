@@ -109,6 +109,14 @@ function assert(condition, message) {
 async function main() {
   console.log('1. connect/start AutoCAD')
   await request('connect', { start: true, visible: true }, 240000)
+  // Snapshot the drawings that were already open before this run. The test may
+  // only ever close files it created itself: closing a user's drawing (even with
+  // discard=true) would silently drop unsaved work.
+  let preRunNames = new Set()
+  try {
+    const preRunList = await request('file', { action: 'list' }, 60000)
+    preRunNames = new Set((preRunList.documents ?? []).map(doc => String(doc.name ?? '').toLowerCase()))
+  } catch { preRunNames = new Set() }
   // K1: the cross-session lock is released when a request finishes, so an idle
   // worker must not keep the lock file. If a concurrent session grabbed it in
   // this window, it must belong to a live process (otherwise it is a stale file
@@ -662,33 +670,55 @@ async function main() {
   assert(empty.total === 0, `clear left ${empty.total} entities`)
 
   console.log('7. close temporary drawing')
-  await request('file', { action: 'close', discard: true })
+  // Close by exact path instead of ActiveDocument: this must be this test's own
+  // drawing and never a user drawing that happens to be active.
+  await request('file', { action: 'close', path: tempDwg, discard: true })
 
   console.log('7b. cad_status/cad_ping answer with no drawing open (P3)')
-  // Only close drawings this run created (their path is under tempDir). Never
-  // close the *active* document blindly: `file close` without a path targets
-  // ActiveDocument and discard=true would silently drop a user's unsaved work.
+  // Safety rules for closing documents at the end of the run:
+  //  - copies under this run's tempDir are ours;
+  //  - an unsaved, unmodified `DrawingN.dwg` is AutoCAD's auto-created blank
+  //    (this build re-creates one when the last drawing closes); it holds no
+  //    user work, so it can be closed;
+  //  - a modified or real drawing is NEVER closed, even with discard=true.
   const isOwnCopy = doc => String(doc?.path ?? '').toLowerCase().startsWith(tempDir.toLowerCase())
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const snapshot = await request('file', { action: 'list' })
-    const own = (snapshot.documents ?? []).filter(isOwnCopy)
-    if (own.length === 0) break
-    try { await request('file', { action: 'close', path: own[0].path, discard: true }, 60000) } catch { break }
+  const isAutoBlank = doc => !doc?.path && doc?.saved !== false && /^Drawing\d+\.dwg$/i.test(String(doc?.name ?? ''))
+  const isClosable = doc => isOwnCopy(doc) || isAutoBlank(doc)
+  const closeDoc = async doc => {
+    try { await request('file', { action: 'close', path: doc.path || doc.name, discard: true }, 60000); return true } catch { return false }
   }
-  const finalList = await request('file', { action: 'list' })
-  const foreign = (finalList.documents ?? []).filter(doc => !isOwnCopy(doc))
-  if (foreign.length > 0) {
-    // Someone has a real drawing open (possibly with unsaved edits). Leave it
-    // alone and skip the no-document assertions instead of discarding their work.
-    console.log(`   (skipped: ${foreign.length} drawing(s) not created by this test are open; they were left untouched)`)
-  } else {
-    const noDocStatus = await request('status', {})
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const snapshot = await request('file', { action: 'list' })
+    const own = (snapshot.documents ?? []).filter(isClosable)
+    if (own.length === 0) break
+    if (!(await closeDoc(own[0]))) break
+  }
+  // Poll briefly for the genuinely empty state: closing the last drawing can
+  // make AutoCAD create a fresh blank one a moment later.
+  let noDocStatus = null
+  let foreign = []
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const snapshot = await request('status', {})
+    if (snapshot.document === null) { noDocStatus = snapshot; break }
+    const listed = await request('file', { action: 'list' })
+    foreign = (listed.documents ?? []).filter(doc => !isClosable(doc))
+    if (foreign.length > 0) break
+    const blank = (listed.documents ?? []).find(isAutoBlank)
+    if (blank && !(await closeDoc(blank))) break
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+  if (noDocStatus) {
     assert(noDocStatus.connected === true, `status with no drawing open reported connected=${JSON.stringify(noDocStatus.connected)}`)
-    assert(noDocStatus.document === null, `status with no drawing open reported a document: ${JSON.stringify(noDocStatus.document)}`)
     assert(/no drawing is open/i.test(String(noDocStatus.note ?? '')), `status note missing: ${JSON.stringify(noDocStatus.note)}`)
     const noDocPing = await request('ping', {})
     assert(noDocPing.connected === true, 'ping with no drawing open did not report connected')
     assert(noDocPing.document === null, `ping with no drawing open reported a document: ${JSON.stringify(noDocPing.document)}`)
+  } else if (foreign.length > 0) {
+    // A real drawing (possibly with unsaved edits) is open: leave it alone and
+    // skip the no-document assertions instead of discarding the user's work.
+    console.log(`   (skipped: ${foreign.length} drawing(s) not created by this test are open; left untouched: ${foreign.map(doc => String(doc.name ?? '')).join(', ')})`)
+  } else {
+    console.log('   (skipped: AutoCAD re-created a blank drawing before the empty state could be observed)')
   }
 
   console.log('ALL WORKER INTEGRATION TESTS PASSED')
