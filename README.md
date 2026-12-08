@@ -152,11 +152,12 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 - 常驻 worker 会缓存已加载脚本：改 `index.js`/`client.js` 后在插件页重载插件；改 `cad-worker.ps1`/`dump.lsp`/`review.lsp` 后等 worker 重启。
 - 集成测试会创建并关闭**临时图纸**，不会碰你的图纸；出图步骤可能触发系统 PDF 阅读器打开测试 PDF，建议无人值守时运行。
-- 发版：`node scripts/release.mjs patch|minor|major`（GitHub + CNB 双远端，自动打 tag、附件校验；详见脚本头部说明）。
+- 发版：`node scripts/release.mjs patch|minor|major`（GitHub + CNB 双远端，自动打 tag、附件校验；升版本时会把本 README 的首屏版本号、version 徽章和「当前版本」一起同步，测试/提交失败会一起还原；详见脚本头部说明）。
 
 ## 版本与更新
 
 - 当前版本：**v0.35.0**（2026-12）
+- 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
