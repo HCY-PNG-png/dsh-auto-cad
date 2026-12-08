@@ -2005,7 +2005,11 @@ function pruneMissingPanelPlots() {
 
 function panelPayload() {
   pruneMissingPanelPlots()
-  maybeRefreshThumb()
+  // The panel hides the 当前图纸 preview when it has nothing recorded, so skip the
+  // worker call behind it too: an empty panel must not touch AutoCAD for a
+  // thumbnail nobody sees.
+  const hasRecords = panelState.plots.length > 0 || panelState.operations.length > 0
+  if (hasRecords) maybeRefreshThumb()
   return {
     ok: true,
     version: currentPluginVersion(),
@@ -2015,7 +2019,7 @@ function panelPayload() {
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
     activeJob: panelActiveJob(),
-    drawingThumb: panelThumbPayload(),
+    drawingThumb: hasRecords ? panelThumbPayload() : null,
     reportEndpoint: PANEL_ROUTES.report,
     rerunEndpoint: PANEL_ROUTES.rerun,
     taskDeleteEndpoint: PANEL_ROUTES.taskDelete,

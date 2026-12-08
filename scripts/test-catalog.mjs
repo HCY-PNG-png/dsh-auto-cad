@@ -184,6 +184,9 @@ checkTrue('plots search matches name, task and layout', clientSource.includes('p
 checkTrue('plots search highlights the hits', clientSource.includes('function Highlight') && clientSource.includes('cadp-mark'))
 checkTrue('plots search offers the cross-task jump', clientSource.includes('在全部任务中查找'))
 checkTrue('plots search clears on Escape', clientSource.includes("event.key === 'Escape' && plotQuery"))
+checkTrue('task bar counts projects, not operations', clientSource.includes('全部 ${tasks.length} 个项目'))
+checkTrue('empty panel hides the drawing preview', clientSource.includes('hasRecords ? h(CurrentDrawingCard'))
+checkTrue('host skips the thumbnail without records', source.includes('const hasRecords = panelState.plots.length > 0 || panelState.operations.length > 0'))
 checkTrue('guide documents the plots search', readFileSync(path.join(root, 'docs/guide.md'), 'utf8').includes('面板出图搜索'))
 
 // ------------------------------------------------- dump.lsp packaging

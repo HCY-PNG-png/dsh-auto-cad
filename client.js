@@ -1076,6 +1076,10 @@ window.__ModuleLoader__.load({
       const dshCheck = data?.dsh && typeof data.dsh === 'object' ? data.dsh : null
       const plots = data?.plots ?? []
       const operations = data?.operations ?? []
+      // The 当前图纸 preview is only useful next to a history. With nothing
+      // recorded (fresh panel, or the last task was deleted) it would be a big
+      // blank card, so the whole section is dropped instead of rendered empty.
+      const hasRecords = plots.length > 0 || operations.length > 0
       const tasks = React.useMemo(() => {
         const seen = []
         const source = Array.isArray(data?.tasks) ? data.tasks : []
@@ -1234,14 +1238,14 @@ window.__ModuleLoader__.load({
             dshCheck && dshCheck.status !== 'ok' ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-error-primary,#dc2626)', marginTop: '5px' } }),
               h('span', null, `DSH 版本检查：${dshCheck.message || '当前 DSH 版本与本插件验证版本不匹配'}`)) : null,
-            h(CurrentDrawingCard, { thumb: drawingThumb }),
+            hasRecords ? h(CurrentDrawingCard, { thumb: drawingThumb }) : null,
             tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
               h('button', {
                 type: 'button',
                 className: taskFilter === 'all' ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
                 onClick: () => setTaskFilter('all'),
                 title: '显示所有任务的操作和出图',
-              }, `全部 ${operations.length} 条`),
+              }, `全部 ${tasks.length} 个项目`),
               tasks.map(task => h('button', {
                 key: task,
                 type: 'button',
