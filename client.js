@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
     const REPORT_ENDPOINT = '/dsh-auto-cad/report'
     const TASK_DELETE_ENDPOINT = '/dsh-auto-cad/task-delete'
     const PDF_PREVIEW_ENDPOINT = '/dsh-auto-cad/pdf-preview'
+    const DIAGNOSTICS_ENDPOINT = '/dsh-auto-cad/diagnostics'
 
     const KIND_LABEL = {
       preview: '预览 PNG',
@@ -142,6 +143,7 @@ window.__ModuleLoader__.load({
 .cadp-row-summary{font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .cadp-row-ms{font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-row-ms-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-row-code{font-size:10px;font-weight:600;letter-spacing:.02em;padding:1px 5px;border-radius:4px;white-space:nowrap;color:var(--dsw-alias-state-error-primary,#dc2626);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent)}
 /* Right end of a timeline row: elapsed time plus the optional rerun button. */
 .cadp-row-end{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0}
 .cadp-row-rerun{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:0 0 auto;padding:0;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,opacity .15s ease}
@@ -280,6 +282,7 @@ window.__ModuleLoader__.load({
       const [confirming, setConfirming] = React.useState(false)
       const [cancelling, setCancelling] = React.useState(false)
       const [exporting, setExporting] = React.useState(false)
+      const [diagnosing, setDiagnosing] = React.useState(false)
       // The id of the operation whose rerun request is in flight (null when
       // idle); one at a time, so every rerun control can be disabled.
       const [rerunning, setRerunning] = React.useState(null)
@@ -412,6 +415,41 @@ window.__ModuleLoader__.load({
         }
       }, [data])
 
+      // Download a diagnostics bundle: host environment, worker state, panel
+      // route attachment and the recent failed operations (no drawing data).
+      // A blob download works in the web shell and in the desktop shell; when
+      // the host lacks the route the error explains the version mismatch.
+      const downloadDiagnostics = React.useCallback(async () => {
+        setDiagnosing(true)
+        try {
+          const endpoint = typeof data?.diagnosticsEndpoint === 'string' && data.diagnosticsEndpoint
+            ? data.diagnosticsEndpoint
+            : DIAGNOSTICS_ENDPOINT
+          const response = await fetch(endpoint, { cache: 'no-store', credentials: 'same-origin' })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) {
+            const reason = payload?.error
+              || (response.status === 404 ? '当前插件版本不支持导出诊断' : `HTTP ${response.status}`)
+            throw new Error(reason)
+          }
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+          const url = URL.createObjectURL(blob)
+          const anchor = document.createElement('a')
+          anchor.href = url
+          anchor.download = `dsh-auto-cad-diagnostics-${stamp}.json`
+          document.body.appendChild(anchor)
+          anchor.click()
+          anchor.remove()
+          window.setTimeout(() => URL.revokeObjectURL(url), 4000)
+          setNotice('诊断信息已导出：环境、worker 状态、面板路由与最近错误')
+        } catch (diagnosticsError) {
+          setNotice(`导出诊断失败：${diagnosticsError?.message || '无法连接插件面板接口'}`)
+        } finally {
+          setDiagnosing(false)
+        }
+      }, [data])
+
       // Re-run a recorded operation with the parameters the host logged for it.
       // The panel sends only the operation id; the host decides what may be
       // replayed (`rerunable`) and what a rerun means for each tool. Accepts
@@ -539,7 +577,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, rerunOperation, deleteTask }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask }
     }
 
     function RefreshIcon({ spinning }) {
@@ -921,6 +959,7 @@ window.__ModuleLoader__.load({
             style: { background: operation.ok ? 'var(--dsw-alias-state-success-primary,#16a34a)' : 'var(--dsw-alias-state-error-primary,#dc2626)' },
           }),
           h('span', { className: 'cadp-row-tool' }, operation.tool),
+          !operation.ok && operation.code ? h('span', { className: 'cadp-row-code', title: `错误码 ${operation.code}；摘要里是失败原因` }, operation.code) : null,
           operation.task ? h('span', { className: 'cadp-row-task', title: `任务：${operation.task}` }, operation.task) : null,
           h('span', { className: 'cadp-row-summary', title: operation.summary }, operation.summary)),
         h('div', { className: 'cadp-row-end' },
@@ -945,7 +984,7 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, rerunOperation, deleteTask } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
       // Task whose delete confirmation bar is open (null when closed).
@@ -1069,6 +1108,13 @@ window.__ModuleLoader__.load({
                   disabled: exporting,
                   title: '把面板里的 CAD 调用记录导出成 Markdown 报告（长任务进行中也可以导出已完成的记录）',
                 }, h(ExportIcon, { spinning: exporting }), h('span', null, exporting ? '导出中…' : '导出操作报告')),
+                h('button', {
+                  type: 'button',
+                  className: 'cadp-btn',
+                  onClick: downloadDiagnostics,
+                  disabled: diagnosing,
+                  title: '导出诊断 JSON：环境自检、常驻 worker 状态、面板路由挂载情况与最近失败调用（不包含图纸内容）',
+                }, h(ExportIcon, { spinning: diagnosing }), h('span', null, diagnosing ? '导出中…' : '导出诊断')),
                 h('button', {
                   type: 'button',
                   className: 'cadp-btn cadp-btn-accent',

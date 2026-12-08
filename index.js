@@ -1335,6 +1335,7 @@ const PANEL_ROUTES = {
   rerun: '/dsh-auto-cad/rerun',
   taskDelete: '/dsh-auto-cad/task-delete',
   pdfPreview: '/dsh-auto-cad/pdf-preview',
+  diagnostics: '/dsh-auto-cad/diagnostics',
 }
 
 let pluginVersion = 'unknown'
@@ -1808,6 +1809,7 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
       layout: args?.layout ?? null,
       rerunable: Boolean(rerunArgs),
       ...(rerunArgs ? { args: rerunArgs } : {}),
+      ...(ok ? {} : { code: error?.code ?? null }),
     }
     panelState.operations.unshift(operation)
     panelState.operations = panelState.operations.slice(0, PANEL_OPERATION_LIMIT)
@@ -2011,6 +2013,7 @@ function panelPayload() {
     rerunEndpoint: PANEL_ROUTES.rerun,
     taskDeleteEndpoint: PANEL_ROUTES.taskDelete,
     pdfPreviewEndpoint: PANEL_ROUTES.pdfPreview,
+    diagnosticsEndpoint: PANEL_ROUTES.diagnostics,
     taskCommands: panelTaskCommands(),
     tasks: panelTaskList(),
     operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
@@ -2034,6 +2037,82 @@ function panelPayload() {
       tocEntries: plot.tocEntries ?? null,
       thumbnail: Boolean(plot.thumbnail),
     })),
+  }
+}
+
+function panelDiagnosticsPayload() {
+  const environment = probeHostEnvironment()
+  const routesPath = path.join(panelDir, 'panel-routes.json')
+  let routes = null
+  try { routes = JSON.parse(readFileSync(routesPath, 'utf8')) } catch { routes = null }
+  const recentErrors = panelState.operations
+    .filter(item => item.ok !== true)
+    .slice(0, 20)
+    .map(item => ({
+      at: item.at,
+      tool: item.tool,
+      task: item.task ?? null,
+      code: item.code ?? null,
+      ms: item.ms,
+      summary: String(item.summary ?? '').slice(0, 300),
+    }))
+  const hints = []
+  if (!environment.ok) hints.push('host environment has blocking issues; fix the error-level items in host.issues first')
+  if (routes && routes.ok === false) hints.push('panel routes were not attached to the web carrier; reload the plugin after the carrier started')
+  if (!routes) hints.push('no panel-routes.json yet; the panel has not been opened/reloaded in this process')
+  if (daemon.stderr) hints.push('the warm worker wrote to stderr; see daemon.stderrTail')
+  if (recentErrors.length > 0) hints.push('failed calls are listed in recentErrors; the code prefix identifies the recovery action')
+  return {
+    ok: true,
+    generatedAt: new Date().toISOString(),
+    plugin: {
+      version: currentPluginVersion(),
+      packageDir,
+      workerScript: workerPath,
+      workerExists: existsSync(workerPath),
+      dumpScript: path.join(packageDir, 'dump.lsp'),
+      dumpExists: existsSync(path.join(packageDir, 'dump.lsp')),
+      reviewScript: path.join(packageDir, 'review.lsp'),
+      reviewExists: existsSync(path.join(packageDir, 'review.lsp')),
+      toolset: (process.env.DSH_AUTO_CAD_TOOLSET ?? 'full').trim() || 'full',
+      registeredTools: selectedTools().length,
+    },
+    dsh: DSH_CHECK,
+    host: environment,
+    daemon: {
+      state: daemon.child ? 'running' : 'idle',
+      disabled: daemon.disabled === true,
+      childPid: daemon.child?.pid ?? null,
+      everResponded: daemon.everResponded === true,
+      pending: daemon.pending.size,
+      stderrTail: String(daemon.stderr ?? '').slice(-2000),
+    },
+    panel: {
+      currentTask: panelState.currentTask ?? null,
+      taskCount: panelTaskList().length,
+      operationCount: panelState.operations.length,
+      plotCount: panelState.plots.length,
+      routes,
+      routesPath,
+      statePath: panelStatePath,
+    },
+    workspace: (() => {
+      try {
+        const dir = resolveWorkspaceDir()
+        return { dir, root: path.join(dir, outputRootName()) }
+      } catch {
+        return { dir: null, root: null }
+      }
+    })(),
+    node: {
+      version: process.versions.node,
+      platform: process.platform,
+      arch: process.arch,
+      pid: process.pid,
+      tmpdir: tmpdir(),
+    },
+    recentErrors,
+    hints,
   }
 }
 
@@ -2247,6 +2326,13 @@ function registerPanelRoutes(ctx) {
         resource: async () => panelJson(panelPayload()),
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.diagnostics,
+        resource: async () => panelJson(panelDiagnosticsPayload()),
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板诊断路由注册失败：${error.message}`) }
     try {
       disposers.push(webServer.register({
         kind: 'exact',
@@ -2496,8 +2582,6 @@ const output = {
   schema: { type: 'object' },
   render: renderResult,
 }
-
-const SERIAL_RULE = 'AutoCAD 一次只能处理一个自动化调用，本工具会与其他 cad_* 调用排队执行。'
 
 /**
  * Convert the concise property maps below to the raw JSON Schema expected by
@@ -5405,10 +5489,7 @@ function buildPreviewMapping(preview) {
 const tools = [
   {
     name: 'cad_connect',
-    description:
-      '连接本机 AutoCAD 2026。默认只附着到正在运行的实例；传 start=true 才在找不到实例时启动 AutoCAD（约 20-40 秒）。'
-      + '成功时返回应用版本、当前图纸信息、已打开图纸列表和常用系统变量。其他 cad_* 工具都要求已连接。'
-      + '如果其他 cad_* 工具报"不接受自动化调用"（AutoCAD 停在命令提示符上），插件会在下一次调用时自动尝试按 Esc 恢复；recover=true 仍可手动强制解卡（Esc 之外再补一次 Enter，可关掉“已经在处理作业”这类消息框）。',
+    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 可在未运行时启动（约 20-40 秒）；recover=true 会抢前台按 Esc/Enter 解开卡住的命令或对话框。',
     parameters: {
       start: {
         type: 'boolean',
@@ -5416,11 +5497,11 @@ const tools = [
       },
       recover: {
         type: 'boolean',
-        description: '为 true 时先把 AutoCAD 窗口切到前台，按 Esc 结束卡住的命令，再补一次 Enter 关掉“已经在处理作业”之类的消息框，然后连接。会短暂抢占前台焦点。',
+        description: '为 true 时抢前台按 Esc/Enter 解锁卡住的命令或对话框。',
       },
       acadPath: {
         type: 'string',
-        description: '可选的 acad.exe 完整路径，用于指定安装位置启动，例如 D:\\Program Files\\AutoCAD 2026\\acad.exe。不传则通过 COM 启动。',
+        description: 'acad.exe 完整路径（未运行时启动用）。',
       },
       visible: {
         type: 'boolean',
@@ -5448,13 +5529,7 @@ const tools = [
   },
   {
     name: 'cad_status',
-    description:
-      '读取 AutoCAD 当前状态并做环境自检，只读不改图。已连接时返回：版本、活动图纸的名称/路径/是否已保存、'
-      + '模型空间与图纸空间图元数、图层/块/样式数量、布局列表、所有已打开的图纸、常用系统变量和图形范围。'
-      + 'environment 字段给出运行环境结论：ok、issues（每项含 level/code/message）、host（系统/PowerShell/插件文件/临时目录）、'
-      + 'dsh（当前 DSH 版本、本插件验证版本、是否兼容）、'
-      + 'os、autocad（是否安装、安装记录、ProgID、是否在运行），以及 gbTemplates（国标 A1–A4 模板的安装/跳过情况）。'
-      + 'AutoCAD 没运行或没安装时本工具不报错，而是返回 connected=false 以及具体问题与处理建议——排查环境先调它。',
+        description: '只读查看 AutoCAD 状态与环境自检：版本、当前图纸/布局、图元与命名对象统计、已打开图纸、常用变量、图形范围、GB 模板状态；未连接或未安装时返回 connected=false 与处理建议。排查环境先调它。',
     parameters: {},
     output,
     timeoutMs: 60000,
@@ -5490,16 +5565,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-    description:
-      '读取图纸内容。what 决定返回什么：layers（图层属性，含 ACI 颜色、线型、线宽 lineweight/lineweightMm、冻结/锁定/关闭/打印）、'
-      + 'entities（图元及其几何，含 handle 与 index）、count（按类型和图层统计数量）、'
-      + 'text（按关键字查文字，含 handle 和位置）、bbox（按 handles 查包围盒）、blocks（块定义）、styles（文字/标注/线型样式）、variables（系统变量）、extents（图形范围）。'
-      + 'entities 默认返回 100 条，用 limit/offset 翻页，结果里 truncated 与 nextOffset 表示还有更多；'
-      + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。\n'
-      + 'entities/count/text 从 v0.28 起基于 worker 内的整图 LISP dump 缓存（dump.lsp），不再逐图元 COM 读取；图纸修改后自动重新 dump。'
-      + 'entities 可加 bbox:true 为每个图元附加包围盒 [minX,minY,maxX,maxY]，或用 window=[x0,y0,x1,y1] 只返回包围盒与窗口相交的图元（自动启用 bbox；用批量 LISP 取包围盒，比 v0.27 快）；'
-      + 'what="bbox" 必须传 handles（1–500 个句柄），直接返回这些图元的包围盒。\n'
-      + '同一张图未修改时相同查询会复用缓存（cache.hit=true）；改图后自动失效，refresh=true 可强制重查。',
+        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer 过滤、bbox:true 与 window 区域；text 支持 contains 与分页。实体读取走 worker 内 LISP dump 缓存，改图后自动失效；refresh=true 跳过缓存。',
     parameters: {
       what: {
         type: 'string',
@@ -5509,7 +5575,6 @@ const tools = [
       },
       layer: {
         type: 'string',
-        description: 'entities 的图层过滤，精确匹配图层名。',
       },
       type: {
         type: 'string',
@@ -5528,7 +5593,7 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=bbox 时要查包围盒的实体句柄列表（1–500 个）；来自 cad_query entities 或 cad_inspect issues 的 samples。',
+        description: '1–500 个实体句柄（来自 cad_query/cad_inspect）。',
       },
       bbox: {
         type: 'boolean',
@@ -5541,18 +5606,14 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '查询的布局名，默认 Model（模型空间）。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
       limit: {
         type: 'integer',
-        description: 'entities/text 返回条数上限，默认 100，最大 1000。',
       },
       offset: {
         type: 'integer',
-        description: 'entities/text 的起始偏移，用于翻页，默认 0。',
       },
       refresh: {
         type: 'boolean',
@@ -5600,22 +5661,7 @@ const tools = [
   },
   {
     name: 'cad_draw',
-    description:
-      '在模型空间或指定布局批量创建图元，返回每个图元的句柄；单个图元失败不会中断同批其他图元。坐标为图纸单位（机械图通常为毫米）。\n'
-      + '每个 entity 用 type 区分其余字段：\n'
-      + '- line {start:[x,y], end:[x,y]}\n'
-      + '- circle {center:[x,y], radius}\n'
-      + '- arc {center:[x,y], radius, startAngle, endAngle, angleUnit:"deg"|"rad"}\n'
-      + '- polyline {points:[[x,y],…], closed?, width?}\n'
-      + '- text {text, position:[x,y], height, rotation?(度), style?, align?:"left"|"center"|"right"|"middle"}\n'
-      + '- mtext {text, position:[x,y], width, height?, rotation?(度)}\n'
-      + '- point {position:[x,y]}\n'
-      + '- block {name, position:[x,y], scale?, rotation?(度)}\n'
-      + '- dim {kind, …}：aligned 用 p1,p2,textPosition；linear 用 p1,p2,dimLinePoint,rotation?（度）；'
-      + 'radial 用 center,chordPoint,leaderLength?；diametric 用 chordPoint,farChordPoint,leaderLength?；'
-      + 'angular 用 vertex,p1,p2,textPosition；arc 用 center,p1,p2,textPosition。可选 dimStyle。\n'
-      + '通用可选字段：layer（图层，不存在会自动创建）、layerColor（新图层 ACI 颜色 1-255）、color（图元 ACI 颜色）、linetype、lineweight。'
-      + SERIAL_RULE,
+        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim（dim 支持 aligned/linear/radial/diametric/angular/arc）；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间。',
     parameters: {
       entities: {
         type: 'array',
@@ -5625,10 +5671,8 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '目标布局名，默认 Model（模型空间）。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -5646,17 +5690,7 @@ const tools = [
   },
   {
     name: 'cad_command',
-    description:
-      '向 AutoCAD 命令行发送一个或多个命令并等待其执行结束（轮询 CMDACTIVE）。命令名用英文并加下划线前缀以避开中文版命令别名，'
-      + '例如 "_.ZOOM _E"、"_.PURGE _A"、"_.REGEN"。'
-      + '发送前会做交互命令预检：不带参数的 "_.ZOOM"、"_.PLINE"、会弹对话框的 "_.EXPORT"/"_.LAYER" 等会直接报错并给出替代方案，'
-      + '不会再干等超时。如果命令仍然卡在提示符上，调用会在超时后被中止并留下恢复标记，下一次 cad_* 调用会自动按 Esc 恢复。'
-      + '要执行多步绘图逻辑，用 cad_lisp，而不是把命令串起来。'
-      + '能不用命令就不用：优先 cad_draw 与 cad_file。'
-      + 'variables 可在执行期间临时设置系统变量（如 {"FILEDIA":0,"CMDECHO":0}），结束后自动恢复原值。\n'
-      + '只读命令（ZOOM/PAN/REGEN/LIST/DIST/ID/AREA/DBLIST/STATUS/TIME/HELP）不会创建 DWG 备份/快照，也不会刷备份 warning；'
-      + '混入修改类命令或显式 noBackup=true 时按修改类处理。\n'
-      + '不要用 cad_command 执行 (load "文件")：SECURELOAD=1 时会被静默拦截，请用 cad_lisp 执行代码或按文件加载。' + SERIAL_RULE,
+        description: '向 AutoCAD 命令行发送命令并等待 CMDACTIVE 归零；会自动预检交互命令/对话框并给出替代方案。只读命令免备份，variables 可临时改变量。多步逻辑用 cad_lisp，优先 cad_draw/cad_file。',
     parameters: {
       commands: {
         type: 'array',
@@ -5707,13 +5741,7 @@ const tools = [
   },
   {
     name: 'cad_lisp',
-    description:
-      '在当前图纸里执行一段 AutoLISP 并取回结果；也可以传 file 直接加载一个 .lsp 文件。比 cad_command 可靠：源码写成临时文件后由 LISP 的 `load` 执行，'
-      + '脚本会临时把 SECURELOAD 设为 0 并在执行后立刻还原（AutoCAD 的 Document.SetVariable 改不了这个变量，只有 LISP 的 setvar 可以）；'
-      + '整段代码用一个 `vl-catch-all-apply` 包住，语法或运行时错误会作为工具错误返回具体信息和行位置，而不是静默失败。\n'
-      + '源码以 GBK(ANSI_936) 写入，中文注释和字符串可以正常使用。多步绘图、批量改属性、遍历实体等一次就能做完，'
-      + '比逐条发命令快得多。返回里的 acadMs 是 LISP 在 AutoCAD 内的真实执行毫秒（elapsedMs 与它相同，overheadMs 是工具/IO 开销）。\n'
-      + '注意：代码里不要调用需要用户输入的命令（如不带参数的 `zoom`、`pline`），那会让 AutoCAD 停在提示符上直到调用被中止。' + SERIAL_RULE,
+        description: '执行 AutoLISP（内联 code 或 file=.lsp）并取回结果；临时 SECURELOAD=0、vl-catch-all-apply 包裹，错误带位置；返回 acadMs。多步绘图/批量改属性/遍历实体一次做完。不要调用需要交互输入的命令。',
     parameters: {
       code: {
         type: 'string',
@@ -5721,7 +5749,7 @@ const tools = [
       },
       file: {
         type: 'string',
-        description: '要加载的 .lsp 文件路径（相对路径按会话工作区解析）；用 SECURELOAD=0 的包装执行 load，适合跑 build 生成的 LSP。与 code 二选一。',
+        description: '.lsp 文件路径（与 code 二选一）。',
       },
       timeoutSeconds: {
         type: 'integer',
@@ -5753,15 +5781,7 @@ const tools = [
   },
   {
     name: 'cad_preview',
-    description:
-      '把图纸渲染成 PNG 预览图并返回文件路径，用来“看”画得对不对。默认渲染当前模型空间的图形范围（自动缩放），'
-      + '也可以 view="display" 渲染当前视图；目前只支持模型空间（layout 参数只接受 Model）。PNG 由 AutoCAD 自带的 PublishToWeb PNG.pc3 出图，不依赖外部工具。\n'
-      + '预览是只读的：不改图形内容，也不会把已保存的图纸标记成已修改（走命令行 -PLOT 且不保存页面设置）。\n'
-      + '坐标换算：返回 `extents`、`scale`（px/mm）和 `origin`（图像左上角对应的图纸坐标）；像素换图纸坐标：'
-      + 'px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。\n'
-      + 'window=[x0,y0,x1,y1]（图纸坐标 mm）只渲染局部：内部按 extents 映射成像素裁切，返回裁切后的 scale/origin；window 仅支持 rotation=0。\n'
-      + '默认 size="auto"（按图幅自动选 hd/fhd/4k），也可指定 preview/hd/fhd/qhd/4k/8k 或用 media 直接指定。\n'
-      + '相对路径会落到当前任务的 中间/（kind="deliverable" 时进 交付/）；不传 path 时自动命名为 预览-<时间>.png。' + SERIAL_RULE,
+        description: '把模型空间渲染成 PNG 预览并返回路径；view=extents/display，window=[x0,y0,x1,y1] 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于像素换算图纸坐标。只读，仅模型空间。',
     parameters: {
       view: {
         type: 'string',
@@ -5770,14 +5790,11 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '要出图的布局名，默认当前布局；目前仅支持 Model（模型空间），图纸空间预览暂不支持。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
       path: {
         type: 'string',
-        description: 'PNG 输出路径；相对路径落到当前任务文件夹，绝对路径原样使用。省略时自动命名。',
       },
       window: {
         type: 'array',
@@ -5796,12 +5813,10 @@ const tools = [
       rotation: {
         type: 'integer',
         enum: [0, 90, 180, 270],
-        description: '页面旋转角度，默认 0；传 window 时只支持 0。',
       },
       kind: {
         type: 'string',
         enum: ['deliverable', 'test'],
-        description: '相对路径的归类：test（默认）进 中间/，deliverable 进 交付/。',
       },
       refresh: {
         type: 'boolean',
@@ -5926,14 +5941,7 @@ const tools = [
   },
   {
     name: 'cad_edit',
-    description:
-      '编辑或删除已有图元（按句柄或按图层/类型筛选）。修改图纸优先用这个工具，而不是重画；句柄来自 cad_query 的 handle 或 cad_inspect 的 samples。\n'
-      + 'action：set（改属性）、delete、move、copy、rotate、scale、mirror。\n'
-      + '- set：props 可含 layer、color（ACI 颜色；256=ByLayer、0=ByBlock）、linetype、lineweight、text（文字内容）、height、rotation（度）。\n'
-      + '- move / copy：displacement=[dx,dy]；copy 会返回新句柄。\n'
-      + '- rotate：base=[x,y]、angle（度）；scale：base、factor；mirror：p1、p2、keepSource（默认 true）。\n'
-      + 'handles 与 filter 二选一；filter={layer,type,limit}（limit 默认 500，超过会报错，需要缩小范围）。\n'
-      + '同一次调用里的修改会合并成一个撤销步，改错了用 cad_undo 一步回退。修改前会自动把当前 DWG 备份到 中间/备份/（可用 DSH_AUTO_CAD_NO_BACKUP=1 关闭）。' + SERIAL_RULE,
+        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles（来自 cad_query/cad_inspect）或 filter={layer,type,limit}。set 可改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步，改前自动备份。',
     parameters: {
       action: {
         type: 'string',
@@ -5948,7 +5956,7 @@ const tools = [
       },
       filter: {
         type: 'object',
-        description: '按条件选择图元：{layer?, type?, limit?}；type 用 line/circle/arc/polyline/text/mtext/block/dimension 等。',
+        description: '筛选 {layer?, type?, limit?}；type 见工具说明。',
         properties: {
           layer: { type: 'string' },
           type: { type: 'string' },
@@ -5957,10 +5965,8 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: 'filter 搜索的布局，默认 Model。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
       props: {
         type: 'object',
@@ -5988,7 +5994,6 @@ const tools = [
       },
       angle: {
         type: 'number',
-        description: 'rotate 的角度（度）。',
       },
       factor: {
         type: 'number',
@@ -6019,11 +6024,7 @@ const tools = [
   },
   {
     name: 'cad_layer',
-    description:
-      '图层批量管理：列表、批量新建/修改颜色/线宽/线型/冻结/锁定/关闭/打印，或把某一层的对象整体迁到另一层（装配图最常用：把 0 层对象迁到 OUTLINE/THIN 等规范层）。\n'
-      + 'action="list" 列出图层；action="create"/"update" 用 layers 数组逐项改属性（不存在则创建）；'
-      + 'action="move" 用 from（默认 "0"）和 to 迁层，可用 handles 只迁指定对象、layout 指定模型/布局。\n'
-      + 'dryRun=true 只统计不修改。修改前自动备份，但不自动保存；需要落盘时再调用 cad_file action=save。' + SERIAL_RULE,
+        description: '图层管理：list；create/update 用 layers 数组批量改颜色/线宽/线型/冻结/锁定/关闭/打印；move 把 from 层对象整体迁到 to 层（可用 handles 限定、dryRun 预览）。修改前备份，不自动保存。',
     parameters: {
       action: {
         type: 'string',
@@ -6065,15 +6066,12 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: 'move/list 的布局，默认 Model。',
       },
       dryRun: {
         type: 'boolean',
-        description: '为 true 时只返回将修改/迁层的数量，不写入。',
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -6106,12 +6104,7 @@ const tools = [
   },
   {
     name: 'cad_dim',
-    description:
-      '编辑已有标注（DIMENSION），不用重画：改文字覆盖值、改标注样式、改全局 DIMSCALE 比例、改箭头样式、更新标注，或设置 DIMASSOC=2 后更新。\n'
-      + 'action="list" 列出标注；action="text" 改文字（text="" 清除覆盖）；action="style" 换标注样式；'
-      + 'action="scale" 设 DIMSCALE（全局，影响未单独覆盖的标注）；action="arrow" 改 Arrowhead1/2Type；'
-      + 'action="update" 重建标注显示；action="associate" 设 DIMASSOC=2 并更新。\n'
-      + '翻转箭头位置属于 AutoCAD 交互命令 DIMFLIPARROW，COM 未开放；需要时可先用本工具改样式/文字，再在 AutoCAD 里执行 DIMFLIPARROW。' + SERIAL_RULE,
+        description: '编辑已有 DIMENSION：list；text 改/清文字覆盖；style 换标注样式；scale 设全局 DIMSCALE；arrow 改箭头；update 重建；associate 设 DIMASSOC=2。翻转箭头（DIMFLIPARROW）需在 AutoCAD 里操作。',
     parameters: {
       action: {
         type: 'string',
@@ -6145,11 +6138,9 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: 'list 的布局，默认 Model。',
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -6183,19 +6174,13 @@ const tools = [
   },
   {
     name: 'cad_title',
-    description:
-      '识别标题栏里的图名，专门处理“线+文字”标题栏（没有属性块，titleMap 只能手填的情况）：扫描所有布局里的块属性，'
-      + '没有属性时在 TEXT/MTEXT 中按“图名/图纸名称/图样名称/标题”等专用标签、标题关键词、字高和位置打分，返回候选及来源；通用“名称/数量”等列标题不参与邻近判定，减少 BOM 表干扰。\n'
-      + '返回 title（建议图名）、titleSource（block-attr 或 text-heuristic）、titleCandidates（含 value/handle/layer/height/reason）。\n'
-      + 'cad_batch_plot/cad_package 的 titleFromTitleBlock=true 已复用这套逻辑，可直接把图名写进 PDF 书签和封面目录。' + SERIAL_RULE,
+        description: '识别标题栏图名：优先块属性，其次对 TEXT/MTEXT 按专用标签、标题关键词、字高与位置打分；返回 title、titleSource、titleCandidates。cad_batch_plot/cad_package 的 titleFromTitleBlock 复用该逻辑。',
     parameters: {
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
       tag: {
         type: 'string',
-        description: '可选：只按这个属性 tag 找图名（有属性块时有效）。',
       },
     },
     output,
@@ -6219,9 +6204,7 @@ const tools = [
   },
   {
     name: 'cad_undo',
-    description:
-      '撤销最近的 AutoCAD 操作。每次 cad_edit 调用会合并成一个撤销步，所以 steps=1 可以整体撤回上一次编辑。'
-      + '只影响当前图纸的撤销栈，不会保存或关闭文件；如果 AutoCAD 停在命令提示符上，下一次调用会自动尝试按 Esc 恢复。' + SERIAL_RULE,
+        description: '撤销最近的 AutoCAD 操作（steps 默认 1）；每次 cad_edit 合并为一步。只作用于当前图纸撤销栈，不保存或关闭文件。',
     parameters: {
       steps: {
         type: 'integer',
@@ -6238,10 +6221,7 @@ const tools = [
   },
   {
     name: 'cad_transaction',
-    description:
-      '事务式编辑：begin 在当前图纸创建一个撤销标记和备份点，之后多次 cad_edit/cad_draw/cad_layer/cad_dim/cad_text 等修改都处于同一事务；'
-      + 'commit 保留全部修改，rollback 一次性撤销到 begin 的标记。任何工具在事务中报错时，插件会自动 rollback，避免半成品修改留在图上。\n'
-      + '同一时间只允许一个事务；begin 已开启时再次 begin 会报错。事务只对当前 AutoCAD 文档有效，且不会自动保存文件。' + SERIAL_RULE,
+        description: '事务式编辑：begin 建撤销标记与备份点，之后的修改同属一个事务；commit 保留，rollback 一次撤销。事务内工具报错会自动回滚。同一时间一个事务，不自动保存文件。',
     parameters: {
       action: {
         type: 'string',
@@ -6251,7 +6231,6 @@ const tools = [
       },
       drawing: {
         type: 'string',
-        description: 'begin 的可选目标：另一张已打开图纸的名字或路径；commit/rollback 自动使用 begin 时的文档。',
       },
     },
     output,
@@ -6304,19 +6283,13 @@ const tools = [
   },
   {
     name: 'cad_inspect',
-    description:
-      '一次调用返回图纸概览：文件/保存状态、活动布局、图元与图层统计、图形范围/图幅、体检问题（默认复用缓存）和下一步建议。'
-      + '体检部分等价于原 cad_review：issues 含 count/samples/建议，支持 minTextHeight、minSize、maxSamples、overlapChecks、verbose；改图后缓存自动失效，refresh=true 强制重扫。\n'
-      + '适合“开工前先了解图纸”或改图后快速复核；比分别调 cad_status + cad_query 更省往返。'
-      + '首次约 1 秒（扫描一次），同一张图未修改时约 0.2 秒返回缓存（cache.hit=true）。' + SERIAL_RULE,
+        description: '一次调用看图纸概览：文件/布局、图元与图层统计、范围/图幅、启发式体检（重复/零长/文字压线/圆重叠等）与下一步建议；支持 minTextHeight/minSize/maxSamples/overlapChecks/verbose/refresh，缓存命中约 0.2 秒。',
     parameters: {
       layout: {
         type: 'string',
-        description: '要检查的布局，默认 Model。',
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
       minTextHeight: {
         type: 'number',
@@ -6396,31 +6369,18 @@ const tools = [
   },
   {
     name: 'cad_batch_plot',
-    description:
-      '批量出图：把一张或多张图纸按 1:1 出成 PDF，自动选比图幅大一号的图纸避免 DWG To PDF 的打印边距裁切，'
-      + '再按图形范围（EXTMIN/EXTMAX）裁掉白边，最后合并成一份带书签的交付 PDF。\n'
-      + 'drawings 传**已打开**图纸的名字（不需要扩展名）；paths 传 DWG 文件路径（会在临时副本上出图，不碰原文件）。两者可以混用。\n'
-      + '每张图先出到 中间/出图-<时间>/（原始 PDF 与 裁切/ 下的单张裁切 PDF），合并结果写入 交付/<name>（默认 批量出图-<时间>.pdf）。\n'
-      + '图幅自动识别：按图形范围匹配 A4–A0（2% 容差），出图时用大一号的图纸；裁切后页面就是图形范围本身。大于 A0 可打印区的图会报错。\n'
-      + 'merge=false 时只出单张裁切 PDF 到 交付/。marginMm 可在裁切时额外留边（默认 0）。\n'
-      + 'previewPng=true 时每张图在出 PDF 后再出一张 PNG（默认 fhd），放在 中间/出图-*/预览/ 下并在结果里返回预览路径，用于目视核对交付件。\n'
-      + 'layouts 模式忽略 previewPng（布局页要 PNG 请用 cad_file export_pdf previewPng 单张出）。\n'
-      + 'titles（数组按顺序）或 titleMap（{文件名或去扩展名: 图名}）可按图纸指定书签/目录标题；titleFromTitleBlock=true 时先读标题栏块属性，读不到再对“线+文字”标题栏做就近图名识别。\n'
-      + '只支持模型空间；出图过程不会保存或修改原图纸（临时副本 + 命令行 -PLOT 不保存页面设置）。',
+        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF；支持 layouts 布局模式、previewPng、marginMm、titles/titleMap/titleFromTitleBlock 书签标题。在临时副本上操作。',
     parameters: {
       drawings: {
         type: 'array',
         items: { type: 'string' },
-        description: '已打开图纸的名字或路径，例如 ["01_输入轴", "07_低速级大齿轮"]。与 paths 至少传一个。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'DWG 文件路径列表；每张图复制到临时目录后在副本上出图，原文件不会被改动。',
       },
       name: {
         type: 'string',
-        description: '合并后的 PDF 文件名，默认 批量出图-<时间>.pdf；相对路径落在当前任务的 交付/。',
       },
       merge: {
         type: 'boolean',
@@ -6428,7 +6388,6 @@ const tools = [
       },
       marginMm: {
         type: 'number',
-        description: '裁切时在图形范围外额外保留的边距（mm），默认 0，最大 20。',
       },
       media: {
         type: 'string',
@@ -6436,12 +6395,11 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '布局名，目前仅支持 Model（模型空间）。布局空间出图请用 layouts。',
       },
       layouts: {
         type: 'array',
         items: { type: 'string' },
-        description: '布局空间批量出图：传 ["all"] 出所有图纸空间布局，或 ["A3-装配图","A4-明细表"] 指定布局名。每张图每个布局一页，合并时按「图纸名 - 布局名」加书签；布局页不做白边裁切（页面就是布局图纸尺寸）。与 model 模式互斥。',
+        description: '布局模式：["all"] 或布局名数组；每布局一页，书签「图纸名 - 布局名」；与模型模式互斥。',
       },
       scale: {
         type: 'string',
@@ -6449,7 +6407,6 @@ const tools = [
       },
       previewPng: {
         type: 'boolean',
-        description: '是否为每张图顺带生成 PNG 预览（默认 false；出 PDF 后同布局再出图，便于目视核对交付件）。',
       },
       previewSize: {
         type: 'string',
@@ -6625,11 +6582,7 @@ const tools = [
   },
   {
     name: 'cad_selftest',
-    description:
-      '在临时图纸里跑一遍插件能力自检：新建、批量绘图、读取图元/句柄、编辑、撤销、执行 AutoLISP、'
-      + 'PNG 预览、（可选）另存 DWG；每步返回 ok/detail，最后关闭临时图纸并切回你原来的图纸。\n'
-      + '不修改、不保存你的任何图纸；测试文件写在临时目录并在结束后删除。环境变动、装完新版本后可用它确认没坏；'
-      + '新建临时图纸在这版 AutoCAD 上约需 30 秒，所以整轮自检通常要 30–40 秒。',
+        description: '在临时图纸上跑插件自检（新建/绘图/查询/编辑/撤销/LISP/预览/可选另存），返回逐步 ok/detail；不碰你的图纸，临时文件用完删除。本版 AutoCAD 新建图约 30 秒，整轮 30–40 秒。',
     parameters: {
       includePreview: {
         type: 'boolean',
@@ -6679,12 +6632,7 @@ const tools = [
   },
   {
     name: 'cad_frame',
-    description:
-      '在当前图纸的模型空间生成 GB 图框和标题栏（A0–A4，横向/纵向），按 scale 自动换算模型尺寸，文字高度也按比例缩放。'
-      + '图框和标题栏几何已与插件内置的 GB-A1–A4 模板统一（GB/T 14689 边距、GB/T 10609.1 180×56 标题栏）。'
-      + '默认插入点在 (0,0)，线框放在 FRAME 层、文字放在 TEXT 层；标题栏可填图名、图号、设计、日期、比例、审核、材料、学校、张次。\n'
-      + '如果当前图纸已经有标题栏（例如从 GB 模板新建的图纸），默认跳过不重复绘制；确实需要再画一层时传 force=true。'
-      + '例如 A3 图幅、1:2 比例会在模型空间画 840×594 的框（打印时正好是 A3）。不修改已有图元，只新增；可以先在空白图纸或副本上试。',
+        description: '生成 GB 图框+标题栏（A0–A4、横/纵），按 scale 换算模型尺寸，标题栏可填图名/图号/设计/日期/比例/审核/材料等；已有标题栏默认跳过，force=true 再画。只新增，不改已有图元。',
     parameters: {
       force: {
         type: 'boolean',
@@ -6693,7 +6641,6 @@ const tools = [
       paper: {
         type: 'string',
         enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
-        description: '图幅，默认 A3。',
       },
       scale: {
         type: 'string',
@@ -6776,11 +6723,7 @@ const tools = [
   },
   {
     name: 'cad_diff',
-    description:
-      '对比两版 DWG 的几何/文字差异，用于改图后核对：新增、删除、修改分别列出，按句柄匹配；只读，先把两份图复制到临时目录再比较，不修改原文件。\n'
-      + 'layout 可传 Model、任意图纸空间布局名，或 "all"（逐个布局对比）；before 与 after 传**文件夹**时按相对文件名成对比较，返回每对摘要、只在一边的文件和差异合计。\n'
-      + 'report=true 生成 HTML 差异报告（目录模式默认生成，单文件默认不生成），mark=true 额外生成 *-差异标记.dwg（在 after 副本上用红色圆/叉标出新增、修改、删除位置，图层 DIF_MARK）。\n'
-      + '典型用法：改图前先另存旧版，改完后调用 before=旧图、after=新图；或 before=旧版目录、after=新版目录。',
+        description: '对比两版 DWG 的新增/删除/修改（按句柄）；layout=Model/布局名/all，before/after 也可传目录按文件配对；report=true 出 HTML 报告，mark=true 生成差异标记 DWG。只读，在副本上比较。',
     parameters: {
       before: {
         type: 'string',
@@ -6792,7 +6735,6 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '要比较的布局：Model（默认）、图纸空间布局名（如 "布局1"）或 "all"；布局不存在会报错并列出可用布局。',
       },
       report: {
         type: 'boolean',
@@ -6964,10 +6906,7 @@ const tools = [
   },
   {
     name: 'cad_layout',
-    description:
-      '管理图纸空间布局与视口，并从布局出 PDF。action=list 查看布局/图纸/打印设备；create 按 A0–A4 新建布局（自动设置 DWG To PDF 和图纸尺寸）；'
-      + 'viewport 在布局里按比例建视口（默认铺满可打印区，目标点为模型范围中心，可锁定）；export 把指定布局按 1:1 出成 PDF。\n'
-      + '视口比例用 scale=1:2 表示打印时模型缩小一半；create 之后通常再调用 viewport，最后 export。当前预览只支持模型空间，布局出图走 export。',
+        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建布局；viewport 按比例建视口；export 按 1:1 出 PDF。预览只支持模型空间，布局出图用 export。',
     parameters: {
       action: {
         type: 'string',
@@ -6977,12 +6916,10 @@ const tools = [
       },
       layout: {
         type: 'string',
-        description: '布局名。create 时作为新布局名（省略则用 CAD-<paper>）；viewport/export 时必填。',
       },
       paper: {
         type: 'string',
         enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
-        description: 'create 的图幅，默认 A3；viewport 时可用于推导默认视口范围。',
       },
       landscape: {
         type: 'boolean',
@@ -7012,7 +6949,6 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'export 的 PDF 路径；相对路径落到当前任务的 交付/ 或 中间/。',
       },
       paperSize: {
         type: 'string',
@@ -7058,11 +6994,7 @@ const tools = [
   },
   {
     name: 'cad_rename',
-    description:
-      '批量重命名。scope="drawing" 重命名当前图纸里的图层/块/文字样式/标注样式/布局；scope="files" 重命名磁盘上的 DWG/DXF/PDF 文件。\n'
-      + '支持两种规则：mapping={旧名:新名} 精确映射，或 rule={find,replace,prefix,suffix} 对名字做字面替换/前后缀。\n'
-      + '默认 dryRun=true，只返回计划不修改；确认后传 dryRun=false 才真正执行。图纸重命名前会自动备份当前 DWG；文件重命名遇到目标已存在、非法文件名或重复目标会拒绝，不会覆盖。\n'
-      + '图纸内重命名不支持名称互换/链式改名（A→B 且 B→C）；先改成临时名再分两步做。文件 scope 的 directory 默认当前工作区，recursive=true 可递归子目录。',
+    description: '批量重命名：scope=drawing 改图层/块/文字样式/标注样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 精确映射或 rule 替换/前后缀；默认 dryRun=true。',
     parameters: {
       scope: {
         type: 'string',
@@ -7090,11 +7022,9 @@ const tools = [
       },
       dryRun: {
         type: 'boolean',
-        description: '默认 true：只预览计划；传 false 才真正改名。',
       },
       directory: {
         type: 'string',
-        description: 'scope=files 的目录；相对路径按当前工作区解析，默认工作区根目录。',
       },
       extensions: {
         type: 'array',
@@ -7103,7 +7033,6 @@ const tools = [
       },
       recursive: {
         type: 'boolean',
-        description: 'scope=files 是否递归子目录，默认 false。',
       },
     },
     output,
@@ -7137,14 +7066,7 @@ const tools = [
   },
   {
     name: 'cad_clean',
-    description:
-      '清理当前图纸（只处理模型空间）：删除完全重合的重复图元、零长度直线、零半径圆/圆弧、空文字（MTEXT 会先去掉格式码），'
-      + '再执行 PURGE（清除未使用的图层、块、线型、文字样式等）和 AUDIT（修复图纸错误）。\n'
-      + '默认直接清理并保存当前 DWG（修改前自动备份到当前任务的 中间/备份/，结果里回传 backup 路径）；'
-      + 'dryRun=true 只统计将删除的数量、不修改图纸；save=false 改内存但不落盘（之后用 cad_file save）。\n'
-      + 'steps 可只跑部分步骤，默认 ["duplicates","zero","text","purge","audit"]。'
-      + '重复判定是严格的：类型、图层、几何（TEXT/MTEXT 还比较内容与字高）都一致才删除，块定义内部与图纸空间不参与。'
-      + '返回清理前后图元数、命名对象数、每类删除数、示例句柄和 purge/audit 结果。' + SERIAL_RULE,
+        description: '清理模型空间：删完全重复图元、零长线、零半径圆/弧、空文字，再 PURGE+AUDIT。默认直接清理并保存（自动备份）；dryRun=true 只统计；steps 可选；重复判定严格。',
     parameters: {
       steps: {
         type: 'array',
@@ -7153,11 +7075,9 @@ const tools = [
       },
       dryRun: {
         type: 'boolean',
-        description: '默认 false（直接清理）；true 只统计将删除的数量，不修改、不保存图纸。',
       },
       save: {
         type: 'boolean',
-        description: '默认 true：清理完保存当前 DWG（清理前会自动备份）；false 只改内存，之后可用 cad_file action=save 落盘。',
       },
     },
     output,
@@ -7173,13 +7093,7 @@ const tools = [
   },
   {
     name: 'cad_hatch',
-    description:
-      '在模型空间创建剖面线/填充，只新增图元，不改已有几何。两种定位方式（二选一）：\n'
-      + 'point=[x,y] 内部点：AutoCAD 自动识别闭合边界，支持由多条线围成的边界和内部孤岛，画剖视图首选；\n'
-      + 'boundary=[句柄] 用一个闭合实体（闭合多段线/圆/椭圆/样条/面域）作边界。\n'
-      + 'pattern 默认 ANSI31（可用 ANSI31/ANSI32/ANSI37/SOLID 等），solid=true 用实体填充（覆盖 pattern）；'
-      + 'scale 图案比例默认 1，angle 角度默认 0（度）；layer 默认 HATCH（不存在自动创建）；color 传 ACI 颜色，省略随层。\n'
-      + 'point 不在任何闭合区域内会直接报错且不改图纸；返回新填充的句柄、数量、图案/比例/角度/图层和模型空间图元数。' + SERIAL_RULE,
+        description: '创建剖面线/填充：point=[x,y] 内部点自动识别闭合边界（含孤岛），或 boundary=[句柄] 用闭合实体；pattern 默认 ANSI31，solid=true 实体填充；可设 scale/angle/layer/color。',
     parameters: {
       point: {
         type: 'array',
@@ -7205,15 +7119,12 @@ const tools = [
       },
       angle: {
         type: 'number',
-        description: '图案角度（度），默认 0。',
       },
       layer: {
         type: 'string',
-        description: '填充图层，默认 HATCH；不存在会自动创建。',
       },
       color: {
         type: 'integer',
-        description: '填充的 ACI 颜色（1-255）；省略则随层。',
       },
     },
     output,
@@ -7242,23 +7153,13 @@ const tools = [
   },
   {
     name: 'cad_symbol',
-    description:
-      '在模型空间插入 GB 常用符号（简化画法，全部是普通可编辑图元）：\n'
-      + '- roughness：表面粗糙度符号（60° 底部尖角、左短右长，符号高 = 1.4 × 文字高）。variant="removed"（默认，去除材料，加底部短划线）| "basic"（基本符号）| "none"（不去除材料，加小圆）；value 写数值（默认 "Ra 6.3"，如 "Rz 3.2"）；annotate=true（默认）时在长边加横线并写数值。\n'
-      + '- datum：基准符号（三角形 + 引出线 + 方框字母），label 默认 "A"；filled=true 时三角形用实体填充，默认空白三角形（GB 允许）。\n'
-      + '- viewArrow：向视图箭头（粗箭杆 + 实心箭头 + 字母）。\n'
-      + '- sectionArrow：剖切符号（粗剖切短线 + 投射方向箭头 + 字母）。\n'
-      + '- centerMark：中心线交叉标记。\n'
-      + '- tolerance：形位公差框格（GB/T 1182 简化线画符号）。symbol 选公差项目（straightness/flatness/roundness/cylindricity/parallelism/perpendicularity/angularity/position/concentricity/symmetry/runout/totalRunout，也接受中文名），value 写公差值（如 "0.02"、"Φ0.03"），datums 最多 3 个基准字母（如 ["A","B"]），leader=true 时在左侧画引出线；position 是框格左下角。\n'
-      + '- centerHole：中心孔标记（十字 + 引出线 + 说明文字），value 可改说明文字（默认 "中心孔 B2/6.3 GB/T 4459.5"）。\n'
-      + 'position 是插入点（符号局部原点；公差框格是框格左下角），rotation 逆时针角度（度），height 是文字高度（mm，默认 3.5；粗糙度符号按 1.4 倍自动放大，公差框格高 = 2 × height）。'
-      + '默认图层：粗糙度/基准/公差 → THIN，箭头/剖切 → OUTLINE，中心标记 → CENTER，可用 layer 覆盖。文字始终保持水平。' + SERIAL_RULE,
+        description: '插入 GB 简化符号：roughness 表面粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记；position/rotation/height 可调，生成普通可编辑图元。',
     parameters: {
       type: {
         type: 'string',
         required: true,
         enum: SYMBOL_TYPES,
-        description: '符号类型：roughness（表面粗糙度）、datum（基准）、viewArrow（向视图箭头）、sectionArrow（剖切符号）、centerMark（中心线标记）、tolerance（形位公差框格）、centerHole（中心孔标记）。',
+        description: '符号类型，见 enum：roughness/datum/viewArrow/sectionArrow/centerMark/tolerance/centerHole。',
       },
       position: {
         type: 'array',
@@ -7267,15 +7168,12 @@ const tools = [
       },
       height: {
         type: 'number',
-        description: '文字高度（mm），默认 3.5，范围 0.5-50；粗糙度符号总高 = 1.4 × height，公差框格高 = 2 × height。',
       },
       rotation: {
         type: 'number',
-        description: '逆时针旋转角度（度），默认 0。',
       },
       layer: {
         type: 'string',
-        description: '覆盖默认图层。',
       },
       label: {
         type: 'string',
@@ -7283,11 +7181,11 @@ const tools = [
       },
       value: {
         type: 'string',
-        description: '粗糙度数值（默认 "Ra 6.3"）/ 形位公差值（如 "0.02"，tolerance 必填）/ 中心孔说明文字；传 "" 可只画符号不写字。',
+        description: '粗糙度值（默认 "Ra 6.3"）/公差值（tolerance 必填）/中心孔文字；"" 只画符号。',
       },
       symbol: {
         type: 'string',
-        description: 'tolerance 的公差项目：straightness/flatness/roundness/cylindricity/parallelism/perpendicularity/angularity/position/concentricity/symmetry/runout/totalRunout，或中文名（直线度/平面度/圆度/圆柱度/平行度/垂直度/倾斜度/位置度/同轴度/对称度/圆跳动/全跳动）。',
+        description: '公差项目：见 enum，也接受中文名（直线度/平面度/…）。',
       },
       datums: {
         type: 'array',
@@ -7400,15 +7298,7 @@ const tools = [
   },
   {
     name: 'cad_part',
-    description:
-      '参数化零件（GB 简化画法，模型空间）：一次调用生成整张零件轮廓，全部是普通可编辑图元。\n'
-      + '- gear：直齿圆柱齿轮端视图——分度圆/齿顶圆/齿根圆、轴孔、轮毂、键槽、中心线、简化梯形齿；params: {module, teeth, pressureAngle, bore, hubDiameter, keyway, keywayWidth, keywayDepth, label}。\n'
-      + '- shaft：阶梯轴侧视图——分段直径/长度、两端倒角、键槽、中心线、可选直径文字；params: {segments:[{diameter,length}], chamfer, centerLine, keyways:[{segment,length,depth,offset}], label}。\n'
-      + '- bolt / nut / washer / key / pin：标准件简化画法；params: {diameter, length, view:"side|top|both"}（washer 用 diameter/thickness/view，key 用 width/height/length，pin 用 diameter/length）。\n'
-      + '- bearing：深沟球轴承简化；params: {bore, outer, width, balls, view:"section|front"}。\n'
-      + '- spring：压缩弹簧简化；params: {wire, meanDiameter, turns, freeLength, endTurns}。\n'
-      + 'position 是零件局部原点在模型空间的插入点（齿轮=中心，阶梯轴=左端面中心，标准件=头部/中心），rotation 逆时针角度，scale 整体比例（默认 1）。\n'
-      + '返回创建数量、句柄和 meta（关键尺寸：分度圆/齿顶圆直径、总长、球数等）。' + SERIAL_RULE,
+        description: '参数化零件（GB 简化画法）：gear 直齿轮、shaft 阶梯轴、bolt/nut/washer/key/pin 标准件、bearing 深沟球轴承、spring 压缩弹簧；params 按类型，position/rotation/scale 定位；返回数量/句柄/meta。',
     parameters: {
       type: {
         type: 'string',
@@ -7427,7 +7317,6 @@ const tools = [
       },
       rotation: {
         type: 'number',
-        description: '逆时针旋转角度（度），默认 0。',
       },
       scale: {
         type: 'number',
@@ -7483,11 +7372,7 @@ const tools = [
   },
   {
     name: 'cad_xref',
-    description:
-      '管理外部参照（XREF）：action="list" 列出参照名/路径/文件是否存在/引用次数；action="bind" 把参照绑定成普通块（names 省略=全部）；'
-      + 'action="repair" 按 mapping={参照名:"新路径"} 修改参照路径（文件不存在只给 warning）；action="pack" 把参照文件复制到目标目录（默认 DWG 同目录的 参照/）并把路径改到副本，避免拷到别人电脑丢参照。\n'
-      + 'drawing 参数可指定另一张已打开的图纸；修改类动作（bind/repair/pack）默认保存，修改前备份到当前任务 中间/备份/。'
-      + '绑定/改路径走 AutoCAD 的 -XREF 命令，个别版本提示序列不同，失败项会逐项返回。' + SERIAL_RULE,
+        description: '管理外部参照：list 列参照/路径/是否存在/引用数；bind 绑定为块；repair 改路径（mapping）；pack 把参照复制到 DWG 同目录的 参照/ 并重指向。修改类默认保存并备份。',
     parameters: {
       action: {
         type: 'string',
@@ -7497,7 +7382,6 @@ const tools = [
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；省略则操作当前图纸。',
       },
       names: {
         type: 'array',
@@ -7514,7 +7398,6 @@ const tools = [
       },
       save: {
         type: 'boolean',
-        description: '修改后是否保存图纸，默认 true；false 只改内存。',
       },
     },
     output,
@@ -7544,10 +7427,7 @@ const tools = [
   },
   {
     name: 'cad_bench',
-    description:
-      '对当前图纸做一组只读性能基准，定位大图到底慢在哪：读取文档信息、一次整图 LISP dump（实体读取的新路径）、逐图元 COM 采样 N 个（默认 500）作对照、'
-      + '以及 dump 缓存命中后的 query entities limit=100/500 与 query count，返回各阶段毫秒、总模型空间图元数和 readPath 摘要。\n'
-      + '不修改、不保存图纸；sample 可调（50–5000）。用于判断是整图 dump/COM 逐图元/体检/出图慢。' + SERIAL_RULE,
+        description: '只读性能基准：文档信息、整图 LISP dump、逐图元 COM 采样 N 个、缓存命中后的 query entities 100/500 与 query count，返回分阶段毫秒、readPath 与瓶颈提示；sample 可调 50–5000。',
     parameters: {
       sample: {
         type: 'integer',
@@ -7555,7 +7435,6 @@ const tools = [
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；省略则测当前图纸。',
       },
     },
     output,
@@ -7583,14 +7462,18 @@ const tools = [
       const per100 = Number(timings.per100EntityMs)
       const dumpMs = Number(timings.entityDumpMs)
       const query500Ms = Number(timings.query500Ms)
+      const numeric = (value) => {
+        const parsed = Number(value)
+        return Number.isFinite(parsed) ? parsed : null
+      }
       const readPath = Number.isFinite(dumpMs) && Number.isFinite(query500Ms)
         ? {
           entityDumpMs: dumpMs,
-          entityDumpRows: Number(timings.entityDumpRows ?? 0) || null,
-          entityDumpLispMs: Number(timings.entityDumpLispMs ?? 0) || null,
+          entityDumpRows: numeric(timings.entityDumpRows),
+          entityDumpLispMs: numeric(timings.entityDumpLispMs),
           query500Ms,
-          queryCountMs: Number(timings.queryCountMs ?? 0) || null,
-          per100EntityMs: Number.isFinite(per100) ? per100 : null,
+          queryCountMs: numeric(timings.queryCountMs),
+          per100EntityMs: numeric(timings.per100EntityMs),
         }
         : null
       let hint
@@ -7615,14 +7498,7 @@ const tools = [
   },
   {
     name: 'cad_fonts',
-    description:
-      '检查当前图纸的文字样式引用的字体是否存在于本机，并报告每个样式的字体文件、类型（SHX/TrueType/默认）、解析到的路径、是否缺失、'
-      + '以及缺失样式被多少图元引用。查找顺序：AutoCAD 支持路径（含 AutoCAD fonts 目录）→ Windows Fonts → 注册表字体族名；'
-      + 'SHX 无扩展名（如 "txt"）会按 .shx 解析。\n'
-      + '默认只读（fix=false）。fix=true 时可替换缺失字体：mapping={"缺失字体文件名或族名":"替换字体"} 精确指定，'
-      + '未指定时自动回退（SHX→FONTALT/simplex/txt，大字体→gbcbig/chineset，TrueType→simsun/arial）；'
-      + '修改前自动备份当前 DWG，save 默认 true 会保存（save=false 只改内存）。\n'
-      + '这是图纸换电脑后文字变“问号”的最常见原因：先跑一次只读检查，确认后再 fix=true。' + SERIAL_RULE,
+        description: '检查文字样式字体是否本机存在（SHX/TrueType/默认、缺失样式引用数）；fix=true 可替换缺失字体（mapping 或自动回退 SHX→simplex/txt、大字体→gbcbig、TrueType→simsun）；改前备份。',
     parameters: {
       fix: {
         type: 'boolean',
@@ -7630,11 +7506,10 @@ const tools = [
       },
       save: {
         type: 'boolean',
-        description: 'fix=true 时默认 true：替换后保存当前 DWG；false 只改内存。',
       },
       mapping: {
         type: 'object',
-        description: '精确替换表 {缺失字体: 替换字体}，例如 {"hztxt.shx":"gbcbig.shx","宋体":"simsun.ttc"}；键大小写不敏感。',
+        description: '替换表 {缺失字体: 替换字体}；键大小写不敏感。',
       },
     },
     output,
@@ -7649,37 +7524,26 @@ const tools = [
   },
   {
     name: 'cad_batch_attr',
-    description:
-      '批量修改多张 DWG 的标题栏/明细表块属性（模型空间）。paths 传 DWG 文件路径（相对路径按当前工作区解析），'
-      + 'drawings 传已打开的图纸名；两者可混用。attributes 是 {属性tag: 新值} 映射，值支持占位符：'
-      + '{filename} 文件名（含扩展名）、{stem} 去扩展名、{index} 第几个文件（1 起）、{date} yyyy-MM-dd、{time} HHmmss、'
-      + '{datetime} yyyyMMdd-HHmmss、{dir} 所在文件夹名。\n'
-      + 'block 可指定块名；省略时自动识别“含任一目标属性”的块，若一张图里有多个候选块会报错并列出候选，需要显式传 block。\n'
-      + '默认 dryRun=true：只扫描每个文件的块、属性旧值和新值；dryRun=false 才写入并保存，每个文件修改前自动备份到当前任务的 中间/备份/。'
-      + '工具自己打开的图纸在保存后自动关闭；如果文件已经在 AutoCAD 中打开且有未保存修改，保存时会连同这些修改一起保存（会给出警告）。' + SERIAL_RULE,
+        description: '批量修改多张 DWG 的标题栏/明细表块属性（模型空间）：paths/drawings、attributes={tag:值} 支持 {filename}/{stem}/{index}/{date}/{time}/{datetime}/{dir} 占位符；block 可限定；默认 dryRun=true。',
     parameters: {
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'DWG 文件路径列表；相对路径按会话工作区解析。与 drawings 至少传一个。',
       },
       drawings: {
         type: 'array',
         items: { type: 'string' },
-        description: '已打开图纸的名字或路径。',
       },
       block: {
         type: 'string',
-        description: '块名（大小写不敏感）；省略时自动识别标题栏块。',
       },
       attributes: {
         type: 'object',
         required: true,
-        description: '要修改的属性 {tag: 新值}，例如 {"TITLE":"减速器装配图","DWGNO":"ZJ-00","DATE":"{date}"}。',
+        description: '属性 {tag: 新值}，值支持 {filename}/{date} 等占位符。',
       },
       dryRun: {
         type: 'boolean',
-        description: '默认 true：只预览每个文件的旧值→新值；false 才写入并保存。',
       },
     },
     output,
@@ -7716,12 +7580,7 @@ const tools = [
   },
   {
     name: 'cad_text',
-    description:
-      '批量查找/替换文字（模型空间的 TEXT、MTEXT、块属性 ATTRIB），也可以统一字高和文字样式。\n'
-      + '不传 paths/drawings 时只处理当前图纸；传 paths 时逐个打开 DWG，逐文件备份后保存，处理完自动关闭；drawings 用已打开图纸。\n'
-      + 'find 是字面文本（默认不区分大小写）或正则（regex=true）；省略 find 表示匹配所有文字。replace 是替换文本；regex=true 时可用 $1 引用分组。\n'
-      + 'height 统一字高（mm），style 统一文字样式名。find/replace 基于存储的原始内容，MTEXT 的格式码（如 \\P、\\f...;）也参与匹配，改文字前建议先 dryRun 预览。\n'
-      + '默认 dryRun=true：只返回匹配到的文字和将发生的修改；dryRun=false 才写入，save 默认 true。types 默认 ["text","mtext","attrib"]，layer 可按图层过滤。' + SERIAL_RULE,
+        description: '批量查找/替换文字（TEXT/MTEXT/ATTRIB）：find 字面或正则（regex=true，可用 $1 分组），replace 替换；可统一 height/style；paths 批量开图保存/关闭；默认 dryRun=true。',
     parameters: {
       find: {
         type: 'string',
@@ -7741,7 +7600,6 @@ const tools = [
       },
       height: {
         type: 'number',
-        description: '把匹配到的文字统一改成这个字高（mm）。',
       },
       style: {
         type: 'string',
@@ -7754,25 +7612,20 @@ const tools = [
       },
       layer: {
         type: 'string',
-        description: '只处理这个图层上的文字；省略表示所有图层。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'DWG 文件路径列表；相对路径按会话工作区解析。与 drawings、当前图纸三选一。',
       },
       drawings: {
         type: 'array',
         items: { type: 'string' },
-        description: '已打开图纸的名字或路径。',
       },
       dryRun: {
         type: 'boolean',
-        description: '默认 true：只预览匹配结果和将发生的修改；false 才真正写入。',
       },
       save: {
         type: 'boolean',
-        description: 'dryRun=false 时默认 true：修改后保存图纸；false 只改内存。',
       },
     },
     output,
@@ -7816,17 +7669,7 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-    description:
-      'PDF 工具（纯 JavaScript，不需要 AutoCAD）：\n'
-      + '- info：读取 PDF 页数、文件大小和第一页的页面尺寸；\n'
-      + '- merge：把多份 PDF 合并成一份，每份按文件名生成书签（可用 titles 覆盖）；\n'
-      + '- extract：从一份 PDF 抽取一个连续页码范围（如 pages:"1-3" 或 "5"），可选加书签；\n'
-      + '- split：按 pages 里的每段范围各生成一个 PDF（省略 pages 时逐页拆分），输出到 交付/<文件名>-拆页-<时间>/。\n'
-      + '- rotate：给指定页叠加旋转（degrees=90/180/270，相对旋转可累加；pages 默认 all，支持 "1-3,5"），用于把横放的图转正。\n'
-      + '- reorder：按 order 重排页面（如 "3,1,2" 或 [3,1,2]，1 起；可重复页，未列出的页丢弃），可选 degrees/pages 在重排后再旋转。\n'
-      + '- stamp：给每页叠加水印文字和/或「n / N」页码（内置 Helvetica，只支持英文/数字等 Latin-1 字符；原图层和书签保留）。\n'
-      + '- cover：给图册加封面页和/或目录页。封面写标题/副标题/作者/日期；目录按源 PDF 的书签生成（没有书签时按「第 n 页」列出）并标注新页码，中文用内置 STSong-Light 显示，不嵌入字体。\n'
-      + '输入路径用 paths 或 path（相对路径按会话工作区解析），输出用 name（相对路径落到当前任务的 交付/）。' + SERIAL_RULE,
+        description: '纯 JS 的 PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover；支持书签、水印（Latin-1）、页码、封面与目录；输入 path/paths，输出 name（相对路径落 交付/）。不依赖 AutoCAD。',
     parameters: {
       action: {
         type: 'string',
@@ -7837,27 +7680,21 @@ const tools = [
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'info/merge 的 PDF 路径列表；相对路径按会话工作区解析。',
       },
       path: {
         type: 'string',
-        description: 'extract/split/rotate/reorder 的源 PDF 路径；info 也可只传它。',
       },
       pages: {
         type: 'string',
-        description: '页码或范围，从 1 开始，例如 "1-3,5"。extract 只接受一个连续范围；split 会按每段各拆一个文件；rotate 用它选要旋转的页（默认 all）；reorder 时表示重排后再旋转哪些页。',
       },
       order: {
         type: 'string',
-        description: 'reorder 的新页序，从 1 开始，例如 "3,1,2" 或 "2-5,1"；可以重复页，未列出的页会被丢弃。',
       },
       degrees: {
         type: 'integer',
-        description: 'rotate 的旋转角度（相对，90/180/270，可累加）；reorder 时可选，表示重排后再旋转的角度。默认 90。',
       },
       name: {
         type: 'string',
-        description: 'merge/extract/rotate/reorder 的输出文件名，默认自动命名并落到 交付/。',
       },
       titles: {
         type: 'array',
@@ -7882,7 +7719,6 @@ const tools = [
       },
       title: {
         type: 'string',
-        description: 'cover 的封面标题，默认用源 PDF 文件名。',
       },
       subtitle: {
         type: 'string',
@@ -7922,15 +7758,7 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-    description:
-      '设置图纸的打印样式表（CTB/STB，交 PDF 时最常用 monochrome.ctb 出黑白）、线宽设置与页面设置，可批量处理多张 DWG。\n'
-      + 'action="list"：列出本机可用的 .ctb / .stb 打印样式表；action="check"：只读当前样式；action="apply"：套用并保存。\n'
-      + 'drawings 传已打开图纸名，paths 传 DWG 路径（相对路径按会话工作区解析，会逐张备份后打开、设置、保存、关闭）；都不传则改当前图纸。\n'
-      + 'layouts 默认 ["all"]（含 Model 和全部布局），也可传 ["Model","布局1"]；style 传 "monochrome.ctb" 出黑白、"grayscale.ctb" 出灰度、'
-      + '或 "none" 清空打印样式；plotWithPlotStyles / plotWithLineweights / scaleLineweights / showPlotStyles 会映射到布局同名属性；'
-      + 'paper（A0–A4）与 orientation 可选，用于统一页面设置。\n'
-      + 'apply 前会校验样式文件是否存在（找不到会列出可用样式名）；dryRun=true 只检查不改图；save 控制是否保存（当前图纸默认 false，paths 批量默认 true）。'
-      + '打印样式保存在图纸的页面设置里，之后 cad_file export_pdf / cad_batch_plot 出 PDF 会沿用。' + SERIAL_RULE,
+        description: '设置打印样式与页面：list 可用 CTB/STB，check 查看，apply 套用（monochrome.ctb 出黑白等）；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation、布局与线宽选项；apply 前校验样式存在。',
     parameters: {
       action: {
         type: 'string',
@@ -7941,12 +7769,10 @@ const tools = [
       drawings: {
         type: 'array',
         items: { type: 'string' },
-        description: '已打开的图纸名字或路径；与 paths 二选一，都不传则处理当前活动图纸。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'DWG 文件路径列表；相对路径按会话工作区解析。批量时会逐张备份、打开、设置、保存并关闭。',
       },
       layouts: {
         type: 'array',
@@ -7955,7 +7781,7 @@ const tools = [
       },
       style: {
         type: 'string',
-        description: '打印样式表名（如 "monochrome.ctb"、"grayscale.ctb"、"monochrome.stb"）；"none" 表示清空。apply 时必填。',
+        description: '样式表名（monochrome.ctb/grayscale.ctb/none）；apply 必填。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
@@ -7976,20 +7802,16 @@ const tools = [
       paper: {
         type: 'string',
         enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
-        description: '统一页面设置的图幅（可选）；不传则不动布局的图纸尺寸。',
       },
       orientation: {
         type: 'string',
         enum: ['landscape', 'portrait'],
-        description: '页面方向（可选），默认 landscape。',
       },
       save: {
         type: 'boolean',
-        description: 'apply 后是否保存；当前图纸默认 false（只改内存），paths/drawings 批量默认 true。',
       },
       dryRun: {
         type: 'boolean',
-        description: '默认 false（apply 直接生效）；true 时只检查不修改。',
       },
     },
     output,
@@ -8032,34 +7854,19 @@ const tools = [
   },
   {
     name: 'cad_bom',
-    description:
-      '明细表工具，三种用法：\n'
-      + 'action="extract"（默认）：把当前图纸（或 drawing 指定的另一张已打开图纸）里的明细表数据抽成 CSV——\n'
-      + '  · 模型空间里所有带属性的块（零件序号、标题栏等）逐实例一行，属性 tag 作为列；\n'
-      + '  · 模型空间里的 AutoCAD 表格（TABLE）逐表导出为单独的 CSV。\n'
-      + '  block 可只看某个块名，tags 可只看指定属性 tag；includeTables=false 可跳过表格。\n'
-      + '  format="csv"（默认，Excel 可直接打开）或 "xlsx"（直接生成 Excel 工作簿：明细表 sheet + 每个 AutoCAD 表格一个 sheet）。\n'
-      + 'action="writeback"：读回 cad_bom 导出的 CSV 或 XLSX（Excel 里改完直接写回），把每行的属性列写回块参照；默认按「句柄」列匹配，'
-      + '也可以传 key="DWGNO" 按某个属性的值反向匹配（表格里要有该列，不必带句柄）；\n'
-      + '  xlsx 会自动识别表头行（可跳过合并的标题行/空行）并展开合并单元格，可用 sheet/sheetIndex 选工作表、headerRow 指定表头行；\n'
-      + '  默认 dryRun=true 只预览，dryRun=false 才写入（会先备份并保存）。\n'
-      + 'action="write-table"：读 CSV/XLSX，在模型空间创建真正的 AutoCAD TABLE（可指定插入点、行高、列宽、图层、表格样式和标题）；'
-      + '默认 dryRun=true 只预览，dryRun=false 才创建；创建后按需 cad_file save。\n'
-      + 'CSV 用 UTF-8 BOM + CRLF 写入，Excel 双击打开中文不乱码；默认落到当前任务的 交付/。' + SERIAL_RULE,
+        description: '明细表：extract 导出带属性块与 TABLE 为 CSV/XLSX（可 block/tags 过滤、template=gb）；writeback 用 CSV/XLSX 写回块属性（按句柄或 key 匹配、自动识别表头/合并单元格）；write-table 把表写成 AutoCAD TABLE。写操作默认 dryRun=true。',
     parameters: {
       action: {
         type: 'string',
         enum: ['extract', 'writeback', 'write-table'],
-        description: 'extract 导出明细表（默认）；writeback 把 CSV 写回块属性；write-table 把 CSV/XLSX 写成 AutoCAD TABLE。',
+        description: 'extract/writeback/write-table（默认 extract）。',
       },
       block: {
         type: 'string',
-        description: 'extract：只导这个块名的实例（大小写不敏感）；省略导出所有带属性的块。',
       },
       tags: {
         type: 'array',
         items: { type: 'string' },
-        description: 'extract：只导这些属性 tag；省略导出全部属性。',
       },
       includeTables: {
         type: 'boolean',
@@ -8068,7 +7875,6 @@ const tools = [
       format: {
         type: 'string',
         enum: ['csv', 'xlsx'],
-        description: 'extract 的输出格式：csv（默认，Excel 能打开）或 xlsx（真正的 Excel 工作簿，明细表和各表格分 sheet）。',
       },
       template: {
         type: 'string',
@@ -8077,7 +7883,6 @@ const tools = [
       },
       title: {
         type: 'string',
-        description: 'extract 的 xlsx 标题，默认“明细表”。',
       },
       drawingNo: {
         type: 'string',
@@ -8085,7 +7890,6 @@ const tools = [
       },
       name: {
         type: 'string',
-        description: 'extract：输出文件名，默认按格式用 明细表-<时间>.csv 或 .xlsx；相对路径落到当前任务的 交付/。',
       },
       csv: {
         type: 'string',
@@ -8111,7 +7915,6 @@ const tools = [
       },
       layer: {
         type: 'string',
-        description: 'write-table：TABLE 所在图层，默认 0；不存在会自动创建。',
       },
       style: {
         type: 'string',
@@ -8119,11 +7922,9 @@ const tools = [
       },
       title: {
         type: 'string',
-        description: 'extract：xlsx 标题，默认“明细表”；write-table：可选，在表格最上方插入一行标题。',
       },
       sheet: {
         type: 'string',
-        description: 'writeback/write-table：xlsx 的工作表名（默认第一个工作表；大小写不敏感）。',
       },
       sheetIndex: {
         type: 'integer',
@@ -8131,27 +7932,22 @@ const tools = [
       },
       headerRow: {
         type: 'integer',
-        description: 'writeback/write-table：表头所在行（1 起）；省略时自动识别（可跳过合并标题行/空行）。',
       },
       fillMerged: {
         type: 'boolean',
-        description: 'writeback/write-table：是否把合并单元格的左上值填满整个合并区域（默认 true，适合表头/纵向合并的材料列）。',
       },
       key: {
         type: 'string',
-        description: 'writeback：按这个属性 tag 的值反向匹配块（如 "DWGNO"、"TITLE"），CSV 里必须有该列；省略则用「句柄」列精确匹配。',
+        description: '按属性值匹配块（如 "DWGNO"）；省略用句柄列。',
       },
       dryRun: {
         type: 'boolean',
-        description: 'writeback/write-table：默认 true 只预览；传 false 才写入/创建。',
       },
       save: {
         type: 'boolean',
-        description: 'writeback：写入后是否保存当前 DWG，默认 true。',
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -8263,12 +8059,7 @@ const tools = [
   },
   {
     name: 'cad_standard',
-    description:
-      'GB 机械制图模板：图层、线型、标注样式、文字样式。action=check 只检查（只读）；action=apply 套用并修复（修改前自动备份，默认保存）。\n'
-      + '图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色与线宽按 GB 习惯设置，CENTER/DASHED 线型会自动从 acadiso.lin 载入。\n'
-      + '标注样式：创建/更新 GB 样式；scale="1:2" 时文字、箭头、间距按模型比例放大（1:2 → 尺寸×2）；文字/箭头 3.5mm、尺寸界线偏移 0、文字在尺寸线上方、颜色随层。\n'
-      + '文字样式：GB（gbenor.shx + gbcbig.shx）、SONG（TrueType SimSun，自动映射 simsun.ttc），缺失才创建。\n'
-      + 'check 返回每个图层/样式当前值与期望值的对比；apply 返回逐项结果、备份与是否保存。' + SERIAL_RULE,
+        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT 颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；apply 默认保存。',
     parameters: {
       action: {
         type: 'string',
@@ -8285,11 +8076,9 @@ const tools = [
       },
       save: {
         type: 'boolean',
-        description: 'apply 时是否保存当前 DWG，默认 true。',
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -8311,24 +8100,14 @@ const tools = [
   },
   {
     name: 'cad_package',
-    description:
-      '一键生成交付包：把若干 DWG 合并出 PDF（默认再自动加封面和目录页）、另外存成低版本 DWG（默认 2013）、'
-      + '可选导出 DXF、逐张做字体检查，再写一份 清单.txt 并打包成 zip。全部在临时副本上操作，源 DWG 不会被修改。\n'
-      + '输出目录是当前任务的 交付/<包名>/：<包名>.pdf、DWG-2013/、DXF/（可选）、清单.txt；'
-      + 'zip 写到 交付/<包名>.zip（可用 zip=false 关闭）。name 省略时用 交付包-<时间>。\n'
-      + '封面默认标题=包名，可用 coverTitle/coverSubtitle/coverAuthor/coverDate 填写；cover=false 关闭封面，toc=false 关闭目录。\n'
-      + '可再加水印/页码（watermark="DRAFT"、pageNumbers=true），加在封面目录之后的最终 PDF 上。\n'
-      + 'dwgVersion 可传 2013/2000/2018 或 native（native 直接复制原文件）；path 列表的相对路径按会话工作区解析。'
-      + 'PDF 失败或某张图转换失败不会中断整个包，失败项会写进 清单.txt 并在 failures 里返回。' + SERIAL_RULE,
+        description: '一键交付包：DWG 合并出 PDF（默认加封面/目录）、另存低版本 DWG（默认 2013）、可选 DXF、字体检查、清单.txt，并打 zip；可加水印/页码；全部在临时副本上操作，源 DWG 不变。',
     parameters: {
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: '要打包的 DWG 路径列表；相对路径按会话工作区解析。',
       },
       name: {
         type: 'string',
-        description: '交付包名，默认 交付包-<时间>；同时用作 PDF/zip 文件名和文件夹名。',
       },
       dwgVersion: {
         type: 'string',
@@ -8417,20 +8196,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-    description:
-      '图纸文件操作。action：new（新建；可用 template="GB-A3" 从内置国标模板新建）、open（打开 path）、save（保存到当前路径）、save_as（另存为 .dwg 或 .dxf）、'
-      + 'export_pdf（按 DWG To PDF 出图）、export_dxf（导出 DXF，默认 2018，可 version=2013/2000）、clear（清空指定布局/模型空间的全部图元）、'
-      + 'close（关闭图纸）、list（列出已打开图纸）。\n'
-      + 'export_pdf 可用参数：layout（布局名，默认当前布局）、paperSize（AutoCAD 的图纸名，例如 ISO_A4_(210.00_x_297.00_MM)、'
-      + 'ISO_A3_(420.00_x_297.00_MM)）、scale（"fit" 或 "1:1"、"1:2" 等；1:1 用 StandardScale 枚举 16，需传 scale）、'
-      + 'rotation（0/90/180/270）、center（默认 true）、plotArea（extents/display/limits/layout）、plotConfig（默认 DWG To PDF.pc3）、'
-      + 'previewPng（默认 false：出 PDF 后再出一张同布局 PNG 便于目视核对）。'
-      + '出图统一用同步打印（BACKGROUNDPLOT=0），不会留下后台打印作业与后续预览/批量出图冲突；脚本会等文件写完再返回；结果里会带回实际使用的 standardScale、rotation、media，便于核对。\n'
-      + 'clear 用 layout 指定要清空的空间（默认 Model），默认只改内存不保存（save=true 才存盘；清空前自动备份）。\n'
-      + 'save_as / export_dxf 支持 version=2018/2013/2000/native，并回传 fileVersion 与 validDxf（DXF 完整性检查）。\n'
-      + 'close 默认关闭当前图纸；传 path 关闭指定图纸（按完整路径或文件名匹配），传 all=true 关闭除当前外的所有图纸。'
-      + '遇到未保存的图纸会报错，需要 discard=true 才丢弃修改。save_as 遇到目标文件已在 AutoCAD 中打开时，会明确指出是哪个图纸占用了它。new 会返回 openUnsaved（当前未保存图纸数）并在大于 0 时给清理提示。\n'
-      + '相对路径会自动落到当前任务文件夹里：默认进 交付/，传 kind="test" 则进 中间/；绝对路径原样使用。' + SERIAL_RULE,
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持 layout/paperSize/scale(如 1:1)/rotation/center/plotArea/plotConfig/previewPng，同步打印；clear 默认只改内存；save_as/export_dxf 可 version=2018/2013/2000/native；close 可传 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -8440,23 +8206,19 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'open/save_as/export_pdf/export_dxf 的路径。相对路径会解析到当前任务文件夹的 交付/ 或 中间/ 下；绝对路径原样使用。new 时作为模板路径。',
       },
       version: {
         type: 'string',
-        description: 'save_as / export_dxf 的文件版本：2018、2013、2000 或 native。DWG 默认 native，DXF 默认 2018；结果里会回传 fileVersion（AC1032/AC1027/AC1015 等）和 validDxf。',
+        description: '文件版本：2018/2013/2000/native；返回 fileVersion 与 validDxf。',
       },
       layout: {
         type: 'string',
-        description: 'export_pdf 要出图的布局名（默认当前布局）；clear 时要清空的空间（默认 Model）。',
       },
       save: {
         type: 'boolean',
-        description: 'clear 后是否保存图纸，默认 false（只改内存，之后再 cad_file save）。',
       },
       previewPng: {
         type: 'boolean',
-        description: 'export_pdf 出 PDF 后是否再生成一张同布局的 PNG 预览（默认 false；纸布局预览会跳过并给 warning）。',
       },
       paperSize: {
         type: 'string',
@@ -8464,8 +8226,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: 'export_pdf 的比例："fit"（默认，自适应图纸）或 "1:1"、"1:2"、"2:1" 这样的比值。'
-          + '比例通过 Layout.StandardScale 枚举实现（该构建没有 CustomScale 属性）；支持 1:1、1:2、1:4、1:5、1:8、1:10、1:16、1:20、1:30、1:40、1:50、1:100、2:1、4:1、8:1、10:1、16:1、20:1、30:1、40:1、50:1、100:1。',
+        description: '比例："fit" 或 "1:1"、"1:2" 等（StandardScale 枚举）。',
       },
       scaleEnum: {
         type: 'integer',
@@ -8478,7 +8239,6 @@ const tools = [
       },
       rotation: {
         type: 'integer',
-        description: 'export_pdf 的页面方向：0（默认）、90、180、270 度。',
       },
       center: {
         type: 'boolean',
@@ -8499,7 +8259,6 @@ const tools = [
       kind: {
         type: 'string',
         enum: ['deliverable', 'test'],
-        description: '相对路径的归类：deliverable（默认）进 交付/，test 进 中间/。仅对相对路径有效。',
       },
       template: {
         type: 'string',
@@ -8507,7 +8266,6 @@ const tools = [
       },
       drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -8574,12 +8332,7 @@ const tools = [
   },
   {
     name: 'cad_workspace',
-    description:
-      '管理本次工作的输出目录：会在会话工作区下建 <根目录>/<任务>/ 两层，任务文件夹里再分 交付/（最终交付文件）与 中间/（测试、草稿）。'
-      + 'action：begin（开始一个任务并设为当前，省略 task 时用当前图纸名）、current（查看当前任务与已落盘文件数）、'
-      + 'list（列出所有任务文件夹及文件数）、forget（只清除"当前任务"标记，不删文件）。'
-      + 'cad_file 的相对路径会自动存进当前任务的 交付/ 或 中间/，所以通常只需在开工时 begin 一次。'
-      + '根目录默认是工作区下的 CAD输出，可用环境变量 DSH_AUTO_CAD_OUTPUT_DIR 改名。',
+        description: '管理输出目录：begin 新建/切换任务（交付/ 与 中间/），current 查看当前任务，list 列任务，forget 清当前标记；cad_file 相对路径自动落到任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。',
     parameters: {
       action: {
         type: 'string',
@@ -8658,15 +8411,7 @@ const tools = [
   },
   {
     name: 'cad_snapshot',
-    description:
-      '图纸版本快照：插件在每个写操作前会把当前 DWG 自动备份到当前任务的 中间/备份/（edit/command/clean/fonts/batch_attr/text/bom 回写/layer/dim/bom 写表格/transaction/standard/rename/plot_style/draw/hatch/frame），'
-      + '并在 .dwg 旁写一份 .json 元数据（源路径、时间、是否有未保存修改、触发工具）；同一个未保存状态不会重复拍快照。\n'
-      + 'action="list"：列出当前任务的快照，按图纸分组（含时间、工具、大小）；action="capture"：立即给当前图纸拍一份快照（可带 label）。\n'
-      + 'action="restore"：把某份快照恢复回源 DWG。默认 dryRun=true 只预览；dryRun:false 才执行——会先把当前文件再备份一份（label=restore-before），'
-      + '若目标已在 AutoCAD 中打开会先关闭（未保存修改会丢失并给 warning）再覆盖并重新打开。\n'
-      + 'action="prune"：每张图纸只保留最近 keep 份（默认 20），默认 dryRun=true 只预览。\n'
-      + '快照是磁盘上最后一次保存的版本：从未保存过的图纸没有可恢复的历史，恢复前请确认 AutoCAD 里没有需要保留的未保存修改。'
-      + '目录可用 DSH_AUTO_CAD_NO_BACKUP=1 整体关闭。',
+        description: '版本快照：每个写操作前自动备份 DWG 到 中间/备份/ 并写 .json 元数据；list 列历史、capture 立即拍、restore 还原（默认 dryRun）、prune 每图保留最近 N 份。快照是磁盘上最后保存的版本。',
     parameters: {
       action: {
         type: 'string',
@@ -8676,7 +8421,7 @@ const tools = [
       },
       snapshot: {
         type: 'string',
-        description: 'restore 要恢复的快照：文件名（如 "装配图-20261207-132054.dwg"）或完整路径；list 结果里的 id 可直接用。',
+        description: '快照文件名或完整路径；list 的 id 可用。',
       },
       target: {
         type: 'string',
@@ -8692,7 +8437,6 @@ const tools = [
       },
       dryRun: {
         type: 'boolean',
-        description: 'restore/prune 默认 true（只预览计划）；要真正执行传 false。',
       },
     },
     output,
@@ -8830,6 +8574,22 @@ const tools = [
   },
 ]
 
+// Optional smaller tool set for token-sensitive sessions. `DSH_AUTO_CAD_TOOLSET=core`
+// registers only the daily read/draw/file/plot tools (~17); the default (`full`)
+// keeps all 37. Internal callers (panel rerun, cad_package) still see the full
+// list, so chained tools keep working in core mode.
+const CORE_TOOL_NAMES = new Set([
+  'cad_connect', 'cad_status', 'cad_query', 'cad_inspect', 'cad_draw', 'cad_edit',
+  'cad_undo', 'cad_file', 'cad_preview', 'cad_batch_plot', 'cad_package', 'cad_workspace',
+  'cad_lisp', 'cad_command', 'cad_text', 'cad_layer', 'cad_standard',
+])
+
+function selectedTools() {
+  const mode = (process.env.DSH_AUTO_CAD_TOOLSET ?? '').trim().toLowerCase()
+  if (mode !== 'core') return tools
+  return tools.filter(tool => CORE_TOOL_NAMES.has(tool.name))
+}
+
 /**
  * Register every cad_* tool on the Host tool registry.
  *
@@ -8878,7 +8638,7 @@ export function apply(ctx) {
     if (typeof ctx.effect === 'function') ctx.effect(() => dispose)
     ctx.on?.('dispose', dispose)
   } catch { /* disposal is best-effort */ }
-  for (const tool of tools) {
+  for (const tool of selectedTools()) {
     const execute = tool.execute
     ctx.tools.register({
       ...tool,
@@ -8913,13 +8673,20 @@ export const __test = {
   opToolNames: () => OP_TOOL_NAME,
   rerunPolicies: () => RERUN_POLICIES,
   readOnlyOps: () => Array.from(READ_ONLY_OPS),
+  coreToolNames: () => Array.from(CORE_TOOL_NAMES),
+  selectedTools: () => selectedTools().map(tool => tool.name),
   invalidateDrawingCaches,
   registerPanelRoutes,
   panelRoutePaths: () => Object.values(PANEL_ROUTES),
+  panelDiagnostics: () => panelDiagnosticsPayload(),
   toolList: () => tools.map(tool => ({
     name: tool.name,
     description: tool.description,
     timeoutMs: tool.timeoutMs,
     parameterCount: Object.keys(tool.parameters ?? {}).length,
+    schemaChars: JSON.stringify(toParameterSchema(tool.parameters ?? {})).length,
+    parameterDescriptions: Object.fromEntries(
+      Object.entries(tool.parameters ?? {}).map(([key, definition]) => [key, String(definition.description ?? '')]),
+    ),
   })),
 }

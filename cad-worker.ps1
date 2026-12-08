@@ -220,7 +220,13 @@ function Wait-ModelSpace {
     param($Document, [int]$TimeoutMs = 15000)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
-        try { $ms = $Document.ModelSpace; if ($null -ne $ms) { return $ms } } catch { }
+        try {
+            $ms = $Document.ModelSpace
+            # The unary comma matters: returning the COM collection directly lets
+            # PowerShell enumerate it, so an EMPTY model space comes back as $null
+            # and every call on a blank drawing waited the full timeout.
+            if ($null -ne $ms) { return ,$ms }
+        } catch { }
         Start-Sleep -Milliseconds 120
     }
     return $null

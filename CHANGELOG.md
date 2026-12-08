@@ -1,0 +1,289 @@
+# 更新日志
+
+本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
+
+## v0.29 工程优化：工具面瘦身、docs 拆分、面板诊断
+
+这一版不加新工具，目标是降低上下文成本、补可观测性、把 98KB 的 README 拆开：
+
+- **工具面瘦身**：37 个工具的描述压到 1–2 句（每个 ≤400 字符，合计约 4.9K 字符），明显的参数（drawing/paths/save/dryRun/layout/...）去掉冗余 description，长参数说明压缩；不再给每个工具追加同一句排队提示。工具面（描述 + 参数 schema）从约 **49.8K 字符降到 29.5K（-41%）**，完整说明移到 `docs/guide.md` 与各参数的 schema。
+- **`DSH_AUTO_CAD_TOOLSET=core`**：可选只注册约 17 个日常工具（连接/查询/体检/绘图/编辑/文件/出图/交付/文字/图层/标准），对上下文敏感的会话可再省一半工具面；默认 `full` 仍是 37 个。链式工具（如 `cad_package` 内部调批量出图）不受 core 模式影响。
+- **文档拆分**：README 从约 1000 行/98KB 收到约 90 行/12KB（概览、快速开始、37 工具索引、上下文成本、限制摘要、安装、测试）；详细功能说明移到 `docs/guide.md`，60+ 条已知限制移到 `docs/limits.md`，按版本的新功能/修复记录移到 `CHANGELOG.md`。
+- **面板诊断与错误码**：
+  - 新增 `GET /dsh-auto-cad/diagnostics`：返回插件/worker 脚本状态、DSH 与环境自检、常驻 worker 状态与 stderr 尾部、面板路由挂载结果、工作区路径、最近 20 条失败调用（含 `[CODE]`）、排障提示；不包含图纸内容。
+  - 面板失败的操作行现在显示结构化错误码（如 `AUTOCAD_BUSY`、`NO_ACTIVE_DOC`）；操作记录新增 `code` 字段。
+  - 面板新增「导出诊断」按钮，一键下载诊断 JSON（Web 与桌面壳都用 blob 下载）。
+  - `test-host.mjs` 增加诊断路由与诊断数据的离线断言。
+- **空白图纸 15 秒等待修复**：`Wait-ModelSpace` 直接返回 COM 集合时会被 PowerShell 枚举，空模型空间因此被当成 `$null`，导致新建/空白图纸的每次调用都等满 15 秒。改为 `return ,$ms`（与 `Get-SpaceForQuery` 的 `,$space` 一致），空白图 `cad_status` 从约 15 s 降到 0.35 s，`cad_bench` 的 query 从 15 s 降到毫秒级。
+
+## v0.28.1 修复：面板 HTTP 404 / 405（路由注册竞态）
+
+现象：面板一打开就报「面板数据读取失败：HTTP 404」，点「重载插件」报「重载失败：HTTP 405」，CAD 工具本身正常。
+
+原因：面板的所有操作都是 Host Web 载体服务（`webServer`）上的 HTTP 路由。该服务是异步的 Cordis Service——`[Service.init]` 里要 `await listen` 才进入 active；而插件 `apply()` 里只用一次同步的 `ctx.get('webServer')` 取载体，严格查找会跳过尚未 active 的提供方，于是取到 `undefined` 后直接 `return`，9 条路由一条都没注册。之后 `/dsh-auto-cad/panel` 落到 SPA fallback 返回 404，`POST /dsh-auto-cad/reload` 落到 fallback 的 resource 规则返回 405——正好是截图里的两个错误。
+
+修复：`registerPanelRoutes()` 改为 `ctx.inject(['webServer'], …)`（与 DSH 自己的 `dsh-client-modules` 路由同一写法）：载体就绪才挂路由，载体替换时先摘再挂，插件重载时由 `ctx.effect` 摘除；没有 `ctx.inject` 的旧宿主保留一次性注册；headless/ACP 等没有 Web 层的宿主只是不挂路由，不影响 `cad_*` 工具。
+
+诊断：挂载结果写到 `%LOCALAPPDATA%\dsh-auto-cad\panel-routes.json`（`ok`、`routes`、`error`、`pid`、`at`），再遇到 404 可直接区分「路由没注册」和「注册了但请求没到」。
+
+验证：热重载后 `GET /dsh-auto-cad/panel` 返回 200（11 KB JSON、50 条操作），`POST /dsh-auto-cad/reload` 返回 200 并在重载后自动重挂；`/thumb`、`/report`、`/rerun`、`/cancel`、`/task-delete` 与方法守卫（`GET /reload` → 405）均按预期响应；重载后 `cad_status` 正常。`scripts/test-host.mjs` 增加面板路由单测（等载体注入、9 条路由、可释放、无 `ctx.inject` 回退、载体缺失不抛错）。
+
+## v0.28 性能：LISP 整图 dump + worker 缓存
+
+整图读取不再逐图元 COM 往返。新增 `dump.lsp`（与 `cad-worker.ps1` 同目录、ASCII）：用 `vlax-for` 一次遍历 Model 或纸布局空间，把类型/句柄/图层/颜色/线型/几何/文字/标注等字段写成 TSV；worker 解析后按「图纸指纹（名称/路径/DBMOD/文件时间戳）+ 布局」缓存，最多 4 张图、10 分钟。
+
+- 改走该缓存的读取路径：`cad_query what=entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`。插件内任何写操作（`cad_draw`/`cad_edit`/`cad_layer`/`cad_text`/`cad_dim`/事务等）都会在 worker 与 host 两侧立即清空对应缓存，下一次读取自动重新 dump；外部在 AutoCAD 里手动改图则靠图纸指纹（名称/路径/DBMOD/实体数/文件时间戳）判断，新增/删除/保存能立即发现，极少见的“DBMOD 已置位且实体数不变”的手动修改最多等 10 分钟缓存 TTL 或重载 worker 才失效。
+- 顺序/索引保持旧语义：dump 按空间集合顺序遍历，`index`、`offset`、`nextOffset` 与旧的 `Item(i)` 扫描一致；`window`/`bbox:true` 用批量 LISP `vla-getboundingbox`，筛选结果与旧实现逐条对比一致。
+- `LWPOLYLINE` 的 `vertexCount` 修正为真实顶点数（旧 COM `NumberOfVertices` 在此 AutoCAD 构建返回 0）。
+- 纸布局、空布局、`layout:"model"` 大小写、非法布局名（仍报 `layout not found: X`）均按旧行为处理；`dump.lsp` 缺失时给出同 `review.lsp` 的“重新安装插件”提示。
+
+实测（1495 图元装配图，`cad_bench sample=200`，同一 AutoCAD 会话；读数受 COM 唤醒影响有波动，取多次范围）：
+
+| 读取 | v0.27 及以前 | v0.28 | 提升 |
+| --- | --- | --- | --- |
+| `query entities` limit=100 | 3730 ms | 356–598 ms | 6–10× |
+| `query entities` limit=500 | 17552 ms | 371–770 ms | 23–47× |
+| 整图 dump（1495 图元） | — | 185–744 ms（LISP 125–141 ms） | — |
+| `query count`（worker 内） | 约 7.3 s（一次性进程实测） | 0.62–0.76 s | 约 10× |
+
+`cad_bench` 新增 `entityDumpMs`、`entityDumpLispMs`、`entityDumpParseMs`、`entityDumpRows`、`queryCountMs` 与顶层 `readPath` 字段，用来对比“整图 dump”和“逐图元 COM 采样”；旧版提示里的“逐图元 COM 读取是瓶颈”只对 `scanSampleMs` 成立。
+
+注意：`dump.lsp` 必须和 `cad-worker.ps1` 放一起（和 `review.lsp` 一样）；worker 常驻进程会缓存脚本，改 `cad-worker.ps1`/`dump.lsp` 后要重载插件或等 worker 空闲退出才生效。
+
+## v0.27 工程优化：超时契约、内部调用收口、测试门禁
+
+这一版不加新工具，专门修可靠性/可维护性缺口：
+
+- **超时看门狗统一**：硬超时改为按所属工具的 `timeoutMs` 推导，恒比工具超时早 10 秒先触发，保证调用方拿到结构化错误并能自动恢复。补齐 `xref`、`plot_style`、`snapshot_capture/restore`、`transaction`、`layer`、`dim`、`title_scan`、`bom_table`、`bench`、`diff_mark`、`ping` 等此前缺失的 op（此前它们会按 60 秒上限被误杀，并给下一次调用留下“需要 Esc 恢复”的标记）；`cad_command` / `cad_lisp` 传了较大的 `timeoutSeconds` 时不再被固定上限截断。`scripts/test-catalog.mjs` 会断言“每个 `callCad` op 都有硬超时，且硬超时低于工具超时”。
+- **内部调用收口**：面板「重跑」和 `cad_package` 内部调用 `cad_batch_plot` 改走统一的 `runTool`，不再直接调用 `tool.execute`——失败时会走事务回滚和结构化错误码，不会再绕过守卫。
+- **面板工具名映射补全**：`OP_TOOL_NAME` 补齐 11 个 worker op（`title_scan→cad_title`、`snapshot_capture/restore→cad_snapshot`、`review→cad_inspect`、`layer`、`dim`、`transaction`、`xref`、`bench`、`plot_style`、`bom_table`、`diff_mark` 等），面板时间线不再显示 `cad_title_scan`、`cad_snapshot_capture` 这类不存在的工具名；`cad_title` / `cad_snapshot` 的重跑白名单恢复生效。
+- **清理**：删除 `index.js` 里已无人调用的 xlsx 读回代码（约 120 行，读取统一用 `bom-tools.js`）；`pluginVersion` 的回退值不再写死 `0.12.0`。
+- **测试门禁**：`npm test` 现在跑全部离线套件（10 个）；需要 AutoCAD 的 worker 集成测试改为 opt-in，避免 `npm test` 意外启动 AutoCAD。
+
+  ```powershell
+  npm test                      # 离线：dsh-version/gb-templates/bom/pdf/png/parts/catalog/host/transport
+  npm run test:integration      # 需要 AutoCAD；先设 DSH_AUTO_CAD_IT=1
+  npm run test:all              # 离线 + 集成
+  ```
+
+  新增三个离线测试：`test-catalog` 校验工具目录、超时契约、README/locale/package 计数与重跑白名单一致；`test-host` 覆盖错误码分类、`runTool`/`findTool` 与重跑策略；`test-transport` 用假 worker 验证 daemon 复用、超时重置、取消与一次性进程回退。`DSH_AUTO_CAD_WORKER` 环境变量可指向别的 worker 脚本（测试/开发用）。
+
+## v0.26 新功能：事务、错误码、对话框看门狗、集成测试
+
+P2 可靠性/工程化：
+
+- **`cad_transaction`**：多步改图合成一个事务。
+  - `{"action":"begin"}`：创建 AutoCAD `UNDO _Mark` 撤销标记，并保存备份点；
+  - 后续 `cad_draw`/`cad_edit`/`cad_layer`/`cad_dim`/`cad_text` 等修改都在同一事务；
+  - `{"action":"commit"}` 保留修改；`{"action":"rollback"}` 回到 begin 标记；
+  - 事务中任意工具报错时，插件会自动 rollback，并把错误码写进结果；
+  - 同一时间只允许一个事务，事务不自动保存文件。
+- **结构化错误码**：工具错误统一带 `[CODE]` 前缀，例如 `NO_ACTIVE_DOC`、`AUTOCAD_BUSY`、`PDF_BUSY`、`DRAWING_LOCKED`、`LAYER_NOT_FOUND`、`FILE_LOCKED`、`FILE_NOT_FOUND`、`BRIDGE_UNAVAILABLE`、`CAD_ERROR`。Agent 可按 code 选择恢复动作。
+- **COM busy 重试 + 对话框看门狗**：
+  - 只读操作遇到 `AUTOCAD_BUSY` 时会自动执行一次 `recover`（Esc/Enter）再重试；
+  - 后台 `cad-watchdog.ps1` 每 2 秒扫描 AutoCAD 的 `#32770` 对话框，只对“已经在处理作业 / already processing / print job”这类消息框按 OK，不会向命令行发 Esc，避免打断用户正常操作；
+  - 看门狗随插件启动/卸载，父进程退出时也会自行结束。
+- **集成测试**：`scripts/test-worker.mjs` 直接启动 worker server，用临时 DWG 覆盖 connect/new/draw/save_as/query/review/BOM/preview/clear/close。测试命令在 v0.27 改为 `npm test`（离线套件）与 `npm run test:integration`（opt-in，需要 AutoCAD）。
+
+## v0.24 新功能：图名识别、图层/标注编辑、BOM 表格
+
+针对机械设计流程补的 4 个能力：
+
+1. **标题栏图名自动识别**：`cad_title` 先找标题栏块属性；没有属性块时，扫描 TEXT/MTEXT，按“图名/图纸名称/图样名称”等标签附近、标题关键词（装配图/零件图/减速器/传动/齿轮/箱体…）、字高和长度打分，返回候选和来源。
+   `cad_batch_plot` / `cad_package` 的 `titleFromTitleBlock=true` 已复用这套启发式；对 `10_减速器装配图.dwg` 实测识别为“二级展开式圆柱齿轮减速器”，PDF 书签直接使用。
+2. **`cad_layer`**：批量新建/改色/线宽/线型/冻结/锁定/关闭/打印，或把 0 层对象整体迁层。装配图常用：
+   ```json
+   {"action":"move","from":"0","to":"OUTLINE","dryRun":true}
+   ```
+   确认后再 `dryRun=false`；修改前备份，不自动保存，最后用 `cad_file action=save`。
+3. **`cad_dim`**：编辑已有 DIMENSION，不用重画。支持 `list`、`text`（改值/清覆盖）、`style`（换样式）、`scale`（DIMSCALE）、`arrow`（箭头类型）、`update`、`associate`（DIMASSOC=2 并更新）。DIMFLIPARROW 是 AutoCAD 交互命令，COM 未开放，倒角/翻转箭头仍需在 AutoCAD 里点一次。
+4. **BOM 表格与模板**：
+   - `cad_bom action=extract format=xlsx template=gb` 生成带标题、表头、边框、冻结窗格和横向打印设置的明细表；
+   - `cad_bom action=write-table csv=... dryRun=false` 把 CSV/XLSX 写成真正的 AutoCAD TABLE（可指定插入点/行高/列宽/图层/样式/标题）；
+   - 写回块属性仍用 `action=writeback`。
+
+示例：
+```json
+{"action":"extract","format":"xlsx","template":"gb","title":"减速器明细表","drawingNo":"ZJ-00"}
+{"action":"write-table","csv":"明细表.xlsx","insertion":[20,20],"layer":"BOM","dryRun":true}
+{"action":"text","handles":["2CE"],"text":"100±0.05"}
+```
+
+## 国标 A1–A4 图纸模板（v0.23）
+
+插件自带 4 张空白国标模板：`templates/GB-A1.dwt`、`GB-A2.dwt`、`GB-A3.dwt`、`GB-A4.dwt`。
+
+- **幅面与图框（GB/T 14689-2008）**：A1 841×594、A2 594×420、A3 420×297、A4 210×297；均采用留装订边格式，左侧装订边 25 mm，A1 其余三边 10 mm，A2–A4 其余三边 5 mm。外框细实线 0.25 mm，内框粗实线 0.50 mm；A4 为竖放，其余横放。
+- **标题栏（GB/T 10609.1-2008）**：180×56 mm，位于内框右下角；包含更改区（标记/处数/分区/更改文件号/签名/年月日）、签字区（设计/审核/工艺/标准化/批准）、其他区（材料标记/阶段标记/重量/比例/共张第张/投影符号）和名称及代号区（单位名称/图样名称/图样代号）。标题栏外框粗实线、分格线细实线，文字用 GB 样式（gbenor.shx + gbcbig.shx）。
+- 模板同时预置了插件的 GB 图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT）和 GB 标注样式，打开即可按 1:1 画图；不需要模型先画图框。`cad_frame` 也已改用同一套 GB 图框/标题栏几何，并会在检测到已有标题栏时默认跳过，避免从模板新建的图纸被重复叠框；不传 `landscape` 时 A4 默认纵向，A0–A3 默认横向。也可以 `cad_file action=new template="GB-A3"` 直接从模板新建。
+
+**安装位置**：优先 AutoCAD 当前配置的官方模板目录（`HKCU\...\AutoCAD\R25.1\...\Profiles\...\General\TemplatePath`，通常为 `%LOCALAPPDATA%\Autodesk\AutoCAD 2026\R25.1\chs\Template`）；AutoCAD 未启动时按标准用户目录兜底。插件加载、`cad_status`、`cad_connect` 都会自动补齐缺失模板。
+
+**不覆盖用户文件**：目标位置已有同名 `GB-A*.dwt` 时直接跳过，不会覆盖、不会改写；只有插件实际复制过去且之后未被修改的文件才记录到 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json`。`cad_status.gbTemplates` 会返回本次安装/跳过的文件、目录和错误。
+
+**卸载提示**：卸载插件时，插件目录消失后会在约 2.5 秒后弹出确认框：
+
+- **是：保留模板（推荐）**——模板继续留在 AutoCAD 模板目录，之后仍可新建图纸使用；
+- **否：删除插件安装的模板**——只删除与本插件记录哈希一致的文件；用户自己建的同名文件或改过的模板会保留。
+
+删除模板不会删除已经画好的 DWG 内容；但之前如果通过“新建 → 选择这些模板”创建过图纸，以后新建同类图纸时需要重新选择模板或手动保留一份。正常重载/停用插件不会弹这个框（插件目录仍在）。
+
+> 说明：GB/T 10609.1 允许按实际需要增加或减少标题栏栏目，不同单位/学校也常有自定义标题栏。这里内置的是字段齐全的通用 GB 格式；如果你们有指定标题栏，把同名 `.dwt` 放到模板目录即可，插件不会覆盖它。
+
+## 缓存与复合调用（v0.22）
+
+性能优化，工具参数/返回结构保持兼容：
+
+- **内部 fingerprint**：新增内部 worker op，只读图纸名/路径/保存状态/DBMOD/图元数/文件 mtime，每次缓存查询先花约 0.1–0.3 秒取指纹；图纸或保存状态一变，缓存自动失效。
+- **`cad_inspect`**：一次调用返回图纸概览——文件/保存状态、活动布局、图元/图层统计、图形范围/图幅、体检问题、缓存状态和下一步建议；体检部分复用 review 缓存，适合开工前/改图后快速核对，也适合替代多次往返。在 1495 图元的装配图上实测：首次约 1.63 秒，命中缓存约 0.47 秒；`cad_preview` 命中直接复用 PNG，跳过约 3.5 秒的渲染。
+- **`cad_query`**：相同 `what`/过滤/窗口/布局复用结果（大结果不缓存）；`refresh:true` 强制重查。
+- **`cad_preview`**：同一图纸 + `view/size/media/rotation/window` 复用渲染好的 PNG 并写到本次目标路径；`view="display"` 因依赖当前缩放不缓存；`refresh:true` 强制重渲染。
+
+```json
+{"what":"count"}
+{"refresh":true,"layout":"Model"}
+{"layout":"Model","drawing":"10_减速器装配图.dwg"}
+```
+
+缓存在插件进程内，重载插件即清空；单类缓存最多保留 8–24 条、超大查询结果不缓存；`cache.hit` 可判断是否命中。
+
+## v0.21 新功能：BOM xlsx 智能解析、图名进目录、任务重跑
+
+### BOM 回写更懂 Excel
+
+`cad_bom {action:"writeback", csv:"明细表.xlsx"}` 现在：
+
+- **自动选工作表**：工作簿第一个 sheet 常是说明/封面页；未传 `sheet`/`sheetIndex` 时会比较各 sheet 的表头得分，自动选真正的明细表（返回 `inputMeta.sheetAuto`）。
+- **自动找表头**：跳过合并的标题行、空行，在前 15 行里按「句柄/handle、块名/block、图号/DWGNO、名称、数量、材料…」打分选表头行；可用 `headerRow`（1 起）强制指定。返回 `inputMeta.headerRow/headerRowAuto`。
+- **展开合并单元格**：合并标题/表头/纵向合并的材料列会把左上值填满整个区域（`fillMerged:false` 可关闭），表头不再因为合并空列被跳过。
+- 返回 `inputMeta`（sheet/sheetNames/headerRow/mergedCells/header），dry-run 预览里可直接核对选表、表头行和数据。
+
+```json
+{"action":"writeback","csv":"明细表.xlsx","dryRun":true}
+{"action":"writeback","csv":"明细表.xlsx","sheet":"明细表","headerRow":3,"fillMerged":true}
+```
+
+### 交付包/批量出图：标题栏图名进目录
+
+`cad_batch_plot` 和 `cad_package` 新增 `titles`（按顺序数组）/ `titleMap`（文件名或去扩展名 → 图名）/ `titleFromTitleBlock`（默认：批量出图 false、交付包 true）/ `titleTag`。标题优先级：**显式 titles/titleMap > 标题栏块属性图名 > 文件名**；合并 PDF 书签和交付包封面目录使用同一套标题。
+
+```json
+{"cad_batch_plot":{"paths":["01_输入轴.dwg","07_低速级大齿轮.dwg"],"titleMap":{"01_输入轴":"输入轴","07_低速级大齿轮":"低速级大齿轮"}}}
+{"cad_package":{"paths":["10_减速器装配图.dwg"],"titleMap":{"10_减速器装配图":"减速器装配图"}}}
+```
+
+- 自动读取只认**带属性的 INSERT 块**（TITLE/图纸名称/图名/DWGNAME/DWGNO/名称，Model 和纸布局都扫）；标题栏由“线 + 文字”拼成时读不到，请用 `titleMap` 显式映射（你的 `10_减速器装配图.dwg` 就属于这种）。
+- 文件 `清单.txt` 会为每张图记录「图名」。
+
+### 面板任务一键重跑
+
+- 选中任务后出现「常用命令」chips（该任务最常用的可重放命令，最多 4 个），点击按**最近一次参数**直接重跑；时间线中可重放的行尾有 ↻ 按钮。
+- 只开放读/出图类命令：预览、查询、状态、体检、性能基准、对比、批量出图、交付包、BOM 导出、字体检查（不修）、文件导出 PDF/列表、布局/快照/标准/打印样式/外部参照的 list/check、dry-run 类清理；绘图、编辑、撤销、命令行、LISP、文件写操作不开放。
+- 实现：host 在操作记录里保存参数快照（≤12KB），`POST /dsh-auto-cad/rerun {operationId}` 执行并返回摘要；长任务进行中返回 409。
+- 旧操作记录没有参数快照，不会出现重跑按钮；刷新面板后新产生的操作即可重跑。
+
+### 面板内直接预览 PDF（v0.21.4）
+
+- 出图卡片里的 PDF 现在**直接显示首页缩略图**，点开是面板内的逐页预览（上一页/下一页、页码），不再依赖浏览器 PDF 插件，桌面壳里也能看。
+- 实现：宿主的 `/dsh-auto-cad/pdf-preview` 路由用 Windows 自带的 `Windows.Data.Pdf`（Windows PowerShell 5.1）把指定页渲染成 PNG，首次约 0.5–1.5 秒，之后按文件 mtime 缓存；同时最多渲染 2 页，避免一次打开很多卡片时卡顿。
+- 预览是图片，不能选中文字；需要文字/打印时用「下载」。Windows 缺少 PowerShell 5.1 或被策略禁用时，PDF 预览会显示失败，仍可下载。
+
+## 问题修复与体验增强（v0.20）
+
+针对旧版《dsh-auto-cad 使用问题总结》P1–P10 与复核发现逐项修复：
+
+| 旧问题 | v0.20 修复 |
+| --- | --- |
+| P1 预览信箱化、坐标不可换算 | 返回 `extents`/`scale`/`origin`；`window` 局部裁切；A2 默认 4K，细线更清楚 |
+| P2 无窗口预览 | `cad_preview {window:[x0,y0,x1,y1]}`（只读，不用先 ZOOM、不产生备份） |
+| P3 只读命令也备份 | `cad_command` 只读白名单（ZOOM/PAN/REGEN/LIST/DIST/ID/AREA/DBLIST/STATUS/TIME/HELP）跳过备份；另有 `noBackup:true` |
+| P4 交付 PDF 无法回看 | `cad_batch_plot {previewPng:true}` 每张 PNG；`cad_file {action:"export_pdf", previewPng:true}` 同布局 PNG |
+| P5 elapsedMs 失真 | `cad_lisp` 返回 LISP 内真实 `acadMs`；`elapsedMs=acadMs`，另给 `overheadMs` |
+| P6 text 查询截断 | `cad_query {what:"text", offset, limit}` 返回 `truncated`/`nextOffset`，可翻页 |
+| P7 无区域/包围盒查询 | `cad_query {what:"bbox", handles:[...]}`；entities 支持 `bbox:true` 与 `window:[...]` 过滤 |
+| P8 无清空/runLisp | `cad_file {action:"clear", layout, save}`；`cad_lisp {file:"..."}` 直接加载 LSP 文件 |
+| P9 review 太浅 | 新增文字压线、同半径圆部分重叠检测；`verbose:false` 默认折叠 info 提示 |
+| P10 编码/噪声/media/细线 | 编码链路已修；info 折叠；`cad_status.plot.media` 列出可用 media；auto 分辨率；`overlapChecks:false` 可关近似检测 |
+| 额外 | `cad_draw` 纸空间布局修复；`cad_command` 拦截 `(load ...)`（SECURELOAD 静默失败）；`cad_file new` 返回未保存图纸数；`cad_connect recover` 补 Enter 关消息框；`export_pdf previewPng` 改同步打印，避免「已经在处理作业」对话框 |
+
+用法示例：
+
+```json
+{"what":"bbox","handles":["2EBA","2EED"]}
+{"what":"entities","window":[400,0,600,100],"limit":200}
+{"action":"export_pdf","previewPng":true,"layout":"Model"}
+{"action":"clear","layout":"Model","save":false}
+```
+
+说明：
+
+- bbox/window 需要逐实体 `GetBoundingBox`（1495 图元约 1 秒级），只在传参时启用；`what:"bbox"` 最多 500 个句柄。
+- `cad_command` 只读白名单只认已知只读命令；不确定时不要传 `noBackup`，保留备份更安全。
+- 从 v0.21.5 起所有 `cad_file export_pdf` 都用同步打印，不会再留下后台打印作业去撞后续的 `-PLOT`（预览/批量出图）。若你手动在 AutoCAD 里发起打印，仍可能弹「已经在处理作业」，点一次「确定」或 `cad_connect {recover:true}` 即可。
+- `cad_file clear` 清空纸布局时，若该布局从未激活过，AutoCAD 可能自动补一个默认视口并被一起清掉；Model 清空不受影响。
+
+## 外部参照、性能基准与面板增强（v0.19）
+
+### 外部参照（`cad_xref`）
+```text
+cad_xref {action:"list"}
+cad_xref {action:"repair", mapping:{"A":"D:/图纸/参照/A.dwg"}}
+cad_xref {action:"pack"}                        # 复制到 <DWG目录>/参照/ 并改相对路径
+cad_xref {action:"bind", names:["A"]}           # 省略 names 绑定全部
+```
+- `list`：名称、图内路径、解析后文件是否存在（`resolved`）、INSERT 引用数；`drawing` 可指定另一张已打开图纸。
+- `bind` / `repair` / `pack` 修改前自动备份，成功后默认保存；绑定用 AutoCAD `-XREF` 命令，失败项逐项返回，不会中断整批。
+- `pack` 缺省目标目录是 DWG 同目录下的 `参照/`，把参照文件复制进去并把图纸里的路径改成副本，解决“拷到别人电脑丢参照”。
+- 实测：附着 → list 读到路径/引用数 → repair 改路径 → pack 复制并改相对路径 → bind 后 list 为 0、xref 标志消失。
+
+### 性能基准（`cad_bench`）
+```text
+cad_bench {sample:500}
+cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
+```
+- 返回 `document`（图名/模型空间图元数/图层/块/布局）、`timings`（docInfoMs、scanSampleMs、per100EntityMs、query100Ms、query500Ms）、`bottleneck` 与中文 hint；只读、不保存。
+- 典型结论：`cad_query entities` 与 `cad_inspect` 的逐图元 COM 读取是大图主要开销（本机 1495 图元：per100 ≈ 190–260 ms，query500 ≈ 4.4 s），批量操作应优先 `cad_lisp` 一次取回。
+- 顺手修复：`query entities` 在“只有 1 个图元”或纸空间布局上会报 `does not contain a method named 'Item'` 的既存 bug（`Get-SpaceForQuery` 返回块对象被 PowerShell 枚举）。
+
+### 面板：DWG 缩略图与操作报告
+- `/panel` 新增 `drawingThumb`（当前活动图纸 PNG 缩略图）与 `reportEndpoint`；缩略图由后台 worker 用临时副本生成、缓存 5 分钟，`/dsh-auto-cad/thumb` 直接返回 PNG。
+- 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
+- 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
+
+## 参数化零件（v0.18）
+
+```text
+cad_part {type:"gear", params:{module:2, teeth:20, bore:10}, position:[80,80]}
+cad_part {type:"shaft", params:{segments:[{diameter:20,length:30},{diameter:30,length:40},{diameter:18,length:25}],
+  keyways:[{segment:2, length:16, depth:4}]}, position:[180,40]}
+cad_part {type:"spring", params:{wire:2, meanDiameter:20, turns:6, freeLength:60}, position:[380,40]}
+cad_part {type:"bearing", params:{bore:20, outer:47, width:14, view:"section"}}
+cad_part {type:"bolt", params:{diameter:10, length:40, view:"both", label:true}}
+cad_part {type:"gear", params:{module:1.5, teeth:40, bore:16}, position:[80,260]}
+```
+
+- 9 类零件：`gear`、`shaft`、`bolt`、`nut`、`washer`、`key`、`pin`、`bearing`、`spring`；全部生成普通可编辑图元（line/circle/arc/polyline/text），不建块，按 GB 简化画法。
+- 插入点：齿轮=中心、阶梯轴=左端面中心、标准件=头部/中心、轴承=中心、弹簧=左端中心；`rotation` 逆时针角度、`scale` 整体比例，对整组图元生效（文字保持水平）。
+- 常用参数：齿轮 `{module, teeth, pressureAngle, bore, hubDiameter, keyway, keywayWidth, keywayDepth, label}`（分度圆 d=mz、齿顶圆 da=m(z+2)、齿根圆 df=m(z-2.5)）；阶梯轴 `{segments:[{diameter,length}], chamfer, centerLine, keyways:[{segment,length,depth,offset}], label}`；螺栓/螺母 `{diameter, length|thickness, view:"side|top|both", label}`；垫圈 `{diameter, thickness, view}`；键 `{width,height,length,view}`；销 `{diameter,length,view}`；轴承 `{bore,outer,width,balls,view:"section|front"}`；弹簧 `{wire,meanDiameter,turns,freeLength,endTurns}`。
+- 返回 `meta` 里有关键尺寸（分度圆/齿顶圆/齿根圆直径、总长、最大直径、球径/球数等），方便程序化核对；图元超过 3000 会拒绝，避免一次调用把图纸撑爆。
+- 实机自检：9 类零件在一张空白图上各画一次，`cad_preview` 人工核对，齿轮/轴/标准件/轴承/弹簧轮廓都符合 GB 简化画法。
+
+## 两版对比增强：布局 / 目录 / 报告（v0.16）
+
+```text
+cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg", layout:"布局1"}
+cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg", layout:"all", report:true, mark:true}
+cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          # 目录模式，默认出 HTML 报告
+```
+- 布局空间：`layout` 传布局名即对图纸空间图元做同样的句柄对比；`layout:"all"` 一次返回各布局的独立摘要与明细。
+- 目录对比：两个文件夹按**相对路径**配对 DWG，返回每对摘要、`missingBefore`/`missingAfter`（只在一边的文件）和差异合计；`report` 默认开启。
+- HTML 报告：写到当前任务 `中间/差异报告-<时间>.html`，含新旧路径、每对/每布局的增删改列表（颜色区分）；报告只列 `detailLimit` 条明细。
+- 差异标记 DWG（`mark:true`）：在 after 的副本上用红色图层 `DIF_MARK` 画圆标新增/修改、叉标删除，输出到 `中间/差异标记-<时间>/`；坐标取图元的参考点（review.lsp 的 x1/y1），复杂图元是近似位置。
+- 目录模式逐对调用 worker（每对都要打开两份图），文件多时较慢；`layout:"all"` 比单布局多花一次遍历时间。
+
+## 批量出图进度与取消（v0.15）
+
+- `cad_batch_plot`（模型空间批量出图）运行中通过 worker 进度帧上报 `done/total`、当前图名、成功/失败数；面板顶部出现进度卡片（进度条 + n/m + 百分比 + 已用时间），活动期间面板每 1 秒刷新。
+- 面板「取消」按钮：模型模式由 worker 在每张图开始前检查取消标记，当前这张出完就停、不会开下一张；已完成的 PDF 仍会裁切并合并，工具返回 `cancelled:true` 和 warning（完成 n/m）。布局模式在 host 侧逐张出图，同样可取消。
+- 面板 API：`GET /dsh-auto-cad/panel` 新增 `activeJob` 字段（`null` 表示空闲）；`POST /dsh-auto-cad/cancel` 取消当前长任务（没有进行中的任务时返回 409）。
+- 限制：取消不是强杀当前打印任务，正在打印的那一张会完成（通常 4–6 秒）；取消标记是临时文件，调用结束自动清理；一次性 worker 模式（`DSH_AUTO_CAD_NO_DAEMON=1`）没有进度帧，但取消仍生效（模型模式由 worker 检查标记、布局模式由 host 检查）。

@@ -144,6 +144,7 @@ const panelPaths = __test.panelRoutePaths()
   check('panel routes register every path', carrier.routes.length, panelPaths.length)
   check('panel routes are exact and known', carrier.routes.every(route => route.kind === 'exact' && panelPaths.includes(route.path)), true)
   check('panel data answers GET as a resource', typeof carrier.routes.find(route => route.path === panelPaths[0])?.resource, 'function')
+  check('panel diagnostics answers GET as a resource', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/diagnostics')?.resource, 'function')
   check('panel reload owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/reload')?.handler, 'function')
   check('panel routes are disposed with the injection', effects.length, 1)
   effects[0]()
@@ -172,6 +173,16 @@ const panelPaths = __test.panelRoutePaths()
   }
   check('an unavailable carrier never throws', threw, false)
 }
+
+// ---------------------------------------------------------- diagnostics
+const diagnostics = __test.panelDiagnostics()
+check('diagnostics reports ok', diagnostics.ok, true)
+check('diagnostics includes the plugin version', typeof diagnostics.plugin?.version, 'string')
+check('diagnostics includes host environment', typeof diagnostics.host?.ok, 'boolean')
+check('diagnostics reports the registered tool count', typeof diagnostics.plugin?.registeredTools, 'number')
+check('diagnostics lists recent errors', Array.isArray(diagnostics.recentErrors), true)
+check('diagnostics lists hints', Array.isArray(diagnostics.hints), true)
+check('diagnostics reports daemon state', typeof diagnostics.daemon?.state, 'string')
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

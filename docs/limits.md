@@ -1,0 +1,69 @@
+# 已知限制
+
+本文是 dsh-auto-cad 的完整已知限制清单；快速开始与工具索引见 [README](../README.md)，使用说明见 [guide.md](guide.md)。
+
+- **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
+- 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒。整图读取（`cad_query entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`）走 LISP dump 缓存，不再逐图元 COM 扫描：修改图纸后第一次调用会先 dump（1495 图元约 0.2–0.8 秒，取决于 COM 唤醒），之后复用同一缓存。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
+- 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`dump.lsp`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
+- `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
+- `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、无打印边距”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
+- `cad_inspect` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
+- `cad_edit` 的 `filter` 从 v0.28 起基于整图 LISP dump 缓存筛选（不再逐图元 COM 读属性），大图明显变快；但仍建议优先用 `cad_query`/`cad_inspect` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
+- `cad_undo` 只作用于当前图纸的撤销栈；被 `cad_edit` 合并的那一次调用算一步。
+- `cad_batch_plot` 每张图约 4–6 秒（复制 + 打开副本 + 1:1 出图），10 张约 1 分钟；只支持模型空间，大于 A0 可打印区的图会报错；临时副本会短暂占用临时目录空间。
+- 同一时刻只有一个 AutoCAD 自动化调用，工具之间会排队。
+- 工具执行期间不要手动操作 CAD 窗口，否则会和脚本抢输入。
+- `cad_command` 只适合能一次跑完的非交互命令；需要后续输入的命令（不带选项的 `_.ZOOM`、`_.PLINE`、`-HATCH`）会让 AutoCAD 停在提示符上，直到调用被中止。多步逻辑请用 `cad_lisp`。
+- `cad_file new` 会生成 `DrawingN.dwg` 且不会自动清理；返回值带 `openUnsaved`（当前未保存图纸数）并在大于 0 时 warning；批量操作后用 `cad_file {action:"close", all:true, discard:true}` 清理（保留当前图纸）。`clear` 默认只改内存不保存，`save:true` 才落盘。
+- `save_as` 遇到目标文件已被 AutoCAD 打开时会指出占用它的图纸名；其他占用（只读、被别的程序锁定）也会带上路径与原因。
+- `DIMASSOC=0` 时该构建的尺寸命令会把标注炸开成散件（环境问题，不是插件缺陷）。
+- `cad_layout` 的视口目标点/位置按模型范围和默认边距自动计算，复杂图可能仍需在布局里微调；视口比例用 `CustomScale`，与布局打印比例相互独立。
+- `cad_diff` 按句柄匹配，跨文件复制/重新导出的图元会显示为新增/删除；`layout:"all"` 与目录模式会逐对打开图纸，文件多时较慢；差异标记位置取图元参考点，复杂图元（多段线、块、标注）的圆圈是近似位置；标记只画在 after 副本上，不做三维/文字逐字对比。
+- `cad_rename` 默认 dry-run，必须显式 `dryRun:false` 才改；图纸内名称不支持互换/链式改，文件改名不会更新 DWG 内部标题或已保存的引用。
+- `cad_clean` 只处理模型空间，重复判定只覆盖 LINE/CIRCLE/ARC/TEXT/MTEXT/POINT/LWPOLYLINE（块定义内部、INSERT、标注、填充不参与）；PURGE/AUDIT 会真正改图，默认 `save=true`，建议先 `dryRun=true` 核对或确认备份文件可用。
+- `cad_fonts` 依赖本机支持路径与 Windows 字体注册表；`fix` 只改文字样式的字体引用，不嵌入字体、不改已有文字内容，自动回退字体可能改变字形观感；样式被多少图元引用按 TEXT/MTEXT/ATTRIB 等实体统计，块定义内部的文字不计入。
+- `cad_batch_attr` 只处理模型空间的块属性；多个候选块必须显式传 `block`；同一文件里的同名块实例会写成相同的值；已打开且有未保存修改的文件会被连同那些修改一起保存（有 warning）。
+- `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
+- `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
+- `cad_xref` 的 bind/repair 依赖 AutoCAD `-XREF` 命令提示序列，不同语言/版本若改变提示会失败（实现会超时按 Esc 恢复并报错，不会卡死）；bind 遇到符号冲突时 AutoCAD 可能把块改名（如 `name$0$xxx`）；`pack` 会覆盖目标目录里的同名参照文件。
+- `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`entityDumpMs` 是整图 LISP dump（含首次 COM 唤醒），`query100/query500/queryCount` 是缓存命中后的读取，`scanSampleMs` 仍保留逐图元 COM 采样作对照；基准只读、不保存图纸。
+- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 4–8 秒（A2 默认 4K 档）、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
+- `cad_draw` 从 v0.20 起支持纸空间布局（直接写布局 Block，不切活动布局）；若某构建取不到 Block，会回退到「切布局」路径，此时 AutoCAD 可能给首次激活的布局自动补默认视口。
+- `cad_query` 的 `bbox:true`/`window` 现在用一次 LISP `vla-getboundingbox` 批量取包围盒（不再逐实体 COM），大图也明显变快；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 从整图 dump 过滤，深翻页仍从头扫描匹配项，只给 `truncated`/`nextOffset`，不返回 total。`entities` 的 `truncated` 在未截断时现在显式返回 `false`（v0.28 之前该字段只在截断时出现）；`LWPOLYLINE` 的 `vertexCount` 修正为真实顶点数。
+- `cad_query`/`cad_edit filter`/`cad_layer move`/`cad_dim list` 依赖 worker 内的整图 dump 缓存（最多 4 张图、10 分钟）：同一图纸未修改时复用；插件写操作会主动清缓存，外部手动改图靠图纸指纹判断（DBMOD 是“已修改”标志而不是计数器，所以极端情况下已置位后的小改动可能等 TTL/重载才失效）。缓存只存在常驻 worker 进程内，worker 重启后失效。`dump.lsp` 必须和 `cad-worker.ps1` 同一目录，移动插件时要一起带走。
+- `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
+- `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
+- `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
+- `cad_batch_plot` 的 `previewPng` 只支持模型空间批量；`layouts` 模式会忽略并 warning；开启后每张多约 3–6 秒。
+- AutoCAD 弹「已经在处理作业」时，v0.20 会在“导出 PDF + PNG 预览”路径改同步打印并尝试 Esc+Enter 清理消息框；若是用户手动同时发起打印，仍可能需人工点一次「确定」。
+- `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
+- `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
+- `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。
+- `cad_standard` 只改图层/线型/标注/文字样式，不会把已有图元从 0 层挪走；`apply` 后 GB 会成为当前标注样式；线型载入依赖本机 `acadiso.lin`/`acad.lin`；HIDDEN 图层里用 `DASHED`，若图纸要求其它虚线线型需自行调整。
+- `cad_pdf` 只支持经典 xref 表的 PDF（AutoCAD“DWG To PDF”和本插件生成的都满足）；加密 PDF、扫描件式异常结构可能报错；`extract` 会复制页面共享资源，单页文件可能比源文件还大；不处理表单域、数字签名和 PDF/A 要求。
+- `cad_package` 逐张打开副本做转换/字体检查，张数多时较慢（每张转换约 2–5 秒，PDF 出图每张约 4–6 秒）；PDF 复用 `cad_batch_plot` 的“模型空间 1:1 + 裁白边”逻辑，图纸空间布局不会自动出图；生成的 zip 用 store/deflate 标准格式，不加密。
+- `cad_batch_plot` 的 `layouts` 只出图纸空间布局（Model 仍用原来的模型模式）；布局需要有页面设置/图纸尺寸（`cad_layout` 建的布局自带 A0–A4），空布局会按 AutoCAD 默认图纸出空白页；布局模式按布局页面 1:1 出图，不做白边裁切。
+- `cad_bom` 的 `writeback` 要求 CSV 带「句柄」列且来自同一张图纸；块被删除/重建后句柄失效，会在结果里标 `missing`；只写已有属性，不会新建 tag。
+- `cad_pdf` 的 `stamp` 只支持 Latin-1 水印文字（中文会变 ?），内容流以未压缩方式追加（文件略大）；不处理数字签名、表单域和 PDF/A。
+- 面板的任务筛选改在客户端：任务名来自 `cad_workspace` 的当前任务，历史记录没有任务名；`client.js` 改动后需要**刷新页面**才能看到新界面，如果面板还是旧样子按 Ctrl+R 或点「重载插件」。
+- `cad_bom` 的 `key` 回写按属性值匹配，名称相同的块若有多个同值实例会取第一个；建议配合 `block` 限定块类型，或干脆用句柄模式；同样不会新建属性。
+- `cad_pdf` 的 `cover` 用内置 STSong-Light 显示中文，**不嵌入字体**：阅读器需有 CJK 字体支持（Acrobat/WPS/Edge 通常可以；纯英文系统或某些浏览器可能显示替代字形）；目录只排一页，条目过多会截断；封面/目录页尺寸沿用源 PDF 第一页。
+- `cad_bom` 的 `xlsx` 是基础格式：不支持合并单元格、公式、条件格式和图片，复杂排版请到 Excel 里再做；单元格逐个写入，几万行的大表文件会偏大。
+- `cad_package` 从 v0.11 起**默认给合并 PDF 加封面和目录**；不想要时传 `cover:false`。目录靠合并 PDF 的书签生成，若 PDF 生成失败则只有 DWG/DXF/清单。
+- 面板的「当前任务」来自最近一次 `cad_workspace begin` 或操作记录；改 `client.js` 后需要刷新页面才能看到分组界面。
+- `cad_bom` 的 xlsx **回写只读第一个工作表**，不支持老式 `.xls`；合并单元格按左上首个单元格读取；xlsx 导出仍是基础格式（无公式/图片）。
+- `cad_package` 的 `watermark` 只支持 Latin-1 字符；页码/水印会叠加到最终 PDF 的所有页（含封面和目录页）。
+- 面板内嵌 PDF 预览由宿主调用 Windows 自带的 `Windows.Data.Pdf`（通过 Windows PowerShell 5.1）把页面渲染成 PNG：首次打开某页约 0.5–1.5 秒，之后按文件修改时间缓存；渲染结果是图片，**不能选中文字/搜索**；文件被移动或损坏时显示「渲染失败」，可改用下载。仅 Windows 10/11（含 PowerShell 5.1）可用，`powershell.exe` 被禁用时 PDF 卡片退回下载。
+- 面板缩略图：PNG 直接显示；PDF 显示服务端渲染的首页，`cad_batch_plot` / `export_pdf` 的 PDF 也可以点开翻页。`?download=1` 仍走 attachment；桌面端不提供新窗口。
+- `cad_pdf` 的 `rotate`/`reorder` 只做页面级变换：页面注释不深拷贝、不支持加密 PDF、重排会重建 `/Info`；书签层级会压平为一级。
+- `cad_plot_style` 的 `style` 只改布局页面设置，不改图层/图元的打印样式名；`PSTYLEMODE` 不匹配（CTB 图套 STB）时 COM 会逐布局拒绝，需先 `CONVERTPSTYLES`；`paper` 需要布局的打印设备支持对应 ISO 图幅，否则只在结果里 warning。
+- `cad_snapshot` 的快照是磁盘上最后一次保存的版本：未保存修改进不了快照；`restore` 会关闭已打开的目标图纸并丢弃其未保存修改（有 warning）；打开中的目标可能留下两份内容相同的 `restore-before`；旧版无 `.json` 的备份需要显式 `target` 才能恢复；`prune` 只清理当前任务的 `中间/备份`。
+- `cad_batch_plot` 的进度与取消只在面板（Web GUI）里可见/可点；取消在“当前这张图完成后”生效，不是强杀 AutoCAD 打印任务；一次性 worker 模式没有进度帧。
+- `cad_bom` 的 xlsx 解析只支持 OOXML（`.xlsx/.xlsm`），不支持老式 `.xls`、ZIP64、加密工作簿、公式计算（只取缓存值）、日期/百分比格式转换；表头识别是启发式，识别错时用 `headerRow`/`sheet` 强制指定；`fillMerged` 会把纵向合并的文件值复制到每一行。
+- `cad_batch_plot` / `cad_package` 的图名自动读取只认带属性的 INSERT 块；标题栏是线+文字时读不到，请用 `titles`/`titleMap` 显式映射。`titleMap` 的键按文件名或去扩展名匹配（大小写不敏感），同名不同目录时请用数组 `titles`。
+- 面板「常用命令」重跑只对 v0.21 之后记录的操作生效（旧记录没有参数快照）；白名单外的工具不出现按钮/接口返回 409；单次参数快照上限 12KB，超限不可重跑；有长任务进行中时重跑被拒绝。
+- 面板「最近出图」会在每次刷新时自动剔除文件已不存在的记录（任务/临时目录清理后不再留破图）；图片加载失败时卡片显示「文件已删除」占位，不再出现损坏图标。
+- 面板删除任务不可撤销：默认只清面板历史，选「连同输出文件删除」会递归删除 `CAD输出/<任务>/`（删除前会校验路径在输出根目录内）；正在运行的长任务期间禁止删除。删除后若任务仍是工作区当前任务会清空当前任务标记。
+- 缓存只在当前插件进程内，重载插件即清空；命中缓存仍要花约 0.1–0.3 秒读 fingerprint。`view="display"` 的预览不缓存；`query` 结果超过约 1.5 MB、`review` 原始 dump 超过 8 MB 时不缓存；预览缓存最多 8 张、单张不超过 8 MB；缓存命中不会产生新的面板出图记录。
+- 国标模板只包含 A1–A4（不含 A0/加长幅面），标题栏为通用 GB 格式；如果目标目录中已有同名 `GB-A*.dwt`，插件会跳过而不覆盖。卸载提示只在“插件目录已被删除”时触发；如果先停用插件、之后再移除 bundle，可能不会再弹提示（模板会保留，可在 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json` 查看插件安装记录并手动清理）。
+- 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。

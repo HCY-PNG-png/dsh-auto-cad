@@ -42,11 +42,32 @@ check('every tool declares a description', tools.every(tool => String(tool.descr
 check('only cad_status takes no parameters', tools.filter(tool => tool.parameterCount === 0).map(tool => tool.name).join(','), 'cad_status')
 
 const descriptionLengths = tools.map(tool => ({ name: tool.name, length: String(tool.description ?? '').length }))
-const oversized = descriptionLengths.filter(item => item.length > 1400)
-check('no tool description exceeds 1400 chars', oversized.length, 0)
+const oversized = descriptionLengths.filter(item => item.length > 400)
+check('no tool description exceeds 400 chars', oversized.length, 0)
 const totalDescription = descriptionLengths.reduce((sum, item) => sum + item.length, 0)
-check('total tool description stays under the token budget', totalDescription <= 20000, true)
+check('total tool descriptions stay under the token budget', totalDescription <= 6000, true)
+const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ?? 0), 0)
+check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 32000, true)
 check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
+
+// ------------------------------------------------------------- docs layout
+const readmeLines = readme.split('\n').length
+check('README stays a concise entry point', readmeLines <= 180, true)
+check('README links the guide', readme.includes('docs/guide.md'), true)
+check('README links the limits', readme.includes('docs/limits.md'), true)
+check('README links the changelog', readme.includes('CHANGELOG.md'), true)
+for (const relative of ['docs/guide.md', 'docs/limits.md', 'CHANGELOG.md']) {
+  checkTrue(`docs exist: ${relative}`, existsSync(path.join(root, relative)))
+}
+checkTrue('guide documents the query dump cache', readFileSync(path.join(root, 'docs/guide.md'), 'utf8').includes('dump'))
+checkTrue('package files list includes docs', (packageJson.files ?? []).includes('docs'))
+checkTrue('package files list includes CHANGELOG', (packageJson.files ?? []).includes('CHANGELOG.md'))
+
+// ------------------------------------------------------------ toolset switch
+const coreNames = __test.coreToolNames()
+checkTrue('core toolset is a subset of the catalog', coreNames.every(name => toolNames.includes(name)))
+checkTrue('core toolset has a useful size', coreNames.length >= 12 && coreNames.length <= 20)
+check('full toolset is the default selection', __test.selectedTools().length, toolNames.length)
 
 // ------------------------------------------------------- doc count parity
 const countPattern = new RegExp(`${tools.length}`)
