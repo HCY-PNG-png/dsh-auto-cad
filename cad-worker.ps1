@@ -19,6 +19,20 @@ $script:CurrentOp = ''
 # mode, where the last stdout line must remain the single result the host reads.
 $script:CurrentRequestId = 0
 $script:ProgressOut = $null
+# Entity dump cache: query/edit/layer/dim read paths work on one LISP pass over
+# the space (dump.lsp) instead of per-entity COM round-trips. Entries are keyed
+# by drawing fingerprint + layout; any edit changes DBMOD and misses the cache.
+$script:EntityDumpCache = New-Object System.Collections.Specialized.OrderedDictionary
+$script:EntityDumpCacheLimit = 4
+$script:EntityDumpCacheTtlMs = 600000
+# Ops that never modify a drawing. Any other op drops the dump cache once it is
+# about to run: DBMOD is only a modified/not-modified flag (it does not count
+# edits), so a second edit while the flag is already set would otherwise leave a
+# stale dump behind. Read-only ops keep the cache warm across consecutive reads.
+$script:ReadOnlyOps = @(
+    'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover',
+    'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff'
+)
 
 function Write-Result([object]$payload) {
     $json = $payload | ConvertTo-Json -Depth 10 -Compress
@@ -1025,96 +1039,6 @@ function Read-Point($Value) {
     return $out
 }
 
-function Describe-Entity {
-    param($Entity)
-    $info = [ordered]@{}
-    try { $info.type = [string]$Entity.ObjectName } catch { $info.type = 'unknown' }
-    try { $info.handle = [string]$Entity.Handle } catch { }
-    try { $info.layer = [string]$Entity.Layer } catch { }
-    try { $info.color = [int]$Entity.color } catch { }
-    try { $info.linetype = [string]$Entity.Linetype } catch { }
-    switch -Wildcard ([string]$info.type) {
-        'AcDbLine' {
-            try { $info.start = Read-Point $Entity.StartPoint } catch { }
-            try { $info.end = Read-Point $Entity.EndPoint } catch { }
-            try { $info.length = [math]::Round([double]$Entity.Length, 4) } catch { }
-        }
-        'AcDbCircle' {
-            try { $info.center = Read-Point $Entity.Center } catch { }
-            try { $info.radius = [math]::Round([double]$Entity.Radius, 4) } catch { }
-        }
-        'AcDbArc' {
-            try { $info.center = Read-Point $Entity.Center } catch { }
-            try { $info.radius = [math]::Round([double]$Entity.Radius, 4) } catch { }
-            try { $info.startAngle = [math]::Round([double]$Entity.StartAngle * 180.0 / [math]::PI, 2) } catch { }
-            try { $info.endAngle = [math]::Round([double]$Entity.EndAngle * 180.0 / [math]::PI, 2) } catch { }
-        }
-        'AcDbPolyline*' {
-            try { $info.closed = [bool]$Entity.Closed } catch { }
-            try { $info.vertexCount = [int]$Entity.NumberOfVertices } catch { }
-            try { $info.area = [math]::Round([double]$Entity.Area, 4) } catch { }
-            try {
-                $coords = $Entity.Coordinates
-                $pts = @()
-                if ($coords.Count -ge 2) {
-                    $step = 2
-                    if ($info.type -eq 'AcDb3dPolyline') { $step = 3 }
-                    for ($i = 0; $i + $step -le $coords.Count; $i += $step) {
-                        if ($step -eq 3) { $pts += , @([math]::Round([double]$coords[$i], 4), [math]::Round([double]$coords[$i + 1], 4), [math]::Round([double]$coords[$i + 2], 4)) }
-                        else { $pts += , @([math]::Round([double]$coords[$i], 4), [math]::Round([double]$coords[$i + 1], 4)) }
-                    }
-                }
-                $info.points = $pts
-            } catch { }
-        }
-        'AcDbText' {
-            try { $info.text = [string]$Entity.TextString } catch { }
-            try { $info.position = Read-Point $Entity.InsertionPoint } catch { }
-            try { $info.height = [math]::Round([double]$Entity.Height, 4) } catch { }
-            try { $info.rotation = [math]::Round([double]$Entity.Rotation * 180.0 / [math]::PI, 2) } catch { }
-        }
-        'AcDbMText' {
-            try { $info.text = [string]$Entity.TextString } catch { }
-            try { $info.position = Read-Point $Entity.InsertionPoint } catch { }
-        }
-        'AcDbPoint' {
-            try { $info.position = Read-Point $Entity.Coordinates } catch { }
-        }
-        'AcDbBlockReference' {
-            try { $info.name = [string]$Entity.Name } catch { }
-            try { $info.position = Read-Point $Entity.InsertionPoint } catch { }
-        }
-        '*Dimension' {
-            try { $info.kind = [string]$Entity.ObjectName } catch { }
-            try { $info.measurement = [math]::Round([double]$Entity.Measurement, 4) } catch { }
-            try { $info.text = [string]$Entity.TextOverride } catch { }
-        }
-    }
-    return $info
-}
-
-function Get-EntityBoundingBox {
-    param($Entity)
-    # COM GetBoundingBox takes two out parameters; a failed call means the entity
-    # has no meaningful box (empty text, unsupported object) and reports null.
-    $minPoint = $null
-    $maxPoint = $null
-    try { $null = (Com -TimeoutMs 5000 -Block { $Entity.GetBoundingBox([ref]$minPoint, [ref]$maxPoint) }).Value }
-    catch { return $null }
-    if ($null -eq $minPoint -or $null -eq $maxPoint) { return $null }
-    try {
-        $minArray = @($minPoint)
-        $maxArray = @($maxPoint)
-        if ($minArray.Count -lt 2 -or $maxArray.Count -lt 2) { return $null }
-        return @(
-            [math]::Round([double]$minArray[0], 4),
-            [math]::Round([double]$minArray[1], 4),
-            [math]::Round([double]$maxArray[0], 4),
-            [math]::Round([double]$maxArray[1], 4)
-        )
-    } catch { return $null }
-}
-
 function Match-Type {
     param([string]$ObjectName, [string]$Wanted)
     if (-not $Wanted) { return $true }
@@ -1147,6 +1071,403 @@ function Get-SpaceForQuery {
     if ($null -eq $layoutObject) { throw ("layout not found: " + $Layout) }
     $block = $layoutObject.Block
     return ,$block
+}
+
+# ------------------------------------------------------- entity dump (LISP)
+# Reading a drawing one entity at a time costs one COM round-trip per property
+# (about 1-3 ms each on a typical machine). dump.lsp collects the whole space in
+# a single LISP pass; the worker parses that TSV once and caches the rows per
+# drawing state, so query entities/text/count, cad_edit filter, cad_layer move
+# and cad_dim list all avoid the per-entity COM loop.
+#
+# Row layout (0-based; the parser appends objectName and index):
+#   0 type 1 handle 2 layer 3 color 4 linetype 5 lineweight 6 x1 7 y1 8 z1
+#   9 x2 10 y2 11 z2 12 radius 13 startAngle 14 endAngle 15 text 16 height
+#   17 rotation 18 closed 19 vertexCount 20 area 21 points 22 blockName
+#   23 dimKind 24 measurement 25 dimStyle 26 flags 27 objectName 28 index
+
+function Get-EntityDumpFingerprint {
+    param($Document, [string]$Layout)
+    # Every worker request pays one slow first COM call (AutoCAD wake-up), so the
+    # fingerprint deliberately reads only what detects a new drawing or an edit:
+    # name/path/DBMOD plus the file stamp. Entity counts are redundant (any
+    # database change bumps DBMOD) and cost ~90 ms together.
+    $parts = New-Object System.Collections.Generic.List[string]
+    try { $parts.Add([string](Com -TimeoutMs 5000 -Block { $Document.Name }).Value) } catch { $parts.Add('') }
+    $full = ''
+    try { $full = [string](Com -TimeoutMs 5000 -Block { $Document.FullName }).Value } catch { }
+    $parts.Add($full)
+    try { $parts.Add([string](Com -TimeoutMs 5000 -Block { $Document.GetVariable('DBMOD') }).Value) } catch { $parts.Add('') }
+    # DBMOD is only a modified flag, so entity counts catch external add/delete
+    # operations that happen while the drawing is already marked dirty.
+    try { $parts.Add([string][int](Com -TimeoutMs 5000 -Block { $Document.ModelSpace.Count }).Value) } catch { $parts.Add('') }
+    try { $parts.Add([string][int](Com -TimeoutMs 5000 -Block { $Document.PaperSpace.Count }).Value) } catch { $parts.Add('') }
+    # A saved drawing can sit at DBMOD=0 in two different revisions (e.g. reopened
+    # after an external write); file size + mtime keep the key honest.
+    if ($full) {
+        try {
+            $item = Get-Item -LiteralPath $full -ErrorAction Stop
+            $parts.Add([string]$item.Length)
+            $parts.Add([string]$item.LastWriteTimeUtc.ToFileTimeUtc())
+        } catch { }
+    }
+    $parts.Add($Layout)
+    return ($parts -join '|')
+}
+
+function Invoke-EntityDump {
+    param($Document, [string]$Layout)
+    $scriptPath = Join-Path $PSScriptRoot 'dump.lsp'
+    if (-not (Test-Path -LiteralPath $scriptPath)) {
+        throw ('dump.lsp is missing next to cad-worker.ps1: ' + $scriptPath + ' (the plugin folder was moved or files were deleted; reinstall dsh-auto-cad)')
+    }
+    $dumpPath = Join-Path $env:TEMP ('dsh-cad-dump-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+    $timing = [ordered]@{}
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $body = [System.IO.File]::ReadAllText($scriptPath, [System.Text.Encoding]::ASCII)
+        $safeLayout = ([string]$Layout).Replace('\', '\\').Replace('"', '\"')
+        $safeOut = $dumpPath.Replace('\', '/').Replace('"', '\"')
+        $prelude = '(setq dsh-layout "' + $safeLayout + '" dsh-out "' + $safeOut + '")' + [string][char]10
+        $invoke = Invoke-LispCode -Document $Document -Code ($prelude + $body) -TimeoutMs 60000
+        $timing.lispMs = $invoke.elapsedMs
+        if (-not (Test-Path -LiteralPath $dumpPath)) { throw 'the entity dump file was not written by dump.lsp' }
+        $clock.Restart()
+        $lines = [System.IO.File]::ReadAllLines($dumpPath, $script:Gbk)
+        $rows = New-Object System.Collections.Generic.List[object]
+        $count = 0
+        foreach ($line in $lines) {
+            if (-not $line) { continue }
+            if ($line.StartsWith('META')) {
+                $meta = $line.Split([char]9)
+                if ($meta.Count -ge 3) { $count = [int]$meta[2] }
+                continue
+            }
+            $fields = $line.Split([char]9)
+            if ($fields.Count -lt 27) { continue }
+            # Precompute the COM ObjectName and the row index once per dump; every
+            # query/edit path then reads them instead of calling a mapping helper
+            # per entity (PowerShell function calls dominate large row loops).
+            $typeName = [string]$fields[0]
+            $flags = 0
+            if ($fields[26]) { $flags = [int]$fields[26] }
+            $dimKind = 0
+            if ($typeName -eq 'DIMENSION' -and $fields[23]) { $dimKind = [int]$fields[23] }
+            $objectName = $typeName
+            switch ($typeName) {
+                'LINE' { $objectName = 'AcDbLine' }
+                'CIRCLE' { $objectName = 'AcDbCircle' }
+                'ARC' { $objectName = 'AcDbArc' }
+                'POINT' { $objectName = 'AcDbPoint' }
+                'TEXT' { $objectName = 'AcDbText' }
+                'MTEXT' { $objectName = 'AcDbMText' }
+                'ATTDEF' { $objectName = 'AcDbAttributeDefinition' }
+                'ATTRIB' { $objectName = 'AcDbAttribute' }
+                'INSERT' { $objectName = 'AcDbBlockReference' }
+                'LWPOLYLINE' { $objectName = 'AcDbPolyline' }
+                'POLYLINE' {
+                    if (($flags -band 8) -ne 0) { $objectName = 'AcDb3dPolyline' }
+                    elseif (($flags -band 16) -ne 0) { $objectName = 'AcDbPolygonMesh' }
+                    elseif (($flags -band 64) -ne 0) { $objectName = 'AcDbPolyFaceMesh' }
+                    else { $objectName = 'AcDb2dPolyline' }
+                }
+                'DIMENSION' {
+                    switch ($dimKind) {
+                        0 { $objectName = 'AcDbRotatedDimension' }
+                        1 { $objectName = 'AcDbAlignedDimension' }
+                        2 { $objectName = 'AcDb2LineAngularDimension' }
+                        3 { $objectName = 'AcDbDiametricDimension' }
+                        4 { $objectName = 'AcDbRadialDimension' }
+                        5 { $objectName = 'AcDb3PointAngularDimension' }
+                        6 { $objectName = 'AcDbOrdinateDimension' }
+                        default { $objectName = 'AcDbDimension' }
+                    }
+                }
+                'HATCH' { $objectName = 'AcDbHatch' }
+                'SOLID' { $objectName = 'AcDbSolid' }
+                'TRACE' { $objectName = 'AcDbTrace' }
+                'SPLINE' { $objectName = 'AcDbSpline' }
+                'ELLIPSE' { $objectName = 'AcDbEllipse' }
+                'REGION' { $objectName = 'AcDbRegion' }
+                '3DFACE' { $objectName = 'AcDbFace' }
+                'RAY' { $objectName = 'AcDbRay' }
+                'XLINE' { $objectName = 'AcDbXline' }
+                'MLINE' { $objectName = 'AcDbMline' }
+                'LEADER' { $objectName = 'AcDbLeader' }
+                'MLEADER' { $objectName = 'AcDbMLeader' }
+                'TOLERANCE' { $objectName = 'AcDbFcf' }
+                'WIPEOUT' { $objectName = 'AcDbWipeout' }
+                'IMAGE' { $objectName = 'AcDbRasterImage' }
+                'VIEWPORT' { $objectName = 'AcDbViewport' }
+                'OLE2FRAME' { $objectName = 'AcDbOle2Frame' }
+            }
+            $rows.Add(($fields + $objectName + [string]$rows.Count))
+        }
+        $timing.parseMs = [int]$clock.ElapsedMilliseconds
+        $timing.rows = $rows.Count
+        return [pscustomobject]@{
+            Rows    = $rows
+            Count   = $count
+            Layout  = $Layout
+            LispMs  = $timing.lispMs
+            ParseMs = $timing.parseMs
+        }
+    } finally {
+        Remove-Item -LiteralPath $dumpPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-EntityDump {
+    param($Document, [string]$Layout, [switch]$Refresh)
+    if (-not $Layout) { $Layout = 'Model' }
+    $fingerprintClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $key = Get-EntityDumpFingerprint -Document $Document -Layout $Layout
+    $fingerprintMs = [int]$fingerprintClock.ElapsedMilliseconds
+    $now = [DateTime]::UtcNow
+    if (-not $Refresh) {
+        $cached = $null
+        try { $cached = $script:EntityDumpCache[$key] } catch { $cached = $null }
+        if ($null -ne $cached) {
+            $age = ($now - $cached.At).TotalMilliseconds
+            if ($age -le $script:EntityDumpCacheTtlMs) {
+                # Refresh recency so the LRU eviction keeps the active drawing.
+                $script:EntityDumpCache.Remove($key)
+                $script:EntityDumpCache.Add($key, $cached)
+                return [pscustomobject]@{
+                    Rows          = $cached.Rows
+                    Count         = $cached.Count
+                    Layout        = $Layout
+                    CacheHit      = $true
+                    AgeMs         = [int]$age
+                    LispMs        = $cached.LispMs
+                    ParseMs       = $cached.ParseMs
+                    FingerprintMs = $fingerprintMs
+                    Fingerprint   = $key
+                }
+            }
+            $script:EntityDumpCache.Remove($key)
+        }
+    }
+    $fresh = Invoke-EntityDump -Document $Document -Layout $Layout
+    $entry = [pscustomobject]@{
+        At      = $now
+        Rows    = $fresh.Rows
+        Count   = $fresh.Count
+        LispMs  = $fresh.LispMs
+        ParseMs = $fresh.ParseMs
+    }
+    try { $script:EntityDumpCache.Remove($key) } catch { }
+    while ($script:EntityDumpCache.Count -ge $script:EntityDumpCacheLimit) {
+        $oldKey = @($script:EntityDumpCache.Keys)[0]
+        $script:EntityDumpCache.Remove($oldKey)
+    }
+    $script:EntityDumpCache.Add($key, $entry)
+    return [pscustomobject]@{
+        Rows          = $fresh.Rows
+        Count         = $fresh.Count
+        Layout        = $Layout
+        CacheHit      = $false
+        AgeMs         = 0
+        LispMs        = $fresh.LispMs
+        ParseMs       = $fresh.ParseMs
+        FingerprintMs = $fingerprintMs
+        Fingerprint   = $key
+    }
+}
+
+# Drops every cached dump; called before a write op runs so the next read for
+# that drawing rebuilds from the modified database (DBMOD cannot do this alone).
+function Clear-EntityDumpCache {
+    if ($script:EntityDumpCache.Count -gt 0) { $script:EntityDumpCache.Clear() }
+}
+
+function Convert-DumpDouble {
+    param([string]$Value)
+    if (-not $Value) { return $null }
+    $parsed = 0.0
+    if ([double]::TryParse($Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
+
+# Normalizes the layout argument for dump.lsp ("model" -> "Model") and validates
+# a paper layout with one COM lookup so an unknown name keeps the old
+# "layout not found: X" error instead of a raw LISP error.
+function Resolve-EntityDumpLayout {
+    param($Document, $Layout)
+    $name = ''
+    if ($null -ne $Layout) { $name = ([string]$Layout).Trim() }
+    if (-not $name -or $name -ieq 'Model') { return 'Model' }
+    $null = Get-SpaceForQuery -Document $Document -Layout $name
+    return $name
+}
+
+function Convert-DumpPoints {
+    param([string]$Text)
+    $points = New-Object System.Collections.Generic.List[object]
+    if (-not $Text) { return $points.ToArray() }
+    $values = $Text.Split(',')
+    $i = 0
+    while ($i + 1 -lt $values.Count) {
+        $x = Convert-DumpDouble $values[$i]
+        $y = Convert-DumpDouble $values[$i + 1]
+        if ($null -ne $x -and $null -ne $y) {
+            $points.Add(@([math]::Round($x, 4), [math]::Round($y, 4)))
+        }
+        $i += 2
+    }
+    return $points.ToArray()
+}
+
+# Builds the same record Describe-Entity returns for query entities, from one
+# cached dump row. Field names and rounding match the COM path exactly.
+# Builds the same record Describe-Entity returned for query entities, from one
+# cached dump row. row[27] carries the precomputed ObjectName, row[28] the index.
+function Convert-DumpRowToEntity {
+    param($Row, [int]$Index, [object]$Bbox, [bool]$WantBbox)
+    $type = [string]$Row[0]
+    $objectName = [string]$Row[27]
+    $color = 256
+    if ([string]$Row[3]) { $color = [int]$Row[3] }
+    $linetype = [string]$Row[4]
+    if (-not $linetype) { $linetype = 'ByLayer' }
+    $record = [ordered]@{
+        type     = $objectName
+        handle   = [string]$Row[1]
+        layer    = [string]$Row[2]
+        color    = $color
+        linetype = $linetype
+    }
+    # Numeric cells come from rtos as plain decimals; cast directly instead of one
+    # PowerShell function call per field (this loop handles up to 1000 entities).
+    $x1 = $null; if ([string]$Row[6]) { $x1 = [double]$Row[6] }
+    $y1 = $null; if ([string]$Row[7]) { $y1 = [double]$Row[7] }
+    $z1 = $null; if ([string]$Row[8]) { $z1 = [double]$Row[8] }
+    $x2 = $null; if ([string]$Row[9]) { $x2 = [double]$Row[9] }
+    $y2 = $null; if ([string]$Row[10]) { $y2 = [double]$Row[10] }
+    $z2 = $null; if ([string]$Row[11]) { $z2 = [double]$Row[11] }
+    switch ($type) {
+        'LINE' {
+            if ($null -ne $x1 -and $null -ne $y1 -and $null -ne $x2 -and $null -ne $y2) {
+                $record.start = @($x1, $y1, $z1)
+                $record.end = @($x2, $y2, $z2)
+                $dz = 0.0
+                if ($null -ne $z1 -and $null -ne $z2) { $dz = $z2 - $z1 }
+                $dx = $x2 - $x1
+                $dy = $y2 - $y1
+                $record.length = [math]::Round([math]::Sqrt($dx * $dx + $dy * $dy + $dz * $dz), 4)
+            }
+        }
+        'CIRCLE' {
+            if ($null -ne $x1 -and $null -ne $y1) { $record.center = @($x1, $y1, $z1) }
+            if ([string]$Row[12]) { $record.radius = [math]::Round([double]$Row[12], 4) }
+        }
+        'ARC' {
+            if ($null -ne $x1 -and $null -ne $y1) { $record.center = @($x1, $y1, $z1) }
+            if ([string]$Row[12]) { $record.radius = [math]::Round([double]$Row[12], 4) }
+            if ([string]$Row[13]) { $record.startAngle = [math]::Round([double]$Row[13], 2) }
+            if ([string]$Row[14]) { $record.endAngle = [math]::Round([double]$Row[14], 2) }
+        }
+        'LWPOLYLINE' {
+            $record.closed = ([string]$Row[18] -eq '1')
+            $record.vertexCount = 0
+            if ([string]$Row[19]) { $record.vertexCount = [int]$Row[19] }
+            if ([string]$Row[20]) { $record.area = [math]::Round([double]$Row[20], 4) }
+            $record.points = Convert-DumpPoints ([string]$Row[21])
+        }
+        'TEXT' {
+            $record.text = [string]$Row[15]
+            if ($null -ne $x1 -and $null -ne $y1) { $record.position = @($x1, $y1, $z1) }
+            if ([string]$Row[16]) { $record.height = [math]::Round([double]$Row[16], 4) }
+            if ([string]$Row[17]) { $record.rotation = [math]::Round([double]$Row[17], 2) }
+        }
+        'MTEXT' {
+            $record.text = [string]$Row[15]
+            if ($null -ne $x1 -and $null -ne $y1) { $record.position = @($x1, $y1, $z1) }
+        }
+        'POINT' {
+            if ($null -ne $x1 -and $null -ne $y1) { $record.position = @($x1, $y1, $z1) }
+        }
+        'INSERT' {
+            $record.name = [string]$Row[22]
+            if ($null -ne $x1 -and $null -ne $y1) { $record.position = @($x1, $y1, $z1) }
+        }
+        'DIMENSION' {
+            $record.kind = $objectName
+            if ([string]$Row[24]) { $record.measurement = [math]::Round([double]$Row[24], 4) }
+            $record.text = [string]$Row[15]
+        }
+    }
+    $record.index = $Index
+    if ($WantBbox) { $record.bbox = $Bbox }
+    return $record
+}
+
+# Bulk bounding boxes for a list of handles through one LISP pass per 400
+# handles. Used by query entities bbox/window so the window check does not fall
+# back to per-entity COM calls.
+function Get-HandlesBoundingBoxes {
+    param($Document, [string[]]$Handles)
+    $map = @{}
+    if ($null -eq $Handles -or $Handles.Count -eq 0) { return $map }
+    $chunkSize = 400
+    $start = 0
+    while ($start -lt $Handles.Count) {
+        $last = [Math]::Min($start + $chunkSize, $Handles.Count)
+        $literals = New-Object System.Collections.Generic.List[string]
+        for ($i = $start; $i -lt $last; $i++) {
+            $literals.Add((Format-LispString ([string]$Handles[$i])))
+        }
+        $start = $last
+        $code = @'
+(progn
+  (defun dsh-bb-one (h / e o mn mx r)
+    (setq e (handent h))
+    (if (null e)
+      (strcat "MISSING" "\t" h)
+      (progn
+        (setq o (vlax-ename->vla-object e))
+        (setq mn nil mx nil)
+        (setq r (vl-catch-all-apply (quote vla-getboundingbox) (list o (quote mn) (quote mx))))
+        (if (vl-catch-all-error-p r)
+          (strcat "FAIL" "\t" h)
+          (progn
+            (if (= (type mn) (quote variant)) (setq mn (vlax-variant-value mn)))
+            (if (= (type mx) (quote variant)) (setq mx (vlax-variant-value mx)))
+            (if (= (type mn) (quote safearray)) (setq mn (vlax-safearray->list mn)))
+            (if (= (type mx) (quote safearray)) (setq mx (vlax-safearray->list mx)))
+            (if (or (null mn) (null mx) (/= (type mn) (quote LIST)) (/= (type mx) (quote LIST)))
+              (strcat "FAIL" "\t" h)
+              (strcat "OK"
+                      "\t" h
+                      "\t" (rtos (car mn) 2 6)
+                      "\t" (rtos (cadr mn) 2 6)
+                      "\t" (rtos (car mx) 2 6)
+                      "\t" (rtos (cadr mx) 2 6))))))))
+  (setq *dsh-bb-out* "")
+  (foreach *dsh-bb-h* (list __HANDLES__)
+    (setq *dsh-bb-out* (strcat *dsh-bb-out* (dsh-bb-one *dsh-bb-h*) "\n")))
+  *dsh-bb-out*)
+'@
+        $code = $code.Replace('__HANDLES__', ($literals -join ' '))
+        $invoke = Invoke-LispCode -Document $Document -Code $code -TimeoutMs 60000
+        foreach ($line in ([string]$invoke.result -split "`n")) {
+            $entry = $line.TrimEnd("`r")
+            if (-not $entry) { continue }
+            $parts = $entry.Split("`t")
+            if ($parts.Count -lt 6) { continue }
+            if ($parts[0] -ne 'OK') { continue }
+            $box = @(
+                [math]::Round([double]$parts[2], 4),
+                [math]::Round([double]$parts[3], 4),
+                [math]::Round([double]$parts[4], 4),
+                [math]::Round([double]$parts[5], 4)
+            )
+            $map[[string]$parts[1]] = $box
+        }
+    }
+    return $map
 }
 
 # ----------------------------------------------------------------- operations
@@ -1514,8 +1835,10 @@ function Op-Query($app, $a) {
             } catch { $data.note = 'no extents yet (empty drawing)' }
         }
         'text' {
-            $space = Get-SpaceForQuery -Document $doc -Layout $a.layout
-            $needle = [string]$a.contains
+            $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $rows = $dump.Rows
+            $needle = ([string]$a.contains).ToLowerInvariant()
             $limit = 50
             if ($null -ne $a.limit) { $limit = [int]$a.limit }
             if ($limit -lt 1) { $limit = 1 }
@@ -1523,42 +1846,49 @@ function Op-Query($app, $a) {
             $offset = 0
             if ($null -ne $a.offset) { $offset = [int]$a.offset }
             if ($offset -lt 0) { $offset = 0 }
-            $count = [int](Com { $space.Count }).Value
-            $hits = @()
+            $hits = New-Object System.Collections.Generic.List[object]
             $matched = 0
             $truncated = $false
-            # Single pass: count matches, skip the first offset, collect limit rows
-            # and stop at the first extra match (that is what sets truncated).
-            for ($i = 0; $i -lt $count; $i++) {
-                $e = (Com { $space.Item($i) }).Value
-                $tn = [string](Com { $e.ObjectName }).Value
-                if ($tn -ne 'AcDbText' -and $tn -ne 'AcDbMText' -and $tn -ne 'AcDbAttributeDefinition') { continue }
-                $text = [string](Com { $e.TextString }).Value
-                if ($needle -and -not $text.ToLowerInvariant().Contains($needle.ToLowerInvariant())) { continue }
+            # Same pagination semantics as before: offset/limit count matching
+            # text entities (not raw space positions).
+            foreach ($row in $rows) {
+                $type = [string]$row[0]
+                if ($type -ne 'TEXT' -and $type -ne 'MTEXT' -and $type -ne 'ATTDEF') { continue }
+                $text = [string]$row[15]
+                if ($needle -and -not $text.ToLowerInvariant().Contains($needle)) { continue }
                 $matched += 1
                 if ($matched -le $offset) { continue }
                 if ($hits.Count -ge $limit) { $truncated = $true; break }
-                $rec = [ordered]@{ index = $i; type = $tn; text = $text }
-                try { $rec.handle = [string](Com { $e.Handle }).Value } catch { }
-                try { $rec.position = Read-Point (Com { $e.InsertionPoint }).Value } catch { }
-                $hits += $rec
+                $record = [ordered]@{
+                    index    = [int]$row[28]
+                    type     = [string]$row[27]
+                    text     = $text
+                    handle   = [string]$row[1]
+                    position = @((Convert-DumpDouble ([string]$row[6])), (Convert-DumpDouble ([string]$row[7])), (Convert-DumpDouble ([string]$row[8])))
+                }
+                $hits.Add($record)
             }
             $data.matches = $hits
             $data.count = $hits.Count
             $data.offset = $offset
             $data.limit = $limit
             $data.truncated = $truncated
-            if ($truncated) { $data.nextOffset = $offset + $hits.Count }
-            else { $data.nextOffset = $null }
+            if ($truncated) { $data.nextOffset = $offset + $hits.Count } else { $data.nextOffset = $null }
+            $data.dump = [ordered]@{ hit = $dump.CacheHit; rows = $rows.Count; lispMs = $dump.LispMs; parseMs = $dump.ParseMs }
         }
         'entities' {
-            $space = Get-SpaceForQuery -Document $doc -Layout $a.layout
-            $count = [int](Com { $space.Count }).Value
+            $queryClock = [System.Diagnostics.Stopwatch]::StartNew()
+            $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $dumpMs = [int]$queryClock.ElapsedMilliseconds
+            $rows = $dump.Rows
             $limit = 100
             if ($null -ne $a.limit) { $limit = [int]$a.limit }
             if ($limit -gt 1000) { $limit = 1000 }
+            if ($limit -lt 0) { $limit = 0 }
             $offset = 0
             if ($null -ne $a.offset) { $offset = [int]$a.offset }
+            if ($offset -lt 0) { $offset = 0 }
             $wantBbox = $false
             if ($null -ne $a.bbox -and [bool]$a.bbox) { $wantBbox = $true }
             $window = $null
@@ -1571,37 +1901,76 @@ function Op-Query($app, $a) {
                 $wantBbox = $true
                 $data.window = $window
             }
-            $list = @()
-            $scanned = $offset
-            for ($i = $offset; $i -lt $count; $i++) {
-                if ($list.Count -ge $limit) { break }
-                $e = (Com { $space.Item($i) }).Value
-                $on = [string](Com { $e.ObjectName }).Value
-                if (-not (Match-Type -ObjectName $on -Wanted ([string]$a.type))) { continue }
-                if ($a.layer) {
-                    $lyr = [string](Com { $e.Layer }).Value
-                    if ($lyr -ne [string]$a.layer) { continue }
+            $typeWanted = [string]$a.type
+            $layerWanted = [string]$a.layer
+            $queryClock.Restart()
+            $matched = New-Object System.Collections.Generic.List[object]
+            foreach ($row in $rows) {
+                if ($layerWanted -and [string]$row[2] -ne $layerWanted) { continue }
+                if ($typeWanted) {
+                    $objectName = [string]$row[27]
+                    if (-not (Match-Type -ObjectName $objectName -Wanted $typeWanted)) { continue }
                 }
-                # Only candidates that already passed the cheap filters pay for a box.
-                $bbox = $null
-                if ($wantBbox) { $bbox = Get-EntityBoundingBox -Entity $e }
-                if ($null -ne $window) {
-                    if ($null -eq $bbox) { continue }
-                    if ($bbox[2] -lt $window[0] -or $bbox[0] -gt $window[2] -or $bbox[3] -lt $window[1] -or $bbox[1] -gt $window[3]) { continue }
-                }
-                $rec = Describe-Entity -Entity $e
-                $rec.index = $i
-                if ($wantBbox) { $rec.bbox = $bbox }
-                $list += $rec
-                $scanned = $i + 1
+                $matched.Add($row)
             }
+            $bboxMap = $null
+            if ($null -ne $window) {
+                $candidateHandles = New-Object System.Collections.Generic.List[string]
+                foreach ($row in $matched) { $candidateHandles.Add([string]$row[1]) }
+                $bboxMap = Get-HandlesBoundingBoxes -Document $doc -Handles $candidateHandles.ToArray()
+                $inside = New-Object System.Collections.Generic.List[object]
+                foreach ($row in $matched) {
+                    $box = $bboxMap[[string]$row[1]]
+                    if ($null -eq $box) { continue }
+                    if ($box[2] -lt $window[0] -or $box[0] -gt $window[2] -or $box[3] -lt $window[1] -or $box[1] -gt $window[3]) { continue }
+                    $inside.Add($row)
+                }
+                $matched = $inside
+            }
+            $page = New-Object System.Collections.Generic.List[object]
+            # Rows carry the original space index, so offset/nextOffset keep the
+            # exact pre-dump semantics (offset is a space position, not a match
+            # count): scan from that index, add matches until the limit, and
+            # report the position after the last added entity.
+            $scanned = $offset
+            foreach ($row in $matched) {
+                $rowIndex = [int]$row[28]
+                if ($rowIndex -lt $offset) { continue }
+                if ($page.Count -ge $limit) { break }
+                $page.Add($row)
+                $scanned = $rowIndex + 1
+            }
+            if ($wantBbox -and $null -eq $bboxMap) {
+                $pageHandles = New-Object System.Collections.Generic.List[string]
+                foreach ($row in $page) { $pageHandles.Add([string]$row[1]) }
+                $bboxMap = Get-HandlesBoundingBoxes -Document $doc -Handles $pageHandles.ToArray()
+            }
+            $filterMs = [int]$queryClock.ElapsedMilliseconds
+            $queryClock.Restart()
+            $list = New-Object System.Collections.Generic.List[object]
+            foreach ($row in $page) {
+                $box = $null
+                if ($wantBbox) { $box = $bboxMap[[string]$row[1]] }
+                $list.Add((Convert-DumpRowToEntity -Row $row -Index ([int]$row[28]) -Bbox $box -WantBbox $wantBbox))
+            }
+            $buildMs = [int]$queryClock.ElapsedMilliseconds
             $data.entities = $list
             $data.returned = $list.Count
-            $data.total = $count
+            $data.total = $rows.Count
             $data.offset = $offset
-            # Truncation depends on how far the scan reached, not on how many rows a
-            # filter matched, otherwise a layer filter always looks truncated.
-            if ($scanned -lt $count) { $data.truncated = $true; $data.nextOffset = $scanned }
+            $truncated = $scanned -lt $rows.Count
+            $data.truncated = $truncated
+            if ($truncated) { $data.nextOffset = $scanned }
+            $data.dump = [ordered]@{
+                hit           = $dump.CacheHit
+                rows          = $rows.Count
+                lispMs        = $dump.LispMs
+                parseMs       = $dump.ParseMs
+                fingerprintMs = $dump.FingerprintMs
+                dumpMs        = $dumpMs
+                filterMs      = $filterMs
+                buildMs       = $buildMs
+            }
         }
         'bbox' {
             $handles = New-Object System.Collections.Generic.List[string]
@@ -1686,20 +2055,21 @@ function Op-Query($app, $a) {
             $data.count = $bboxes.Count
         }
         'count' {
-            $space = Get-SpaceForQuery -Document $doc -Layout $a.layout
-            $count = [int](Com { $space.Count }).Value
+            $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $rows = $dump.Rows
             $byType = @{}
             $byLayer = @{}
-            for ($i = 0; $i -lt $count; $i++) {
-                $e = (Com { $space.Item($i) }).Value
-                $on = [string](Com { $e.ObjectName }).Value
-                $ly = [string](Com { $e.Layer }).Value
-                if ($byType.ContainsKey($on)) { $byType[$on]++ } else { $byType[$on] = 1 }
+            foreach ($row in $rows) {
+                $objectName = [string]$row[27]
+                $ly = [string]$row[2]
+                if ($byType.ContainsKey($objectName)) { $byType[$objectName]++ } else { $byType[$objectName] = 1 }
                 if ($byLayer.ContainsKey($ly)) { $byLayer[$ly]++ } else { $byLayer[$ly] = 1 }
             }
-            $data.total = $count
+            $data.total = $rows.Count
             $data.byType = $byType
             $data.byLayer = $byLayer
+            $data.dump = [ordered]@{ hit = $dump.CacheHit; rows = $rows.Count; lispMs = $dump.LispMs; parseMs = $dump.ParseMs }
         }
         default { throw "unknown query: $what (layers|blocks|styles|variables|extents|text|entities|count|bbox)" }
     }
@@ -2676,18 +3046,18 @@ function Get-EditTargetEntities {
     if ($null -eq $a.filter) { throw 'pass either handles or filter' }
     $wantedLayer = [string]$a.filter.layer
     $wantedType = [string]$a.filter.type
-    $count = [int](Com { $space.Count }).Value
+    $dumpLayout = 'Model'
+    if ($layoutName -and $layoutName -ine 'Model') { $dumpLayout = $layoutName }
+    $dump = Get-EntityDump -Document $Document -Layout $dumpLayout
     $matched = 0
-    for ($i = 0; $i -lt $count; $i++) {
-        $entity = (Com { $space.Item($i) }).Value
-        $objectName = [string](Com { $entity.ObjectName }).Value
-        if (-not (Match-Type -ObjectName $objectName -Wanted $wantedType)) { continue }
-        if ($wantedLayer) {
-            $layerName = [string](Com { $entity.Layer }).Value
-            if ($layerName -ne $wantedLayer) { continue }
+    foreach ($row in $dump.Rows) {
+        if ($wantedLayer -and [string]$row[2] -ne $wantedLayer) { continue }
+        if ($wantedType) {
+            $objectName = [string]$row[27]
+            if (-not (Match-Type -ObjectName $objectName -Wanted $wantedType)) { continue }
         }
         $matched++
-        if ($handles.Count -lt $limit) { $handles.Add([string](Com { $entity.Handle }).Value) }
+        if ($handles.Count -lt $limit) { $handles.Add([string]$row[1]) }
     }
     if ($matched -gt $limit) {
         throw ("the filter matches {0} entities but the limit is {1}; narrow layer/type or pass explicit handles" -f $matched, $limit)
@@ -2935,22 +3305,22 @@ function Op-Layer {
             $layout = (Com { $doc.Layouts.Item($layoutName) }).Value
             $space = (Com { $layout.Block }).Value
         }
-        $count = [int](Com { $space.Count }).Value
+        $dumpLayout = 'Model'
+        if ($layoutName -and $layoutName -ine 'Model') { $dumpLayout = $layoutName }
+        $dump = Get-EntityDump -Document $doc -Layout $dumpLayout
         $matched = 0
         $changed = 0
         $dryRun = [bool]$a.dryRun
-        $movedHandles = New-Object System.Collections.Generic.List[string]
-        for ($i = 0; $i -lt $count; $i++) {
-            $entity = (Com { $space.Item($i) }).Value
-            $entityLayer = [string](Com { $entity.Layer }).Value
-            if ($entityLayer -ne $from) { continue }
+        foreach ($row in $dump.Rows) {
+            if ([string]$row[2] -ne $from) { continue }
             if ($null -ne $handles -and $handles.Count -gt 0) {
-                $handle = [string](Com { $entity.Handle }).Value
-                if (-not $handles.Contains($handle)) { continue }
+                if (-not $handles.Contains([string]$row[1])) { continue }
             }
             $matched += 1
             if (-not $dryRun) {
                 try {
+                    $entity = (Com { $doc.HandleToObject([string]$row[1]) }).Value
+                    if ($null -eq $entity) { throw 'handle did not resolve to an entity' }
                     (Com { $entity.Layer = $to }).Value
                     $changed += 1
                 } catch { Warn ('could not move an entity: ' + $_.Exception.Message) }
@@ -3045,30 +3415,27 @@ function Op-Dim {
     if ($action -eq 'list') {
         $layoutName = 'Model'
         if ($a.layout -and ([string]$a.layout).Trim()) { $layoutName = ([string]$a.layout).Trim() }
-        if ($layoutName -eq 'Model') {
-            $space = (Com { $doc.ModelSpace }).Value
-        } else {
-            $layout = (Com { $doc.Layouts.Item($layoutName) }).Value
-            $space = (Com { $layout.Block }).Value
-        }
-        $count = [int](Com { $space.Count }).Value
-        $items = @()
-        for ($i = 0; $i -lt $count; $i++) {
-            $entity = (Com { $space.Item($i) }).Value
-            $objectName = [string](Com { $entity.ObjectName }).Value
-            if ($objectName -notmatch 'Dimension$') { continue }
-            $items += [ordered]@{
-                handle        = [string](Com { $entity.Handle }).Value
-                objectName    = $objectName
-                layer         = [string](Com { $entity.Layer }).Value
-                style         = [string](Com { $entity.StyleName }).Value
-                textOverride  = [string](Com { $entity.TextOverride }).Value
-                measurement   = [double](Com { $entity.Measurement }).Value
-            }
+        # Resolve/validate the layout name the same way the COM path did.
+        $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
+        $dump = Get-EntityDump -Document $doc -Layout $layoutName
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($row in $dump.Rows) {
+            if ([string]$row[0] -ne 'DIMENSION') { continue }
+            $measurement = Convert-DumpDouble ([string]$row[24])
+            if ($null -eq $measurement) { $measurement = 0.0 }
+            $items.Add([ordered]@{
+                    handle       = [string]$row[1]
+                    objectName   = [string]$row[27]
+                    layer        = [string]$row[2]
+                    style        = [string]$row[25]
+                    textOverride = [string]$row[15]
+                    measurement  = $measurement
+                })
         }
         $data.layout = $layoutName
         $data.dimensions = $items
         $data.count = $items.Count
+        $data.dump = [ordered]@{ hit = $dump.CacheHit; rows = $dump.Rows.Count; lispMs = $dump.LispMs; parseMs = $dump.ParseMs }
         return $data
     }
 
@@ -8799,6 +9166,15 @@ function Op-Bench {
     try { $layouts = [int](Com { $doc.Layouts.Count }).Value } catch { }
     $timings.docInfoMs = [int]$clock.ElapsedMilliseconds
 
+    # Cold LISP dump (the new read path): one ssget+entget pass, then query
+    # entities/count reuse this cache until the drawing changes (DBMOD).
+    $clock.Restart()
+    $dump = Get-EntityDump -Document $doc -Layout 'Model' -Refresh
+    $timings.entityDumpMs = [int]$clock.ElapsedMilliseconds
+    $timings.entityDumpLispMs = $dump.LispMs
+    $timings.entityDumpParseMs = $dump.ParseMs
+    $timings.entityDumpRows = $dump.Count
+
     $clock.Restart()
     $space = $doc.ModelSpace
     $scan = [Math]::Min($count, $sample)
@@ -8822,10 +9198,13 @@ function Op-Bench {
     $clock.Restart()
     $null = Op-Query -App $App -a ([pscustomobject]@{ what = 'entities'; limit = 500 })
     $timings.query500Ms = [int]$clock.ElapsedMilliseconds
+    $clock.Restart()
+    $null = Op-Query -App $App -a ([pscustomobject]@{ what = 'count' })
+    $timings.queryCountMs = [int]$clock.ElapsedMilliseconds
 
-    $hint = 'per-entity COM reads cost ' + $per100 + ' ms per 100 entities on this drawing; the LISP-based dumps (review/bom) avoid one COM round-trip per entity, so prefer those for whole-drawing scans'
+    $hint = 'per-entity COM reads cost ' + $per100 + ' ms per 100 entities on this drawing; query entities/count now share one LISP dump (' + $timings.entityDumpMs + ' ms for ' + $timings.entityDumpRows + ' entities) and reuse it, so whole-drawing reads no longer pay one COM round-trip per property'
     if ($per100 -le 25) {
-        $hint = 'per-entity COM reads are fast here (' + $per100 + ' ms per 100 entities); a PowerShell loop over the whole drawing is acceptable'
+        $hint = 'per-entity COM reads are fast here (' + $per100 + ' ms per 100 entities); the LISP dump (' + $timings.entityDumpMs + ' ms) is only worth it for repeated/whole-drawing reads'
     }
     return [ordered]@{
         action    = 'bench'
@@ -8939,6 +9318,9 @@ function Invoke-CadRequest {
         $script:CurrentOp = $op
         $a = $request.args
         if ($null -eq $a) { $a = [pscustomobject]@{} }
+        # Any write op invalidates the entity dump cache up front; read-only ops
+        # keep it warm across consecutive calls.
+        if ($script:ReadOnlyOps -notcontains $op) { Clear-EntityDumpCache }
 
     $progId = [string]$a.progId
     $app = Get-AcadApp -ProgIds (Get-ProgIdCandidates $progId) -TimeoutMs 2500

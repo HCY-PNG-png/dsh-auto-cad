@@ -716,6 +716,28 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
 
+## v0.28 性能：LISP 整图 dump + worker 缓存
+
+整图读取不再逐图元 COM 往返。新增 `dump.lsp`（与 `cad-worker.ps1` 同目录、ASCII）：用 `vlax-for` 一次遍历 Model 或纸布局空间，把类型/句柄/图层/颜色/线型/几何/文字/标注等字段写成 TSV；worker 解析后按「图纸指纹（名称/路径/DBMOD/文件时间戳）+ 布局」缓存，最多 4 张图、10 分钟。
+
+- 改走该缓存的读取路径：`cad_query what=entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`。插件内任何写操作（`cad_draw`/`cad_edit`/`cad_layer`/`cad_text`/`cad_dim`/事务等）都会在 worker 与 host 两侧立即清空对应缓存，下一次读取自动重新 dump；外部在 AutoCAD 里手动改图则靠图纸指纹（名称/路径/DBMOD/实体数/文件时间戳）判断，新增/删除/保存能立即发现，极少见的“DBMOD 已置位且实体数不变”的手动修改最多等 10 分钟缓存 TTL 或重载 worker 才失效。
+- 顺序/索引保持旧语义：dump 按空间集合顺序遍历，`index`、`offset`、`nextOffset` 与旧的 `Item(i)` 扫描一致；`window`/`bbox:true` 用批量 LISP `vla-getboundingbox`，筛选结果与旧实现逐条对比一致。
+- `LWPOLYLINE` 的 `vertexCount` 修正为真实顶点数（旧 COM `NumberOfVertices` 在此 AutoCAD 构建返回 0）。
+- 纸布局、空布局、`layout:"model"` 大小写、非法布局名（仍报 `layout not found: X`）均按旧行为处理；`dump.lsp` 缺失时给出同 `review.lsp` 的“重新安装插件”提示。
+
+实测（1495 图元装配图，`cad_bench sample=200`，同一 AutoCAD 会话；读数受 COM 唤醒影响有波动，取多次范围）：
+
+| 读取 | v0.27 及以前 | v0.28 | 提升 |
+| --- | --- | --- | --- |
+| `query entities` limit=100 | 3730 ms | 356–598 ms | 6–10× |
+| `query entities` limit=500 | 17552 ms | 371–770 ms | 23–47× |
+| 整图 dump（1495 图元） | — | 185–744 ms（LISP 125–141 ms） | — |
+| `query count`（worker 内） | 约 7.3 s（一次性进程实测） | 0.62–0.76 s | 约 10× |
+
+`cad_bench` 新增 `entityDumpMs`、`entityDumpLispMs`、`entityDumpParseMs`、`entityDumpRows`、`queryCountMs` 与顶层 `readPath` 字段，用来对比“整图 dump”和“逐图元 COM 采样”；旧版提示里的“逐图元 COM 读取是瓶颈”只对 `scanSampleMs` 成立。
+
+注意：`dump.lsp` 必须和 `cad-worker.ps1` 放一起（和 `review.lsp` 一样）；worker 常驻进程会缓存脚本，改 `cad-worker.ps1`/`dump.lsp` 后要重载插件或等 worker 空闲退出才生效。
+
 ## v0.27 工程优化：超时契约、内部调用收口、测试门禁
 
 这一版不加新工具，专门修可靠性/可维护性缺口：
@@ -891,12 +913,12 @@ P2 可靠性/工程化：
 ## 已知限制
 
 - **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
-- 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒，大图查询仍受 COM 逐图元读取限制（747 图元约 1.4 秒）。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
-- 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
+- 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒。整图读取（`cad_query entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`）走 LISP dump 缓存，不再逐图元 COM 扫描：修改图纸后第一次调用会先 dump（1495 图元约 0.2–0.8 秒，取决于 COM 唤醒），之后复用同一缓存。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
+- 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`dump.lsp`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
 - `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
 - `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、无打印边距”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
 - `cad_inspect` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
-- `cad_edit` 的 `filter` 需要逐个读取图元属性，大图会慢；优先用 `cad_query`/`cad_inspect` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
+- `cad_edit` 的 `filter` 从 v0.28 起基于整图 LISP dump 缓存筛选（不再逐图元 COM 读属性），大图明显变快；但仍建议优先用 `cad_query`/`cad_inspect` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
 - `cad_undo` 只作用于当前图纸的撤销栈；被 `cad_edit` 合并的那一次调用算一步。
 - `cad_batch_plot` 每张图约 4–6 秒（复制 + 打开副本 + 1:1 出图），10 张约 1 分钟；只支持模型空间，大于 A0 可打印区的图会报错；临时副本会短暂占用临时目录空间。
 - 同一时刻只有一个 AutoCAD 自动化调用，工具之间会排队。
@@ -914,10 +936,11 @@ P2 可靠性/工程化：
 - `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
 - `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
 - `cad_xref` 的 bind/repair 依赖 AutoCAD `-XREF` 命令提示序列，不同语言/版本若改变提示会失败（实现会超时按 Esc 恢复并报错，不会卡死）；bind 遇到符号冲突时 AutoCAD 可能把块改名（如 `name$0$xxx`）；`pack` 会覆盖目标目录里的同名参照文件。
-- `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`query500` 是逐实体 COM 往返，比 `query100` 慢属于正常；基准只读、不保存图纸。
+- `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`entityDumpMs` 是整图 LISP dump（含首次 COM 唤醒），`query100/query500/queryCount` 是缓存命中后的读取，`scanSampleMs` 仍保留逐图元 COM 采样作对照；基准只读、不保存图纸。
 - 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 4–8 秒（A2 默认 4K 档）、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
 - `cad_draw` 从 v0.20 起支持纸空间布局（直接写布局 Block，不切活动布局）；若某构建取不到 Block，会回退到「切布局」路径，此时 AutoCAD 可能给首次激活的布局自动补默认视口。
-- `cad_query` 的 `bbox:true`/`window` 要逐实体 COM 取包围盒，大图明显变慢；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 深翻页仍从头扫描，只给 `truncated`/`nextOffset`，不返回 total。
+- `cad_query` 的 `bbox:true`/`window` 现在用一次 LISP `vla-getboundingbox` 批量取包围盒（不再逐实体 COM），大图也明显变快；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 从整图 dump 过滤，深翻页仍从头扫描匹配项，只给 `truncated`/`nextOffset`，不返回 total。`entities` 的 `truncated` 在未截断时现在显式返回 `false`（v0.28 之前该字段只在截断时出现）；`LWPOLYLINE` 的 `vertexCount` 修正为真实顶点数。
+- `cad_query`/`cad_edit filter`/`cad_layer move`/`cad_dim list` 依赖 worker 内的整图 dump 缓存（最多 4 张图、10 分钟）：同一图纸未修改时复用；插件写操作会主动清缓存，外部手动改图靠图纸指纹判断（DBMOD 是“已修改”标志而不是计数器，所以极端情况下已置位后的小改动可能等 TTL/重载才失效）。缓存只存在常驻 worker 进程内，worker 重启后失效。`dump.lsp` 必须和 `cad-worker.ps1` 同一目录，移动插件时要一起带走。
 - `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
 - `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
 - `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。

@@ -914,16 +914,25 @@ function runWorker(op, args, signal, hardTimeoutMs) {
   if (!host.ok) {
     return Promise.reject(new Error(`运行环境不满足要求：\n${describeBlockingIssues(host.issues)}`))
   }
-  return serialize(() => {
-    if (signal?.aborted) return Promise.reject(new Error('已取消'))
-    if (process.env.DSH_AUTO_CAD_NO_DAEMON === '1') return runWorkerOnce(op, args, signal, limitMs)
-    return runDaemonRequest(op, args, signal, limitMs).catch((error) => {
-      if (error?.code === 'DAEMON_UNAVAILABLE') {
-        daemon.disabled = true
-        return runWorkerOnce(op, args, signal, limitMs)
+  return serialize(async () => {
+    if (signal?.aborted) throw new Error('已取消')
+    try {
+      if (process.env.DSH_AUTO_CAD_NO_DAEMON === '1') return await runWorkerOnce(op, args, signal, limitMs)
+      try {
+        return await runDaemonRequest(op, args, signal, limitMs)
+      } catch (error) {
+        if (error?.code === 'DAEMON_UNAVAILABLE') {
+          daemon.disabled = true
+          return await runWorkerOnce(op, args, signal, limitMs)
+        }
+        throw error
       }
-      throw error
-    })
+    } finally {
+      // DBMOD is only a modified flag, so host-side review/query/preview caches
+      // cannot rely on the fingerprint changing for a second edit. Any write op
+      // (successful or partial) drops them; read-only ops keep them warm.
+      if (!READ_ONLY_OPS.has(op)) invalidateDrawingCaches()
+    }
   })
 }
 
@@ -1106,6 +1115,21 @@ const CACHE_TTL_MS = 10 * 60 * 1000
 const reviewRawCache = new Map()
 const queryResultCache = new Map()
 const previewResultCache = new Map()
+
+// Ops that never change a drawing. Any other op invalidates the host-side
+// caches above: DBMOD is a flag (it does not increment per edit), so a second
+// edit while the drawing is already dirty would otherwise keep a stale cache
+// entry whose fingerprint looks unchanged.
+const READ_ONLY_OPS = new Set([
+  'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover',
+  'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff',
+])
+
+function invalidateDrawingCaches() {
+  reviewRawCache.clear()
+  queryResultCache.clear()
+  previewResultCache.clear()
+}
 
 function cacheGet(map, key) {
   if (!key) return null
@@ -5425,7 +5449,8 @@ const tools = [
       + 'text（按关键字查文字，含 handle 和位置）、bbox（按 handles 查包围盒）、blocks（块定义）、styles（文字/标注/线型样式）、variables（系统变量）、extents（图形范围）。'
       + 'entities 默认返回 100 条，用 limit/offset 翻页，结果里 truncated 与 nextOffset 表示还有更多；'
       + '图层/类型过滤在扫描时生效，所以 truncated 只表示"还没扫完"，不代表有多少条命中。\n'
-      + 'entities 可加 bbox:true 为每个图元附加包围盒 [minX,minY,maxX,maxY]，或用 window=[x0,y0,x1,y1] 只返回包围盒与窗口相交的图元（自动启用 bbox；大图会变慢）；'
+      + 'entities/count/text 从 v0.28 起基于 worker 内的整图 LISP dump 缓存（dump.lsp），不再逐图元 COM 读取；图纸修改后自动重新 dump。'
+      + 'entities 可加 bbox:true 为每个图元附加包围盒 [minX,minY,maxX,maxY]，或用 window=[x0,y0,x1,y1] 只返回包围盒与窗口相交的图元（自动启用 bbox；用批量 LISP 取包围盒，比 v0.27 快）；'
       + 'what="bbox" 必须传 handles（1–500 个句柄），直接返回这些图元的包围盒。\n'
       + '同一张图未修改时相同查询会复用缓存（cache.hit=true）；改图后自动失效，refresh=true 可强制重查。',
     parameters: {
@@ -7473,9 +7498,9 @@ const tools = [
   {
     name: 'cad_bench',
     description:
-      '对当前图纸做一组只读性能基准，定位大图到底慢在哪：读取文档信息、逐图元扫描 N 个（默认 500）统计 per-100 耗时、'
-      + '再跑 query entities limit=100/500 与文档信息读取，返回各阶段毫秒、总模型空间图元数和瓶颈提示。\n'
-      + '不修改、不保存图纸；sample 可调（50–5000）。用于判断是 COM 逐图元读取慢、还是 LISP/体检/出图慢。' + SERIAL_RULE,
+      '对当前图纸做一组只读性能基准，定位大图到底慢在哪：读取文档信息、一次整图 LISP dump（实体读取的新路径）、逐图元 COM 采样 N 个（默认 500）作对照、'
+      + '以及 dump 缓存命中后的 query entities limit=100/500 与 query count，返回各阶段毫秒、总模型空间图元数和 readPath 摘要。\n'
+      + '不修改、不保存图纸；sample 可调（50–5000）。用于判断是整图 dump/COM 逐图元/体检/出图慢。' + SERIAL_RULE,
     parameters: {
       sample: {
         type: 'integer',
@@ -7497,24 +7522,47 @@ const tools = [
       const raw = await callCad('bench', request, exec)
       const timings = raw.timings ?? {}
       const stages = [
-        ['docInfoMs', '文档信息读取'],
-        ['scanSampleMs', `逐图元扫描 ${sample} 个`],
-        ['query100Ms', 'query entities limit=100'],
-        ['query500Ms', 'query entities limit=500'],
+        ['entityDumpMs', 'LISP 整图 dump'],
+        ['scanSampleMs', `逐图元 COM 扫描 ${sample} 个`],
+        ['query100Ms', 'query entities limit=100（缓存）'],
+        ['query500Ms', 'query entities limit=500（缓存）'],
+        ['queryCountMs', 'query count（缓存）'],
       ].filter(([key]) => Number.isFinite(Number(timings[key])))
       let bottleneck = null
       if (stages.length > 0) {
         const [key, label] = stages.reduce((best, entry) => (Number(timings[entry[0]]) > Number(timings[best[0]]) ? entry : best))
         bottleneck = { stage: key, label, ms: Number(timings[key]) }
       }
+      const per100 = Number(timings.per100EntityMs)
+      const dumpMs = Number(timings.entityDumpMs)
+      const query500Ms = Number(timings.query500Ms)
+      const readPath = Number.isFinite(dumpMs) && Number.isFinite(query500Ms)
+        ? {
+          entityDumpMs: dumpMs,
+          entityDumpRows: Number(timings.entityDumpRows ?? 0) || null,
+          entityDumpLispMs: Number(timings.entityDumpLispMs ?? 0) || null,
+          query500Ms,
+          queryCountMs: Number(timings.queryCountMs ?? 0) || null,
+          per100EntityMs: Number.isFinite(per100) ? per100 : null,
+        }
+        : null
+      let hint
+      if (readPath) {
+        hint = `读取路径已由一次 LISP dump 承担：整图 ${readPath.entityDumpRows ?? '?'} 个图元 dump ${dumpMs} ms（含首次 COM 唤醒，LISP 本身 ${readPath.entityDumpLispMs ?? '?'} ms），`
+          + `之后 query entities limit=500 为 ${query500Ms} ms、query count 为 ${readPath.queryCountMs ?? '?'} ms（复用缓存）；逐图元 COM 采样仍约 ${readPath.per100EntityMs ?? '?'} ms/100，已不再用于整图读取。`
+        if (bottleneck) hint += `当前最慢阶段：${bottleneck.label}（${bottleneck.ms} ms）。`
+      } else if (bottleneck) {
+        hint = `最慢阶段：${bottleneck.label}（${bottleneck.ms} ms，共 ${raw.document?.modelSpaceCount ?? '?'} 个模型空间图元）。`
+      } else {
+        hint = '未拿到分阶段计时，请看 timings 原始字段。'
+      }
       return {
         ...raw,
         sample,
         hostRoundTripMs: Date.now() - started,
         bottleneck,
-        hint: bottleneck
-          ? `最慢阶段：${bottleneck.label}（${bottleneck.ms} ms，共 ${raw.document?.modelSpaceCount ?? '?'} 个模型空间图元；逐图元 COM 读取是 AutoCAD 的固有瓶颈，批量操作优先 cad_lisp/cad_draw）。`
-          : '未拿到分阶段计时，请看 timings 原始字段。',
+        readPath,
+        hint,
       }
     },
   },
@@ -8817,6 +8865,8 @@ export const __test = {
   hardTimeouts: () => HARD_TIMEOUT_MS,
   opToolNames: () => OP_TOOL_NAME,
   rerunPolicies: () => RERUN_POLICIES,
+  readOnlyOps: () => Array.from(READ_ONLY_OPS),
+  invalidateDrawingCaches,
   toolList: () => tools.map(tool => ({
     name: tool.name,
     description: tool.description,

@@ -10,7 +10,7 @@
  *   - panel tool-name mappings and rerun policies only reference real tools;
  *   - the old xlsx reader and internal `tool.execute` bypasses stay removed.
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { __test } from '../index.js'
 
@@ -132,6 +132,35 @@ check('only the transaction guard awaits tool.execute', (source.match(/await too
 checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,200}await tool\.execute\(/.test(source))
 checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
 checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, operation.args'))
+
+// ------------------------------------------------- dump.lsp packaging
+const dumpPath = path.join(root, 'dump.lsp')
+const workerPath = path.join(root, 'cad-worker.ps1')
+const dumpText = readFileSync(dumpPath, 'utf8')
+const dumpBytes = readFileSync(dumpPath)
+const workerBytes = readFileSync(workerPath)
+const workerText = workerBytes.toString('ascii')
+checkTrue('dump.lsp exists next to the worker', existsSync(dumpPath))
+check('dump.lsp is ASCII-only', dumpBytes.every(byte => byte < 128), true)
+checkTrue('dump.lsp writes the META header', dumpText.includes('META'))
+checkTrue('dump.lsp walks the space collection in Item order', dumpText.includes('vlax-for') && dumpText.includes('vla-get-ModelSpace'))
+checkTrue('worker loads dump.lsp', workerText.includes("Join-Path $PSScriptRoot 'dump.lsp'"))
+checkTrue('package files list includes dump.lsp', (packageJson.files ?? []).includes('dump.lsp'))
+checkTrue('README mentions dump.lsp', readme.includes('dump.lsp'))
+check('cad-worker.ps1 is ASCII-only', workerBytes.every(byte => byte < 128), true)
+checkTrue('COM describe helpers stay removed from the worker', !workerText.includes('function Describe-Entity'))
+
+// Host and worker must agree on which ops keep the dump/host caches warm; a
+// divergent list would silently serve stale rows after a write.
+const workerReadOnlyMatch = /\$script:ReadOnlyOps = @\(([\s\S]*?)\)/.exec(workerText)
+checkTrue('worker declares its read-only op list', Boolean(workerReadOnlyMatch))
+const workerReadOnly = workerReadOnlyMatch
+  ? [...workerReadOnlyMatch[1].matchAll(/'([a-z_]+)'/g)].map(match => match[1]).sort()
+  : []
+const hostReadOnly = __test.readOnlyOps().sort()
+check('host and worker read-only op lists match', workerReadOnly.join(','), hostReadOnly.join(','))
+checkTrue('write ops are not in the read-only lists', !hostReadOnly.includes('draw') && !hostReadOnly.includes('edit'))
+checkTrue('invalidateDrawingCaches is callable', typeof __test.invalidateDrawingCaches === 'function')
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
