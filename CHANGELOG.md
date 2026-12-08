@@ -2,6 +2,18 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.32 出图修复：export_pdf 改命令行 -PLOT，已保存图纸副本出图
+
+v0.30/v0.31 两轮尝试 export_pdf 都卡在环境上。这轮先做了干净环境验证，结论是 **COM `PlotToFile` 才是卡死来源**，命令行 `-PLOT` 引擎（`cad_preview`/`cad_batch_plot` 一直用的那条）是健康的：PNG 预览 1.1 s、A3 PDF 出图 2.7 s。
+
+- **export_pdf 换引擎**：删掉 COM `Plot` + `PlotToFile` 实现（约 90 行），改为通过 AutoLISP 调用 `_.-PLOT`，对「保存对页面设置的修改」回答「否」——布局页面设置不再被写进图纸。逐条实测并锁定提示序列：模型空间 17 条；图纸空间布局 19 条（多出「按打印比例缩放线宽」「先打印图纸空间」「隐藏图纸空间对象」三问，且偏移提示没有 `[Center]` 关键字、整页区域关键字是 `L`）。
+- **已保存图纸在副本上出图**：实测 `-PLOT` 会异步把图纸标记为已修改（`Saved` 只读，`vla-put-saved` 报「函数错误」），所以「已保存且未修改」的图纸会复制到临时副本上出图：副本同目录优先（保留相对外部参照），目录不可写退回 `%TEMP%`，出图后关闭并删除。原图 `Saved` 保持为真、文件不变。有未保存修改或从未保存的图纸就地出图（本来就已修改）。
+- **停不下来的命令会被清场**：若纸张名/设备导致 `-PLOT` 停在提示符，LISP 侧检查 `CMDACTIVE` 并回报停在哪个提示（`LASTPROMPT`），worker 再按 Esc，不会把 AutoCAD 卡死。
+- **参数变化**：`scaleEnum` 废弃（命令行引擎无法表达 StandardScale 枚举，传了明确报错），改用 `scale`；`path` 不以 `.pdf` 结尾时自动补扩展名。结果新增 `engine / scale / drawingModified / temporaryCopy / sourceUntouched / openedByTool`。
+- **cad_batch_plot 布局模式**：已经在外层用临时副本，给 export_pdf 传 `noCopy` 跳过二次复制，避免每个布局页多开一张副本。
+- **测试**：`scripts/test-worker.mjs` 新增 5b 步骤（模型出图 + 副本出图后原图仍为已保存 + 布局出图）；`scripts/test-catalog.mjs` 增加「用 `-PLOT`、不再调 `Plot.PlotToFile`、含 CMDACTIVE/LASTPROMPT 检测」的门禁。
+- 实测：Model 与布局1 出图 PDF 均为 420.16×297.04 mm（A3 1:1）；3.0 s / 1.1 s；`npm run test:integration` 7 步全过。
+
 ## v0.31 工程化：CI、许可证、出图环境限制记录
 
 - **CI**：新增 `.github/workflows/ci.yml`，在 `windows-latest` 上跑 Node 20/22 的离线测试、`node --check` 与 `cad-worker.ps1` 的 PowerShell AST 解析，避免语法/ASCII/文档预算问题回归。

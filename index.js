@@ -4782,6 +4782,9 @@ async function runLayoutBatchPlot(args, exec) {
               scale,
               plotArea: 'layout',
               drawing: source.kind === 'path' ? undefined : source.target,
+              // This loop already plots a temporary copy of the drawing, so the
+              // worker must not open a second copy for every layout page.
+              noCopy: true,
             }, exec)
             if (!existsSync(pdfPath)) throw new Error('export_pdf reported success but no PDF was written')
             const buffer = readFileSync(pdfPath)
@@ -8233,11 +8236,11 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: '比例："fit" 或 "1:1"、"1:2" 等（StandardScale 枚举）。',
+        description: '比例："fit" 或 "1:1"、"1:2" 等。',
       },
       scaleEnum: {
         type: 'integer',
-        description: '直接指定 Layout.StandardScale 的枚举值，覆盖 scale。用于本机构建的比例枚举与标准值不一致时。',
+        description: '已废弃：命令行出图不支持 StandardScale 枚举，请改用 scale。',
       },
       plotArea: {
         type: 'string',

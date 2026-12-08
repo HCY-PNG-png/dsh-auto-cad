@@ -2354,6 +2354,32 @@ function Get-StandardScaleEnum {
     if ($table.ContainsKey($key)) { return $table[$key] }
     return $null
 }
+# The -PLOT command is driven through AutoLISP so the drawing's page setup is
+# left untouched (the command answers "No" to saving it), which keeps a saved
+# drawing unmodified. A prompt mismatch (unknown paper size, a non-file plot
+# device, or an answer this AutoCAD build does not ask for) leaves AutoCAD
+# waiting for input, so CMDACTIVE is checked and Esc is pressed before the
+# error is reported.
+function Invoke-PlotLisp {
+    param($Document, [string]$Code, [int]$TimeoutMs = 180000)
+    $errorText = $null
+    $invoke = $null
+    try {
+        $invoke = Invoke-LispCode -Document $Document -Code $Code -TimeoutMs $TimeoutMs
+        $text = [string]$invoke.result
+        if ($text.StartsWith('ERR ')) { $errorText = $text.Substring(4).Trim() }
+    } catch {
+        $errorText = [string]$_.Exception.Message
+    }
+    if ($null -ne $errorText) {
+        try {
+            $state = (Com -TimeoutMs 2000 -Block { $Document.GetVariable('CMDACTIVE') }).Value
+            if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 }
+        } catch { }
+        throw $errorText
+    }
+    return $invoke
+}
 
 function Op-File($app, $a) {
     $action = ([string]$a.action).ToLowerInvariant()
@@ -2482,10 +2508,10 @@ function Op-File($app, $a) {
             }
         }
         'export_pdf' {
-            $doc = Get-AcadDocument -App $app
             $path = [string]$a.path
             if (-not $path) { throw 'path is required for export_pdf' }
             $path = [System.IO.Path]::GetFullPath($path)
+            if ([System.IO.Path]::GetExtension($path).ToLowerInvariant() -ne '.pdf') { $path = $path + '.pdf' }
             $dir = [System.IO.Path]::GetDirectoryName($path)
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
             if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
@@ -2493,140 +2519,304 @@ function Op-File($app, $a) {
             if ($null -ne $a.previewPng) { $wantPreviewPng = [bool]$a.previewPng }
             $previewSize = ''
             if ($null -ne $a.previewSize -and ([string]$a.previewSize).Trim()) { $previewSize = ([string]$a.previewSize).Trim().ToLowerInvariant() }
+
+            $original = Get-AcadDocument -App $app
             $layoutName = [string]$a.layout
-            if ($layoutName) { $doc.ActiveLayout = (Com { $doc.Layouts.Item($layoutName) }).Value }
-            $layout = $doc.ActiveLayout
-            $layoutNative = [string](Com { $layout.Name }).Value
-            $configName = [string]$a.plotConfig
-            if (-not $configName) { $configName = 'DWG To PDF.pc3' }
-            $oldConfig = ''
-            try { $oldConfig = [string]$layout.ConfigName } catch { }
-            $oldBg = $null
-            try { $oldBg = (Com { $doc.GetVariable('BACKGROUNDPLOT') }).Value } catch { }
-            try {
-                # Always plot synchronously. A background plot job that outlives
-                # this call makes the next -PLOT (preview/batch/another export)
-                # hit AutoCAD's "already processing a print/publish job" dialog.
-                # The few extra seconds of a synchronous plot are worth avoiding
-                # a modal dialog that blocks every automation call.
-                $backgroundValue = 0
-                try { $null = $doc.SetVariable('BACKGROUNDPLOT', $backgroundValue) } catch { }
-                $layout.ConfigName = $configName
-                try { $null = $layout.RefreshPlotDeviceInfo() } catch { }
-                if ($a.paperSize) {
-                    try { $layout.CanonicalMediaName = [string]$a.paperSize }
-                    catch { throw ("unknown paper size '" + [string]$a.paperSize + "'; use the AutoCAD name such as ISO_A4_(210.00_x_297.00_MM)") }
-                }
-                # Capture the media now: the finally block restores the previous plot
-                # device, which can reset the layout's media back to its old value.
-                $usedMedia = ''
-                try { $usedMedia = ([string](Com { $layout.CanonicalMediaName }).Value) } catch { }
-                $isPaperLayout = $layoutNative -ne 'Model'
-                if ($isPaperLayout) {
-                    try { $doc.MSpace = $false } catch { }
-                    try { $layout.PlotType = 5 } catch { Warn ('paper layout plot type: ' + $_.Exception.Message) }
-                }
-                $plotArea = 'extents'
-                if ($a.plotArea) { $plotArea = ([string]$a.plotArea).ToLowerInvariant() }
-                if ($layoutNative -eq 'Model') {
-                    if ($plotArea -eq 'extents') { $layout.PlotType = 1 }
-                    elseif ($plotArea -eq 'display') { $layout.PlotType = 0 }
-                    elseif ($plotArea -eq 'limits') { $layout.PlotType = 2 }
-                }
-                $scale = ''
-                if ($a.scale) { $scale = ([string]$a.scale).Trim() }
-                $targetScale = 0
-                if ($null -ne $a.scaleEnum) {
-                    $targetScale = [int]$a.scaleEnum
-                } elseif ($scale -and $scale -ne 'fit') {
-                    $mapped = Get-StandardScaleEnum -Ratio $scale
-                    if ($null -eq $mapped) {
-                        throw "unrecognised scale '$scale' (use fit, a ratio such as 1:1, 1:2, 2:1, or pass scaleEnum)"
+            if (-not $layoutName) { $layoutName = [string](Com { $original.ActiveLayout.Name }).Value }
+
+            # -PLOT leaves the drawing's "saved" flag false on this build even when
+            # the page setup changes are discarded (the database keeps the old page
+            # setup, but the flag is not restored and Saved is read-only). A saved,
+            # unmodified drawing is therefore plotted from a temporary copy: the
+            # open drawing is never touched. A drawing with unsaved changes must be
+            # plotted in place so the plot shows the on-screen state; it is already
+            # marked modified, so plotting adds no new visible change.
+            $plotInPlace = $false
+            if ($null -ne $a.noCopy) { $plotInPlace = [bool]$a.noCopy }
+            $sourcePath = ''
+            try { $sourcePath = [string](Com { $original.FullName }).Value } catch { }
+            $wasSaved = $true
+            try { $wasSaved = [bool](Com { $original.Saved }).Value } catch { }
+            $previousDoc = $null
+            try { $previousDoc = $app.ActiveDocument } catch { }
+            $doc = $original
+            $usedCopy = $false
+            $openedByTool = $false
+            $copyPath = ''
+            $copyDir = ''
+            $copyIsTempDir = $false
+            if (-not $plotInPlace -and $wasSaved -and $sourcePath -and (Test-Path -LiteralPath $sourcePath)) {
+                $sourceDir = ''
+                try { $sourceDir = [System.IO.Path]::GetDirectoryName($sourcePath) } catch { }
+                $tempDir = Join-Path $env:TEMP ('dsh-cad-export-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                $candidate = ''
+                $candidateDir = ''
+                if ($sourceDir) {
+                    # Same folder first: relative xrefs/image paths keep resolving.
+                    try {
+                        $candidate = Join-Path $sourceDir ('dsh-export-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.dwg')
+                        Copy-Item -LiteralPath $sourcePath -Destination $candidate -Force -ErrorAction Stop
+                        $candidateDir = $sourceDir
+                    } catch {
+                        Warn ('the drawing folder is not writable, so the temporary plot copy goes to TEMP (relative xrefs may not resolve): ' + $_.Exception.Message)
+                        $candidate = ''
                     }
-                    $targetScale = $mapped
                 }
-                try {
-                    $layout.StandardScale = $targetScale
-                } catch {
-                    throw ("this AutoCAD build rejects StandardScale=$targetScale for scale '$scale'; pass scaleEnum to choose another value")
+                if (-not $candidate) {
+                    try {
+                        New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+                        $candidate = Join-Path $tempDir ('dsh-export-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.dwg')
+                        Copy-Item -LiteralPath $sourcePath -Destination $candidate -Force -ErrorAction Stop
+                        $candidateDir = $tempDir
+                        $copyIsTempDir = $true
+                    } catch {
+                        Warn ('could not copy the drawing for plotting; plotting the open drawing instead: ' + $_.Exception.Message)
+                        $candidate = ''
+                        $candidateDir = ''
+                    }
                 }
-                try { $layout.UseStandardScale = $true } catch { }
+                if ($candidate) {
+                    $copyPath = $candidate
+                    $copyDir = $candidateDir
+                    try {
+                        $opened = Open-DocumentByPath -App $App -Path $copyPath
+                        $doc = $opened.Document
+                        $openedByTool = $opened.Opened
+                        $usedCopy = $true
+                    } catch {
+                        Warn ('could not open the temporary plot copy (' + $_.Exception.Message + '); plotting the open drawing instead')
+                        try { Remove-Item -LiteralPath $copyPath -Force -ErrorAction SilentlyContinue } catch { }
+                        $copyPath = ''
+                        $copyDir = ''
+                        $doc = $original
+                    }
+                }
+            }
+
+            try {
+                if ($usedCopy) { $null = Com { $App.ActiveDocument = $doc } }
+                $layout = $null
+                try { $layout = (Com { $doc.Layouts.Item($layoutName) }).Value } catch { throw ("layout not found: " + $layoutName) }
+                $layoutNative = [string](Com { $layout.Name }).Value
+                $isPaperLayout = $layoutNative -ne 'Model'
+                $configName = [string]$a.plotConfig
+                if (-not $configName) { $configName = 'DWG To PDF.pc3' }
+
+                # An explicit paperSize is plotted as given; otherwise the prompt
+                # default (the layout's current page setup media) is accepted. The
+                # layout's stored media is still reported back to the caller.
+                $paperSize = ''
+                if ($null -ne $a.paperSize) { $paperSize = ([string]$a.paperSize).Trim() }
+                $usedMedia = $paperSize
+                if (-not $usedMedia) { try { $usedMedia = [string](Com { $layout.CanonicalMediaName }).Value } catch { } }
+
+                # -PLOT only knows Portrait/Landscape plus an upside-down flag, so a
+                # rotation maps onto those four combinations.
                 $rotationValue = 0
                 if ($null -ne $a.rotation) { $rotationValue = [int]$a.rotation }
-                try { $layout.PlotRotation = $rotationValue } catch { Warn ('plot rotation: ' + $_.Exception.Message) }
+                if (@(0, 90, 180, 270) -notcontains $rotationValue) { throw ("rotation must be 0, 90, 180 or 270 (got " + $rotationValue + ")") }
+                $paperIsPortrait = $false
+                $dims = [regex]::Match($usedMedia, '([0-9]+(?:\.[0-9]+)?)_x_([0-9]+(?:\.[0-9]+)?)')
+                if ($dims.Success) { $paperIsPortrait = ([double]$dims.Groups[1].Value -lt [double]$dims.Groups[2].Value) }
+                $orientationValue = '_L'
+                $upsideDownValue = '_N'
+                switch ($rotationValue) {
+                    0 { if ($paperIsPortrait) { $orientationValue = '_P' } }
+                    90 { $orientationValue = '_P' }
+                    180 { $upsideDownValue = '_Y' }
+                    270 { $orientationValue = '_P'; $upsideDownValue = '_Y' }
+                }
+
+                # Plot area: model space uses Display/Extents/Limits while a
+                # paper-space layout offers Layout (the whole sheet) instead of
+                # Limits. A layout is always plotted as a sheet, like before.
+                $plotArea = 'extents'
+                if ($a.plotArea) { $plotArea = ([string]$a.plotArea).Trim().ToLowerInvariant() }
+                $areaArg = '_E'
+                if ($isPaperLayout) {
+                    $plotArea = 'layout'
+                    $areaArg = '_L'
+                } elseif ($plotArea -eq 'display') {
+                    $areaArg = '_D'
+                } elseif ($plotArea -eq 'limits') {
+                    $areaArg = '_L'
+                } elseif ($plotArea -ne 'extents') {
+                    throw ("plotArea must be extents, display, limits or layout (got " + $plotArea + ")")
+                }
+
+                # Scale: -PLOT takes a custom ratio or Fit. scaleEnum belonged to the
+                # retired COM path and cannot be expressed as a command-line answer.
+                if ($null -ne $a.scaleEnum) { throw 'scaleEnum is not supported by the command-line plot engine; pass scale (for example "1:1") instead' }
+                $scaleText = ''
+                if ($a.scale) { $scaleText = ([string]$a.scale).Trim() }
+                $scaleArg = '_F'
+                $standardScale = 0
+                if ($scaleText -and $scaleText.ToLowerInvariant() -ne 'fit') {
+                    $scaleText = ($scaleText -replace '\s', '')
+                    if ($scaleText -notmatch '^[0-9]+(?:\.[0-9]+)?:[0-9]+(?:\.[0-9]+)?$') {
+                        throw ("unrecognised scale '" + $scaleText + "' (use fit or a ratio such as 1:1, 1:2, 2:1)")
+                    }
+                    $scaleArg = $scaleText
+                    $mapped = Get-StandardScaleEnum -Ratio $scaleText
+                    if ($null -ne $mapped) { $standardScale = $mapped }
+                } else {
+                    $scaleText = 'fit'
+                }
+
+                # Offset: only model space offers the [Center] keyword; a paper-space
+                # layout centres the sheet itself (its prompt has no such option).
                 $centerValue = $true
                 if ($null -ne $a.center) { $centerValue = [bool]$a.center }
-                if (-not $isPaperLayout) {
-                    try { $layout.CenterPlot = $centerValue } catch { Warn ('center plot: ' + $_.Exception.Message) }
-                }
-                try { $layout.PaperUnits = 1 } catch { Warn ('paper units: ' + $_.Exception.Message) }
+                $offsetArg = ''
+                if (-not $isPaperLayout -and $centerValue) { $offsetArg = '_C' }
 
-                $plotError = $null
-                for ($attempt = 0; $attempt -lt 3; $attempt++) {
-                    try { $null = $doc.Plot.PlotToFile($path); $plotError = $null; break }
-                    catch { $plotError = $_.Exception.Message; Start-Sleep -Milliseconds 1500 }
+                $savedBefore = $true
+                try { $savedBefore = [bool](Com { $doc.Saved }).Value } catch { }
+
+                $escape = {
+                    param([string]$Text)
+                    return $Text.Replace('\', '\\').Replace('"', '\"')
                 }
-                if ($plotError) { throw ("the plot job failed: $plotError") }
-            } finally {
-                if ($oldConfig) { try { $layout.ConfigName = $oldConfig } catch { } }
-                if ($null -ne $oldBg) { try { $doc.SetVariable('BACKGROUNDPLOT', $oldBg) } catch { } }
-            }
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $prevLength = -1
-            $stable = 0
-            while ($sw.ElapsedMilliseconds -lt 60000) {
-                if (Test-Path -LiteralPath $path) {
-                    $len = (Get-Item -LiteralPath $path).Length
-                    if ($len -gt 0 -and $len -eq $prevLength) {
-                        $stable++
-                        if ($stable -ge 2) { break }
-                    } else { $stable = 0 }
-                    $prevLength = $len
-                }
-                Start-Sleep -Milliseconds 400
-            }
-            $exists = Test-Path -LiteralPath $path
-            if (-not $exists) { throw "the plot job reported success but no PDF appeared at $path (check that $configName is installed)" }
-            $bytes = (Get-Item -LiteralPath $path).Length
-            $header = ''
-            $fs = [System.IO.File]::OpenRead($path)
-            try {
-                $buf = New-Object byte[] 4
-                $n = $fs.Read($buf, 0, 4)
-                if ($n -gt 0) { $header = -join ($buf[0..($n - 1)] | ForEach-Object { [char]$_ }) }
-            } finally { $fs.Close() }
-            $previewPngPath = $null
-            if ($wantPreviewPng) {
-                if ($layoutNative -ne 'Model') {
-                    Warn ('preview PNG skipped: the preview supports the Model layout only (layout ' + $layoutNative + '); export the PDF and use cad_preview on the Model layout instead')
+                $baseArg = & $escape ($path.Substring(0, $path.Length - 4).Replace('\', '/'))
+                # Verified prompt sequences on AutoCAD 2026 (Chinese UI):
+                #   model  : config, layout, device, media, units, orientation,
+                #            upside down, area, scale, offset, styles, style table,
+                #            lineweights, shade plot, file name, save setup, proceed
+                #   layout : the same through lineweights, then scale lineweights,
+                #            plot paperspace first, hide paperspace objects, file
+                #            name, save setup, proceed. Its offset prompt has no
+                #            [Center] keyword and a sheet's area keyword is L.
+                $plotAnswers = New-Object System.Collections.Generic.List[string]
+                $plotAnswers.Add('_Y')
+                $plotAnswers.Add($layoutNative)
+                $plotAnswers.Add($configName)
+                $plotAnswers.Add($paperSize)
+                $plotAnswers.Add('_M')
+                $plotAnswers.Add($orientationValue)
+                $plotAnswers.Add($upsideDownValue)
+                $plotAnswers.Add($areaArg)
+                $plotAnswers.Add($scaleArg)
+                $plotAnswers.Add($offsetArg)
+                $plotAnswers.Add('_Y')
+                $plotAnswers.Add('.')
+                $plotAnswers.Add('_N')
+                if ($isPaperLayout) {
+                    $plotAnswers.Add('_N')   # scale lineweights with the plot scale
+                    $plotAnswers.Add('_N')   # plot paperspace first
+                    $plotAnswers.Add('_N')   # hide paperspace objects
                 } else {
-                    $pngPath = [System.IO.Path]::ChangeExtension($path, '.png')
-                    try {
-                        $previewArguments = [ordered]@{ path = $pngPath; view = 'extents' }
-                        if ($previewSize) { $previewArguments['size'] = $previewSize }
-                        # Give AutoCAD a moment to finish the (now synchronous) PDF job.
-                        Start-Sleep -Milliseconds 400
-                        $preview = Invoke-PreviewWithRetry -App $app -Arguments ([pscustomobject]$previewArguments)
-                        $previewPngPath = [string]$preview.path
-                    } catch { Warn ('preview PNG failed: ' + $_.Exception.Message) }
+                    $plotAnswers.Add('_A')   # shade plot: as displayed
+                }
+                $plotAnswers.Add($baseArg)
+                $plotAnswers.Add('_N')       # save changes to the page setup: no
+                $plotAnswers.Add('_Y')       # proceed with the plot
+                $plotArgText = ($plotAnswers | ForEach-Object { '"' + (& $escape $_) + '"' }) -join ' '
+                $hintText = & $escape (" (check the layout name, the plot device '" + $configName + "' and the paper size '" + $paperSize + "')")
+
+                $code = @"
+(setq *dsh-ep-oldf* (getvar "FILEDIA"))
+(setq *dsh-ep-oldb* (getvar "BACKGROUNDPLOT"))
+(setvar "FILEDIA" 0)
+(setvar "BACKGROUNDPLOT" 0)
+(setq *dsh-ep-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" $plotArgText))))
+(setvar "FILEDIA" *dsh-ep-oldf*)
+(setvar "BACKGROUNDPLOT" *dsh-ep-oldb*)
+(cond
+  ((vl-catch-all-error-p *dsh-ep-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-ep-r*)))
+  ((/= 0 (getvar "CMDACTIVE")) (strcat "ERR the plot command stopped at a prompt: " (getvar "LASTPROMPT") "$hintText"))
+  (t "OK"))
+"@
+                $plotSw = [System.Diagnostics.Stopwatch]::StartNew()
+                $null = Invoke-PlotLisp -Document $doc -Code $code -TimeoutMs 180000
+
+                $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+                $prevLength = -1
+                $stable = 0
+                while ($waitSw.ElapsedMilliseconds -lt 60000) {
+                    if (Test-Path -LiteralPath $path) {
+                        $len = (Get-Item -LiteralPath $path).Length
+                        if ($len -gt 0 -and $len -eq $prevLength) {
+                            $stable++
+                            if ($stable -ge 2) { break }
+                        } else { $stable = 0 }
+                        $prevLength = $len
+                    }
+                    Start-Sleep -Milliseconds 250
+                }
+                $exists = Test-Path -LiteralPath $path
+                if (-not $exists) { throw ("the plot command finished but no PDF appeared at " + $path + "; check the paper size '" + $paperSize + "' and the layout '" + $layoutNative + "', and that " + $configName + " is installed") }
+                $bytes = (Get-Item -LiteralPath $path).Length
+                $header = ''
+                $fs = [System.IO.File]::OpenRead($path)
+                try {
+                    $buf = New-Object byte[] 4
+                    $n = $fs.Read($buf, 0, 4)
+                    if ($n -gt 0) { $header = -join ($buf[0..($n - 1)] | ForEach-Object { [char]$_ }) }
+                } finally { $fs.Close() }
+                if ($header -ne '%PDF') { throw ("the plot wrote " + $path + " but it is not a PDF (use a PDF plot device such as DWG To PDF.pc3)") }
+
+                $savedAfter = $true
+                try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }
+                $previewPngPath = $null
+                if ($wantPreviewPng) {
+                    if ($layoutNative -ne 'Model') {
+                        Warn ('preview PNG skipped: the preview supports the Model layout only (layout ' + $layoutNative + ')')
+                    } else {
+                        $pngPath = [System.IO.Path]::ChangeExtension($path, '.png')
+                        $previousLayout = $null
+                        try { $previousLayout = (Com { $doc.ActiveLayout }).Value } catch { }
+                        try {
+                            $null = Com { $doc.ActiveLayout = $layout }
+                            $previewArguments = [ordered]@{ path = $pngPath; view = 'extents' }
+                            if ($previewSize) { $previewArguments['size'] = $previewSize }
+                            Start-Sleep -Milliseconds 300
+                            $preview = Invoke-PreviewWithRetry -App $app -Arguments ([pscustomobject]$previewArguments)
+                            $previewPngPath = [string]$preview.path
+                        } catch { Warn ('preview PNG failed: ' + $_.Exception.Message) }
+                        finally {
+                            if ($null -ne $previousLayout) { try { $null = Com { $doc.ActiveLayout = $previousLayout } } catch { } }
+                        }
+                    }
+                }
+                $result = [ordered]@{
+                    action          = 'export_pdf'
+                    path            = $path
+                    exists          = $exists
+                    bytes           = $bytes
+                    validPdf        = $true
+                    layout          = $layoutNative
+                    plotConfig      = $configName
+                    media           = $usedMedia
+                    standardScale   = $standardScale
+                    scale           = $scaleText
+                    rotation        = $rotationValue
+                    centered        = $centerValue
+                    plotArea        = $plotArea
+                    engine          = 'command-line'
+                    drawingModified = (-not $usedCopy -and $savedBefore -and -not $savedAfter)
+                    temporaryCopy   = $usedCopy
+                    sourceUntouched = $usedCopy
+                    openedByTool    = $openedByTool
+                    elapsedMs       = [int]$plotSw.ElapsedMilliseconds
+                }
+                if ($wantPreviewPng) { $result['previewPng'] = $previewPngPath }
+                return $result
+            } finally {
+                if ($usedCopy) {
+                    try { $null = (Com -TimeoutMs 20000 -Block { $doc.Close($false) }).Value } catch { Warn ('could not close the temporary plot copy: ' + $_.Exception.Message) }
+                    if ($null -ne $previousDoc) { try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { } }
+                    if ($copyPath) {
+                        $closeSw = [System.Diagnostics.Stopwatch]::StartNew()
+                        while ($closeSw.ElapsedMilliseconds -lt 8000 -and (Test-Path -LiteralPath $copyPath)) {
+                            try { Remove-Item -LiteralPath $copyPath -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
+                        }
+                    }
+                    if ($copyIsTempDir -and $copyDir -and (Test-Path -LiteralPath $copyDir)) {
+                        try { Remove-Item -LiteralPath $copyDir -Recurse -Force -ErrorAction Stop }
+                        catch { Warn ('could not remove the temporary plot folder ' + $copyDir + ': ' + $_.Exception.Message) }
+                    }
                 }
             }
-            $result = [ordered]@{
-                action        = 'export_pdf'
-                path          = $path
-                exists        = $exists
-                bytes         = $bytes
-                validPdf      = ($header -eq '%PDF')
-                layout        = $layoutNative
-                plotConfig    = $configName
-                media         = $usedMedia
-                standardScale = $targetScale
-                rotation      = $rotationValue
-                centered      = $centerValue
-                plotArea      = $plotArea
-            }
-            if ($wantPreviewPng) { $result['previewPng'] = $previewPngPath }
-            return $result
         }
         'export_dxf' {
             $doc = Get-AcadDocument -App $app

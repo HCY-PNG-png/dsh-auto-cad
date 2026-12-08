@@ -110,12 +110,13 @@
 
 ## 出图（`cad_file export_pdf`）
 
-- 比例走 `Layout.StandardScale` 枚举（该构建的 Layout 没有 `CustomScale` 属性）。`scale:"1:1"` → 枚举 16，实测 A3 页面上 120×80 mm 的图形输出正好 120.0×80.0 mm。
-- 支持 `1:1、1:2、1:4、1:5、1:8、1:10、1:16、1:20、1:30、1:40、1:50、1:100、2:1、4:1、8:1、10:1、16:1、20:1、30:1、40:1、50:1、100:1`；若本机构建的比例枚举与标准值不同，用 `scaleEnum` 直接传数字。
-- 显式设置 `rotation`（0/90/180/270）、`center`（默认 true）、`plotArea`（extents/display/limits/layout）、`PaperUnits=mm`。
-- 结果里带回实际生效的 `standardScale / rotation / centered / media / plotArea`，便于核对。
-- 出图统一是同步打印（不再使用后台打印作业），脚本会等 PDF 写完（大小稳定）再返回；`PlotToFile` 偶发 E_FAIL 会自动重试 3 次。
-- **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox。
+- 出图引擎是 AutoCAD 命令行 `-PLOT`（与 `cad_preview`、`cad_batch_plot` 同一套命令），不再使用 COM `PlotToFile`：不会卡「打印作业进度」，也不会把布局的页面设置写进图纸（命令里对「保存对页面设置的修改」回答「否」）。命令行的提示序列模型空间 17 条、图纸空间布局 19 条（多出线宽比例、先打印图纸空间、隐藏图纸空间对象三问），插件按空间分别作答。
+- **已保存且未修改的图纸在临时副本上出图**：副本优先放在 DWG 同目录（保证相对外部参照/图片路径能解析），目录不可写时退回 `%TEMP%`；出图后关闭并删除副本，原图保持「已保存」。图纸有未保存修改（或从未保存过）时就地出图，结果 `temporaryCopy:false`、图纸仍保持已修改状态。
+- 比例用 `scale`：`"fit"` 或 `"1:1"`、`"1:2"`、`"2:1"` 等任意 `N:M`。`scaleEnum` 已废弃（命令行引擎不支持直接传 StandardScale 枚举，传了会明确报错）。实测 A3 页面上 120×80 mm 的图形 1:1 输出正好 120.0×80.0 mm。
+- 其余参数：`rotation`（0/90/180/270，映射为纵向/横向 + 上下颠倒）、`center`（模型空间默认 true；图纸空间本身居中、提示里没有 Center 选项）、`plotArea`（extents/display/limits/layout；布局固定按整页 layout 出图）、`paperSize`（DWG To PDF 规范名，省略则接受布局当前纸张）、`plotConfig`（默认 `DWG To PDF.pc3`）、`previewPng`（仅 Model 布局）。
+- 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，便于核对走了哪条路径。
+- 出图是同步的：脚本等 PDF 写完（大小稳定）再返回；命令若停在提示符（纸张名或设备不对），会检查 `CMDACTIVE`、按 Esc 清场，并报出停在哪个提示。
+- **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox（`cad_batch_plot` 已自动这样做）。
 
 ## 批量出图与合并（`cad_batch_plot`）
 

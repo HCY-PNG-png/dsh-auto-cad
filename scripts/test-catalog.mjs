@@ -174,6 +174,14 @@ checkTrue('README mentions dump.lsp', readme.includes('dump.lsp'))
 check('cad-worker.ps1 is ASCII-only', workerBytes.every(byte => byte < 128), true)
 checkTrue('COM describe helpers stay removed from the worker', !workerText.includes('function Describe-Entity'))
 
+// ------------------------------------------------- export_pdf plot engine
+// export_pdf must plot through the -PLOT command: the COM Plot.PlotToFile path
+// hung on some AutoCAD 2026 installs and also wrote the layout page setup.
+checkTrue('export_pdf plots through the command-line -PLOT command', workerText.includes('_.-PLOT'))
+checkTrue('export_pdf no longer calls COM Plot.PlotToFile', !workerText.includes('Plot.PlotToFile'))
+checkTrue('export_pdf plots saved drawings from a temporary copy', workerText.includes('dsh-export-'))
+checkTrue('command-line plot checks CMDACTIVE and LASTPROMPT', workerText.includes('(getvar "CMDACTIVE")') && workerText.includes('LASTPROMPT'))
+
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.
 const workerReadOnlyMatch = /\$script:ReadOnlyOps = @\(([\s\S]*?)\)/.exec(workerText)

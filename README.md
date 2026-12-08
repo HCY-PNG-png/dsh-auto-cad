@@ -79,7 +79,7 @@ $env:DSH_AUTO_CAD_TOOLSET = "core"   # 约 17 个日常工具（连接/查询/�
 - `cad_preview`/`cad_batch_plot` 依赖 AutoCAD 的打印驱动与图幅，本机 `DWG To PDF.pc3` 的边距不同可能影响纸张选择。
 - `cad_selftest` 新建临时图纸较慢（本版 AutoCAD 约 30 秒），自检通常 30–40 秒。
 - `cad_query`/`cad_edit filter` 等读取基于 worker 内整图 dump 缓存；改图后自动失效，外部手动改图的极端情况见完整限制。
-- 写操作前备份失败会直接中止（`BACKUP_FAILED`）；`export_pdf` 仍会改当前布局打印设置，需要完全不动原图时用 `cad_batch_plot`/`cad_package`。
+- 写操作前备份失败会直接中止（`BACKUP_FAILED`）；`export_pdf` 改用命令行 `-PLOT` 出图，已保存图纸在临时副本上出图、不改原图（有未保存修改时就地出图）。
 
 完整清单（60+ 条，按工具分类）见 [docs/limits.md](docs/limits.md)。
 

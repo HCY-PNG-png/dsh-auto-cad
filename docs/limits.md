@@ -70,5 +70,5 @@
 
 - **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
 - **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload.json` 恢复原值并给出 warning。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
-- **`cad_file export_pdf` 会改当前布局的打印设置**（media/比例/旋转/plotArea），完成后恢复打印设备与 `BACKGROUNDPLOT`，但图纸可能被标记为已修改。需要完全不动原图时用 `cad_batch_plot`/`cad_package`（临时副本出图）。全量恢复页面设置在部分 AutoCAD 构建上会让 COM 打印挂起，因此暂未启用。
-- **DWG To PDF 打印卡住**：部分 AutoCAD 2026 安装上，`cad_file export_pdf` 或 `cad_batch_plot` 会卡在「打印作业进度」对话框：PDF 可能已经生成，但命令不返回，之后调用报 `执行环境无效` 或 `AUTOCAD_BUSY`。先手动关闭该对话框（点「取消作业」/「取消」），必要时重启 AutoCAD，再重试；这也是 export_pdf 暂未改走副本/命令行方案的原因。
+- **`cad_file export_pdf` 与未保存修改**：命令行的 `-PLOT` 会把图纸标记为已修改（`Saved` 只读、无法恢复；页面设置本身不会被写入），所以插件对「已保存且未修改」的图纸在临时副本上出图：副本同目录优先（保留相对外部参照），其次 `%TEMP%`，出图后关闭并删除，原图完全不动。有未保存修改或从未保存的图纸只能就地出图，出图后仍是「已修改」状态；结果的 `drawingModified` / `temporaryCopy` / `sourceUntouched` 字段会说明走了哪条路径。
+- **打印设备与对话框**：`export_pdf` 默认设备 `DWG To PDF.pc3`；换成非文件类绘图仪时命令行提示序列会不同，插件会报「停在哪个提示」并自动按 Esc，不会把 AutoCAD 卡在提示符上。以前 COM `PlotToFile` 在部分 AutoCAD 2026 安装上会卡在「打印作业进度」对话框（PDF 已生成但命令不返回），现在不再使用该路径；万一仍看到打印对话框，点「取消作业」或用 `cad_connect {recover:true}`。

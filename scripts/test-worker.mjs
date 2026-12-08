@@ -188,6 +188,42 @@ async function main() {
   assert(signature === '89504e470d0a1a0a', `preview is not a PNG (${signature})`)
   assert(preview.validPng === true, 'preview did not report validPng')
 
+  console.log('5b. export_pdf (command-line -PLOT engine, temporary copy)')
+  await request('file', { action: 'save' })
+  const pdfPath = path.join(tempDir, 'worker-test.pdf')
+  const exported = await request('file', {
+    action: 'export_pdf',
+    path: pdfPath,
+    layout: 'Model',
+    paperSize: 'ISO_A3_(420.00_x_297.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+  }, 240000)
+  assert(existsSync(pdfPath), 'export_pdf did not create the PDF')
+  assert(readFileSync(pdfPath).subarray(0, 4).toString('ascii') === '%PDF', 'export_pdf wrote a file that is not a PDF')
+  assert(exported.validPdf === true && exported.engine === 'command-line', `export_pdf reported ${JSON.stringify({ validPdf: exported.validPdf, engine: exported.engine })}`)
+  assert(exported.temporaryCopy === true && exported.sourceUntouched === true, 'export_pdf should plot a saved drawing from a temporary copy')
+  assert(exported.drawingModified === false, 'export_pdf reported drawingModified=true')
+  const statusAfterExport = await request('status', {})
+  assert(statusAfterExport.document && statusAfterExport.document.saved === true, 'export_pdf left the open drawing unsaved')
+  const layoutInfo = await request('layouts', {})
+  const sheetLayout = Array.isArray(layoutInfo.layouts)
+    ? layoutInfo.layouts.find(layout => layout && layout.isModel !== true)
+    : null
+  if (sheetLayout) {
+    const sheetPdf = path.join(tempDir, 'worker-test-layout.pdf')
+    const sheetExport = await request('file', {
+      action: 'export_pdf',
+      path: sheetPdf,
+      layout: sheetLayout.name,
+      scale: '1:1',
+      plotArea: 'layout',
+    }, 240000)
+    assert(existsSync(sheetPdf), 'paper-layout export_pdf did not create the PDF')
+    assert(readFileSync(sheetPdf).subarray(0, 4).toString('ascii') === '%PDF', 'paper-layout export_pdf wrote a file that is not a PDF')
+    assert(sheetExport.plotArea === 'layout', `paper-layout export_pdf reported plotArea ${sheetExport.plotArea}`)
+  }
+
   console.log('6. clear + verify empty')
   await request('file', { action: 'clear', layout: 'Model', save: false })
   const empty = await request('query', { what: 'count' })
