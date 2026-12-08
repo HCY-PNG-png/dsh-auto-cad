@@ -33,7 +33,7 @@
 - `cad_query`/`cad_edit filter`/`cad_layer move`/`cad_dim list` 依赖 worker 内的整图 dump 缓存（最多 4 张图、10 分钟）：同一图纸未修改时复用；插件写操作会主动清缓存，外部手动改图靠图纸指纹判断（DBMOD 是“已修改”标志而不是计数器，所以极端情况下已置位后的小改动可能等 TTL/重载才失效）。缓存只存在常驻 worker 进程内，worker 重启后失效。`dump.lsp` 必须和 `cad-worker.ps1` 同一目录，移动插件时要一起带走。
 - `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
 - `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
-- `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
+- `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。只读判定按每个元素内的**每一行**独立进行（v0.34.1 起），用 `\r`/`\n` 拼接或同一行串联的修改命令不会再被误判为只读而跳过备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
 - `cad_batch_plot` 的 `previewPng` 只支持模型空间批量；`layouts` 模式会忽略并 warning；开启后每张多约 3–6 秒。
 - AutoCAD 弹「已经在处理作业」时，v0.20 会在“导出 PDF + PNG 预览”路径改同步打印并尝试 Esc+Enter 清理消息框；若是用户手动同时发起打印，仍可能需人工点一次「确定」。
 - `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
@@ -68,8 +68,11 @@
 - 国标模板只包含 A1–A4（不含 A0/加长幅面），标题栏为通用 GB 格式；如果目标目录中已有同名 `GB-A*.dwt`，插件会跳过而不覆盖。卸载提示只在“插件目录已被删除”时触发；如果先停用插件、之后再移除 bundle，可能不会再弹提示（模板会保留，可在 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json` 查看插件安装记录并手动清理）。
 - 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
 
-- **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
+- **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。v0.34.1 起更严格：读不到图纸路径、或图纸路径存在但源文件不在磁盘上（网络盘断开、长路径权限不足等）也会直接 `BACKUP_FAILED` 中止，而不是静默跳过备份。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
 - **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload.json` 恢复原值并给出 warning。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
 - **`cad_file export_pdf` 与未保存修改**：命令行的 `-PLOT` 会把图纸标记为已修改（`Saved` 只读、无法恢复；页面设置本身不会被写入），所以插件对「已保存且未修改」的图纸在临时副本上出图：副本同目录优先（保留相对外部参照），其次 `%TEMP%`，出图后关闭并删除，原图完全不动。有未保存修改或从未保存的图纸只能就地出图，出图后仍是「已修改」状态；结果的 `drawingModified` / `temporaryCopy` / `sourceUntouched` 字段会说明走了哪条路径。
 - **打印设备与对话框**：`export_pdf` 默认设备 `DWG To PDF.pc3`；换成非文件类绘图仪时命令行提示序列会不同，插件会报「停在哪个提示」并自动按 Esc，不会把 AutoCAD 卡在提示符上。以前 COM `PlotToFile` 在部分 AutoCAD 2026 安装上会卡在「打印作业进度」对话框（PDF 已生成但命令不返回），现在不再使用该路径；万一仍看到打印对话框，点「取消作业」或用 `cad_connect {recover:true}`。
-- **出图临时文件与占用**：AutoCAD 出图时会把 PDF 交给系统默认 PDF 处理器（例如 WPS PDF），被打开的文件在会话内不能删除/覆盖。`export_pdf` 因此先写 `%TEMP%\dsh-cad-plot-<id>.pdf` 再复制成交付文件：交付的是新副本，可以重复导出覆盖；临时文件可能暂时删不掉（插件每次导出会重试清理 10 分钟前的旧文件，退出 AutoCAD/阅读器后系统也会清 `%TEMP%`）。若目标 PDF 正被阅读器打开，会报 `FILE_LOCKED` 并提示关闭阅读器或换路径。
+- **出图临时文件与占用**：AutoCAD 出图时会把 PDF 交给系统默认 PDF 处理器（例如 WPS PDF），被打开的文件在会话内不能删除/覆盖。`export_pdf` 因此先写 `%TEMP%\dsh-cad-plot-<id>.pdf` 再复制成交付文件：交付的是新副本，可以重复导出覆盖；临时文件可能暂时删不掉（插件每次导出会重试清理 10 分钟前的旧文件，退出 AutoCAD/阅读器后系统也会清 `%TEMP%`）。若目标 PDF 正被阅读器打开，会报 `FILE_LOCKED` 并提示关闭阅读器或换路径。v0.34.1 起先写临时文件、校验通过后才原子替换目标：参数/图幅/布局错误不会再先把上一版交付物删掉。
+- **`cad_file export_dxf` 与文档关联（v0.34.1）**：改为在磁盘 DWG 的临时副本上导出 DXF，不再用 `SaveAs` 把当前文档重指向 `.dxf`。因此导出后 `save`/自动备份仍针对原 DWG；图纸有未保存修改时，DXF 只包含磁盘上最后一次保存的版本（结果带 warning，需先 `cad_file action=save` 才能包含最新修改），从未保存过的图纸会直接报错。
+- **`cad_preview` 的输出路径（v0.34.1）**：`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切和缓存写回都只写 `.png` 文件，不会再用 PNG 数据覆盖 `.dwg` 等非图片文件。
+- **`cad_package` 的版本与重名（v0.34.1）**：`dwgVersion` 仅接受 `native`/`2018`/`2013`/`2000`（其它值直接报参数错误，不再拼进输出目录名）；同名不同目录的图纸会自动加 `-2`、`-3` 后缀，不再互相覆盖；`counts.dwg`/`counts.dxf` 是实际落盘数，全部失败时工具直接报错。

@@ -624,9 +624,35 @@ function New-FileSnapshot {
 function New-BackupSnapshot {
     param($Document, [string]$BackupDir, [string]$Label, [switch]$Force)
     if (-not $BackupDir) { return $null }
+    # Fail-closed: only a drawing that was never saved has nothing to back up.
+    # A COM failure while reading the path, or a path that no longer resolves
+    # (deleted file, disconnected network drive, missing permissions), throws so
+    # the write op aborts with BACKUP_FAILED instead of silently changing the
+    # drawing without a restore point.
     $source = ''
-    try { $source = [string](Com { $Document.FullName }).Value } catch { $source = '' }
-    if (-not $source -or -not (Test-Path -LiteralPath $source)) { return $null }
+    try { $source = [string](Com { $Document.FullName }).Value } catch {
+        throw ('backup failed: could not read the drawing path from AutoCAD: ' + $_.Exception.Message)
+    }
+    $source = $source.Trim()
+    if (-not $source) {
+        Warn 'the drawing has never been saved, so there is no file to back up; this change relies on the AutoCAD undo stack'
+        return $null
+    }
+    $sourceExists = $false
+    try {
+        $sourceExists = Test-Path -LiteralPath $source -PathType Leaf
+    } catch {
+        throw ('backup failed: source file is missing or unreachable: ' + $source + ' (' + $_.Exception.Message + ')')
+    }
+    if (-not $sourceExists) {
+        # Test-Path also returns false for a permission or network failure, not
+        # only for a missing file; File.Exists is the last fallback before the
+        # backup is declared impossible.
+        try { $sourceExists = [System.IO.File]::Exists($source) } catch { $sourceExists = $false }
+    }
+    if (-not $sourceExists) {
+        throw ('backup failed: source file is missing or unreachable: ' + $source)
+    }
     $dirty = $false
     try { $dirty = -not [bool](Com { $Document.Saved }).Value } catch { }
     $info = New-FileSnapshot -Source $source -BackupDir $BackupDir -Label $Label -Dirty $dirty -Force:$Force
@@ -649,29 +675,64 @@ function Backup-Document {
 
 function Assert-CommandSafe {
     param([string]$Command, [bool]$AllowPartial = $false)
-    $trimmed = $Command.Trim()
-    if (-not $trimmed) { return }
-    $tokens = $trimmed -split '\s+'
-    $raw = $tokens[0]
-    $name = $raw.TrimStart('.', '_', '-').ToUpperInvariant()
-    $argCount = $tokens.Count - 1
+    if (-not $Command) { return }
+    # One command element can hide extra commands behind CR/LF (SendCommand turns
+    # every CR/LF into Enter), for example "_.REDRAW`r_ERASE`r_ALL". Every line is
+    # therefore checked on its own.
+    $lines = @($Command -split "`r`n|`r|`n")
+    # Names that stop at a prompt, open a dialog, or immediately modify the drawing.
     $always = @('HATCH')
     $dialog = @('EXPORT', 'IMPORT', 'PLOT', 'PUBLISH', 'STYLE', 'DIMSTYLE', 'LAYER', 'LINETYPE', 'XREF', 'IMAGE', 'WBLOCK', 'BLOCK', 'INSERT', 'ATTEDIT', 'DDEDIT', 'QSELECT', 'FILTER', 'BOUNDARY')
-    $needsArgs = @('ZOOM', 'PAN', 'PLINE', 'SPLINE', 'TRIM', 'EXTEND', 'FILLET', 'CHAMFER', 'OFFSET', 'ARRAY', 'MIRROR', 'MOVE', 'COPY', 'ROTATE', 'SCALE', 'STRETCH', 'DIVIDE', 'MEASURE', 'TEXT', 'MTEXT', 'POLYGON', 'RECTANG', 'ELLIPSE', 'CIRCLE', 'ARC', 'DONUT', 'BREAK', 'LENGTHEN')
-    if ($always -contains $name) {
-        throw ("command '$raw' is interactive and repeatedly hangs AutoCAD at a prompt; use cad_draw / cad_lisp instead, or the command-line '-$name' form with fully specified arguments")
+    $needsArgs = @('ZOOM', 'PAN', 'PLINE', 'SPLINE', 'TRIM', 'EXTEND', 'FILLET', 'CHAMFER', 'OFFSET', 'ARRAY', 'MIRROR', 'MOVE', 'COPY', 'ROTATE', 'SCALE', 'STRETCH', 'DIVIDE', 'MEASURE', 'TEXT', 'MTEXT', 'POLYGON', 'RECTANG', 'ELLIPSE', 'CIRCLE', 'ARC', 'DONUT', 'BREAK', 'LENGTHEN', 'ERASE', 'XLINE', 'XPLODE')
+    # One-letter command aliases: "E" alone still prompts for objects, so the
+    # alias must resolve to its command before the no-argument checks run.
+    $alias = @{
+        'L' = 'PLINE'; 'PL' = 'PLINE'; 'M' = 'MOVE'; 'C' = 'CIRCLE'; 'A' = 'ARC'
+        'TR' = 'TRIM'; 'EX' = 'EXTEND'; 'F' = 'FILLET'; 'CO' = 'COPY'; 'CP' = 'COPY'
+        'RO' = 'ROTATE'; 'SC' = 'SCALE'; 'O' = 'OFFSET'; 'MI' = 'MIRROR'
+        'S' = 'STRETCH'; 'E' = 'ERASE'; 'B' = 'BLOCK'; 'I' = 'INSERT'; 'H' = 'HATCH'
+        'DT' = 'TEXT'; 'T' = 'MTEXT'; 'XL' = 'XLINE'; 'AR' = 'ARRAY'; 'BR' = 'BREAK'
+        'X' = 'XPLODE'
     }
-    if ($raw.StartsWith('-')) {
-        if ($argCount -eq 0) {
-            throw ("command '$raw' needs arguments; a bare '-$name' still stops at a prompt. Supply the full argument list, or use cad_lisp/cad_draw")
+    foreach ($line in $lines) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed) { continue }
+        $tokens = @($trimmed -split '\s+')
+        $raw = $tokens[0]
+        # The standard command-line spelling puts an underscore/dot in front of the
+        # dash ("_.-LAYER", "_.-PLOT"); strip those before deciding whether this is
+        # the '-COMMAND' form, otherwise the dialog check below rejects it.
+        $commandForm = $raw.TrimStart('.', '_')
+        $minusForm = $commandForm.StartsWith('-')
+        $name = $commandForm.TrimStart('-').ToUpperInvariant()
+        $canonical = $name
+        if ($alias.ContainsKey($name)) { $canonical = $alias[$name] }
+        $argCount = $tokens.Count - 1
+        if ($always -contains $canonical) {
+            throw ("command '$raw' is interactive and repeatedly hangs AutoCAD at a prompt; use cad_draw / cad_lisp instead, or the command-line '-$name' form with fully specified arguments")
         }
-        return
-    }
-    if ($dialog -contains $name) {
-        throw ("command '$raw' opens a dialog (or a palette) and blocks COM automation; use the command-line form '-$name' with arguments, or cad_lisp/cad_edit")
-    }
-    if (-not $AllowPartial -and $needsArgs -contains $name -and $argCount -eq 0) {
-        throw ("command '$raw' needs user input; provide its options/coordinates (e.g. '_.ZOOM _E'), split it across several command lines, or use cad_lisp/cad_command with a complete sequence")
+        if ($minusForm) {
+            if ($argCount -eq 0) {
+                throw ("command '$raw' needs arguments; a bare '-$name' still stops at a prompt. Supply the full argument list, or use cad_lisp/cad_draw")
+            }
+            continue
+        }
+        if ($dialog -contains $canonical) {
+            throw ("command '$raw' opens a dialog (or a palette) and blocks COM automation; use the command-line form '-$name' with arguments, or cad_lisp/cad_edit")
+        }
+        if (-not $AllowPartial -and $needsArgs -contains $canonical -and $argCount -eq 0) {
+            throw ("command '$raw' needs user input; provide its options/coordinates (e.g. '_.ZOOM _E'), split it across several command lines, or use cad_lisp/cad_command with a complete sequence")
+        }
+        # A command word after the first token ("_.REDRAW ERASE") can start a
+        # second command on the same command line; refuse known interactive names.
+        if ($argCount -gt 0) {
+            for ($i = 1; $i -lt $tokens.Count; $i++) {
+                $other = $tokens[$i].TrimStart('.', '_', '-').ToUpperInvariant()
+                if (($always -contains $other) -or ($dialog -contains $other) -or ($needsArgs -contains $other)) {
+                    throw ("command '$raw' contains another command name ('" + $tokens[$i] + "') after its first token; send one complete command per element, or use cad_lisp")
+                }
+            }
+        }
     }
 }
 
@@ -2512,12 +2573,15 @@ function Op-File($app, $a) {
             if (-not $path) { throw 'path is required for export_pdf' }
             $path = [System.IO.Path]::GetFullPath($path)
             if ([System.IO.Path]::GetExtension($path).ToLowerInvariant() -ne '.pdf') { $path = $path + '.pdf' }
+            # Validate the parameters before a temporary copy is opened or the plot
+            # engine runs; a bad value must fail while the previous deliverable is
+            # still on disk. The target path is never deleted up front: the plot is
+            # copied over it only after it has been verified (atomic replace below).
+            $rotationValue = 0
+            if ($null -ne $a.rotation) { $rotationValue = [int]$a.rotation }
+            if (@(0, 90, 180, 270) -notcontains $rotationValue) { throw ("rotation must be 0, 90, 180 or 270 (got " + $rotationValue + ")") }
             $dir = [System.IO.Path]::GetDirectoryName($path)
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-            if (Test-Path -LiteralPath $path) {
-                try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
-                catch { throw ("cannot overwrite " + $path + ": the file is being used by another process (close the PDF viewer and retry, or export to another path)") }
-            }
             # The plot is written to a unique temporary name and then copied to the
             # requested path: AutoCAD hands every plotted PDF to the system PDF
             # handler, which can keep the plotted file open (and locked) for the rest
@@ -2538,7 +2602,14 @@ function Op-File($app, $a) {
 
             $original = Get-AcadDocument -App $app
             $layoutName = [string]$a.layout
-            if (-not $layoutName) { $layoutName = [string](Com { $original.ActiveLayout.Name }).Value }
+            if ($layoutName) {
+                # Explicit layout: fail before a temporary copy is opened when the
+                # layout does not exist (the copy would fail the same way).
+                try { $null = (Com { $original.Layouts.Item($layoutName) }).Value }
+                catch { throw ("layout not found: " + $layoutName) }
+            } else {
+                $layoutName = [string](Com { $original.ActiveLayout.Name }).Value
+            }
 
             # -PLOT leaves the drawing's "saved" flag false on this build even when
             # the page setup changes are discarded (the database keeps the old page
@@ -2628,9 +2699,6 @@ function Op-File($app, $a) {
 
                 # -PLOT only knows Portrait/Landscape plus an upside-down flag, so a
                 # rotation maps onto those four combinations.
-                $rotationValue = 0
-                if ($null -ne $a.rotation) { $rotationValue = [int]$a.rotation }
-                if (@(0, 90, 180, 270) -notcontains $rotationValue) { throw ("rotation must be 0, 90, 180 or 270 (got " + $rotationValue + ")") }
                 $paperIsPortrait = $false
                 $dims = [regex]::Match($usedMedia, '([0-9]+(?:\.[0-9]+)?)_x_([0-9]+(?:\.[0-9]+)?)')
                 if ($dims.Success) { $paperIsPortrait = ([double]$dims.Groups[1].Value -lt [double]$dims.Groups[2].Value) }
@@ -2769,12 +2837,18 @@ function Op-File($app, $a) {
                 } finally { $fs.Close() }
                 if ($header -ne '%PDF') { throw ("the plot wrote " + $plotPath + " but it is not a PDF (use a PDF plot device such as DWG To PDF.pc3)") }
                 # Deliver a fresh copy: the plotted file may still be held open by the
-                # system PDF handler that AutoCAD hands each plotted PDF to.
-                Copy-Item -LiteralPath $plotPath -Destination $path -Force
+                # system PDF handler that AutoCAD hands each plotted PDF to. Copy-Item
+                # replaces the target in one step, so a failed copy (for example while
+                # the old PDF is open in a viewer) leaves the previous file untouched.
+                try { Copy-Item -LiteralPath $plotPath -Destination $path -Force -ErrorAction Stop }
+                catch {
+                    throw ("cannot overwrite " + $path + ": the file is being used by another process (close the PDF viewer and retry, or export to another path): " + $_.Exception.Message)
+                }
                 Remove-Item -LiteralPath $plotPath -Force -ErrorAction SilentlyContinue
                 $exists = Test-Path -LiteralPath $path
                 if (-not $exists) { throw ("the plot succeeded but the PDF could not be saved to " + $path) }
                 $bytes = (Get-Item -LiteralPath $path).Length
+                if ($bytes -le 0) { throw ("the plot wrote an empty PDF at " + $path) }
 
                 $savedAfter = $true
                 try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }
@@ -2823,6 +2897,11 @@ function Op-File($app, $a) {
                 if ($wantPreviewPng) { $result['previewPng'] = $previewPngPath }
                 return $result
             } finally {
+                # The temporary plot is always removed, also when the plot or the
+                # copy failed: only %TEMP% may be left behind by a killed worker.
+                if ($plotPath -and (Test-Path -LiteralPath $plotPath)) {
+                    try { Remove-Item -LiteralPath $plotPath -Force -ErrorAction Stop } catch { }
+                }
                 if ($usedCopy) {
                     try { $null = (Com -TimeoutMs 20000 -Block { $doc.Close($false) }).Value } catch { Warn ('could not close the temporary plot copy: ' + $_.Exception.Message) }
                     if ($null -ne $previousDoc) { try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { } }
@@ -2840,33 +2919,115 @@ function Op-File($app, $a) {
             }
         }
         'export_dxf' {
-            $doc = Get-AcadDocument -App $app
+            $original = Get-AcadDocument -App $app
             $path = [string]$a.path
             if (-not $path) { throw 'path is required for export_dxf' }
             $path = [System.IO.Path]::GetFullPath($path)
             if ([System.IO.Path]::GetExtension($path).ToLowerInvariant() -ne '.dxf') { $path = $path + '.dxf' }
-            $dir = [System.IO.Path]::GetDirectoryName($path)
-            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+            # Validate the version before any file or document work happens.
             $versionInfo = Get-SaveVersionInfo -Version ([string]$a.version) -Extension '.dxf'
             if ($null -eq $versionInfo.Enum) { $versionInfo = [ordered]@{ Label = '2018'; Enum = 65 } }
-            $null = $doc.SaveAs($path, [int]$versionInfo.Enum)
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt 15000) {
-                if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).Length -gt 0) { break }
-                Start-Sleep -Milliseconds 200
+            $sourcePath = ''
+            try { $sourcePath = [string](Com { $original.FullName }).Value } catch { $sourcePath = '' }
+            $sourcePath = $sourcePath.Trim()
+            if (-not $sourcePath) {
+                throw 'this drawing has never been saved, so there is no DWG to export to DXF; run cad_file action=save (or save_as) first'
             }
-            if (-not (Test-Path -LiteralPath $path)) { throw "AutoCAD wrote no DXF at $path" }
-            $fileVersion = Read-DxfVersion $path
-            $validDxf = Test-DxfComplete $path
-            if (-not $validDxf) { Warn ('DXF may be incomplete: no EOF marker found in ' + $path) }
-            return [ordered]@{
-                action      = 'export_dxf'
-                path        = $path
-                bytes       = (Get-Item -LiteralPath $path).Length
-                version     = $versionInfo.Label
-                fileVersion = $fileVersion
-                validDxf    = $validDxf
+            if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+                throw ('the drawing file is missing or unreachable: ' + $sourcePath + '; save the drawing again before exporting DXF')
+            }
+            $drawingModified = $false
+            try { $drawingModified = -not [bool](Com { $original.Saved }).Value } catch { }
+            if ($drawingModified) {
+                Warn ('the drawing has unsaved changes; the exported DXF contains only the last saved version (' + $sourcePath + ')')
+            }
+            $previousDoc = $null
+            try { $previousDoc = $app.ActiveDocument } catch { }
+            $dir = [System.IO.Path]::GetDirectoryName($path)
+            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            # Document.SaveAs re-associates the open drawing with the file it writes,
+            # so a DXF export must never run on the user's document: the last saved
+            # DWG is copied to %TEMP% and SaveAs runs on that copy only. The open
+            # drawing is neither modified nor re-pointed at the DXF (H3).
+            $tempDir = Join-Path $env:TEMP ('dsh-cad-dxfexport-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $tempDwg = ''
+            $tempDxf = ''
+            $copyDoc = $null
+            try {
+                New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+                $baseName = [System.IO.Path]::GetFileNameWithoutExtension($sourcePath)
+                if (-not $baseName) { $baseName = 'drawing' }
+                $tempDwg = Join-Path $tempDir ($baseName + '.dwg')
+                $tempDxf = Join-Path $tempDir ($baseName + '.dxf')
+                try { Copy-Item -LiteralPath $sourcePath -Destination $tempDwg -Force -ErrorAction Stop }
+                catch { throw ('could not copy the drawing for the DXF export (' + $sourcePath + '): ' + $_.Exception.Message) }
+                $opened = Open-DocumentByPath -App $app -Path $tempDwg
+                # Only a document that really is the temporary copy may be saved and
+                # closed here: a fallback to another open document would defeat the
+                # whole point of the copy.
+                $copyPath = ''
+                try { $copyPath = [string](Com { $opened.Document.FullName }).Value } catch { $copyPath = '' }
+                if (-not $copyPath -or -not $copyPath.Equals($tempDwg, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw ('could not open the temporary DXF copy (' + $tempDwg + '); the open drawing was not changed')
+                }
+                $copyDoc = $opened.Document
+                try { $null = (Com { $app.ActiveDocument = $copyDoc }).Value } catch { }
+                try { $null = $copyDoc.SaveAs($tempDxf, [int]$versionInfo.Enum) }
+                catch { throw ('could not export the DXF: ' + $_.Exception.Message + ' (the open drawing was not changed)') }
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($sw.ElapsedMilliseconds -lt 15000) {
+                    if ((Test-Path -LiteralPath $tempDxf -PathType Leaf) -and (Get-Item -LiteralPath $tempDxf).Length -gt 0) { break }
+                    Start-Sleep -Milliseconds 200
+                }
+                if (-not (Test-Path -LiteralPath $tempDxf -PathType Leaf)) {
+                    throw ('AutoCAD wrote no DXF for the temporary copy (' + $tempDxf + '); the open drawing was not changed')
+                }
+                $tempBytes = (Get-Item -LiteralPath $tempDxf).Length
+                if ($tempBytes -le 0) { throw ('AutoCAD wrote an empty DXF (' + $tempDxf + '); the open drawing was not changed') }
+                $validDxf = Test-DxfComplete $tempDxf
+                # The copy is done with; close it and switch back to the user's
+                # drawing before the requested path is touched. Keep the document
+                # reference when Close fails so the finally block retries it.
+                $copyClosed = $false
+                try { $null = (Com -TimeoutMs 20000 -Block { $copyDoc.Close($false) }).Value; $copyClosed = $true } catch { Warn ('could not close the temporary DXF copy: ' + $_.Exception.Message) }
+                if ($copyClosed) { $copyDoc = $null }
+                if ($null -ne $previousDoc) { try { $null = (Com { $app.ActiveDocument = $previousDoc }).Value } catch { } }
+                # Deliver the verified DXF in one step: a locked target fails here and
+                # the previous export stays untouched.
+                try { Copy-Item -LiteralPath $tempDxf -Destination $path -Force -ErrorAction Stop }
+                catch {
+                    throw ("cannot overwrite " + $path + ": the file is being used by another process (close the DXF viewer and retry, or export to another path): " + $_.Exception.Message)
+                }
+                $bytes = (Get-Item -LiteralPath $path).Length
+                if ($bytes -le 0) { throw ('the DXF export produced an empty file at ' + $path) }
+                $fileVersion = Read-DxfVersion $path
+                if (-not $validDxf) { Warn ('DXF may be incomplete: no EOF marker found in ' + $path) }
+                return [ordered]@{
+                    action            = 'export_dxf'
+                    path              = $path
+                    bytes             = $bytes
+                    version           = $versionInfo.Label
+                    fileVersion       = $fileVersion
+                    validDxf          = $validDxf
+                    temporaryCopy     = $true
+                    sourceUntouched   = $true
+                    drawingModified   = $drawingModified
+                    documentRepointed = $false
+                }
+            } finally {
+                if ($null -ne $copyDoc) {
+                    try { $null = (Com -TimeoutMs 20000 -Block { $copyDoc.Close($false) }).Value } catch { Warn ('could not close the temporary DXF copy: ' + $_.Exception.Message) }
+                }
+                if ($null -ne $previousDoc) { try { $null = (Com { $app.ActiveDocument = $previousDoc }).Value } catch { } }
+                if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+                    # AutoCAD may release the temporary DWG a moment after Close;
+                    # retry briefly so a normal export leaves no folder behind.
+                    $removeSw = [System.Diagnostics.Stopwatch]::StartNew()
+                    while ($removeSw.ElapsedMilliseconds -lt 8000 -and (Test-Path -LiteralPath $tempDir)) {
+                        try { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
+                    }
+                    if (Test-Path -LiteralPath $tempDir) { Warn ('could not remove the temporary DXF folder ' + $tempDir) }
+                }
             }
         }
         'close' {
@@ -3060,8 +3221,11 @@ function Op-Preview {
     if ([System.IO.Path]::GetExtension($full).ToLowerInvariant() -ne '.png') { $full = $full + '.png' }
     $dir = [System.IO.Path]::GetDirectoryName($full)
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $basePath = $full.Substring(0, $full.Length - 4)
-    if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Force }
+    # The plot writes a unique temporary PNG first; the requested path is replaced
+    # only after the PNG header and the size were verified, so a failed preview can
+    # never delete the previous image (no early Remove-Item of the target).
+    $plotBase = Join-Path $env:TEMP ('dsh-cad-preview-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
+    $plotPath = $plotBase + '.png'
 
     # Refuse to run while AutoCAD sits at a prompt: SendCommand and every other
     # COM call are rejected in that state. A print/publish job message box blocks
@@ -3162,11 +3326,12 @@ function Op-Preview {
     }
     $layoutArg = & $escape $layoutName
     $mediaArg = & $escape $media
-    $baseArg = & $escape ($basePath.Replace('\', '/'))
+    $baseArg = & $escape ($plotBase.Replace('\', '/'))
     $orientationArg = $orientation
     $upsideArg = $upsideDown
     $areaArg = $areaFlag
 
+    try {
     $code = @"
 (setq *dsh-p-oldf* (getvar "FILEDIA"))
 (setq *dsh-p-oldb* (getvar "BACKGROUNDPLOT"))
@@ -3188,6 +3353,9 @@ function Op-Preview {
     while ($true) {
         $attempt += 1
         $plotError = $null
+        # A previous attempt may have left a partial file behind; start clean so the
+        # stability poll cannot mistake it for this attempt's output.
+        if (Test-Path -LiteralPath $plotPath) { Remove-Item -LiteralPath $plotPath -Force -ErrorAction SilentlyContinue }
         try {
             $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 90000
             if ($invoke.result -and $invoke.result.StartsWith('ERR ')) {
@@ -3218,8 +3386,8 @@ function Op-Preview {
         $stable = 0
         $attemptSw = [System.Diagnostics.Stopwatch]::StartNew()
         while ($attemptSw.ElapsedMilliseconds -lt 60000) {
-            if (Test-Path -LiteralPath $full) {
-                $len = (Get-Item -LiteralPath $full).Length
+            if (Test-Path -LiteralPath $plotPath) {
+                $len = (Get-Item -LiteralPath $plotPath).Length
                 if ($len -gt 0 -and $len -eq $prevLength) {
                     $stable++
                     if ($stable -ge 2) { break }
@@ -3228,21 +3396,21 @@ function Op-Preview {
             }
             Start-Sleep -Milliseconds 250
         }
-        if (Test-Path -LiteralPath $full) { break }
+        if (Test-Path -LiteralPath $plotPath) { break }
         # A raster plot started right after another plot job can be swallowed while
         # AutoCAD is still winding the previous job down; wait and try once more.
         if ($attempt -ge 2) { break }
         Start-Sleep -Milliseconds 1200
     }
-    if (-not (Test-Path -LiteralPath $full)) {
+    if (-not (Test-Path -LiteralPath $plotPath)) {
         if ($null -ne $plotError) { throw $plotError }
         throw ("the command-line plot produced no PNG at '$full'. Check that PublishToWeb PNG.pc3 and media '$media' exist on this machine; try another size or pass media explicitly. If AutoCAD shows a print/publish dialog, close it and retry.")
     }
-    $bytes = (Get-Item -LiteralPath $full).Length
+    $bytes = (Get-Item -LiteralPath $plotPath).Length
     $width = 0
     $height = 0
     $valid = $false
-    $fs = [System.IO.File]::OpenRead($full)
+    $fs = [System.IO.File]::OpenRead($plotPath)
     try {
         $buf = New-Object byte[] 26
         $read = $fs.Read($buf, 0, 26)
@@ -3252,7 +3420,15 @@ function Op-Preview {
             $height = ([int]$buf[20] -shl 24) -bor ([int]$buf[21] -shl 16) -bor ([int]$buf[22] -shl 8) -bor [int]$buf[23]
         }
     } finally { $fs.Close() }
-    if (-not $valid) { throw "the plot wrote a file but it is not a valid PNG: $full" }
+    if (-not $valid) { throw "the plot wrote a file but it is not a valid PNG: $plotPath" }
+    # Only a verified PNG replaces the requested path, and it replaces it in one
+    # step: a locked target fails here and the previous preview stays untouched.
+    try { Copy-Item -LiteralPath $plotPath -Destination $full -Force -ErrorAction Stop }
+    catch {
+        throw ("cannot overwrite " + $full + ": the file is being used by another process (close the image viewer and retry, or use another path): " + $_.Exception.Message)
+    }
+    $bytes = (Get-Item -LiteralPath $full).Length
+    if ($bytes -le 0) { throw ("the plot produced an empty PNG at " + $full) }
 
     $modified = $false
     try {
@@ -3275,6 +3451,14 @@ function Op-Preview {
         rotation        = $rotation
         drawingModified = $modified
         elapsedMs       = [int]$sw.ElapsedMilliseconds
+    }
+    } finally {
+        # The temporary plot is always removed, also when the plot failed or the
+        # copy was refused because the target is locked; only a killed worker may
+        # leave a %TEMP% file behind.
+        if ($plotPath -and (Test-Path -LiteralPath $plotPath)) {
+            try { Remove-Item -LiteralPath $plotPath -Force -ErrorAction Stop } catch { }
+        }
     }
 }
 
@@ -8988,6 +9172,13 @@ function Op-BomApply {
   *dsh-bw-out*)
 '@
     $code = $code.Replace('__ROWS__', ($items -join ' '))
+    # Backup first: the LISP below writes the attributes, so a failed backup must
+    # abort before the in-memory drawing changes (it used to run after the write).
+    $backup = $null
+    if ($a.backupDir) {
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { throw ('backup failed, write aborted: backup before BOM write-back: ' + $_.Exception.Message) }
+    }
     $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 60000
     $results = New-Object System.Collections.Generic.List[object]
     $changedTotal = 0
@@ -9022,14 +9213,9 @@ function Op-BomApply {
             matchValue  = $(if ($isKeyRow) { [string]$rowData.matchValue } else { $null })
         })
     }
-    $backup = $null
     $saved = $false
     $saveSkipped = ''
     if ($changedTotal -gt 0) {
-        if ($a.backupDir) {
-            try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-            catch { throw ('backup failed, write aborted: backup before BOM write-back: ' + $_.Exception.Message) }
-        }
         if ($save) {
             $fullName = ''
             try { $fullName = [string](Com { $doc.FullName }).Value } catch { }

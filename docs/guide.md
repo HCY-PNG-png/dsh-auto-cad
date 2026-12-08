@@ -57,7 +57,7 @@
 - **坐标换算**：返回 `extents`、`scale`（px/mm）和 `origin`（图像左上角对应的图纸坐标，`[x, y]`）。像素与图纸坐标互换：
   `px = (x - origin[0]) * scale`，`py = (origin[1] - y) * scale`。`mappingBasis:"extents-fit"` 表示按“图形范围等比适配整图”计算。
 - **窗口预览**：`window=[x0,y0,x1,y1]`（图纸坐标 mm）只渲染局部；内部先出 extents 图，再按上面的映射裁切，返回裁切后的 `scale`/`origin`/`crop`。A2 图截主视图时无需先 `_.ZOOM` 改视图，也不会因此产生备份。`window` 仅支持 `rotation=0`。
-- 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。
+- 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切结果只会写回 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
 - 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置**：已保存的图纸预览后仍然是已保存状态（返回里的 `drawingModified:false`）。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
 - 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
@@ -214,7 +214,7 @@ AutoCAD 没运行或没安装时 `cad_status` **不报错**，而是返回 `conn
 
 - **自动恢复**：Host 在 watchdog 中止或检测到调用“停在提示符”时写入 `%TEMP%\dsh-cad-recover-needed.json`；下一次绘图类调用会先按 Esc 并等待 `CMDACTIVE=0`，恢复后正常执行并给出 warning。恢复失败时标记会保留，需要手动 `cad_connect recover=true`。
 - **交互命令预检**：`cad_command` 发送前拦截已知会卡住的命令——不带参数的 `_.ZOOM`、`_.PLINE`、会弹对话框的 `_.EXPORT`/`_.LAYER`、`_.-HATCH` 等——直接报错并建议 `cad_draw`/`cad_lisp` 或补全参数，不再干等 20 秒。
-- **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 等写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
+- **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 等写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。v0.34.1 起备份失败是 fail-closed 的：读不到图纸路径或源文件不可达会直接中止写操作（`BACKUP_FAILED`），不再静默跳过。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
 - **`cad_selftest`**：在临时图纸里跑 新建 → 绘图 → 读取 → 编辑 → 撤销 → LISP → 预览 →（可选）另存，最后关闭临时图纸并切回原图，不碰你的图纸。本版 AutoCAD 新建临时图纸约需 30 秒，所以自检通常 30–40 秒。
 - **常驻 worker**：默认复用同一个 PowerShell server 进程（`-Server` 模式）处理请求，省掉每次启动 PowerShell + 脚本解析；空闲 10 分钟自动退出，插件停用/重载时也会清理。设 `DSH_AUTO_CAD_NO_DAEMON=1` 可强制回到一次性进程；常驻模式启动失败会自动回退。
 - 实测：`_.ZOOM _W` 卡住被 watchdog 中止后，下一次 `cad_query` 自动按 Esc 恢复；`_.-HATCH` 被预检秒拒；`cad_edit` 产生备份且 `close discard` 时再次备份；`cad_selftest` 8/8 通过（含预览和另存）。
@@ -261,6 +261,7 @@ cad_file {action:"export_dxf", path:"01_输入轴.dxf", version:"2018"}
 - DWG：`2018` → `AC1032`、`2013` → `AC1027`、`2000` → `AC1015`；不传 `version` 保持当前/native。
 - DXF：默认 2018（`AC1032`），可传 `2013`（`AC1027`）或 `2000`（`AC1015`）。
 - 结果会回传 `version`、`fileVersion` 和 DXF 的 `validDxf`（检查文件头 `$ACADVER` 与结尾 `EOF`）；不完整会给 warning。
+- `export_dxf` 在磁盘 DWG 的临时副本上导出（v0.34.1）：不会把当前文档重指向 `.dxf`，导出后 `save`/自动备份仍针对原 DWG。图纸有未保存修改时 DXF 只含**磁盘上最后一次保存**的版本（结果 warning 说明），需要包含最新修改请先 `cad_file {action:"save"}`；从未保存过的图纸会直接报错。
 - 这组枚举在本机 AutoCAD 2026 上实测得到（不是文档里的通用 `acSaveAsType` 顺序）。
 
 ## 两版图纸对比（`cad_diff`）
@@ -463,7 +464,8 @@ cad_package {paths:[...], dwgVersion:"2013", dxf:true, zip:true}
 ```
 - 在 `任务/交付/<包名>/` 下生成：`<包名>.pdf`（合并 PDF）、`DWG-2013/`（按版本另存）、`DXF/`（可选）、`清单.txt`；最后打包成 `交付/<包名>.zip`。
 - 全部在临时副本上操作，**源 DWG 不会被修改**；逐张做字体检查并写进清单；单张失败不中断整个包，失败项出现在 `failures` 和清单里。
-- `dwgVersion` 支持 `2013`/`2018`/`2000`/`native`；`pdf`、`dxf`、`fontsCheck`、`zip` 可分别关闭。
+- `dwgVersion` 支持 `2013`/`2018`/`2000`/`native`（其它值直接报参数错误）；`pdf`、`dxf`、`fontsCheck`、`zip` 可分别关闭。
+- 同名不同目录的图纸（如 `A/装配图.dwg` 与 `B/装配图.dwg`）会自动加 `-2`、`-3` 后缀，不会互相覆盖；`nameMap` 返回每个源文件对应的输出名。`counts` 是实际落盘数量，全部转换失败时工具直接报错而不是返回 `ok:true`。
 
 ## 布局批量出图、明细表回写与 PDF 水印（v0.9）
 

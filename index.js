@@ -4243,6 +4243,58 @@ function resolveTitleOverride(overrides, name, index) {
   return ''
 }
 
+/**
+ * Close a temporary drawing this plugin opened; NEVER closes an arbitrary
+ * active document. `path` is required on purpose: the worker falls back to
+ * ActiveDocument when no path is given, which used to close the user's own
+ * unsaved drawing when a batch/package step failed before `open`.
+ * @returns {{closed:boolean, name?:string, error?:string, reason?:string}}
+ */
+async function closeTempDrawing(exec, drawingPath, discard = true) {
+  const target = typeof drawingPath === 'string' ? drawingPath.trim() : ''
+  if (!target) return { closed: false, reason: 'no-path' }
+  try {
+    const result = await callCad('file', { action: 'close', path: target, discard: discard === true }, exec)
+    return { closed: true, name: result?.name ?? null }
+  } catch (error) {
+    return { closed: false, error: String(error?.message ?? error) }
+  }
+}
+
+/** Allowed DWG versions for cad_package. Anything else would be spliced into output directory/file names. */
+const PACKAGE_DWG_VERSIONS = new Set(['2018', '2013', '2000'])
+const PACKAGE_NATIVE_VERSIONS = new Set(['native', 'keep', 'copy'])
+
+/** Validate/normalize cad_package's dwgVersion before it reaches any path. */
+function normalizePackageVersion(value) {
+  const raw = typeof value === 'string' && value.trim() ? value.trim() : '2013'
+  const lower = raw.toLowerCase()
+  if (PACKAGE_NATIVE_VERSIONS.has(lower)) {
+    return { requested: raw, nativeCopy: true, version: 'native' }
+  }
+  if (!PACKAGE_DWG_VERSIONS.has(lower)) {
+    throw new Error(`dwgVersion 只支持 native / 2018 / 2013 / 2000（收到 "${raw}"）。`)
+  }
+  return { requested: raw, nativeCopy: false, version: lower }
+}
+
+/**
+ * File stems for package outputs: two inputs with the same basename (common:
+ * A/装配图.dwg and B/装配图.dwg) must not overwrite each other.
+ * Windows paths are case-insensitive, so the dedupe key is lowercased.
+ */
+function uniquePackageStems(sources) {
+  const used = new Map()
+  return sources.map(source => {
+    const base = path.basename(String(source), path.extname(String(source)))
+    const safe = base.replace(/[\\/:*?"<>|]/g, '_').replace(/[.\s]+$/g, '').trim().slice(0, 60) || 'drawing'
+    const key = safe.toLowerCase()
+    const count = (used.get(key) ?? 0) + 1
+    used.set(key, count)
+    return count === 1 ? safe : `${safe}-${count}`
+  })
+}
+
 /** One-click deliverable package: merged PDF + lower-version DWGs (+DXF) + report + zip. */
 async function runPackage(args, exec) {
   const started = Date.now()
@@ -4257,16 +4309,20 @@ async function runPackage(args, exec) {
   if (paths.length === 0) throw new Error('cad_package 需要 paths（DWG 路径列表）')
   for (const source of paths) {
     if (!existsSync(source)) throw new Error(`DWG 不存在：${source}`)
+    let stat = null
+    try { stat = statSync(source) } catch { stat = null }
+    if (!stat || !stat.isFile()) throw new Error(`不是 DWG 文件（传了目录或特殊文件？）：${source}`)
   }
+  // Validate the version before it is interpolated into directory/file names.
+  const { nativeCopy, version } = normalizePackageVersion(args.dwgVersion)
+  // Two inputs with the same file name must not overwrite each other.
+  const stems = uniquePackageStems(paths)
   const stamp = timestampName()
   const requestedName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : `交付包-${stamp}`
   const safeName = requestedName.replace(/[\\/:*?"<>|]/g, '_').replace(/[.\s]+$/g, '').trim() || `交付包-${stamp}`
   const base = await resolveOutputPath(safeName, 'deliverable', exec)
   const packageDir = base.absolutePath
   mkdirSync(packageDir, { recursive: true })
-  const versionRaw = typeof args.dwgVersion === 'string' && args.dwgVersion.trim() ? args.dwgVersion.trim() : '2013'
-  const nativeCopy = ['native', 'keep', 'copy'].includes(versionRaw.toLowerCase())
-  const version = nativeCopy ? 'native' : versionRaw
   const wantPdf = args.pdf !== false
   const wantDxf = args.dxf === true
   const wantZip = args.zip !== false
@@ -4360,13 +4416,18 @@ async function runPackage(args, exec) {
   const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-cad-package-'))
   for (let index = 0; index < paths.length; index += 1) {
     const source = paths[index]
-    const stem = path.basename(source, path.extname(source))
+    const stem = stems[index]
     const copyPath = path.join(tempRoot, `${stem}-${index + 1}.dwg`)
     const dxfPath = wantDxf ? path.join(dxfDir, `${stem}.dxf`) : null
+    let opened = false
+    let closePath = copyPath
+    let closeDiscard = true
+    let dwgPath = null
+    let fonts = null
     try {
       copyFileSync(source, copyPath)
       await callCad('file', { action: 'open', path: copyPath }, exec)
-      let fonts = null
+      opened = true
       if (wantFonts) {
         try {
           const fontReport = await callCad('fonts', { fix: false }, exec)
@@ -4380,39 +4441,52 @@ async function runPackage(args, exec) {
           fonts = { error: error.message }
         }
       }
-      let dwgPath = null
-      try {
-        if (nativeCopy) {
-          dwgPath = path.join(dwgDir, `${stem}.dwg`)
-          copyFileSync(source, dwgPath)
-          if (wantDxf) {
+      if (nativeCopy) {
+        dwgPath = path.join(dwgDir, `${stem}.dwg`)
+        copyFileSync(source, dwgPath)
+        let copied = null
+        try { copied = statSync(dwgPath) } catch { copied = null }
+        if (!copied || copied.size === 0) throw new Error(`复制 DWG 失败：${dwgPath}`)
+        if (wantDxf) {
+          try {
             const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
-            dxfs.push({ source, path: dxf.path ?? dxfPath })
+            if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
+            else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
+          } catch (error) {
+            failures.push({ stage: 'dxf', target: source, error: error.message })
           }
-          await callCad('file', { action: 'close', discard: true }, exec)
-        } else {
-          const saved = await callCad('file', {
-            action: 'save_as',
-            path: path.join(dwgDir, `${stem}-${version}.dwg`),
-            version,
-          }, exec)
-          dwgPath = saved.path ?? null
-          if (wantDxf) {
-            try {
-              const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
-              dxfs.push({ source, path: dxf.path ?? dxfPath })
-            } catch (error) {
-              failures.push({ stage: 'dxf', target: source, error: error.message })
-            }
-          }
-          await callCad('file', { action: 'close', discard: false }, exec)
         }
-      } finally {
-        dwgs.push({ source, name: stem, dwgPath, fonts })
+      } else {
+        const saved = await callCad('file', {
+          action: 'save_as',
+          path: path.join(dwgDir, `${stem}-${version}.dwg`),
+          version,
+        }, exec)
+        dwgPath = saved.path ?? null
+        let savedStat = null
+        try { savedStat = dwgPath ? statSync(dwgPath) : null } catch { savedStat = null }
+        if (!savedStat || savedStat.size === 0) throw new Error(`另存 DWG 失败（未生成文件）：${dwgPath ?? '(无路径)'}`)
+        // AutoCAD re-associates the document with the file passed to SaveAs.
+        closePath = dwgPath
+        closeDiscard = false
+        if (wantDxf) {
+          try {
+            const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
+            if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
+            else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
+          } catch (error) {
+            failures.push({ stage: 'dxf', target: source, error: error.message })
+          }
+        }
       }
+      dwgs.push({ source, name: stem, dwgPath, fonts })
     } catch (error) {
       failures.push({ stage: 'dwg', target: source, error: error.message })
-      try { await callCad('file', { action: 'close', discard: true }, exec) } catch { }
+    } finally {
+      if (opened) {
+        const closed = await closeTempDrawing(exec, closePath, closeDiscard)
+        if (!closed.closed) failures.push({ stage: 'close', target: closePath, error: closed.error ?? closed.reason ?? 'close failed' })
+      }
     }
   }
   try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
@@ -4468,7 +4542,8 @@ async function runPackage(args, exec) {
   writeFileSync(reportPath, `${reportLines.join('\r\n')}\r\n`, 'utf8')
 
   let zip = null
-  if (wantZip) {
+  const hasProducts = Boolean(pdf?.path && existsSync(pdf.path)) || dwgs.length > 0
+  if (wantZip && hasProducts) {
     const files = []
     const walk = (current) => {
       for (const entry of readdirSync(current, { withFileTypes: true })) {
@@ -4486,9 +4561,12 @@ async function runPackage(args, exec) {
     zip = { path: zipPath, bytes: readFileSync(zipPath).length, files: files.length }
   }
 
-  if (!pdf && dwgs.length === 0) {
+  if (!hasProducts) {
     const detail = failures.map(failure => `${failure.stage}: ${failure.error}`).join('；')
     throw new Error(`交付包没有生成任何文件：${detail || '未知错误'}`)
+  }
+  if (dwgs.length === 0) {
+    failures.push({ stage: 'dwg', error: '没有生成任何 DWG 文件；PDF 已生成，结果只包含 PDF' })
   }
   return {
     ok: true,
@@ -4500,7 +4578,12 @@ async function runPackage(args, exec) {
     report: reportPath,
     zip,
     failures,
-    counts: { pdf: pdf ? 1 : 0, dwg: dwgs.length, dxf: dxfs.length },
+    nameMap: paths.map((source, index) => ({ source, stem: stems[index] })),
+    counts: {
+      pdf: pdf?.path && existsSync(pdf.path) ? 1 : 0,
+      dwg: dwgs.length,
+      dxf: dxfs.length,
+    },
     elapsedMs: Date.now() - started,
   }
 }
@@ -4752,12 +4835,17 @@ async function runLayoutBatchPlot(args, exec) {
     for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex += 1) {
       const source = sources[sourceIndex]
       let copyPath = null
+      let openedCopy = false
       try {
         if (source.kind === 'path') {
           if (!existsSync(source.target)) throw new Error(`DWG 不存在：${source.target}`)
+          let sourceStat = null
+          try { sourceStat = statSync(source.target) } catch { sourceStat = null }
+          if (!sourceStat || !sourceStat.isFile()) throw new Error(`不是 DWG 文件（传了目录？）：${source.target}`)
           copyPath = path.join(tempRoot, `${safePdfBase(source.label)}-${sourceIndex + 1}.dwg`)
           copyFileSync(source.target, copyPath)
           await callCad('file', { action: 'open', path: copyPath }, exec)
+          openedCopy = true
         }
         const layoutInfo = await callCad('layouts', source.kind === 'path' ? {} : { drawing: source.target }, exec)
         const allLayouts = Array.isArray(layoutInfo.layouts) ? layoutInfo.layouts : []
@@ -4823,8 +4911,9 @@ async function runLayoutBatchPlot(args, exec) {
       } catch (error) {
         failures.push({ drawing: source.label, error: error.message })
       } finally {
-        if (copyPath) {
-          try { await callCad('file', { action: 'close', discard: true }, exec) } catch { }
+        if (openedCopy && copyPath) {
+          const closed = await closeTempDrawing(exec, copyPath)
+          if (!closed.closed) failures.push({ drawing: source.label, error: `关闭临时副本失败：${closed.error ?? closed.reason}` })
         }
       }
     }
@@ -5435,6 +5524,29 @@ const READ_ONLY_COMMANDS = new Set([
   'ID', 'AREA', 'DBLIST', 'STATUS', 'TIME', 'HELP',
 ])
 
+// Second guard for the read-only decision: a mutating command word must never
+// appear on a line that was classified as view-only (e.g. "REDRAW ERASE" sends
+// two commands, not an argument list). Not exhaustive on purpose - it only
+// makes the read-only path stricter (an unknown word just costs a backup).
+const MUTATING_COMMANDS = new Set([
+  'ERASE', 'DEL', 'MOVE', 'COPY', 'ROTATE', 'SCALE', 'MIRROR', 'STRETCH', 'TRIM', 'EXTEND',
+  'FILLET', 'CHAMFER', 'OFFSET', 'ARRAY', 'JOIN', 'EXPLODE', 'BREAK', 'HATCH', 'BHATCH',
+  'BOUNDARY', 'REGION', 'PEDIT', 'SPLINEDIT', 'TEXT', 'MTEXT', 'DTEXT', 'ATTDEF', 'ATTEDIT',
+  'INSERT', 'BLOCK', 'WBLOCK', 'XREF', 'XATTACH', 'IMAGE', 'IMAGEATTACH', 'LAYER', 'LINETYPE',
+  'STYLE', 'DIMSTYLE', 'PURGE', 'AUDIT', 'SAVE', 'SAVEAS', 'QSAVE', 'CLOSE', 'NEW', 'OPEN',
+  'PLOT', 'PUBLISH', 'EXPORT', 'IMPORT', 'UNDO', 'REDO', 'OOPS', 'CHPROP', 'PROPERTIES',
+  'MATCHPROP', 'DDMODIFY', 'DRAWORDER', 'GROUP', 'UNGROUP', 'FILTER', 'QSELECT', 'WIPEOUT',
+  'LINE', 'PLINE', 'SPLINE', 'CIRCLE', 'ARC', 'RECTANG', 'POLYGON', 'ELLIPSE', 'DONUT', 'POINT',
+  'MLINE', 'XLINE', 'RAY', 'TABLE', 'FIELD', 'DIM', 'LEADER', 'QLEADER', 'TOLERANCE',
+])
+
+function commandLines(command) {
+  return String(command ?? '')
+    .split(/[\r\n]+/)
+    .map(line => line.trim())
+    .filter(Boolean)
+}
+
 function commandVerb(command) {
   const text = String(command ?? '').trim()
   if (!text) return ''
@@ -5443,9 +5555,34 @@ function commandVerb(command) {
   return token.replace(/^[._-]+/, '').toUpperCase()
 }
 
+function commandIsReadOnly(command) {
+  const line = String(command ?? '').trim()
+  if (!line || line.includes('(')) return false
+  const verb = commandVerb(line)
+  if (!verb || !READ_ONLY_COMMANDS.has(verb)) return false
+  for (const token of line.split(/\s+/).slice(1)) {
+    const name = token.replace(/^[._-]+/, '').toUpperCase()
+    if (MUTATING_COMMANDS.has(name)) return false
+  }
+  return true
+}
+
+/**
+ * True only when EVERY command line in every array element is view-only.
+ * An element can embed CR/LF separators ("_.REDRAW\r_ERASE\r_ALL"); each line is
+ * checked independently so embedded modifying commands still get a backup.
+ */
 function commandsAreReadOnly(commands) {
   if (!Array.isArray(commands) || commands.length === 0) return false
-  return commands.every(command => READ_ONLY_COMMANDS.has(commandVerb(command)))
+  for (const element of commands) {
+    if (typeof element !== 'string') return false
+    const lines = commandLines(element)
+    if (lines.length === 0) return false
+    for (const line of lines) {
+      if (!commandIsReadOnly(line)) return false
+    }
+  }
+  return true
 }
 
 /** `(load ...)` through cad_command is silently blocked while SECURELOAD=1. */
@@ -5506,6 +5643,18 @@ function buildPreviewMapping(preview) {
       }
     },
   }
+}
+
+/**
+ * cad_preview must only ever write PNG data. A caller path such as
+ * "装配图.dwg" used to be overwritten with the cropped PNG by the window/cache
+ * branch; normalizing the suffix once keeps the worker and the host writing the
+ * exact same .png target.
+ */
+function normalizePreviewTarget(rawPath) {
+  const text = typeof rawPath === 'string' ? rawPath.trim() : ''
+  if (!text) return `预览-${timestampName()}.png`
+  return /\.png$/i.test(text) ? text : `${text}.png`
 }
 
 const tools = [
@@ -5817,6 +5966,7 @@ const tools = [
       },
       path: {
         type: 'string',
+        description: 'PNG 输出路径（可选）；不是 .png 结尾时会自动补 .png，window 裁切结果只会写回 .png 文件。',
       },
       window: {
         type: 'array',
@@ -5849,11 +5999,13 @@ const tools = [
     timeoutMs: 150000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      const requested = typeof args.path === 'string' && args.path.trim()
-        ? args.path.trim()
-        : `预览-${timestampName()}.png`
+      const requested = normalizePreviewTarget(args.path)
       const kind = args.kind === 'deliverable' ? 'deliverable' : 'test'
       const resolved = await resolveOutputPath(requested, kind, exec)
+      const pngTarget = resolved.absolutePath
+      if (!/\.png$/i.test(pngTarget)) {
+        throw new Error('cad_preview 的输出路径必须是 .png 文件（非 .png 会自动补后缀）。')
+      }
       const rotation = Number.isFinite(Number(args.rotation)) ? Number(args.rotation) : 0
       let window = null
       if (args.window !== undefined) {
@@ -5889,10 +6041,10 @@ const tools = [
       if (!refresh && cacheKey) {
         const cached = cacheGet(previewResultCache, cacheKey)
         if (cached) {
-          if (cached.bytes) writeFileSync(resolved.absolutePath, cached.bytes)
+          if (cached.bytes) writeFileSync(pngTarget, cached.bytes)
           return {
             ...cached.value,
-            path: resolved.absolutePath,
+            path: pngTarget,
             bytes: cached.bytes ? cached.bytes.length : cached.value.bytes,
             workspace,
             cache: { hit: true, ageMs: Date.now() - cached.at },
@@ -5902,7 +6054,7 @@ const tools = [
       const finish = (result) => {
         if (cacheKey) {
           try {
-            const bytes = readFileSync(resolved.absolutePath)
+            const bytes = readFileSync(pngTarget)
             if (bytes.length <= 8_000_000) {
               cacheSet(previewResultCache, cacheKey, { bytes, value: result, at: Date.now() }, 8)
             }
@@ -5911,7 +6063,7 @@ const tools = [
         return { ...result, cache: { hit: false } }
       }
       const value = await callCad('preview', {
-        path: resolved.absolutePath,
+        path: pngTarget,
         view: args.view ?? 'extents',
         layout: args.layout,
         size: args.size ?? 'auto',
@@ -5939,13 +6091,17 @@ const tools = [
         throw new Error('worker 没有返回预览 extents，无法按 window 裁切；请先重载插件（新版 worker 必须返回 extents）后重试。')
       }
       const crop = mapping.windowToPixels(window)
-      const cropped = cropPng(readFileSync(value.path), crop)
-      writeFileSync(resolved.absolutePath, cropped)
+      const workerPng = typeof value.path === 'string' && value.path.trim() ? value.path.trim() : pngTarget
+      if (!/\.png$/i.test(workerPng)) {
+        throw new Error('worker 返回的预览路径不是 .png，已拒绝回写（避免覆盖非图片文件）。')
+      }
+      const cropped = cropPng(readFileSync(workerPng), crop)
+      writeFileSync(pngTarget, cropped)
       const originX = value.extents.min[0] + (crop.x - mapping.offsetX) / mapping.scale
       const originY = value.extents.max[1] - (crop.y - mapping.offsetY) / mapping.scale
       return finish({
         ...value,
-        path: resolved.absolutePath,
+        path: pngTarget,
         bytes: cropped.length,
         width: crop.width,
         height: crop.height,
@@ -8126,14 +8282,17 @@ const tools = [
     parameters: {
       paths: {
         type: 'array',
+        required: true,
         items: { type: 'string' },
+        description: 'DWG 文件路径列表；必须都是存在的 .dwg 文件（目录会被拒绝）。重名文件会自动加序号，不会互相覆盖。',
       },
       name: {
         type: 'string',
       },
       dwgVersion: {
         type: 'string',
-        description: 'DWG 版本：2013（默认）、2018、2000 或 native（直接复制原文件）。',
+        enum: ['native', '2018', '2013', '2000'],
+        description: 'DWG 版本：2013（默认）、2018、2000 或 native（直接复制原文件）。其它值会报参数错误。',
       },
       pdf: {
         type: 'boolean',
@@ -8700,6 +8859,13 @@ export const __test = {
   pdfFileName,
   invalidateDrawingCaches,
   registerPanelRoutes,
+  // P0 safety helpers (offline regression tests)
+  commandsAreReadOnly,
+  commandIsReadOnly,
+  normalizePreviewTarget,
+  normalizePackageVersion,
+  uniquePackageStems,
+  closeTempDrawing,
   panelRoutePaths: () => Object.values(PANEL_ROUTES),
   panelDiagnostics: () => panelDiagnosticsPayload(),
   toolList: () => tools.map(tool => ({

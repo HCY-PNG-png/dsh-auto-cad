@@ -2,6 +2,20 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.34.1 安全修复（审计 P0）：数据丢失、覆盖写与备份绕过
+
+本版处理内部安全审计列出的 P0 数据安全问题（行为变化见 `docs/limits.md` 的 v0.34.1 条目）。
+
+- **批量出图 / 交付包不再误关用户图纸（C1）**：布局批量出图与 `cad_package` 在复制或打开临时副本失败时，曾无条件调用不带 `path` 的 `close`；worker 会转而关闭**当前活动文档**并丢弃未保存修改。现在宿主统一走 `closeTempDrawing(path)`：只有成功 `open` 过的临时副本才按完整路径关闭，复制/打开失败分支不再发送 close；`cad_package` 在 `save_as` 后按新路径关闭自己打开的文档。内部 close 不再有裸调用（离线 fake-worker 测试与真实 AutoCAD 集成测试均覆盖）。
+- **`cad_file export_dxf` 不再把文档重指向 DXF（H3）**：改为把磁盘 DWG 复制到 `%TEMP%`、在副本上 `SaveAs` 导出 DXF、校验 `EOF` 后原子替换目标，最后关闭副本并切回原图纸。返回新增 `temporaryCopy` / `sourceUntouched` / `drawingModified` / `documentRepointed`（恒为 false）。有未保存修改时 DXF 只含磁盘上最后一次保存的版本并给 warning，需要最新内容请先 `cad_file action=save`；从未保存的图纸直接报错。
+- **`cad_preview` 只写 `.png`（H17）**：`path` 非 `.png` 结尾自动补后缀；window 裁切和缓存写回都只写 `.png`，不会再出现「传 .dwg 路径 + window 把 PNG 覆盖到 .dwg」的情况。
+- **`cad_package` 版本、重名与计数（H14）**：`dwgVersion` 只接受 `native`/`2018`/`2013`/`2000`（白名单校验，不再拼进输出目录名）；同名不同目录的图纸自动加 `-2`、`-3` 后缀并返回 `nameMap`，不再互相覆盖；`counts` 改为实际落盘数，全部失败时直接报错而不是 `ok:true`。
+- **`cad_command` 只读判定按行（H15）**：只读判定对每个元素的每一行独立检查，`"_.REDRAW\\r_ERASE\\r_ALL"` 或同一行串联的修改命令不再被当成只读而跳过备份；worker 预检同样按行校验、补充常见别名，并修复 `_.-LAYER`/`_.-PLOT` 等标准命令行写法被误判为对话框命令的问题。
+- **备份 fail-closed 加强、BOM 回写先备份**：读不到图纸路径、或图纸路径存在但源文件不可达（网络盘断开、长路径权限不足）时，写操作直接 `BACKUP_FAILED` 中止而不是静默跳过；`cad_bom writeback` 改为先备份后改图。
+- **出图类先写临时文件再原子替换**：`export_pdf` / `cad_preview` / `export_dxf` 不再先删除目标文件；参数、图幅、布局或文件占用导致失败时，上一版交付物保持不动。
+- **测试**：新增 `scripts/test-host-safety.mjs`（fake worker 校验 C1/H14/H15/H17 的宿主请求序列：禁止裸 close、close 必须带 path、同名不覆盖、预览只写 .png、命令备份判定）；`scripts/test-host.mjs` 增加命令分类/预览目标/package 命名单测；`scripts/test-worker.mjs` 增加 export_dxf 文档关联不变（含脏图）、path-scoped close、CR/LF 命令预检、preview 不覆盖非 PNG 的集成断言。
+- **兼容性**：以上行为变化已同步到 `docs/limits.md` 与 `docs/guide.md`；工具参数/返回字段只增不改名。
+
 ## v0.33.1 面板修正：任务筛选按项目计数、空面板不渲染缩略图
 
 - **任务筛选条**：最左边的按钮不再显示操作条数（原来的「全部 50 条」），改为项目数「全部 N 个项目」——开很多项目时先看总量，再点具体项目。

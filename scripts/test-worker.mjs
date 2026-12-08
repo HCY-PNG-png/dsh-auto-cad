@@ -10,7 +10,7 @@
  * `npm test` only runs the offline suites; use `npm run test:integration`.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -146,6 +146,57 @@ async function main() {
   assert(Array.isArray(bom.blocks), 'BOM blocks is not an array')
   assert(Array.isArray(bom.tables), 'BOM tables is not an array')
 
+  console.log('3c. export_dxf must keep the drawing associated with the DWG (P0)')
+  await request('file', { action: 'save' })
+  const statusBeforeDxf = await request('status', {})
+  assert(statusBeforeDxf.document?.saved === true, 'setup: the drawing should be saved before the DXF export')
+  const dxfPath = path.join(tempDir, 'worker-test.dxf')
+  const dxfExport = await request('file', { action: 'export_dxf', path: dxfPath, version: '2018' }, 180000)
+  assert(existsSync(dxfPath), 'export_dxf did not create the DXF')
+  const dxfText = readFileSync(dxfPath).toString('latin1')
+  assert(dxfText.includes('EOF'), 'exported DXF has no EOF marker')
+  assert(dxfExport.documentRepointed === false, `export_dxf reported documentRepointed=${dxfExport.documentRepointed}`)
+  assert(dxfExport.temporaryCopy === true && dxfExport.sourceUntouched === true, 'export_dxf did not report the temporary-copy path')
+  assert(dxfExport.drawingModified === false, 'export_dxf flagged a clean drawing as modified')
+  const statusAfterDxf = await request('status', {})
+  assert(
+    statusAfterDxf.document?.path === statusBeforeDxf.document?.path,
+    `export_dxf repointed the document: ${statusBeforeDxf.document?.path} -> ${statusAfterDxf.document?.path}`,
+  )
+  assert(statusAfterDxf.document?.saved === true, 'export_dxf left the drawing marked as modified')
+  // Dirty variant: the DXF must still reflect the last saved version, the open
+  // drawing must stay associated with its DWG, and the flag must report dirty.
+  await request('draw', { entities: [{ type: 'line', start: [-10, -10], end: [10, -10] }] })
+  const dirtyDxfPath = path.join(tempDir, 'worker-test-dirty.dxf')
+  const dirtyDxfExport = await request('file', { action: 'export_dxf', path: dirtyDxfPath, version: '2018' }, 180000)
+  assert(existsSync(dirtyDxfPath), 'export_dxf did not create the DXF for a dirty drawing')
+  assert(dirtyDxfExport.drawingModified === true, 'export_dxf did not report the unsaved changes')
+  assert(dirtyDxfExport.documentRepointed === false, 'export_dxf repointed a dirty drawing')
+  const statusAfterDirtyDxf = await request('status', {})
+  assert(statusAfterDirtyDxf.document?.path === statusBeforeDxf.document?.path, 'export_dxf repointed a dirty drawing away from its DWG')
+  await request('file', { action: 'save' })
+
+  console.log('3d. path-scoped close must close only the requested copy (C1 host invariant)')
+  const closedCopyPath = path.join(tempDir, 'worker-test-copy.dwg')
+  copyFileSync(tempDwg, closedCopyPath)
+  await request('file', { action: 'open', path: closedCopyPath }, 180000)
+  const closedCopy = await request('file', { action: 'close', path: closedCopyPath, discard: true }, 60000)
+  assert(String(closedCopy.name ?? '').toLowerCase() === 'worker-test-copy.dwg', `path-scoped close reported ${JSON.stringify(closedCopy)}`)
+  const statusAfterClose = await request('status', {})
+  assert(
+    String(statusAfterClose.document?.path ?? '').toLowerCase() === String(tempDwg).toLowerCase(),
+    `path-scoped close did not leave the original drawing active: ${statusAfterClose.document?.path}`,
+  )
+
+  console.log('3e. worker preflight rejects a command hidden behind CR/LF')
+  let chainedCommandError = ''
+  try {
+    await request('command', { commands: ['_.REDRAW\r_ERASE\r_ALL\r\r'], timeoutMs: 5000 }, 30000)
+  } catch (error) {
+    chainedCommandError = String(error?.message ?? error)
+  }
+  assert(chainedCommandError.length > 0, 'command with an embedded ERASE command was not rejected')
+
   console.log('3b. backup fail-closed + LISP SECURELOAD journal')
   const badBackupDir = path.join(tempDir, 'not-a-folder.txt')
   writeFileSync(badBackupDir, 'x', 'ascii')
@@ -187,6 +238,13 @@ async function main() {
   const signature = readFileSync(tempPng).subarray(0, 8).toString('hex')
   assert(signature === '89504e470d0a1a0a', `preview is not a PNG (${signature})`)
   assert(preview.validPng === true, 'preview did not report validPng')
+
+  console.log('5a. preview must not overwrite a non-PNG target (P0)')
+  const guardedPath = path.join(tempDir, 'worker-test-guarded.dwg')
+  writeFileSync(guardedPath, 'SENTINEL', 'latin1')
+  await request('preview', { path: guardedPath, view: 'extents', size: 'hd' }, 180000)
+  assert(readFileSync(guardedPath).toString('latin1') === 'SENTINEL', 'preview overwrote the non-PNG target')
+  assert(existsSync(`${guardedPath}.png`), 'preview did not write the .png next to the target')
 
   console.log('5b. export_pdf (command-line -PLOT engine, temporary copy)')
   await request('file', { action: 'save' })

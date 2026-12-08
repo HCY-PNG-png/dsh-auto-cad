@@ -190,6 +190,35 @@ check('batch plot name gets a pdf extension', __test.pdfFileName('装配图'), '
 check('batch plot name keeps an existing pdf extension', __test.pdfFileName('装配图.PDF'), '装配图.PDF')
 check('batch plot name trims whitespace', __test.pdfFileName('  装配图  '), '装配图.pdf')
 
+// ------------------------------------------------ P0 audit regressions (host)
+// cad_command must never skip the pre-write backup when an element hides a
+// second command behind CR/LF or a second command word ("REDRAW ERASE").
+check('read-only: single ZOOM', __test.commandsAreReadOnly(['_.ZOOM _E']), true)
+check('read-only: REDRAW', __test.commandsAreReadOnly(['_.REDRAW']), true)
+check('read-only: empty list is not read-only', __test.commandsAreReadOnly([]), false)
+check('read-only: non-string element', __test.commandsAreReadOnly([42]), false)
+check('read-only: LISP expression', __test.commandsAreReadOnly(['(command "ERASE")']), false)
+check('read-only: CRLF chain with ERASE', __test.commandsAreReadOnly(['_.REDRAW\r_ERASE\r_ALL\r\r']), false)
+check('read-only: LF chain with ERASE', __test.commandsAreReadOnly(['_.REDRAW\n_.ERASE']), false)
+check('read-only: two commands in one line', __test.commandsAreReadOnly(['_.REDRAW ERASE']), false)
+check('read-only: conservative on split args', __test.commandsAreReadOnly(['_.ZOOM\r_E']), false)
+
+// cad_preview may only write PNG data back to the caller path.
+check('preview target appends png', __test.normalizePreviewTarget('装配图.dwg'), '装配图.dwg.png')
+check('preview target keeps png', __test.normalizePreviewTarget('a.PNG'), 'a.PNG')
+check('preview target default is png', /^预览-.*\.png$/.test(__test.normalizePreviewTarget('')), true)
+
+// cad_package versions are validated before reaching paths.
+check('package version defaults to 2013', __test.normalizePackageVersion(undefined).version, '2013')
+check('package version native copy', __test.normalizePackageVersion('native').nativeCopy, true)
+let badVersionThrew = false
+try { __test.normalizePackageVersion('2013/../../x') } catch { badVersionThrew = true }
+check('package version rejects path injection', badVersionThrew, true)
+
+// Same-name inputs get distinct output stems instead of overwriting each other.
+const stems = __test.uniquePackageStems(['C:/A/装配图.dwg', 'C:/B/装配图.DWG', 'C:/c/零件.dwg'])
+check('package stems dedupe by lowercased name', stems.join(','), '装配图,装配图-2,零件')
+
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
   process.exit(1)
