@@ -17,7 +17,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-          cache: npm
+      # The plugin has no npm dependencies (and no lockfile), so setup-node's
+      # npm cache cannot be enabled here; keep the install step for future ones.
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Syntax checks
