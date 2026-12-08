@@ -184,6 +184,12 @@ check('diagnostics lists recent errors', Array.isArray(diagnostics.recentErrors)
 check('diagnostics lists hints', Array.isArray(diagnostics.hints), true)
 check('diagnostics reports daemon state', typeof diagnostics.daemon?.state, 'string')
 
+// Batch-plot output names must always end with .pdf: a bare name used to create
+// an extensionless deliverable that Windows cannot open by double-click.
+check('batch plot name gets a pdf extension', __test.pdfFileName('装配图'), '装配图.pdf')
+check('batch plot name keeps an existing pdf extension', __test.pdfFileName('装配图.PDF'), '装配图.PDF')
+check('batch plot name trims whitespace', __test.pdfFileName('  装配图  '), '装配图.pdf')
+
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
   process.exit(1)

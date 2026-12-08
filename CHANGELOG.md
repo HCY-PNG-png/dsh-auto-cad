@@ -2,6 +2,11 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.32.2 修复：批量出图的交付文件名补 .pdf 后缀
+
+- `cad_batch_plot`（模型批量与布局批量两条路径）在 `name` 不带扩展名时会生成**没有扩展名**的交付文件（如 `交付/print-test`），Windows 双击打不开。现在统一经 `pdfFileName()` 补 `.pdf`；已带 `.PDF` 的保持不变。
+- 测试：`scripts/test-host.mjs` 增加命名规则断言（补后缀 / 保留原后缀 / 去空格）。
+
 ## v0.32.1 出图交付修复：临时文件出图 + 复制交付（可重复导出）
 
 - **现象**：AutoCAD 每次出图都会把 PDF 交给系统默认 PDF 处理器（本机是 WPS PDF），被它打开的文件在会话内不能删除/覆盖——同一路径第二次 `export_pdf` 直接报 `FILE_LOCKED`，用户「导出→查看→再导出」的流程会卡住。

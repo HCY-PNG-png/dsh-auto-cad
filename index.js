@@ -2740,6 +2740,14 @@ function safePdfBase(name) {
   return taskSlug(String(name ?? '').replace(/\.(dwg|dxf|dwt)$/i, ''))
 }
 
+/** A batch-plot output name always ends with .pdf (a bare name would otherwise
+ * create an extensionless deliverable that Windows cannot open by double-click). */
+function pdfFileName(name) {
+  const trimmed = String(name ?? '').trim()
+  if (!trimmed) return trimmed
+  return /\.pdf$/i.test(trimmed) ? trimmed : `${trimmed}.pdf`
+}
+
 /** Pick a path that does not overwrite an existing file. */
 function uniqueOutputPath(dir, base, extension) {
   let candidate = path.join(dir, `${base}${extension}`)
@@ -4713,9 +4721,9 @@ async function runLayoutBatchPlot(args, exec) {
   const scale = typeof args.scale === 'string' && args.scale.trim() ? args.scale.trim() : '1:1'
   const mergeOutput = args.merge !== false
   const stamp = timestampName()
-  const mergedName = typeof args.name === 'string' && args.name.trim()
+  const mergedName = pdfFileName(typeof args.name === 'string' && args.name.trim()
     ? args.name.trim()
-    : `布局出图-${stamp}.pdf`
+    : `布局出图-${stamp}.pdf`)
   const merged = await resolveOutputPath(mergedName, 'deliverable', exec)
   const workProbe = await resolveOutputPath(path.join(`布局出图-${stamp}`, '_probe.pdf'), 'test', exec)
   const workingDir = path.dirname(workProbe.absolutePath)
@@ -6462,9 +6470,9 @@ const tools = [
       try {
       const marginMm = Number.isFinite(args.marginMm) ? Math.min(Math.max(Number(args.marginMm), 0), 20) : 0
       const stamp = timestampName()
-      const mergedName = typeof args.name === 'string' && args.name.trim()
+      const mergedName = pdfFileName(typeof args.name === 'string' && args.name.trim()
         ? args.name.trim()
-        : `批量出图-${stamp}.pdf`
+        : `批量出图-${stamp}.pdf`)
       const probe = await resolveOutputPath('批量出图探针.pdf', 'test', exec)
       const outputDir = path.join(probe.testDir, `出图-${stamp}`)
       const croppedDir = path.join(outputDir, '裁切')
@@ -8685,6 +8693,7 @@ export const __test = {
   readOnlyOps: () => Array.from(READ_ONLY_OPS),
   coreToolNames: () => Array.from(CORE_TOOL_NAMES),
   selectedTools: () => selectedTools().map(tool => tool.name),
+  pdfFileName,
   invalidateDrawingCaches,
   registerPanelRoutes,
   panelRoutePaths: () => Object.values(PANEL_ROUTES),
