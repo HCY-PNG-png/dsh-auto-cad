@@ -78,8 +78,13 @@ child.stdout.on('data', chunk => {
     if (!item) continue
     clearTimeout(item.timer)
     pending.delete(payload.id)
-    if (payload.ok === true) item.resolve(payload.data ?? {})
-    else {
+    if (payload.ok === true) {
+      const data = payload.data ?? {}
+      // The worker reports Warn() output at the payload level; expose it on the
+      // resolved data so assertions can inspect partial-failure warnings.
+      if (Array.isArray(payload.warnings) && payload.warnings.length > 0) data.warnings = payload.warnings
+      item.resolve(data)
+    } else {
       // Keep the worker's source line/statement in the assertion message: a bare
       // "cannot call a method on a null-valued expression" is useless when the
       // integration test fails in a background run.
@@ -198,9 +203,14 @@ async function main() {
     : Number(review.entities ?? review.count ?? 0)
   assert(reviewedEntities >= 2, `review entities expected >=2, got ${reviewedEntities}`)
   // H5: the worker must report the real entity count and whether the 20000
-  // entity cap truncated the review, even for a small drawing.
+  // entity cap truncated the review, even for a small drawing. P4 splits the
+  // numbers: reportedCount = rows analysed, totalCount = the real layout total.
   assert(typeof review.reportedCount === 'number', `review has no reportedCount: ${JSON.stringify(review)}`)
   assert(review.reportedCount >= reviewedEntities, `review reportedCount ${review.reportedCount} < rows ${reviewedEntities}`)
+  assert(
+    typeof review.totalCount === 'number' && review.totalCount >= reviewedEntities,
+    `review totalCount is ${JSON.stringify(review.totalCount)}, expected >= ${reviewedEntities}`,
+  )
   assert(review.truncated === false, `review of a small drawing reported truncated=${review.truncated}`)
   const bom = await request('bom', {})
   assert(Array.isArray(bom.blocks), 'BOM blocks is not an array')
@@ -563,6 +573,262 @@ async function main() {
   await request('lisp', {
     code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "Model")) (setvar "TILEMODE" 1) "OK")',
   })
+
+  console.log('3r. cad_edit de-duplicates handles and validates set properties (P4 W3/W4)')
+  const dedupDrawn = await request('draw', {
+    entities: [{ type: 'line', start: [500, 0], end: [520, 0], layer: 'THIN' }],
+  })
+  assert(dedupDrawn.created && dedupDrawn.created.length === 1, `dedup line was not created: ${JSON.stringify(dedupDrawn.failed ?? dedupDrawn).slice(0, 300)}`)
+  const dedupHandle = dedupDrawn.created[0].handle
+  const dedupMove = await request('edit', { action: 'move', handles: [dedupHandle, dedupHandle], displacement: [5, 0] })
+  assert(dedupMove.duplicates === 1, `duplicate handles were not reported: ${JSON.stringify(dedupMove).slice(0, 300)}`)
+  const dedupBox = await request('query', { what: 'bbox', handles: [dedupHandle] })
+  const dedupBoxValues = dedupBox.bboxes?.[0]?.bbox ?? []
+  const dedupLeft = Math.min(Number(dedupBoxValues[0]), Number(dedupBoxValues[2]))
+  assert(Math.abs(dedupLeft - 505) < 1e-6, `a duplicated handle moved the line twice (left edge ${dedupLeft}, expected 505)`)
+  // Move/copy/rotate/scale/mirror take COM point arguments; a PowerShell function
+  // return value used to unroll an array to Object[] and every one of them failed
+  // with "Value does not fall within the expected range".
+  const rotated = await request('edit', { action: 'rotate', handles: [dedupHandle], base: [505, 0], angle: 90 })
+  assert(rotated.okCount === 1 && rotated.failedCount === 0, `rotate failed: ${JSON.stringify(rotated.results)}`)
+  const copied = await request('edit', { action: 'copy', handles: [dedupHandle], displacement: [0, 10] })
+  assert(copied.created && copied.created.length === 1, `copy failed: ${JSON.stringify(copied).slice(0, 300)}`)
+  const mirrored = await request('edit', { action: 'mirror', handles: [dedupHandle], p1: [0, 0], p2: [0, 100], keepSource: true })
+  assert(mirrored.created && mirrored.created.length === 1, `mirror failed: ${JSON.stringify(mirrored).slice(0, 300)}`)
+  await request('edit', { action: 'delete', handles: [copied.created[0].handle, mirrored.created[0].handle] })
+  let unknownPropError = ''
+  try { await request('edit', { action: 'set', handles: [dedupHandle], props: { bogus: 1 } }) } catch (error) { unknownPropError = String(error?.message ?? error) }
+  assert(/unknown props/i.test(unknownPropError), `set with an unknown props key was not rejected: "${unknownPropError}"`)
+  // A property the entity does not support is a per-entity failure, so the batch
+  // request itself still succeeds (only an unknown key rejects the whole call).
+  const unsupportedSet = await request('edit', { action: 'set', handles: [dedupHandle], props: { text: 'X' } })
+  assert(
+    unsupportedSet.failedCount === 1 && unsupportedSet.okCount === 0,
+    `set of an unsupported property was not rejected: ${JSON.stringify(unsupportedSet.results)}`,
+  )
+  assert(
+    /does not support the property/i.test(JSON.stringify(unsupportedSet.results)),
+    `unsupported-property error is unclear: ${JSON.stringify(unsupportedSet.results)}`,
+  )
+
+  console.log('3s. cad_clean deletes only after a complete scan (P4 W10)')
+  let cleanSeedText = ''
+  try {
+    const cleanSeed = await request('lisp', {
+      code: '(progn'
+        + ' (entmake (list (quote (0 . "LINE")) (quote (8 . "0")) (quote (10 1.0 1000.0 0.0)) (quote (11 11.0 1000.0 0.0))))'
+        + ' (entmake (list (quote (0 . "LINE")) (quote (8 . "0")) (quote (10 1.0 1000.0 0.0)) (quote (11 11.0 1000.0 0.0))))'
+        + ' (entmake (list (quote (0 . "LINE")) (quote (8 . "0")) (quote (10 2.0 1001.0 0.0)) (quote (11 2.0 1001.0 0.0))))'
+        + ' (entmake (list (quote (0 . "TEXT")) (quote (8 . "0")) (quote (10 3.0 1002.0 0.0)) (quote (40 . 3.0)) (quote (1 . ""))))'
+        + ' (setq *dsh-cnt* 0)'
+        + ' (setq *dsh-ss* (ssget "_X" (quote ((0 . "TEXT") (410 . "Model")))))'
+        + ' (if *dsh-ss* (progn (setq *dsh-i* 0)'
+        + '   (while (< *dsh-i* (sslength *dsh-ss*))'
+        + '     (setq *dsh-t* (cdr (assoc 1 (entget (ssname *dsh-ss* *dsh-i*)))))'
+        + '     (if (or (null *dsh-t*) (= *dsh-t* "")) (setq *dsh-cnt* (1+ *dsh-cnt*)))'
+        + '     (setq *dsh-i* (1+ *dsh-i*)))))'
+        + ' (strcat "OK:" (itoa *dsh-cnt*)))',
+    })
+    cleanSeedText = String(cleanSeed.result ?? '')
+  } catch (error) {
+    cleanSeedText = `LISP-ERROR: ${error.message}`
+  }
+  // Get-SpaceEntityCount returns {model, paper}; older workers returned a number.
+  const entityCount = value => Number(value && typeof value === 'object' ? value.model : value)
+  assert(cleanSeedText.startsWith('OK:'), `clean fixture failed: ${cleanSeedText.slice(0, 200)}`)
+  const emptyTextCreated = Number(cleanSeedText.slice(3)) >= 1
+  const cleanDry = await request('clean', { steps: ['duplicates', 'zero', 'text'], dryRun: true })
+  const cleanDryRemoved = cleanDry.removed ?? {}
+  assert(Number(cleanDryRemoved.duplicates ?? 0) >= 1, `clean dryRun found no duplicate: ${JSON.stringify(cleanDryRemoved)}`)
+  assert(Number(cleanDryRemoved.zeroLength ?? 0) >= 1, `clean dryRun found no zero-length line: ${JSON.stringify(cleanDryRemoved)}`)
+  if (emptyTextCreated) {
+    assert(Number(cleanDryRemoved.emptyText ?? 0) >= 1, `clean dryRun found no empty text: ${JSON.stringify(cleanDryRemoved)}`)
+  } else {
+    console.log('   (note: the empty TEXT fixture was not created on this build; empty-text count unchecked)')
+  }
+  const cleanDryBefore = entityCount(cleanDry.entitiesBefore)
+  const cleanDryAfter = entityCount(cleanDry.entitiesAfter)
+  assert(cleanDryBefore === cleanDryAfter, `clean dryRun changed the entity count: ${cleanDryBefore} -> ${cleanDryAfter}`)
+  const cleanRun = await request('clean', { steps: ['duplicates', 'zero', 'text'], dryRun: false, save: false })
+  assert(
+    Number(cleanRun.removed?.duplicates ?? 0) >= 1 && Number(cleanRun.removed?.zeroLength ?? 0) >= 1
+      && (!emptyTextCreated || Number(cleanRun.removed?.emptyText ?? 0) >= 1),
+    `clean did not remove all three kinds: ${JSON.stringify(cleanRun.removed)}`,
+  )
+  const expectedCleanRemovals = emptyTextCreated ? 3 : 2
+  const cleanBefore = entityCount(cleanRun.entitiesBefore)
+  const cleanAfter = entityCount(cleanRun.entitiesAfter)
+  assert(
+    cleanAfter <= cleanBefore - expectedCleanRemovals,
+    `clean removed ${cleanBefore - cleanAfter} entities, expected at least ${expectedCleanRemovals}`,
+  )
+  // Deleting must not shift a selection-set index onto another entity: exactly
+  // one of the two identical lines survives and unrelated entities are untouched.
+  const cleanedEntities = await request('query', { what: 'entities', limit: 1000 })
+  const keptDupLines = (cleanedEntities.entities ?? []).filter(entity =>
+    String(entity.type) === 'AcDbLine' && Number(entity.start?.[0]) === 1 && Number(entity.start?.[1]) === 1000)
+  assert(keptDupLines.length === 1, `clean kept ${keptDupLines.length} of the duplicate lines, expected exactly 1`)
+  assert(
+    (cleanedEntities.entities ?? []).some(entity => String(entity.type) === 'AcDbText' && String(entity.text ?? '') === 'WORKER TEST'),
+    'clean deleted an unrelated TEXT entity',
+  )
+
+  console.log('3t. cad_standard measures the real dimension style values (P4 W12)')
+  const standardApply = await request('standard', { action: 'apply' })
+  const standardCheck = await request('standard', { action: 'check' })
+  const dimStyleCheck = standardCheck.dimStyle ?? {}
+  assert(dimStyleCheck.exists === true, `standard check: the GB dim style is missing: ${JSON.stringify(dimStyleCheck).slice(0, 300)}`)
+  assert(typeof dimStyleCheck.actual?.textHeight === 'number', `standard check did not measure DIMTXT: ${JSON.stringify(dimStyleCheck).slice(0, 400)}`)
+  assert(
+    Math.abs(Number(dimStyleCheck.actual.textHeight) - Number(dimStyleCheck.expected?.textHeight ?? -1)) <= 0.0001,
+    `standard check measured DIMTXT=${dimStyleCheck.actual.textHeight}, expected ${dimStyleCheck.expected?.textHeight} (apply: ${JSON.stringify(standardApply.applied ?? {}).slice(0, 300)})`,
+  )
+  let dimStyleBroken = false
+  try {
+    const broken = await request('lisp', {
+      code: '(progn (setq d (tblobjname "DIMSTYLE" "GB")) (if d (progn (setq e (entget d)) (setq e (subst (cons 140 1.0) (assoc 140 e) e)) (if (entmod e) (progn (entupd d) "OK") "ENTMOD-FAILED")) "NO-GB-STYLE"))',
+    })
+    dimStyleBroken = String(broken.result ?? '') === 'OK'
+  } catch (error) {
+    console.log(`   (note: could not modify the DIMSTYLE table entry: ${error.message})`)
+  }
+  if (dimStyleBroken) {
+    const brokenCheck = await request('standard', { action: 'check' })
+    assert(brokenCheck.overallOk === false, 'standard check did not notice the modified DIMTXT')
+    assert(
+      (brokenCheck.dimStyle?.mismatches ?? []).includes('textHeight'),
+      `standard mismatches are missing textHeight: ${JSON.stringify(brokenCheck.dimStyle?.mismatches)}`,
+    )
+    await request('standard', { action: 'apply' })
+  } else {
+    console.log('   (skipped: the DIMSTYLE table entry could not be modified on this build)')
+  }
+
+  console.log('3u. dump polyline area/vertex maths still match ActiveX (P4 T3)')
+  const areaClosed = await request('draw', {
+    entities: [{ type: 'polyline', points: [[500, 500], [600, 500], [600, 550], [500, 550]], closed: true, layer: '0' }],
+  })
+  assert(areaClosed.created && areaClosed.created.length === 1, `area polyline was not created: ${JSON.stringify(areaClosed.failed ?? {}).slice(0, 300)}`)
+  const areaOpen = await request('draw', {
+    entities: [{ type: 'polyline', points: [[700, 500], [800, 500], [800, 550]], closed: false, layer: '0' }],
+  })
+  assert(areaOpen.created && areaOpen.created.length === 1, `open area polyline was not created: ${JSON.stringify(areaOpen.failed ?? {}).slice(0, 300)}`)
+  const areaQuery = await request('query', { what: 'entities', type: 'polyline', limit: 100 })
+  const areaRow = handle => (areaQuery.entities ?? []).find(entity => String(entity.handle) === String(handle))
+  const closedAreaRow = areaRow(areaClosed.created[0].handle)
+  const openAreaRow = areaRow(areaOpen.created[0].handle)
+  assert(closedAreaRow && Math.abs(Number(closedAreaRow.area) - 5000) < 0.01, `closed polyline dump area is ${closedAreaRow?.area}, expected 5000`)
+  assert(openAreaRow && Math.abs(Number(openAreaRow.area) - 2500) < 0.01, `open polyline dump area is ${openAreaRow?.area}, expected 2500`)
+  assert(
+    closedAreaRow?.vertexCount === 4 && openAreaRow?.vertexCount === 3,
+    `polyline vertex counts are ${closedAreaRow?.vertexCount}/${openAreaRow?.vertexCount}, expected 4/3`,
+  )
+  let legacyPolyline = ''
+  try {
+    const legacy = await request('lisp', {
+      code: '(progn'
+        + ' (setq r1 (entmake (list (quote (0 . "POLYLINE")) (quote (100 . "AcDbEntity")) (quote (8 . "0")) (quote (100 . "AcDb2dPolyline")) (quote (66 . 1)) (quote (70 . 1)) (quote (10 0.0 0.0 0.0)))))'
+        + ' (setq r2 (entmake (list (quote (0 . "VERTEX")) (quote (100 . "AcDbEntity")) (quote (8 . "0")) (quote (100 . "AcDbVertex")) (quote (100 . "AcDb2dVertex")) (quote (10 1000.0 500.0 0.0)) (quote (70 . 0)))))'
+        + ' (setq r3 (entmake (list (quote (0 . "VERTEX")) (quote (100 . "AcDbEntity")) (quote (8 . "0")) (quote (100 . "AcDbVertex")) (quote (100 . "AcDb2dVertex")) (quote (10 1100.0 500.0 0.0)) (quote (70 . 0)))))'
+        + ' (setq r4 (entmake (list (quote (0 . "VERTEX")) (quote (100 . "AcDbEntity")) (quote (8 . "0")) (quote (100 . "AcDbVertex")) (quote (100 . "AcDb2dVertex")) (quote (10 1100.0 550.0 0.0)) (quote (70 . 0)))))'
+        + ' (setq r5 (entmake (list (quote (0 . "SEQEND")) (quote (100 . "AcDbEntity")) (quote (8 . "0")))))'
+        + ' (if (and r1 r2 r3 r4 r5) "OK" "FAIL"))',
+    })
+    legacyPolyline = String(legacy.result ?? '')
+  } catch (error) {
+    console.log(`   (note: legacy POLYLINE fixture failed: ${error.message})`)
+  }
+  if (legacyPolyline === 'OK') {
+    const legacyQuery = await request('query', { what: 'entities', type: 'polyline', limit: 100 })
+    const legacyRow = (legacyQuery.entities ?? []).find(entity => /2dPolyline/i.test(String(entity.type)))
+    assert(legacyRow && Number(legacyRow.vertexCount) >= 3, `legacy POLYLINE vertices were not read: ${JSON.stringify(legacyRow ?? {}).slice(0, 300)}`)
+    assert(
+      Array.isArray(legacyRow.points) && legacyRow.points.length >= 3,
+      `legacy POLYLINE points are ${JSON.stringify(legacyRow.points)}`,
+    )
+  } else {
+    console.log('   (skipped: the legacy POLYLINE entmake fixture did not return OK)')
+  }
+
+  console.log('3v. cad_query window paging scans incrementally (P4 W2)')
+  const windowFirst = await request('query', { what: 'entities', window: [490, 490, 1200, 600], limit: 1 })
+  assert(windowFirst.returned === 1 && windowFirst.truncated === true, `window page 1 did not truncate: ${JSON.stringify({ returned: windowFirst.returned, truncated: windowFirst.truncated })}`)
+  assert(windowFirst.windowScan && typeof windowFirst.windowScan.scanned === 'number', `window query has no windowScan report: ${JSON.stringify(windowFirst.windowScan)}`)
+  const windowSecond = await request('query', { what: 'entities', window: [490, 490, 1200, 600], limit: 1, offset: windowFirst.nextOffset })
+  assert(windowSecond.returned >= 1, `window page 2 returned nothing: ${JSON.stringify({ offset: windowSecond.nextOffset })}`)
+  assert(windowSecond.nextOffset !== windowFirst.nextOffset, `window page 2 did not advance: offset ${windowSecond.nextOffset}`)
+  assert(
+    String(windowSecond.entities[0].handle) !== String(windowFirst.entities[0].handle),
+    'window paging repeated the same entity across pages',
+  )
+
+  console.log('3w. BOM write-back rejects a handle whose block does not match (P4 W15)')
+  let bomBlockSeed = ''
+  try {
+    const bomSeed = await request('lisp', {
+      code: '(progn'
+        + ' (entmake (list (quote (0 . "BLOCK")) (quote (8 . "0")) (quote (2 . "P4BOMBLK")) (quote (70 . 0)) (quote (10 0.0 0.0 0.0))))'
+        + ' (entmake (list (quote (0 . "ENDBLK")) (quote (8 . "0"))))'
+        + ' (entmake (list (quote (0 . "BLOCK")) (quote (8 . "0")) (quote (2 . "P4OTHERBLK")) (quote (70 . 0)) (quote (10 0.0 0.0 0.0))))'
+        + ' (entmake (list (quote (0 . "ENDBLK")) (quote (8 . "0"))))'
+        + ' (entmake (list (quote (0 . "INSERT")) (quote (8 . "0")) (quote (2 . "P4OTHERBLK")) (quote (10 0.0 -250.0 0.0))))'
+        + ' (setq *dsh-bom-e* (entlast))'
+        + ' (if *dsh-bom-e* (strcat "OK:" (cdr (assoc 5 (entget *dsh-bom-e*)))) "FAIL"))',
+    })
+    bomBlockSeed = String(bomSeed.result ?? '')
+  } catch (error) {
+    console.log(`   (note: BOM block fixture failed: ${error.message})`)
+  }
+  if (bomBlockSeed.startsWith('OK:')) {
+    const otherBlockHandle = bomBlockSeed.slice(3).trim()
+    const bomMismatch = await request('bom_apply', {
+      rows: [{ handle: otherBlockHandle, block: 'P4BOMBLK', attributes: { DWGNO: 'SHOULD-NOT-WRITE' } }],
+      save: false,
+    })
+    const mismatchRow = (bomMismatch.results ?? []).find(row => String(row.handle ?? '') === otherBlockHandle)
+    assert(mismatchRow && mismatchRow.status === 'block-mismatch', `BOM block check did not flag the mismatch: ${JSON.stringify(bomMismatch.results).slice(0, 400)}`)
+    assert(Number(bomMismatch.rowsWritten ?? 0) === 0, `BOM write-back wrote a block-mismatched row: ${JSON.stringify({ rowsWritten: bomMismatch.rowsWritten })}`)
+  } else {
+    console.log('   (skipped: could not create the blocks for the BOM block-mismatch check)')
+  }
+
+  console.log('3x. cad_bom table fills cells in chunks and reads the layer back (P4 W13/W14)')
+  const tableSmall = await request('bom_table', {
+    rows: [['图号', '名称'], ['A-01', '支架'], ['A-02', '底座']],
+    insertion: [0, -400],
+    layer: '0',
+  }, 120000)
+  assert(tableSmall.handle, `bom_table returned no handle: ${JSON.stringify(tableSmall).slice(0, 300)}`)
+  assert(tableSmall.layer === '0', `bom_table read back layer ${JSON.stringify(tableSmall.layer)}, expected 0`)
+  assert(Number(tableSmall.rowsCompleted) === 3, `bom_table rowsCompleted=${tableSmall.rowsCompleted}, expected 3`)
+  const bigTableRows = [['序号', '名称']]
+  for (let i = 0; i < 80; i += 1) bigTableRows.push([String(i + 1), `零件${i + 1}`])
+  // 81 rows force a second chunk: later chunks resolve the table handle through
+  // handent and must convert the ename to a VLA object before vla-SetText.
+  const tableBig = await request('bom_table', { rows: bigTableRows, insertion: [0, -600], layer: '0' }, 180000)
+  assert(tableBig.handle, 'bom_table did not create the >80-row table')
+  assert(Number(tableBig.rowsCompleted) === bigTableRows.length, `bom_table rowsCompleted=${tableBig.rowsCompleted}, expected ${bigTableRows.length}`)
+  const countBeforeBadTable = (await request('query', { what: 'count' })).total
+  let badTableError = ''
+  let badTableWarnings = []
+  try {
+    const badTable = await request('bom_table', { rows: [['A']], insertion: [0, -800], layer: 'NO-SUCH-LAYER' }, 60000)
+    badTableWarnings = Array.isArray(badTable.warnings) ? badTable.warnings : []
+  } catch (error) { badTableError = String(error?.message ?? error) }
+  if (badTableError) {
+    assert(/layer|TABLE/i.test(badTableError), `bom_table with an unknown layer failed with an unclear message: "${badTableError}"`)
+  } else {
+    // Some AutoCAD builds may accept the layer assignment silently: the result
+    // must then say that the requested layer was not applied.
+    assert(badTableWarnings.some(warning => /layer/i.test(String(warning))), `bom_table accepted an unknown layer silently: ${JSON.stringify(badTableWarnings)}`)
+  }
+  const countAfterBadTable = (await request('query', { what: 'count' })).total
+  assert(countAfterBadTable === countBeforeBadTable, `bom_table left a half-configured TABLE (${countBeforeBadTable} -> ${countAfterBadTable})`)
+
+  console.log('3y. cad_xref list stays functional without references (P4 W16)')
+  const xrefList = await request('xref', { action: 'list' })
+  assert(Array.isArray(xrefList.xrefs), `xref list returned no xrefs array: ${JSON.stringify(xrefList).slice(0, 300)}`)
+  assert(xrefList.count === 0, `the test drawing should have no xrefs, got ${xrefList.count}`)
 
   console.log('4. transaction begin/rollback/commit')
   const beforeTx = (await request('query', { what: 'count' })).total

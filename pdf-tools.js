@@ -529,6 +529,90 @@ function collectReferences(dict, key) {
   return refs
 }
 
+/**
+ * Locate a catalog's /OCProperties value. Some producers inline the dictionary,
+ * others keep it in its own object (`/OCProperties 8 0 R`); both forms carry the
+ * layer definitions and the /D /OFF state. Returns the dictionary text plus the
+ * source object id for the indirect form, so a caller that copies every object
+ * can either reference the copied object or rebuild a combined dictionary.
+ */
+function locateOcProperties(catalogDict, objects) {
+  const indirect = /\/OCProperties\s+(\d+)\s+(\d+)\s+R(?![\w])/.exec(catalogDict)
+  if (indirect) {
+    const object = objects.get(Number(indirect[1]))
+    return { indirectId: Number(indirect[1]), dict: object ? object.dict : '' }
+  }
+  const inline = /\/OCProperties\s*<</.exec(catalogDict)
+  if (!inline) return { indirectId: null, dict: '' }
+  try {
+    return { indirectId: null, dict: readDictionary(catalogDict, inline.index + inline[0].length - 2).dict }
+  } catch {
+    return { indirectId: null, dict: '' }
+  }
+}
+
+/** True when `key` is present directly on the page dictionary (not inherited). */
+function hasDirectPageKey(dict, key) {
+  return new RegExp(`/${key}(?![A-Za-z0-9])`).test(dict)
+}
+
+/**
+ * Effective value of an inheritable page attribute: the page's own value or the
+ * first one found on the /Parent chain, returned in source object numbering as a
+ * PDF value token (`[...]`, `<< ... >>` or `N 0 R`). Null when absent.
+ */
+function inheritedPageAttributeValue(dict, key, objects, depth = 0) {
+  if (!dict || depth > 10) return null
+  const keyMatch = new RegExp(`/${key}(?![A-Za-z0-9])`).exec(dict)
+  if (keyMatch) {
+    const at = skipPdfWhitespace(dict, keyMatch.index + keyMatch[0].length)
+    const rest = dict.slice(at)
+    if (key === 'MediaBox' || key === 'CropBox') {
+      const array = readPdfArrayToken(dict, at)
+      if (array) return array.raw
+    } else if (rest.startsWith('<<')) {
+      try {
+        return readDictionary(dict, at).dict
+      } catch {
+        return null
+      }
+    }
+    const reference = /^(\d+)\s+(\d+)\s+R/.exec(rest)
+    if (reference) return `${reference[1]} ${reference[2]} R`
+    // A malformed own value falls through to the /Parent chain, which is what a
+    // reader does when the own value cannot be used.
+  }
+  const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(dict)
+  if (!parent) return null
+  const parentObject = objects.get(Number(parent[1]))
+  return parentObject ? inheritedPageAttributeValue(parentObject.dict, key, objects, depth + 1) : null
+}
+
+/**
+ * Write the inheritable page attributes explicitly on a page dictionary of the
+ * rebuilt flat page tree. The new /Pages root carries none of them, so without
+ * this a page that inherited its /MediaBox, /CropBox, /Resources or /Rotate
+ * would silently fall back to the defaults (wrong size, missing fonts, wrong
+ * orientation). Must run on the source dictionary before /Parent is repointed.
+ */
+function materializeInheritedPageAttributes(pageDict, objects) {
+  let additions = ''
+  for (const key of ['MediaBox', 'CropBox']) {
+    if (hasDirectPageKey(pageDict, key)) continue
+    const value = inheritedPageAttributeValue(pageDict, key, objects)
+    if (value) additions += ` /${key} ${value}`
+  }
+  if (!hasDirectPageKey(pageDict, 'Resources')) {
+    const resources = inheritedPageAttributeValue(pageDict, 'Resources', objects)
+    if (resources) additions += ` /Resources ${resources}`
+  }
+  if (!hasDirectPageKey(pageDict, 'Rotate')) {
+    const rotation = normalizeRotation(pageRotation(pageDict, objects))
+    if (rotation !== 0) additions += ` /Rotate ${rotation}`
+  }
+  return additions ? beforeClosingDict(pageDict, additions) : pageDict
+}
+
 function pdfStringUtf16(text) {
   const buffer = Buffer.from(text, 'utf16le')
   for (let i = 0; i < buffer.length; i += 2) {
@@ -632,13 +716,18 @@ export function mergePdfs(inputs, { titles = [], pageTitles = [] } = {}) {
   const pageRefs = []
   const ocgRefs = []
   const offRefs = []
+  // An indirect /OCProperties object cannot be merged into a single /OCProperties
+  // key when several sources provide layers; with exactly one layered source the
+  // copied object is referenced as-is so every key (not only /D) survives.
+  let indirectOcRef = null
+  let indirectOcCount = 0
+  let layeredSourceCount = 0
   let nextId = 1
 
   for (let sourceIndex = 0; sourceIndex < sources.length; sourceIndex += 1) {
     const source = sources[sourceIndex]
     const catalogDict = source.catalog.dict
-    const sourceOcgs = collectReferences(catalogDict, 'OCGs')
-    const sourceOff = collectReferences(catalogDict, 'OFF')
+    const ocProperties = locateOcProperties(catalogDict, source.objects)
     const idMap = new Map()
     const oldIds = [...source.objects.keys()].sort((a, b) => a - b)
     for (const oldId of oldIds) {
@@ -649,12 +738,23 @@ export function mergePdfs(inputs, { titles = [], pageTitles = [] } = {}) {
     for (const oldId of oldIds) {
       if (!idMap.has(oldId)) continue
       const object = source.objects.get(oldId)
+      const isPage = source.pageIdSet.has(oldId)
+      // The rebuilt page tree is flat, so attributes inherited from the old
+      // /Pages nodes have to be written onto the page itself (T2).
+      const sourceDict = isPage ? materializeInheritedPageAttributes(object.dict, source.objects) : object.dict
       copied.push({
         id: idMap.get(oldId),
-        dict: rewriteReferences(object.dict, idMap),
+        dict: rewriteReferences(sourceDict, idMap),
         stream: object.stream ?? null,
-        page: source.pageIdSet.has(oldId),
+        page: isPage,
       })
+    }
+    const sourceOcgs = collectReferences(ocProperties.dict, 'OCGs')
+    const sourceOff = collectReferences(ocProperties.dict, 'OFF')
+    let sourceIndirectRef = null
+    if (ocProperties.indirectId !== null) {
+      const mapped = idMap.get(ocProperties.indirectId)
+      if (mapped !== undefined) sourceIndirectRef = mapped
     }
     for (const oldOcg of sourceOcgs) {
       const mapped = idMap.get(oldOcg)
@@ -663,6 +763,11 @@ export function mergePdfs(inputs, { titles = [], pageTitles = [] } = {}) {
     for (const oldOff of sourceOff) {
       const mapped = idMap.get(oldOff)
       if (mapped !== undefined) offRefs.push(mapped)
+    }
+    if (sourceIndirectRef !== null || sourceOcgs.length > 0) layeredSourceCount += 1
+    if (sourceIndirectRef !== null) {
+      indirectOcCount += 1
+      if (indirectOcRef === null) indirectOcRef = sourceIndirectRef
     }
     source.pageOrder.forEach((oldPageId, pageIndex) => {
       const mapped = idMap.get(oldPageId)
@@ -733,7 +838,12 @@ export function mergePdfs(inputs, { titles = [], pageTitles = [] } = {}) {
   }
 
   let ocProperties = ''
-  if (ocgRefs.length > 0) {
+  if (indirectOcCount === 1 && layeredSourceCount === 1) {
+    // A single layered source keeps its own /OCProperties object: it already
+    // carries the layer list and the /D /OFF state, and the generic copy
+    // remapped its references.
+    ocProperties = ` /OCProperties ${indirectOcRef} 0 R`
+  } else if (ocgRefs.length > 0) {
     const all = [...new Set(ocgRefs)].map((id) => `${id} 0 R`).join(' ')
     const off = [...new Set(offRefs)].map((id) => `${id} 0 R`).join(' ')
     ocProperties = ` /OCProperties << /OCGs [${all}] /D << /Order [${all}] /OFF [${off}] >> >>`
@@ -797,11 +907,15 @@ export function extractPdfPages(buffer, pageIndexes, { titles = [] } = {}) {
   for (const oldId of oldIds) {
     if (!idMap.has(oldId)) continue
     const object = source.objects.get(oldId)
+    const isPage = source.pageIdSet.has(oldId)
+    // The rebuilt page tree is flat, so attributes inherited from the old
+    // /Pages nodes have to be written onto the page itself (T2).
+    const sourceDict = isPage ? materializeInheritedPageAttributes(object.dict, source.objects) : object.dict
     copied.push({
       id: idMap.get(oldId),
-      dict: rewriteReferences(object.dict, idMap),
+      dict: rewriteReferences(sourceDict, idMap),
       stream: object.stream ?? null,
-      page: source.pageIdSet.has(oldId),
+      page: isPage,
     })
   }
   const pagesId = nextId
@@ -848,14 +962,20 @@ export function extractPdfPages(buffer, pageIndexes, { titles = [] } = {}) {
     newObjects.push({ id: outlineItemIds[index], dict: `<< ${parts.join(' ')} >>`, stream: null })
   })
 
-  const sourceOcgs = collectReferences(source.catalog.dict, 'OCGs')
+  const ocSource = locateOcProperties(source.catalog.dict, source.objects)
+  const sourceOcgs = collectReferences(ocSource.dict, 'OCGs')
     .map((id) => idMap.get(id))
     .filter((id) => id !== undefined)
-  const sourceOff = collectReferences(source.catalog.dict, 'OFF')
+  const sourceOff = collectReferences(ocSource.dict, 'OFF')
     .map((id) => idMap.get(id))
     .filter((id) => id !== undefined)
   let ocProperties = ''
-  if (sourceOcgs.length > 0) {
+  const mappedOcProperties = ocSource.indirectId === null ? undefined : idMap.get(ocSource.indirectId)
+  if (mappedOcProperties !== undefined) {
+    // The source keeps /OCProperties in its own object: reference the copied
+    // object so the layer definitions and the /D /OFF state survive (T1).
+    ocProperties = ` /OCProperties ${mappedOcProperties} 0 R`
+  } else if (sourceOcgs.length > 0) {
     const all = [...new Set(sourceOcgs)].map((id) => `${id} 0 R`).join(' ')
     const off = [...new Set(sourceOff)].map((id) => `${id} 0 R`).join(' ')
     ocProperties = ` /OCProperties << /OCGs [${all}] /D << /Order [${all}] /OFF [${off}] >> >>`
@@ -1576,7 +1696,16 @@ function normalizeRotation(value) {
 
 /** Effective /Rotate of a page dictionary, following inherited /Parent values. */
 function pageRotation(dict, objects, depth = 0) {
-  const match = /\/Rotate\s+(-?\d+)/.exec(dict)
+  // /Rotate may be an indirect integer (`/Rotate 6 0 R`, object 6 = 90). Reading
+  // the "6" as the angle would write an invalid /Rotate into rebuilt pages.
+  const indirect = /\/Rotate\s+(\d+)\s+\d+\s+R/.exec(dict)
+  if (indirect) {
+    if (depth >= 10) return 0
+    const target = objects.get(Number(indirect[1]))
+    const value = target ? /^\s*([+-]?\d+)/.exec(String(target.dict).trim()) : null
+    return value ? Number(value[1]) : 0
+  }
+  const match = /\/Rotate\s+([+-]?\d+)(?!\s+\d+\s+R)/.exec(dict)
   if (match) return Number(match[1])
   const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(dict)
   if (!parent || depth >= 10) return 0
@@ -1586,7 +1715,8 @@ function pageRotation(dict, objects, depth = 0) {
 
 /** Replace or append an absolute /Rotate value on a page dictionary. */
 function setPageRotation(dict, value) {
-  if (/\/Rotate\s+-?\d+/.test(dict)) return dict.replace(/\/Rotate\s+-?\d+/, `/Rotate ${value}`)
+  if (/\/Rotate\s+\d+\s+\d+\s+R/.test(dict)) return dict.replace(/\/Rotate\s+\d+\s+\d+\s+R/, `/Rotate ${value}`)
+  if (/\/Rotate\s+[+-]?\d+/.test(dict)) return dict.replace(/\/Rotate\s+[+-]?\d+/, `/Rotate ${value}`)
   return beforeClosingDict(dict, ` /Rotate ${value}`)
 }
 
@@ -1737,16 +1867,24 @@ export function reorderPdf(buffer, { order, rotate } = {}) {
     idMap.set(oldId, nextId)
     nextId += 1
   }
+  // Effective rotation is read from the source object graph before references are
+  // remapped: after rewriteReferences the /Parent chain points at output ids that
+  // source.objects does not describe.
+  const sourceRotations = source.pageOrder.map((id) => normalizeRotation(pageRotation(source.objects.get(id)?.dict ?? '', source.objects)))
   const copied = []
   const copiedById = new Map()
   for (const oldId of oldIds) {
     if (!idMap.has(oldId)) continue
     const object = source.objects.get(oldId)
+    const isPage = source.pageIdSet.has(oldId)
+    // The rebuilt page tree is flat, so attributes inherited from the old
+    // /Pages nodes have to be written onto the page itself (T2).
+    const sourceDict = isPage ? materializeInheritedPageAttributes(object.dict, source.objects) : object.dict
     const copy = {
       id: idMap.get(oldId),
-      dict: rewriteReferences(object.dict, idMap),
+      dict: rewriteReferences(sourceDict, idMap),
       stream: object.stream ?? null,
-      page: source.pageIdSet.has(oldId),
+      page: isPage,
     }
     copied.push(copy)
     copiedById.set(copy.id, copy)
@@ -1769,7 +1907,7 @@ export function reorderPdf(buffer, { order, rotate } = {}) {
       inherited = existing.rotation
     } else {
       pageObject = copiedById.get(firstId)
-      inherited = normalizeRotation(pageRotation(pageObject.dict, source.objects))
+      inherited = sourceRotations[index]
       firstPageObjects.set(index, { object: pageObject, rotation: inherited })
     }
     pageRefs.push({ id: pageObject.id, index, object: pageObject, rotation: inherited })
@@ -1833,23 +1971,25 @@ export function reorderPdf(buffer, { order, rotate } = {}) {
     newObjects.push({ id: outlineItemIds[index], dict: `<< ${parts.join(' ')} >>`, stream: null })
   })
 
-  const sourceOcgs = collectReferences(source.catalog.dict, 'OCGs')
-    .map((id) => idMap.get(id))
-    .filter((id) => id !== undefined)
-  const sourceOff = collectReferences(source.catalog.dict, 'OFF')
-    .map((id) => idMap.get(id))
-    .filter((id) => id !== undefined)
+  const ocSource = locateOcProperties(source.catalog.dict, source.objects)
   let ocProperties = ''
-  const indirectOcProperties = /\/OCProperties\s+(\d+)\s+\d+\s+R/.exec(source.catalog.dict)
-  if (indirectOcProperties) {
+  const mappedOcProperties = ocSource.indirectId === null ? undefined : idMap.get(ocSource.indirectId)
+  if (mappedOcProperties !== undefined) {
     // Some producers keep /OCProperties in its own object; reuse it by reference
     // so layers survive (the generic copy already remapped its references).
-    const mapped = idMap.get(Number(indirectOcProperties[1]))
-    if (mapped !== undefined) ocProperties = ` /OCProperties ${mapped} 0 R`
-  } else if (sourceOcgs.length > 0) {
-    const all = [...new Set(sourceOcgs)].map((id) => `${id} 0 R`).join(' ')
-    const off = [...new Set(sourceOff)].map((id) => `${id} 0 R`).join(' ')
-    ocProperties = ` /OCProperties << /OCGs [${all}] /D << /Order [${all}] /OFF [${off}] >> >>`
+    ocProperties = ` /OCProperties ${mappedOcProperties} 0 R`
+  } else {
+    const sourceOcgs = collectReferences(ocSource.dict, 'OCGs')
+      .map((id) => idMap.get(id))
+      .filter((id) => id !== undefined)
+    const sourceOff = collectReferences(ocSource.dict, 'OFF')
+      .map((id) => idMap.get(id))
+      .filter((id) => id !== undefined)
+    if (sourceOcgs.length > 0) {
+      const all = [...new Set(sourceOcgs)].map((id) => `${id} 0 R`).join(' ')
+      const off = [...new Set(sourceOff)].map((id) => `${id} 0 R`).join(' ')
+      ocProperties = ` /OCProperties << /OCGs [${all}] /D << /Order [${all}] /OFF [${off}] >> >>`
+    }
   }
   newObjects.push({
     id: catalogId,

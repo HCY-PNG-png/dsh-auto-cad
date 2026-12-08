@@ -2,6 +2,27 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.38.0 审计剩余 25 条收尾（审计 P4）
+
+本版处理审计「修复状态」章列出的最后 25 条待修问题（24 中 + 1 低），至此审计确认问题全部修复。行为变化详见 `docs/limits.md` 的 v0.38.0 段落。
+
+- **worker：编辑与图层安全**：`cad_edit` 的 `handles` 自动去重（返回 `duplicates` 并 warning），`set` 先校验未知属性键、属性不受支持时在写入前失败、写入中途失败按逆序回滚并报告；`cad_dim` 的 `handles` 同样去重。`cad_layer create/update` 新增 `failures[]` 与 dryRun 的 `wouldCreate`（此前已是逐图层容错，本次补齐结果字段）。
+- **worker：查询、体检与标准**：`Get-AcadApp` 区分「未运行」与「运行但拒绝自动化」——`AUTOCAD_BUSY` + `attachFailure{category,hresult,processId}` 与 recover 提示，不再建议 `start:true` 起第二个实例，`recover` 在进程存在时先按 Esc 再重试挂接，并修正 HRESULT 十六进制符号扩展显示；window 查询改分块流式扫描（页满即停，新增 `windowScan`，无过滤时每页候选上限 12000）；review 新增 `totalCount`（真实总数，`reportedCount` 改为实际分析条数）；`cad_standard check` 从 DIMSTYLE 表记录实测 DIMTXT/DIMASZ/DIMEXE/DIMGAP（`dimStyle.actual/expected/mismatches`），不再回显期望值，`apply` 的错误计入 overall 失败。
+- **worker：编码与性能**：LISP 源码/结果/DXF 的编解码从硬编码 CP936 改为系统 ANSI 代码页（ACP，默认 CP936 兜底，936 环境行为不变）；`cad_layout viewport` 数值统一用不变区域格式写入 LISP；`cad_clean` 重复扫描改 O(n log n) 且删除只在扫描完整后执行；`cad_text`/`cad_batch_attr` 的 LISP 扫描改为临时文件逐行输出（去掉 O(n²) strcat）；`dump.lsp` 的 LWPOLYLINE 面积改用鞋带公式（带凸度仍走 ActiveX）、顶点串线性拼接、旧式 POLYLINE 遍历线性化（27 列契约不变）；LISP 看门狗超时错误明确「可能仍在运行、不要立即重发」，宿主映射为 `TIMEOUT`。
+- **worker：BOM 与打印样式**：`cad_bom writeback` 按 15 行/块分批提交（150 秒预算守卫），返回 `rowsWritten/rowsCompleted/failures`（`not-found`/`not-block`/`block-mismatch`/`write-failed`），句柄模式也校验表格「块名」列与句柄实际块名，不一致不写入；`cad_bom table` 的 layer/style 设置失败会删除新表并报错，成功时回读实测值。`cad_plot_style apply` 结果新增顶层 `saved`，Save 失败计入 `failures`，未保存改动的图纸保留打开（`leftOpen`）而不再 `Close($false)` 丢弃。
+- **worker：外部参照**：`cad_xref list/repair/pack` 在存储路径与图纸目录都解析不到时，按 AutoCAD 支持文件搜索路径（findfile）解析并返回 `resolvedVia`；UNC/网络路径不探测（保持不触发 SMB 认证的安全约束）。
+- **宿主与面板**：`cad_inspect` 透出 `reportedCount/totalCount/entityLimit`；`cad_plot_style` 的描述与 `save` 语义修正，内存-only 时给中文 warning；worker 自报的 LISP 超时与宿主看门狗超时统一为 `TIMEOUT` 错误码并提示可能仍在运行；`cad_bom writeback` 透出 `failures/blockMismatched/rowsWritten` 与中文可操作说明，dryRun 新增 `blockColumn/blockValidation`；重复检测拆为高置信 `duplicate-entity` 与低置信 `duplicate-entity-uncertain`（注明与 cad_clean 口径不同）；`resolveToleranceSymbol` 接受 `totalRunout` 等 camelCase 规范值；工具执行窗口内面板缩略图刷新跳过、重跑返回 409。工具描述为 token 预算做了精简（参数信息仍在 schema 中，无行为变化）。
+- **PDF**：`cad_pdf merge/extract` 保留间接 `/OCProperties`（图层定义与 OFF 状态，与 reorder 一致）；merge/extract/reorder 重建扁平页树时把继承的 `/MediaBox`、`/CropBox`、`/Resources`、`/Rotate` 显式写入输出页（不再丢尺寸/资源）。
+- **审计状态回填**：报告「修复状态」章补 P4 批次，`审计/backfill-status.mjs` 为最后 25 条补 `fixed/phase/commit`，确认问题全部标记为已修复；`剩余阶段清单.md`、`审计/修复状态.md` 归档本阶段记录。
+- **测试**：离线套件新增约 100 条断言（`test-host` 66 条、`test-pdf-ops` 3 组、dump.lsp 静态契约护栏）；真实 AutoCAD 集成套件新增 W2/W3/W4/W10/W12/W15/T3 与 bom_table/xref 冒烟断言（阶段末一次性运行）。
+- **双人交叉只读复审整改**（复审发现 4 个必须阻断的问题，均已修复并补测试）：
+  - `cad_clean` 的删除阶段在「重复 + 零长/空文字两类以上候选同时存在」时会抛出类型错误（延后删除改造中的排序合并结构不一致）——已统一为 `(索引 . 句柄)` 结构并按句柄解析删除，新增集成用例覆盖三类同时存在与「不误删无关图元」。
+  - `cad_bom table` 的分块/收尾把 `handent` 返回的 ename 直接传给 ActiveX 接口（>80 行与带 layer/style 的请求会失败并留下半成品表）——已改为先转 VLA 对象；新增 81 行跨块与坏图层回滚的集成用例。
+  - `cad_bom writeback` 每块最后一行因结果整体 Trim 丢失（报告少算，小批量可能「改完不保存」）——解析器改为 5 列兼容。
+  - `cad_xref` 支持文件搜索路径可解析到 UNC/网络路径并触发探测/复制（绕过 P1 的 SMB 安全约束）——网络结果一律跳过，不 Test-Path、不复制。
+  - 另修：`cad_clean` 超时文案不再声称图纸未变、`%TEMP%` 清理覆盖 text/batch_attr 行文件、recover 未恢复时给 warning、`cad_bom table` 错误态文案、`resolvedVia` 的 drawing-folder 来源、PDF 间接 `/Rotate` 解析（不再把对象号当角度写入）。
+  - **集成测试发现并修复的既有缺陷**：`cad_edit` 的 `move`/`copy`/`rotate`/`scale`/`mirror` 此前在 AutoCAD 2026 上全部失败（COM 点参数被 PowerShell 数组展开成 `Object[]`，AutoCAD 报「值不在预期的范围内」）——现在按 `[double[]]` 传入，五种动作均有集成断言；旧式 POLYLINE（2D/3D/网格）的顶点坐标被按 2D 步长解析（AutoCAD 对 2D 多段线也返回 x,y,z 三元组），`cad_query` 的 points 错位——已按实际数组长度推导步长（dump.lsp 27 列契约不变）；`cad_standard apply` 此前只改 DIM* 系统变量、没有写入标注样式表记录，导致 `check` 与 `apply` 互相矛盾——现在 apply 用 entmod 把 DIMTXT/DIMASZ/DIMEXE/DIMGAP 写入表记录；另修复 PowerShell 5.1 中 `@()` 包 `List[object]` 抛异常导致 `cad_connect` 报错的兼容问题。
+
 ## v0.37.1 双人交叉复审修正（测试安全与两处匹配/几何口径）
 
 第二位独立复审员对 v0.37.0 做了交叉复核（无 critical/high），本版修正其发现的 1 条 medium 与 3 条 low 中的运行时/数据安全问题：

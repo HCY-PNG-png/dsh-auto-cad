@@ -1545,6 +1545,222 @@ try {
     try { noticeInfo = JSON.parse(noticeLine) } catch { noticeInfo = null }
     check('P3 #2: an explicit 5.1 choice suppresses the pwsh7 notice', noticeInfo?.forced === true && noticeInfo?.notice === false, true)
   }
+
+  // ================================================ P4 host items (H1–H8)
+  {
+    // ---------------------------------------------------------------- H1
+    // cad_inspect must surface how much of a large layout was really scanned.
+    const legacyCounts = __test.reviewEntityCounts({ entities: [{}, {}], reportedCount: 5 })
+    check('P4 H1: legacy reportedCount is read as the real total', legacyCounts.reported, 5)
+    check('P4 H1: legacy excess rows still flag truncation', legacyCounts.truncated, true)
+    const scanCounts = __test.reviewEntityCounts({ entities: [{}, {}], reportedCount: 2, totalCount: 20005, truncated: true })
+    check('P4 H1: totalCount wins as the real total', scanCounts.reported, 20005)
+    check('P4 H1: analyzed count is the returned row count', scanCounts.analyzed, 2)
+    check('P4 H1: worker truncation flag is honored', scanCounts.truncated, true)
+    const fullCounts = __test.reviewEntityCounts({ entities: [{}, {}], reportedCount: 2, totalCount: 2, truncated: false })
+    check('P4 H1: a full scan is not truncated', fullCounts.truncated, false)
+    const p4Inspect = __test.analyzeDrawing({
+      layout: 'Model',
+      layers: [],
+      reportedCount: 1,
+      totalCount: 20005,
+      truncated: true,
+      entities: [{ handle: '1', type: 'LINE', layer: '0', x1: 0, y1: 0, x2: 1, y2: 1 }],
+    }, { overlapChecks: false })
+    check('P4 H1: summary exposes reportedCount', p4Inspect.summary.reportedCount, 1)
+    check('P4 H1: summary exposes totalCount', p4Inspect.summary.totalCount, 20005)
+    check('P4 H1: reportedEntities keeps its real-total meaning', p4Inspect.summary.reportedEntities, 20005)
+
+    // ---------------------------------------------------------------- H2
+    // cad_plot_style: apply on the active drawing is memory-only unless save:true.
+    const plotStyleTool = __test.findTool('cad_plot_style')
+    checkTrue('P4 H2: plot_style description documents save:true and the memory default',
+      /save:true/.test(String(plotStyleTool?.description ?? '')) && /只改内存/.test(String(plotStyleTool?.description ?? '')))
+    const plotStyleSchema = __test.toolSchemas().cad_plot_style
+    checkTrue('P4 H2: save parameter explains the memory-only default',
+      /只改内存/.test(String(plotStyleSchema?.properties?.save?.description ?? '')))
+    checkTrue('P4 H2: apply parameter no longer claims an unconditional save',
+      !/套用并保存。/.test(String(plotStyleSchema?.properties?.action?.description ?? '')))
+
+    // ---------------------------------------------------------------- H3
+    // A killed LISP call must say the expression may still be running in AutoCAD.
+    const lispTimeoutText = __test.daemonTimeoutMessage('lisp', {}, 50000)
+    checkTrue('P4 H3: LISP timeout says the expression may still run', /可能仍在运行/.test(lispTimeoutText))
+    checkTrue('P4 H3: LISP timeout forbids an immediate resend', /不要立即重发/.test(lispTimeoutText))
+    const queryTimeoutText = __test.daemonTimeoutMessage('query', {}, 50000)
+    checkTrue('P4 H3: unrelated timeout keeps its old wording', !/可能仍在运行/.test(queryTimeoutText))
+    const workerTimeout = __test.classifyCadError(new Error('TIMEOUT: expression was still running after 30000 ms'))
+    check('P4 H3: worker TIMEOUT marker keeps its code', workerTimeout.code, 'TIMEOUT')
+    checkTrue('P4 H3: TIMEOUT error carries actionable advice', /不要立即重发/.test(workerTimeout.message))
+    // W11 worker wording observed in Invoke-LispCode (ASCII only): it must map to
+    // TIMEOUT (not AUTOCAD_BUSY just because the text mentions "prompt").
+    const lispWorkerTimeout = __test.classifyCadError(new Error(
+      'the LISP did not finish within 30000 ms; it may still be running inside AutoCAD. '
+      + 'Wait for it to finish and retry, or call cad_connect with recover=true only if AutoCAD stays stuck at a prompt',
+    ))
+    check('P4 H3: worker LISP timeout wording maps to TIMEOUT', lispWorkerTimeout.code, 'TIMEOUT')
+    checkTrue('P4 H3: worker LISP timeout wording gets the Chinese LISP hint', /可能仍在运行/.test(lispWorkerTimeout.message))
+    const undoTimeout = __test.classifyCadError(new Error('UNDO did not finish within 15 s (CMDACTIVE=1); call cad_connect with recover=true'))
+    check('P4 H3: non-LISP worker timeouts keep the TIMEOUT code', undoTimeout.code, 'TIMEOUT')
+    checkTrue('P4 H3: non-LISP worker timeouts get a generic retry hint', /不要立即重试/.test(undoTimeout.message) && !/可能仍在运行/.test(undoTimeout.message))
+
+    // ---------------------------------------------------------------- H4
+    // BOM write-back outcome (worker W13/W14/W15 contract, with legacy fallback).
+    const legacyFailures = __test.bomWritebackFailures({
+      results: [
+        { row: 1, status: 'missing', target: 'A' },
+        { row: 2, status: 'ok', missingTags: '!DWGNO' },
+        { row: 3, status: 'ok', changed: 2 },
+      ],
+    })
+    check('P4 H4: legacy missing/!tag rows become failures', legacyFailures.length, 2)
+    check('P4 H4: legacy missing row maps to not-found', legacyFailures[0].status, 'not-found')
+    check('P4 H4: legacy attribute write error maps to write-failed', legacyFailures[1].status, 'write-failed')
+    checkTrue('P4 H4: legacy failures carry Chinese error text',
+      /没有找到|写入属性失败/.test(String(legacyFailures[0].error) + String(legacyFailures[1].error)))
+    const newFailures = __test.bomWritebackFailures({
+      failures: [{ row: 4, handle: 'AB', block: 'GB', status: 'block-mismatch' }],
+      results: [],
+    })
+    check('P4 H4: worker failures are passed through', newFailures.length, 1)
+    check('P4 H4: block-mismatch status survives normalization', newFailures[0].status, 'block-mismatch')
+    checkTrue('P4 H4: block-mismatch error is actionable Chinese', /块与表格「块名」不一致/.test(String(newFailures[0].error)))
+    check('P4 H4: rowsWritten prefers the worker count', __test.bomRowsWritten({ rowsWritten: 7, results: [{ status: 'ok' }] }), 7)
+    check('P4 H4: rowsWritten falls back to ok result rows', __test.bomRowsWritten({ results: [{ status: 'ok' }, { status: 'missing' }] }), 1)
+    const bomTimeoutText = __test.daemonTimeoutMessage('bom_apply', {}, 50000)
+    checkTrue('P4 H4: bom_apply timeout warns about an unsaved partial write', /可能只完成了一部分/.test(bomTimeoutText))
+
+    // ---------------------------------------------------------------- H5
+    // Dry run must expose the block-name check the real write-back performs.
+    const bomWorkspace = tempWorkspace('dsh-cad-p4-bom-')
+    const bomTool = __test.findTool('cad_bom')
+    const withBlockCsv = path.join(bomWorkspace, 'bom-with-block.csv')
+    writeFileSync(withBlockCsv, '句柄,块名,DWGNO,名称\n"1A","标题栏","A-001","装配图"\n"2B","明细表","A-002","螺栓"\n', 'utf8')
+    const dryWithBlock = await __test.runTool(bomTool, { action: 'writeback', csv: withBlockCsv, dryRun: true }, { workspaceDir: bomWorkspace })
+    check('P4 H5: dry run reports the block column', dryWithBlock.blockColumn, '块名')
+    check('P4 H5: dry run enables the block check', dryWithBlock.blockValidation.willCheck, true)
+    check('P4 H5: dry run preview rows carry the block name', dryWithBlock.preview?.[0]?.block, '标题栏')
+    checkTrue('P4 H5: dry run warns that block-mismatch is only checked for real',
+      /block-mismatch/.test((dryWithBlock.warnings ?? []).join('')))
+    const noBlockCsv = path.join(bomWorkspace, 'bom-no-block.csv')
+    writeFileSync(noBlockCsv, '句柄,DWGNO,名称\n"1A","A-001","装配图"\n', 'utf8')
+    const dryNoBlock = await __test.runTool(bomTool, { action: 'writeback', csv: noBlockCsv, dryRun: true }, { workspaceDir: bomWorkspace })
+    check('P4 H5: no block info disables the block check', dryNoBlock.blockValidation.willCheck, false)
+    checkTrue('P4 H5: no block info produces an actionable warning', /没有「块名」列/.test((dryNoBlock.warnings ?? []).join('')))
+    const dryBlockFilter = await __test.runTool(bomTool, {
+      action: 'writeback', csv: noBlockCsv, dryRun: true, block: '标题栏',
+    }, { workspaceDir: bomWorkspace })
+    check('P4 H5: the block argument enables the check without a column', dryBlockFilter.blockValidation.willCheck, true)
+    check('P4 H5: the block argument reaches handle-mode plan rows', dryBlockFilter.preview?.[0]?.block, '标题栏')
+
+    // ---------------------------------------------------------------- H6
+    // Duplicate detection: exact types stay a warning, ARC/TEXT pairs that the
+    // review dump cannot fully distinguish are reported with low confidence.
+    const dupRaw = {
+      layout: 'Model',
+      layers: [],
+      entities: [
+        { handle: '1', type: 'LINE', layer: '0', x1: 0, y1: 0, x2: 1, y2: 1 },
+        { handle: '2', type: 'LINE', layer: '0', x1: 0, y1: 0, x2: 1, y2: 1 },
+        { handle: '3', type: 'CIRCLE', layer: '0', x1: 1, y1: 1, radius: 2 },
+        { handle: '4', type: 'CIRCLE', layer: '0', x1: 1, y1: 1, radius: 2 },
+        { handle: '5', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2 },
+        { handle: '6', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2 },
+        { handle: '7', type: 'TEXT', layer: '0', x1: 9, y1: 9, text: 'A', height: 3 },
+        { handle: '8', type: 'TEXT', layer: '0', x1: 9, y1: 9, text: 'A', height: 3 },
+      ],
+    }
+    const dupAnalysis = __test.analyzeDrawing(dupRaw, { overlapChecks: false, verbose: true })
+    const exactIssue = dupAnalysis.issues.find(issue => issue.code === 'duplicate-entity')
+    const uncertainIssue = dupAnalysis.issues.find(issue => issue.code === 'duplicate-entity-uncertain')
+    check('P4 H6: exact duplicates stay a warning', exactIssue?.level, 'warning')
+    check('P4 H6: exact duplicates count LINE+CIRCLE pairs', exactIssue?.count, 4)
+    check('P4 H6: exact duplicates are marked high confidence', exactIssue?.confidence, 'high')
+    check('P4 H6: the exact issue reports the uncertain count', exactIssue?.uncertainCount, 4)
+    check('P4 H6: ARC/TEXT pairs are a separate issue', Boolean(uncertainIssue), true)
+    check('P4 H6: uncertain duplicates are low confidence', uncertainIssue?.confidence, 'low')
+    checkTrue('P4 H6: uncertain duplicates explain the cad_clean difference',
+      /cad_clean 的口径不同/.test(String(uncertainIssue?.message ?? '')) && /完整 DXF 组码/.test(String(uncertainIssue?.note ?? '')))
+    const lowOnly = __test.analyzeDrawing({ layout: 'Model', layers: [], entities: dupRaw.entities.slice(4) }, { overlapChecks: false })
+    const lowOnlyIssue = lowOnly.issues.find(issue => issue.code === 'duplicate-entity-uncertain')
+    check('P4 H6: low-confidence-only findings stay visible as a warning', lowOnlyIssue?.level, 'warning')
+    checkTrue('P4 H6: low-confidence-only findings keep the caveat', /可能重复/.test(String(lowOnlyIssue?.message ?? '')))
+    // For a dump that does carry the discriminating fields, confidence is high.
+    const preciseDup = __test.analyzeDrawing({
+      layout: 'Model',
+      layers: [],
+      entities: [
+        { handle: 'A', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2, startAngle: 0, endAngle: 90 },
+        { handle: 'B', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2, startAngle: 0, endAngle: 90 },
+        { handle: 'C', type: 'TEXT', layer: '0', x1: 9, y1: 9, text: 'A', height: 3, rotation: 90, alignment: 'left' },
+        { handle: 'D', type: 'TEXT', layer: '0', x1: 9, y1: 9, text: 'A', height: 3, rotation: 90, alignment: 'left' },
+      ],
+    }, { overlapChecks: false })
+    check('P4 H6: complete ARC/TEXT fields allow an exact match',
+      preciseDup.issues.find(issue => issue.code === 'duplicate-entity')?.count, 4)
+    check('P4 H6: different ARC sweeps are not duplicates',
+      Boolean(__test.analyzeDrawing({
+        layout: 'Model',
+        layers: [],
+        entities: [
+          { handle: 'A', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2, startAngle: 0, endAngle: 90 },
+          { handle: 'B', type: 'ARC', layer: '0', x1: 5, y1: 5, radius: 2, startAngle: 0, endAngle: 180 },
+        ],
+      }, { overlapChecks: false }).issues.find(issue => issue.code === 'duplicate-entity')), false)
+    const identity = __test.duplicateKey({ type: 'CIRCLE', layer: '0', x1: 1, y1: 1, radius: 2 })
+    check('P4 H6: duplicateKey returns a confidence-tagged key', identity?.confidence, 'high')
+
+    // ---------------------------------------------------------------- H7
+    // Camel-case tolerance symbols were rejected by the old lowercase check.
+    check('P4 H7: camelCase totalRunout resolves', __test.resolveToleranceSymbol('totalRunout'), 'totalRunout')
+    check('P4 H7: uppercase TOTALRUNOUT resolves', __test.resolveToleranceSymbol('TOTALRUNOUT'), 'totalRunout')
+    check('P4 H7: lowercase straightness resolves', __test.resolveToleranceSymbol('Straightness'), 'straightness')
+    check('P4 H7: a Chinese alias with spaces resolves', __test.resolveToleranceSymbol(' 全跳动 '), 'totalRunout')
+    check('P4 H7: an unknown symbol stays null', __test.resolveToleranceSymbol('总跳动'), null)
+    checkTrue('P4 H7: the advertised symbol list includes totalRunout', __test.toleranceSymbolsForTest().includes('totalRunout'))
+
+    // ---------------------------------------------------------------- H8
+    // Tool execution window: panel background work and reruns skip while any tool
+    // (multi-step included) is executing; nested internal runTool must not deadlock.
+    check('P4 H8: no tool window outside a call', __test.toolExecutionActive(), false)
+    let nestedWindowActive = null
+    const parentTool = {
+      name: 'cad_fake_parent',
+      execute: async () => {
+        nestedWindowActive = __test.toolExecutionActive()
+        const nested = await __test.runTool({ name: 'cad_fake_child', execute: async () => ({ ok: true }) }, {}, {})
+        return { ok: true, nested: nested.ok }
+      },
+    }
+    const parentResult = await __test.runTool(parentTool, {}, {})
+    check('P4 H8: nested runTool does not deadlock', parentResult.nested, true)
+    check('P4 H8: nested execution is inside the tool window', nestedWindowActive, true)
+    check('P4 H8: the tool window closes after a nested run', __test.toolExecutionActive(), false)
+
+    const panelState = __test.panelStateForTest()
+    const savedOperations = panelState.operations.slice()
+    try {
+      panelState.operations.unshift({
+        id: 'p4-h8-rerun', tool: 'cad_query', args: { what: 'count' }, rerunable: true, ok: true,
+        task: '任务', summary: '查询', at: new Date().toISOString(),
+      })
+      let releaseSlow
+      const slowGate = new Promise(resolve => { releaseSlow = resolve })
+      const slowRun = __test.runTool({ name: 'cad_fake_slow', execute: async () => { await slowGate; return { ok: true } } }, {}, {})
+      await new Promise(resolve => setTimeout(resolve, 5))
+      check('P4 H8: the tool window is active while a tool executes', __test.toolExecutionActive(), true)
+      const deniedRerun = await __test.panelRerunResponse('p4-h8-rerun')
+      check('P4 H8: a panel rerun is skipped during a tool execution window', deniedRerun.status, 409)
+      checkTrue('P4 H8: the rerun 409 explains why', /有工具正在执行/.test(String(deniedRerun.payload?.error ?? '')))
+      releaseSlow()
+      await slowRun
+      check('P4 H8: the tool window closes after the tool', __test.toolExecutionActive(), false)
+      const missingRerun = await __test.panelRerunResponse('p4-h8-no-such-operation')
+      check('P4 H8: the rerun route still answers normally when idle', missingRerun.status, 404)
+    } finally {
+      panelState.operations.splice(0, panelState.operations.length, ...savedOperations)
+    }
+  }
 } finally {
   for (const dir of tempWorkspaces) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }

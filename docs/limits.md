@@ -132,3 +132,23 @@
 - **`pdf-render`**：按页面尺寸估算渲染高度，超过 24 MP 像素上限时自动降宽并输出 `WARN`（宿主 30 秒超时仍是最终兜底）。
 - **插件配置**：`DSH_AUTO_CAD_OUTPUT_DIR` 只接受单层相对目录名（绝对路径/`..`/通配字符会中文告警并回退 `CAD输出`）；任务名会处理 Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）并在 slug 碰撞时加 `-2/-3`，不再静默合并不同任务；`__proto__` 之类的任务名不再破坏面板历史。
 - **`npm run test:all`**：现在等于「离线 + 集成」（自动设置 `DSH_AUTO_CAD_IT=1`，AutoCAD 不可达时整条命令失败），不再静默只跑离线。
+
+## v0.38.0 新增/变化的行为限制（P4 修复批次）
+
+- **`cad_inspect` 的 review 截断**：review 仍最多分析 20000 条图元，但结果现在返回 `reportedCount`（本次实际分析条数）、`totalCount`（布局真实总数）、`entityLimit`（20000）；`reportedCount` 的语义从「真实总数」改为「实际分析数」（旧 worker 缺 `totalCount` 时宿主按旧语义兼容读取）。截断时 `warnings` 给出提示。
+- **`cad_query` 的 window 查询**：改为按空间顺序分块流式扫描（页满即停，不再对全部匹配图元逐块求 bbox），返回 `windowScan{candidates,scanned,limit,candidatesTruncated}`；无过滤条件的 window 查询每页候选上限 12000，触顶时 `nextOffset` 继续翻页并 warning。
+- **`cad_clean` 的重复检测**：重复键扫描改为排序去重（O(n log n)），**删除只在扫描完整后执行**——超时/中断时图形不会被改一半（错误会说明这一点）。重复判定字段口径不变。
+- **`cad_edit` 的 `handles`/`set`**：`handles` 自动去重（返回 `duplicates` 计数并 warning）；`set` 的未知属性键直接报错，图元不支持某属性时在写入前失败，写入中途失败按逆序回滚并报告；`cad_dim` 的 `handles` 同样去重。
+- **`cad_layer` 批量操作**：`create/update` 逐图层独立执行，失败项进 `failures[]` 并继续处理其余；dryRun 返回 `wouldCreate` 计数。
+- **`cad_text` / `cad_batch_attr` 的扫描**：LISP 扫描改为临时文件逐行输出（不再整段字符串累积），行格式与结果字段不变；超大图不再因 O(n²) 拼接撞超时。
+- **`cad_layout viewport`**：数值参数统一用不变区域格式写入 LISP，逗号小数区域下也能创建视口。
+- **`cad_standard check` 的标注样式**：从 DIMSTYLE 表记录实测 DIMTXT/DIMASZ/DIMEXE/DIMGAP（`dimStyle.actual/expected/mismatches`，容差 1e-4），不再把期望值当实测值回显；`apply` 的错误计入 overall 失败（`overallOk=false` + warning）。
+- **`cad_bom writeback`**：分块提交（15 行/块，150 秒预算守卫），结果返回 `rowsWritten/rowsCompleted/failures`（`status` ∈ `not-found`/`not-block`/`block-mismatch`/`write-failed`）；**句柄模式也校验「块名」列**（与句柄实际块名比较，不一致记 `block-mismatch` 且不写入）；超时错误会说明「内存文档可能已改、未保存」。`cad_bom table` 的 layer/style 设置失败会删除新表并报错，成功时返回实测值。
+- **`cad_plot_style apply`**：结果新增顶层 `saved`；`save=false`（或 Save 失败）时给出「仅内存、关闭后丢失」warning，Save 失败计入 `failures`；被工具打开且仍有未保存改动的图纸会保留打开（`leftOpen`），不再 `Close($false)` 丢弃。
+- **`cad_xref`**：存储路径与图纸目录都解析不到时，按 AutoCAD 支持文件搜索路径（findfile）解析，返回 `resolvedVia`；UNC/网络路径不做探测（避免触发 SMB 认证）；`pack` 只经搜索路径找到的参照会打包并 warning；经支持路径解析到网络位置的参照按「远程/未验证」上报，不会被复制。
+- **「AutoCAD 运行但拒绝自动化」**：`cad_connect`/`cad_status` 现在区分「未运行」与「进程在但拒绝自动化」（`AUTOCAD_BUSY` + `attachFailure{category,hresult,processId}` + recover 提示），不再建议 `start:true` 起第二个实例；`recover` 在进程存在时会先按 Esc 再重试挂接。
+- **LISP 通道编码**：LISP 源码/结果/DXF 按系统 ANSI 代码页（ACP）编解码，默认 CP936 兜底；非 936 系统区域设置下中文路径/文本不再乱码（936 环境行为不变）。
+- **LISP 超时**：看门狗超时错误固定说明「AutoCAD 内 LISP 可能仍在运行，不要立即重发」；宿主映射为 `TIMEOUT` 错误码。
+- **`cad_pdf merge/extract`**：保留间接 `/OCProperties`（图层定义与 OFF 状态，与 reorder 一致；单一图层来源时按引用保留，多来源合并时重建内联 `/OCProperties`，`/D` 中除 Order/OFF 外的配置项不保留）；merge/extract/reorder 重建扁平页树时把继承的 `/MediaBox`、`/CropBox`、`/Resources`、`/Rotate` 显式写入每页（间接值会解析成实际数值）。
+- **面板**：工具执行期间（含多步工具）面板缩略图刷新跳过、重跑返回 409「有工具正在执行」；`cad_bom writeback` 的 `failures`/`blockMismatched`/`rowsWritten` 与 dryRun 的 `blockColumn`/`blockValidation` 透出到宿主结果。
+- **重复检测口径**：`cad_inspect` 的重复项拆为 `duplicate-entity`（高置信）与 `duplicate-entity-uncertain`（低置信；ARC/TEXT 缺起止角/旋转/对齐；低置信项单独出现时仍以 warning 显示，与高置信项同时存在时降为 info，需 `verbose:true` 查看）；与 `cad_clean`（在 LISP 侧比较完整 DXF 组码）口径不同，删除前建议先 `cad_clean {dryRun:true}` 核对。

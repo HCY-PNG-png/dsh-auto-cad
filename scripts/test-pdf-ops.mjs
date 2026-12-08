@@ -1,7 +1,7 @@
 // Regression tests for the page operations in pdf-tools.js: rotatePdf / reorderPdf.
 // Run with: node scripts/test-pdf-ops.mjs
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync, inflateSync } from 'node:zlib'
@@ -508,6 +508,134 @@ test('cropPdf crops every page around its own MediaBox', () => {
   assert.ok(Math.abs((boxes[1][1] + boxes[1][3]) / 2 - 595.5) < 0.5, 'A3 crop stays centred on A3')
 })
 
+// ------------------------------- T1: indirect /OCProperties (layers + /OFF state)
+
+test('mergePdfs / extractPdfPages / reorderPdf keep an indirect /OCProperties object', () => {
+  // AutoCAD keeps /OCProperties in its own object; the layer definitions and the
+  // "layer off" state only survive when that object is copied and referenced.
+  const layered = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /OCProperties 6 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'LAYERED') },
+    { id: 5, body: '<< /Type /OCG /Name (LAYER_A) >>' },
+    { id: 6, body: '<< /OCGs [5 0 R] /D << /Order [5 0 R] /OFF [5 0 R] >> >>' },
+  ], { rootId: 1 })
+
+  for (const [name, output] of [
+    ['mergePdfs', mergePdfs([layered], { titles: ['L'] })],
+    ['extractPdfPages', extractPdfPages(layered, [0])],
+    ['reorderPdf', reorderPdf(layered, { order: [1] })],
+  ]) {
+    const parsed = parsePdf(output)
+    assert.match(parsed.catalog.dict, /\/OCProperties\s+\d+\s+0\s+R/, `${name}: keeps an indirect /OCProperties reference`)
+    const referenceId = Number(/\/OCProperties\s+(\d+)\s+0\s+R/.exec(parsed.catalog.dict)[1])
+    const properties = parsed.objects.get(referenceId)
+    assert.ok(properties, `${name}: the referenced object was copied`)
+    assert.match(properties.dict, /\/OFF\s*\[/, `${name}: keeps the /OFF layer state`)
+    const ocgId = Number(/\/OCGs\s*\[\s*(\d+)\s+0\s+R/.exec(properties.dict)[1])
+    const ocg = parsed.objects.get(ocgId)
+    assert.ok(ocg, `${name}: the OCG object was copied`)
+    assert.match(ocg.dict, /\/Type\s*\/OCG/, `${name}: the OCG object survives`)
+    assert.equal(pageContent(output, 0), 'LAYERED', `${name}: page content survives`)
+  }
+
+  // Two layered sources cannot share one /OCProperties key: they are combined
+  // into a rebuilt inline dictionary listing both layer sets.
+  const combined = mergePdfs([layered, layered], { titles: ['A', 'B'] })
+  const combinedCatalog = parsePdf(combined).catalog.dict
+  assert.match(combinedCatalog, /\/OCProperties\s*<</, 'two layered sources are combined inline')
+  const combinedOcgs = /\/OCGs\s*\[([^\]]*)\]/.exec(combinedCatalog)[1]
+  assert.equal((combinedOcgs.match(/\d+\s+0\s+R/g) ?? []).length, 2, 'both sources OCGs are merged')
+  assert.deepEqual([pageContent(combined, 0), pageContent(combined, 1)], ['LAYERED', 'LAYERED'])
+})
+
+// ------------- T2: inherited /MediaBox /CropBox /Resources /Rotate (flat page tree)
+
+test('mergePdfs / extractPdfPages / reorderPdf materialise inherited page attributes', () => {
+  // The rebuilt page tree is flat: a page that inherited these attributes from
+  // its old /Pages parent must get them written explicitly or it falls back to
+  // the defaults (wrong size, no fonts, wrong orientation).
+  const inherited = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 842 1191] /CropBox [10 20 832 1171] /Rotate 90 /Resources << /Font << /F1 5 0 R >> >> >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INHERITEDATTRS') },
+    { id: 5, body: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+  ], { rootId: 1 })
+
+  for (const [name, output] of [
+    ['mergePdfs', mergePdfs([inherited], { titles: ['I'] })],
+    ['extractPdfPages', extractPdfPages(inherited, [0])],
+    ['reorderPdf', reorderPdf(inherited, { order: [1] })],
+  ]) {
+    const parsed = parsePdf(output)
+    const pageDict = parsed.objects.get(parsed.pageOrder[0]).dict
+    assert.match(pageDict, /\/MediaBox\s*\[0 0 842 1191\]/, `${name}: inherited /MediaBox is written out`)
+    assert.match(pageDict, /\/CropBox\s*\[10 20 832 1171\]/, `${name}: inherited /CropBox is written out`)
+    assert.match(pageDict, /\/Resources\s*<</, `${name}: inherited /Resources is written out`)
+    assert.match(pageDict, /\/Rotate\s+90\b/, `${name}: inherited /Rotate is written out`)
+    assert.equal(pageContent(output, 0), 'INHERITEDATTRS', `${name}: page content survives`)
+    assert.deepEqual(rotations(output), [90], `${name}: effective rotation`)
+    const box = readPdfPageBox(output)
+    assert.ok(Math.abs(box.widthMm - (842 * 25.4 / 72)) < 0.5, `${name}: A3 width from the materialised box`)
+    const font = /\/F1\s+(\d+)\s+0\s+R/.exec(pageDict)
+    assert.ok(font, `${name}: the inherited font mapping is reachable`)
+    assert.match(parsed.objects.get(Number(font[1])).dict, /\/Helvetica/, `${name}: font object survives`)
+  }
+
+  // Relative rotation still adds to the now-explicit inherited value.
+  const compounded = reorderPdf(inherited, { order: [1], rotate: { degrees: 90 } })
+  assert.deepEqual(rotations(compounded), [180], 'reorderPdf(rotate) is relative to the inherited /Rotate')
+
+  // An indirect inherited /MediaBox stays a reference to the copied array object.
+  const indirectBox = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox 6 0 R >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INDIRECTBOX') },
+    { id: 6, body: '[0 0 595 842]' },
+  ], { rootId: 1 })
+  for (const [name, output] of [
+    ['mergePdfs', mergePdfs([indirectBox])],
+    ['extractPdfPages', extractPdfPages(indirectBox, [0])],
+    ['reorderPdf', reorderPdf(indirectBox, { order: [1] })],
+  ]) {
+    const parsed = parsePdf(output)
+    assert.match(
+      parsed.objects.get(parsed.pageOrder[0]).dict,
+      /\/MediaBox\s+\d+\s+0\s+R/,
+      `${name}: inherited indirect /MediaBox is referenced`,
+    )
+    const box = readPdfPageBox(output)
+    assert.ok(Math.abs(box.widthMm - 210) < 0.5, `${name}: indirect inherited /MediaBox resolves to A4`)
+  }
+
+  // An indirect inherited /Rotate (`/Rotate 6 0 R`, object 6 = 90) must resolve
+  // to the integer value, not to the object number 6 (which is not a valid
+  // /Rotate and would leave the page orientation wrong).
+  const indirectRotation = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] /Rotate 6 0 R >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INDIRECTROT') },
+    { id: 6, body: '90' },
+  ], { rootId: 1 })
+  for (const [name, output] of [
+    ['mergePdfs', mergePdfs([indirectRotation])],
+    ['extractPdfPages', extractPdfPages(indirectRotation, [0])],
+    ['reorderPdf', reorderPdf(indirectRotation, { order: [1] })],
+  ]) {
+    const parsed = parsePdf(output)
+    assert.match(
+      parsed.objects.get(parsed.pageOrder[0]).dict,
+      /\/Rotate\s+90\b/,
+      `${name}: an indirect inherited /Rotate resolves to 90, not to the object number`,
+    )
+    assert.deepEqual(rotations(output), [90], `${name}: effective rotation from the indirect /Rotate`)
+  }
+})
+
 // ------------------------------------------------------ H21: page selection
 
 test('H21 huge page ranges are rejected before they are expanded', () => {
@@ -905,6 +1033,52 @@ test('createTextPdfPage validates every written number instead of emitting NaN/1
   assert.doesNotMatch(page.toString('latin1'), /NaN/)
   assert.doesNotMatch(page.toString('latin1'), /e[+-]\d/)
   assert.match(page.toString('latin1'), /\/MediaBox \[0 0 595\.28 841\.89\]/)
+})
+
+// ------------------------------------- T3 guard: dump.lsp static contract check
+// AutoLISP cannot run offline, so this guards the source-level contract that the
+// worker parser depends on: ASCII-only source, balanced parentheses (ignoring
+// strings and comments) and the 27-column TSV row / ATTRIB row formats.
+
+test('T3 guard: dump.lsp stays ASCII-only, balanced and keeps its 27-column rows', () => {
+  const source = readFileSync(new URL('../dump.lsp', import.meta.url))
+  // ASCII only: AutoCAD reads LISP source with the ANSI code page.
+  const nonAscii = [...source].filter((byte) => byte > 0x7f)
+  assert.equal(nonAscii.length, 0, `dump.lsp must be ASCII-only (found ${nonAscii.length} bytes)`)
+  const text = source.toString('latin1').replace(/\r\n/g, '\n')
+  let depth = 0
+  let parens = 0
+  let inString = false
+  let inComment = false
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]
+    if (char === '\n') { inComment = false; continue }
+    if (inComment) continue
+    if (inString) {
+      if (char === '\\') { i += 1; continue }
+      if (char === '"') inString = false
+      continue
+    }
+    if (char === ';') { inComment = true; continue }
+    if (char === '"') { inString = true; continue }
+    if (char === '(') { depth += 1; parens += 1 } else if (char === ')') { depth -= 1; parens += 1 }
+    assert.ok(depth >= 0, `dump.lsp closes a parenthesis before it opens one (offset ${i})`)
+  }
+  assert.equal(depth, 0, `dump.lsp parentheses are not balanced (${parens} parens)`)
+  assert.equal(inString, false, 'dump.lsp has an unterminated string')
+  // 27 columns = 26 tab separators in the primary entity row and the ATTRIB row.
+  const rowStart = text.indexOf('(write-line\n          (strcat *dsh-typ*')
+  assert.ok(rowStart >= 0, 'the primary TSV row writer still exists')
+  const rowEnd = text.indexOf('*dsh-flg*)', rowStart)
+  assert.ok(rowEnd > rowStart, 'the primary TSV row writer ends as expected')
+  const rowTabs = (text.slice(rowStart, rowEnd).match(/\(chr 9\)/g) ?? []).length
+  assert.equal(rowTabs, 26, 'the primary entity row keeps 27 tab-separated columns')
+  const attrStart = text.indexOf('(strcat "ATTRIB" (chr 9)')
+  assert.ok(attrStart >= 0, 'the ATTRIB row writer still exists')
+  const attrEnd = text.indexOf('(dsh-num (cdr (assoc 70 ad))))', attrStart)
+  assert.ok(attrEnd > attrStart, 'the ATTRIB row writer ends as expected')
+  const attrTabs = (text.slice(attrStart, attrEnd).match(/\(chr 9\)/g) ?? []).length
+  assert.equal(attrTabs, 26, 'the ATTRIB row keeps 27 tab-separated columns')
 })
 
 try {

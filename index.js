@@ -949,13 +949,39 @@ function daemonUnavailable() {
   return error
 }
 
+/**
+ * Watchdog message for a killed worker call. Some ops leave work running inside
+ * AutoCAD itself: a `cad_lisp`/`cad_command` LISP expression is sent with
+ * SendCommand and cannot be cancelled from this process, and a BOM write-back may
+ * have modified the in-memory drawing before the kill. Say so, because "retry the
+ * same call" is exactly the wrong reaction there (P4 H3/H4).
+ */
 function daemonTimeoutMessage(op, args, limitMs) {
   const lastCommand = op === 'command' && Array.isArray(args?.commands) && args.commands.length > 0
     ? `\n最后发送的命令：${args.commands[args.commands.length - 1]}`
     : ''
+  const leftover = op === 'lisp' || op === 'command'
+    ? '\nAutoCAD 内的 LISP 可能仍在运行：发送到 AutoCAD 的表达式无法随本进程取消，不要立即重发同一段代码'
+      + '（会重复执行）。先等几秒，或用 cad_connect {recover:true} 按 Esc 解卡后再重试。'
+    : op === 'bom_apply' || op === 'bom_table'
+      ? '\nBOM 写回可能只完成了一部分：内存中的图纸可能已被修改但未保存，未知的行结果不会返回。'
+        + '不要直接重复写回；先用 cad_query 读回属性核对，必要时 cad_undo 或 cad_file {action:"save"} 保存已完成的部分。'
+      : ''
   return `AutoCAD 桥接在 ${Math.round(limitMs / 1000)} 秒内没有返回，已中止本次调用。`
     + '这通常是 AutoCAD 停在命令提示符或对话框上；下一次 cad_* 调用会尝试自动按 Esc 恢复，'
-    + '也可以用 cad_connect 并传 recover=true 手动解卡。' + lastCommand
+    + '也可以用 cad_connect 并传 recover=true 手动解卡。' + lastCommand + leftover
+}
+
+/**
+ * Watchdog timeout as an explicit TIMEOUT error. The message above is Chinese, so
+ * classifyCadError's worker-side ASCII TIMEOUT patterns would miss it and the
+ * generic AUTOCAD_BUSY /没有返回/ pattern would win (P4 H3 audit: host watchdog
+ * timeouts must keep the TIMEOUT code).
+ */
+function daemonTimeoutError(op, args, limitMs) {
+  const error = new Error(daemonTimeoutMessage(op, args, limitMs))
+  error.code = 'TIMEOUT'
+  return error
 }
 
 /**
@@ -1136,7 +1162,7 @@ function runDaemonRequest(op, args, signal, limitMs) {
     }
     timer = setTimeout(() => {
       markRecoverNeeded('daemon-watchdog')
-      resetDaemon(new Error(daemonTimeoutMessage(op, args, limitMs)))
+      resetDaemon(daemonTimeoutError(op, args, limitMs))
     }, limitMs)
     daemon.pending.set(id, { resolve: finish(resolve), reject: finish(reject), timer, signal, onAbort })
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -1184,7 +1210,7 @@ function runWorkerOnce(op, args, signal, limitMs) {
     watchdog = setTimeout(() => {
       child.kill()
       markRecoverNeeded('watchdog')
-      settle(reject, new Error(daemonTimeoutMessage(op, args, limitMs)))
+      settle(reject, daemonTimeoutError(op, args, limitMs))
     }, limitMs)
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
@@ -1251,12 +1277,26 @@ function runWorker(op, args, signal, hardTimeoutMs) {
 }
 
 
+/** Merge payload-level warnings into a result without dropping result-level ones. */
+function mergeWorkerWarnings(value, payload) {
+  if (!Array.isArray(payload?.warnings) || payload.warnings.length === 0) return value
+  const existing = Array.isArray(value.warnings) ? value.warnings : []
+  for (const warning of payload.warnings) {
+    if (!existing.includes(warning)) existing.push(warning)
+  }
+  value.warnings = existing
+  return value
+}
+
 async function callCad(op, args, exec, hardTimeoutMs) {
   const started = Date.now()
   try {
     const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
     const value = { ok: true, ...(payload.data ?? {}) }
-    if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+    // Merge instead of overwrite: worker ops that report result-level warnings
+    // (P4: BOM write-back failures) also Warn() to the payload level, and both
+    // lists must reach the caller. Duplicates are removed case-sensitively.
+    mergeWorkerWarnings(value, payload)
     recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
     return value
   } catch (error) {
@@ -1284,7 +1324,7 @@ async function callCad(op, args, exec, hardTimeoutMs) {
             : hardTimeoutMs
           const payload = await runWorker(op, args, exec?.signal, retryLimit)
           const value = { ok: true, ...(payload.data ?? {}) }
-          if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+          mergeWorkerWarnings(value, payload)
           if (!Array.isArray(value.warnings)) value.warnings = []
           value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
           recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
@@ -1304,7 +1344,7 @@ async function callCad(op, args, exec, hardTimeoutMs) {
 async function callCadSilent(op, args, exec, hardTimeoutMs) {
   const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
   const value = { ok: true, ...(payload.data ?? {}) }
-  if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+  mergeWorkerWarnings(value, payload)
   return value
 }
 
@@ -1345,6 +1385,27 @@ function classifyCadError(error) {
   }
   let code = typeof error?.code === 'string' ? error.code : ''
   if (code === 'DAEMON_UNAVAILABLE') code = 'BRIDGE_UNAVAILABLE'
+  // Worker-side timeout marker (P4 W11): the worker prefixes a TIMEOUT error when
+  // SendCommand exceeded its budget (and may use a LISP_STILL_RUNNING marker
+  // because it must stay ASCII-only). Keep that code instead of letting the
+  // generic AUTOCAD_BUSY pattern eat it: a timeout needs different advice.
+  if (!code && (/^\s*\[?TIMEOUT\]?\b/i.test(message)
+    || /LISP_STILL_RUNNING|LISP_MAY_STILL_RUN/i.test(message)
+    || /was still running after \d+ ms/i.test(message)
+    || /did not finish within \d+ (?:ms|s)\b/i.test(message)
+    || /may still be running/i.test(message))) {
+    code = 'TIMEOUT'
+  }
+  // P4 H4/H5: a worker abort caused by per-row block-name mismatches (W15) must
+  // read as Chinese and explain the recovery, not as a generic CAD error.
+  if (!code && /block[-_ ]mismatch/i.test(message)) {
+    const blocked = error instanceof Error ? error : new Error(message)
+    blocked.code = 'BLOCK_MISMATCH'
+    blocked.message = '[BLOCK_MISMATCH] 表格「块名」与句柄指向的块不一致，插件已跳过这些行（不会写错块）。'
+      + '请核对 BOM 是否来自当前图纸、句柄是否被修改；修正表格后可重新写回。'
+      + `（worker 原文：${message}）`
+    return blocked
+  }
   if (!code) {
     for (const [candidate, pattern] of CAD_ERROR_CODES) {
       if (pattern.test(message)) { code = candidate; break }
@@ -1354,6 +1415,14 @@ function classifyCadError(error) {
   const result = error instanceof Error ? error : new Error(message)
   result.code = code
   if (!result.message.startsWith(`[${code}]`)) result.message = `[${code}] ${result.message}`
+  if (code === 'TIMEOUT' && !result.message.includes('不要立即重发')) {
+    // The LISP expression was handed to AutoCAD and cannot be cancelled from this
+    // process; retrying immediately would run it a second time (P4 H3). Other
+    // timed-out operations (UNDO, command sequences) get a generic retry warning.
+    result.message += /LISP|may still be running|was still running/i.test(message)
+      ? '（AutoCAD 内 LISP 可能仍在运行，不要立即重发同一段代码；先等几秒或用 cad_connect {recover:true} 解卡后再重试。）'
+      : '（不要立即重试同一操作；先等几秒或确认 AutoCAD 命令已结束，必要时用 cad_connect {recover:true} 解卡。）'
+  }
   return result
 }
 
@@ -1630,8 +1699,25 @@ async function recoverOrphanedTransactions(exec, options = {}) {
   return { own, loaded, warnings }
 }
 
+// --------------------------------------------- tool execution window (P4 H8)
+// `serialize` only queues ONE worker call at a time. A multi-step tool
+// (cad_package: copy -> save_as -> plot -> zip, batch plots, ...) awaits between
+// its worker calls, and a panel background task (thumbnail refresh) or a panel
+// rerun can slip into that gap and touch AutoCAD mid-way. A full tool-level lock
+// was judged too risky (nested runTool calls, long tools blocking quick reads and
+// the Host timeout budget), so this lightweight window only lets the panel's own
+// background work back off while a tool is executing. Cross-session tool calls
+// are still serialized at the worker/COM level (the cross-session AutoCAD lock).
+let toolExecutionDepth = 0
+function toolExecutionActive() {
+  return toolExecutionDepth > 0
+}
+
+// The tool window below marks a whole tool execute (not just one worker call) so
+// panel background work can back off; see toolExecutionActive().
 async function withTransactionGuard(tool, args, exec) {
   const workerCallsBefore = workerCallSeq
+  toolExecutionDepth += 1
   try {
     validateToolArgs(tool.name, args)
     return await tool.execute(args, exec)
@@ -1665,6 +1751,10 @@ async function withTransactionGuard(tool, args, exec) {
       }
     }
     throw error
+  } finally {
+    // Clamp at zero: a plugin reload/apply during a still-running tool must never
+    // leave the counter permanently positive (or negative after the late finish).
+    toolExecutionDepth = Math.max(0, toolExecutionDepth - 1)
   }
 }
 
@@ -2276,7 +2366,9 @@ function panelThumbStatus() {
 }
 
 async function generateDrawingThumb() {
-  if (thumbInFlight || activeJob) return
+  // P4 H8: never start a background worker call inside another tool's execution
+  // window; the next panel poll retries once the tool has finished.
+  if (thumbInFlight || activeJob || toolExecutionActive()) return
   thumbInFlight = true
   thumbLastAttempt = Date.now()
   try {
@@ -2302,7 +2394,7 @@ async function generateDrawingThumb() {
 
 /** Kick off a background thumbnail refresh; never awaited by the panel route. */
 function maybeRefreshThumb() {
-  if (thumbInFlight || activeJob) return
+  if (thumbInFlight || activeJob || toolExecutionActive()) return
   const fresh = thumbState && existsSync(thumbState.file) && Date.now() - Date.parse(thumbState.at) < THUMB_MAX_AGE_MS
   if (fresh) return
   if (thumbLastError && Date.now() - thumbLastAttempt < 60 * 1000) return
@@ -2966,6 +3058,12 @@ async function panelRerunResponse(operationId) {
   }
   if (activeJob) {
     return { status: 409, payload: { ok: false, error: '有长任务进行中，等它完成后再重跑' } }
+  }
+  // P4 H8: a rerun must not start between the steps of a multi-step tool. The
+  // worker-level queue would interleave its calls with the running tool's calls
+  // (and with the document switches a batch/package performs), so skip instead.
+  if (toolExecutionActive()) {
+    return { status: 409, payload: { ok: false, error: '有工具正在执行（多步操作尚未完成），等它结束后再重跑，避免与正在进行的修改交叉。' } }
   }
   const tool = findTool(operation.tool)
   if (!tool || typeof tool.execute !== 'function') {
@@ -4364,25 +4462,66 @@ function stripMTextFormatting(text) {
     .trim()
 }
 
-/** A stable identity for entities that should never be drawn twice. */
+/**
+ * A stable identity for entities that should never be drawn twice.
+ *
+ * P4 H6 degrade (agreed with the lead): the review dump is a fixed 19-column
+ * contract shared with cad-worker.ps1, so it carries no Z, no ARC start/end
+ * angles and no TEXT rotation/alignment. Instead of pushing fields through that
+ * contract, the duplicate rule reports two confidence buckets:
+ *   - 'high': every field the dump carries matches (LINE/CIRCLE/POLYLINE and,
+ *     once the dump provides them, ARC sweep and TEXT pose);
+ *   - 'low' : the dumped fields match but the missing ones above could still
+ *     differ, so the caller must not treat the pair as a proven duplicate.
+ * cad_clean runs inside LISP where the complete DXF group codes are available,
+ * so its duplicate rule is stricter than this host-side approximation.
+ * @returns {{key:string, confidence:'high'|'low'}|null}
+ */
 function duplicateKey(entity) {
   const layer = entity.layer ?? ''
+  const pointKey = (x, y) => `${roundCoord(x ?? 0)},${roundCoord(y ?? 0)}`
   switch (entity.type) {
     case 'LINE': {
-      const a = `${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}`
-      const b = `${roundCoord(entity.x2 ?? 0)},${roundCoord(entity.y2 ?? 0)}`
-      return `LINE|${layer}|${a < b ? `${a};${b}` : `${b};${a}`}`
+      const a = pointKey(entity.x1, entity.y1)
+      const b = pointKey(entity.x2, entity.y2)
+      // The dump has no Z columns, so this is a 2D comparison (documented in the
+      // issue text); a 3D drawing can only be verified with cad_clean dryRun.
+      return { key: `LINE|${layer}|${a < b ? `${a};${b}` : `${b};${a}`}`, confidence: 'high' }
     }
     case 'CIRCLE':
-    case 'ARC':
-      return `${entity.type}|${layer}|${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}|${roundCoord(entity.radius ?? 0)}`
+      return {
+        key: `CIRCLE|${layer}|${pointKey(entity.x1, entity.y1)}|${roundCoord(entity.radius ?? 0)}`,
+        confidence: 'high',
+      }
+    case 'ARC': {
+      // A dump without sweep angles cannot tell two arcs of the same circle
+      // apart; forward-compatible: if a future dump adds them, use them.
+      const start = entity.startAngle ?? entity.angleStart ?? entity.angles?.[0]
+      const end = entity.endAngle ?? entity.angleEnd ?? entity.angles?.[1]
+      const base = `ARC|${layer}|${pointKey(entity.x1, entity.y1)}|${roundCoord(entity.radius ?? 0)}`
+      if (Number.isFinite(Number(start)) && Number.isFinite(Number(end))) {
+        return { key: `${base}|${roundCoord(Number(start))}:${roundCoord(Number(end))}`, confidence: 'high' }
+      }
+      return { key: `${base}|sweep:unknown`, confidence: 'low' }
+    }
     case 'TEXT':
-    case 'MTEXT':
-      return `${entity.type}|${layer}|${stripMTextFormatting(entity.text)}|${roundCoord(entity.x1 ?? 0)},${roundCoord(entity.y1 ?? 0)}|${roundCoord(entity.height ?? 0)}`
+    case 'MTEXT': {
+      const base = `${entity.type}|${layer}|${stripMTextFormatting(entity.text)}|`
+        + `${pointKey(entity.x1, entity.y1)}|${roundCoord(entity.height ?? 0)}`
+      // Rotation and alignment define where the text really sits. Its absence is
+      // exactly the false-positive case from the audit, so only a dump that
+      // carries both may claim an exact duplicate.
+      const rotation = entity.rotation ?? entity.angle
+      const alignment = entity.alignment ?? entity.justify ?? entity.halign ?? entity.valign
+      if (Number.isFinite(Number(rotation)) && alignment !== undefined && alignment !== null && String(alignment).trim()) {
+        return { key: `${base}|rot:${roundCoord(Number(rotation))}|align:${String(alignment).trim()}`, confidence: 'high' }
+      }
+      return { key: `${base}|pose:unknown`, confidence: 'low' }
+    }
     case 'POLYLINE':
     case 'LWPOLYLINE':
     case '3DPOLYLINE':
-      return `${entity.type}|${layer}|${entity.closed ?? ''}|${entity.points ?? ''}`
+      return { key: `${entity.type}|${layer}|${entity.closed ?? ''}|${entity.points ?? ''}`, confidence: 'high' }
     default:
       return null
   }
@@ -4715,25 +4854,47 @@ function analyzeDrawing(raw, args = {}) {
   )
 
   // --- exact duplicates ----------------------------------------------------
+  // Two confidence buckets (P4 H6 degrade): the review dump has no Z / ARC sweep
+  // / TEXT rotation+alignment, so a match there may still be two different
+  // entities. Those are reported as "uncertain" instead of claiming they are
+  // exact copies; cad_clean runs in LISP on the complete DXF group codes, so its
+  // duplicate rule is stricter than this host-side approximation.
   const duplicateGroups = new Map()
   for (const entity of entities) {
-    const key = duplicateKey(entity)
-    if (!key) continue
-    const group = duplicateGroups.get(key)
-    if (group) group.push(entity)
-    else duplicateGroups.set(key, [entity])
+    const identity = duplicateKey(entity)
+    if (!identity) continue
+    const group = duplicateGroups.get(identity.key)
+    if (group) group.entities.push(entity)
+    else duplicateGroups.set(identity.key, { entities: [entity], confidence: identity.confidence })
   }
-  const duplicateEntities = []
+  const exactDuplicates = []
+  const uncertainDuplicates = []
   for (const group of duplicateGroups.values()) {
-    if (group.length > 1) duplicateEntities.push(...group)
+    if (group.entities.length < 2) continue
+    if (group.confidence === 'low') uncertainDuplicates.push(...group.entities)
+    else exactDuplicates.push(...group.entities)
   }
   addIssue(
     'duplicate-entity',
     'warning',
-    duplicateEntities.length,
-    duplicateEntities,
-    `有 ${duplicateEntities.length} 个图元与其它图元完全重合（重复绘制），会让线条打印加深，也影响选择与后续编辑。`,
+    exactDuplicates.length,
+    exactDuplicates,
+    `有 ${exactDuplicates.length} 个图元与其它图元完全重合（重复绘制），会让线条打印加深，也影响选择与后续编辑。`
+      + '这里按 2D 坐标/半径比较（review dump 不含 Z），3D 图元请用 cad_clean {dryRun:true} 复核。',
+    { confidence: 'high', ...(uncertainDuplicates.length > 0 ? { uncertainCount: uncertainDuplicates.length } : {}) },
   )
+  if (uncertainDuplicates.length > 0) {
+    addIssue(
+      'duplicate-entity-uncertain',
+      exactDuplicates.length > 0 ? 'info' : 'warning',
+      uncertainDuplicates.length,
+      uncertainDuplicates,
+      `有 ${uncertainDuplicates.length} 个圆弧或文字的已导出字段完全相同，可能重复；`
+        + 'review dump 不含圆弧起止角、文字旋转/对齐（也不含 Z），无法完全判定，'
+        + '与 cad_clean 的口径不同（cad_clean 在 LISP 侧比较完整 DXF 组码）。删除前先用 cad_clean {dryRun:true} 核对。',
+      { confidence: 'low', note: '与 cad_clean 口径不同：cad_clean 比较完整 DXF 组码' },
+    )
+  }
 
   // --- explicit property overrides ----------------------------------------
   const explicitColor = entities.filter(entity => entity.color !== null && entity.color !== undefined)
@@ -4969,7 +5130,12 @@ function analyzeDrawing(raw, args = {}) {
     summary: {
       layout,
       entities: reviewCounts.returned,
+      // Kept for contract compatibility: the real per-layout entity total.
       reportedEntities: reviewCounts.reported,
+      // Additive (P4 H1): the rows the host actually analysed (worker reportedCount)
+      // and the real total (worker totalCount), so a truncated scan is explicit.
+      reportedCount: reviewCounts.analyzed,
+      totalCount: reviewCounts.reported,
       entitiesTruncated: reviewCounts.truncated,
       layers: layers.length,
       dimensions: dimensions.length,
@@ -4988,21 +5154,35 @@ function analyzeDrawing(raw, args = {}) {
 }
 
 /**
- * Review/diff worker results carry at most 20000 entities per layout while
- * `reportedCount` keeps the real total. Report both so a truncated compare is
- * never presented as "no differences".
- * @returns {{returned:number, reported:number, truncated:boolean}}
+ * Review/diff worker results carry at most 20000 entities per layout. The worker
+ * reports three related numbers: the rows it returned, `reportedCount` (rows it
+ * actually analysed) and `totalCount` (the real number of entities in the layout,
+ * null when unknown). Older workers only sent `reportedCount` as the real total,
+ * so both shapes must keep working. Report them together so a truncated compare
+ * is never presented as "no differences".
+ * @returns {{returned:number, reported:number, analyzed:number, truncated:boolean}}
  */
 function reviewEntityCounts(review) {
   const returned = Array.isArray(review?.entities) ? review.entities.length : 0
+  // The host analysed exactly the rows it received, so `analyzed` is the row
+  // count regardless of which worker version produced the payload (an older
+  // worker's reportedCount meant the real total, not the analysed count).
+  const analyzed = returned
   const reportedRaw = Number(review?.reportedCount)
-  const reported = Number.isFinite(reportedRaw) && reportedRaw >= returned ? reportedRaw : returned
+  // Prefer the worker's explicit real total (P4 W6). Otherwise fall back to the
+  // old `reportedCount` (= META total in pre-P4 workers), then to the row count.
+  const totalRaw = Number(review?.totalCount)
+  const hasTotal = review?.totalCount !== null && review?.totalCount !== undefined
+    && Number.isFinite(totalRaw) && totalRaw >= 0
+  const reported = hasTotal
+    ? totalRaw
+    : (Number.isFinite(reportedRaw) && reportedRaw > returned ? reportedRaw : returned)
   // Prefer the worker's own truncation flag (review.lsp may skip entities whose
   // entget is nil, so reported can legitimately exceed the returned rows).
   const workerTruncated = review?.truncated
   const truncated = workerTruncated === true
     || (workerTruncated === undefined && reported > returned)
-  return { returned, reported, truncated }
+  return { returned, reported, analyzed, truncated }
 }
 
 /** Match a requested layout name against the available list (exact, then case-insensitive). */
@@ -5020,7 +5200,7 @@ function findLayoutName(requested, available) {
 function suggestInspectActions(analysis) {
   const codes = new Set((analysis.issues ?? []).map(issue => issue.code))
   const actions = []
-  if (codes.has('zero-length') || codes.has('duplicate-entity')) {
+  if (codes.has('zero-length') || codes.has('duplicate-entity') || codes.has('duplicate-entity-uncertain')) {
     actions.push('清理重复/零长图元：先 cad_clean {dryRun:true} 看清单，再用 cad_edit delete 或 cad_clean 处理。')
   }
   if (codes.has('layer-zero')) actions.push('把 0 层图元移到规范图层：cad_edit {filter:{layer:"0"}, props:{layer:"OUTLINE"}}。')
@@ -7398,12 +7578,97 @@ async function runBomWriteTable(args, exec) {
     drawing: args.drawing,
     ...(backupDir ? { backupDir } : {}),
   }, exec)
+  // Additive (P4 H4): hoist the worker's warnings and the layer/style read-back so
+  // a silently rejected assignment cannot look like a clean success (worker W13).
+  const placedWarnings = Array.isArray(written.warnings) ? written.warnings.slice() : []
+  if (written.layer !== undefined && String(written.layer) !== String(layer)) {
+    placedWarnings.push(`TABLE 实际落在图层「${written.layer}」而不是请求的「${layer}」，图层设置被 AutoCAD 拒绝或覆盖。`)
+  }
+  if (result.style && written.style !== undefined && String(written.style) !== String(result.style)) {
+    placedWarnings.push(`TABLE 实际样式为「${written.style || '(未设置)'}」而不是请求的「${result.style}」，表格样式设置可能被拒绝。`)
+  }
+  const rowsCompleted = Number(written.rowsCompleted)
   return {
     ...result,
     ok: true,
     table: written,
+    ...(Number.isFinite(rowsCompleted) && rowsCompleted >= 0 ? { rowsCompleted } : {}),
+    ...(placedWarnings.length > 0 ? { warnings: placedWarnings } : {}),
     hint: '已在模型空间创建 AutoCAD TABLE；需要保存时调用 cad_file action=save。',
   }
+}
+
+/**
+ * P4 H4/H5 (worker contract W13/W14/W15): normalize the BOM write-back failures.
+ * Newer workers return `failures: [{handle|row, block, status, error}]` with the
+ * status enum `block-mismatch` / `not-found` / `write-failed`; an older worker
+ * only returns `results`, so derive the same shape from its statuses. Every entry
+ * carries a Chinese, actionable `error` so the model does not have to interpret
+ * the worker's ASCII status codes.
+ */
+const BOM_FAILURE_TEXT = {
+  'block-mismatch': '句柄指向的块与表格「块名」不一致，已跳过写入（避免改错块）',
+  'not-found': '没有找到匹配的块参照或属性',
+  'not-block': '句柄指向的对象不是块参照',
+  'write-failed': '写入属性失败',
+  missing: '没有找到匹配的块参照或属性',
+}
+function bomFailureError(status, fallback) {
+  const text = BOM_FAILURE_TEXT[status]
+  if (text) return text
+  const detail = String(fallback ?? '').trim()
+  return detail || '写入失败'
+}
+function bomWritebackFailures(raw) {
+  const failures = []
+  const fromWorker = Array.isArray(raw?.failures) ? raw.failures : null
+  if (fromWorker) {
+    for (const item of fromWorker) {
+      if (!item || typeof item !== 'object') continue
+      const status = String(item.status ?? '').trim() || 'write-failed'
+      const detail = String(item.error ?? '').trim()
+      // The worker is ASCII-only, so its detail is usually an English fragment:
+      // keep it after a Chinese actionable headline (a Chinese detail is used as is).
+      const error = !detail
+        ? bomFailureError(status)
+        : /[\u4e00-\u9fff]/.test(detail) ? detail : `${bomFailureError(status)}（worker 原文：${detail}）`
+      failures.push({ ...item, status, error })
+    }
+    return failures
+  }
+  // Older worker: results[i].status is ok/missing/not-block and per-attribute
+  // write errors are encoded in missingTags with a leading "!".
+  for (const row of (Array.isArray(raw?.results) ? raw.results : [])) {
+    if (!row || typeof row !== 'object') continue
+    const status = String(row.status ?? '').trim()
+    const missingTags = String(row.missingTags ?? '')
+    let failureStatus = ''
+    if (status === 'missing' || status === 'not-found') failureStatus = 'not-found'
+    else if (status === 'not-block') failureStatus = 'not-block'
+    else if (status === 'ok' && missingTags.includes('!')) failureStatus = 'write-failed'
+    if (!failureStatus) continue
+    failures.push({
+      row: row.row ?? null,
+      handle: row.handle ?? null,
+      target: row.target ?? null,
+      matchTag: row.matchTag ?? null,
+      matchValue: row.matchValue ?? null,
+      status: failureStatus,
+      error: bomFailureError(failureStatus),
+      missingTags,
+    })
+  }
+  return failures
+}
+
+/** Rows actually written by the worker: its own count when present, else ok rows. */
+function bomRowsWritten(raw) {
+  const explicit = Number(raw?.rowsWritten)
+  if (Number.isFinite(explicit) && explicit >= 0) return explicit
+  return (Array.isArray(raw?.results) ? raw.results : [])
+    .filter(row => String(row?.status ?? '') === 'ok'
+      && !(String(row?.missingTags ?? '').includes('!')))
+    .length
 }
 
 /** Write BOM attribute rows from a cad_bom CSV back to block references by handle. */
@@ -7527,7 +7792,10 @@ async function runBomWriteback(args, exec) {
       if (!handle) continue
       planRows.push({
         handle,
-        block: blockIndex >= 0 ? String(row[blockIndex] ?? '') : '',
+        // H5: the worker checks the handle's real block name against this value.
+        // Pass the CSV「块名」cell, else the caller's `block` filter (previously
+        // the handle mode always sent an empty block and the check was lost).
+        block: blockIndex >= 0 ? String(row[blockIndex] ?? '') : blockFilter,
         attributes,
       })
     }
@@ -7537,7 +7805,17 @@ async function runBomWriteback(args, exec) {
   }
   const dryRun = args.dryRun !== false
   const mode = keyTag ? `key:${keyTag}` : 'handle'
+  const blockColumnName = blockIndex >= 0 ? header[blockIndex] : ''
+  const blockWillBeChecked = blockIndex >= 0 || Boolean(blockFilter)
   if (dryRun) {
+    const warnings = []
+    if (!blockWillBeChecked) {
+      warnings.push('表格没有「块名」列且未传 block：真实写回不会校验句柄指向的块类型；'
+        + '建议用带块名列的导出 CSV，或传 block 指定期望块名，避免句柄张冠李戴。')
+    } else {
+      warnings.push('dryRun 不访问 AutoCAD，无法预先判断 block-mismatch；真实写回会逐行比较「块名」与句柄实际块名，'
+        + '不一致的行会记为 block-mismatch 且不写入。')
+    }
     return jsonSafe({
       ok: true,
       action: 'writeback',
@@ -7549,10 +7827,16 @@ async function runBomWriteback(args, exec) {
       csv: csvPath,
       columns: tagColumns.map(column => column.name),
       rows: planRows.length,
+      // Additive (P4 H5): the block-name column is part of the write-back plan;
+      // a dry run cannot know the actual block type without touching AutoCAD.
+      blockColumn: blockColumnName || null,
+      blockFilter: blockFilter || null,
+      blockValidation: { mode: keyTag ? 'key' : 'handle', willCheck: blockWillBeChecked },
+      warnings,
       preview: planRows.slice(0, 20),
       hint: keyTag
         ? `这是预览：将按「${keyTag}」的值匹配块并写回；确认后用 dryRun=false（自动备份并保存）`
-        : '这是预览；确认后用 dryRun=false 写回（每个文件自动备份并保存）',
+        : '这是预览；确认后用 dryRun=false 写回（每个文件自动备份并保存，逐行校验块名）',
     })
   }
   const backupDir = await resolveBackupDir(exec)
@@ -7563,6 +7847,20 @@ async function runBomWriteback(args, exec) {
     drawing: args.drawing,
   }, exec)
   const results = Array.isArray(raw.results) ? raw.results : []
+  const failures = bomWritebackFailures(raw)
+  const rowsWritten = bomRowsWritten(raw)
+  const rowsCompletedRaw = Number(raw.rowsCompleted)
+  const rowsCompleted = Number.isFinite(rowsCompletedRaw) && rowsCompletedRaw >= 0 ? rowsCompletedRaw : null
+  const blockMismatched = failures.filter(item => item.status === 'block-mismatch').length
+  const warnings = (Array.isArray(raw.warnings) ? raw.warnings : [])
+    .filter(item => typeof item === 'string' && item.trim())
+  if (blockMismatched > 0) {
+    warnings.push(`有 ${blockMismatched} 行没有写入：句柄指向的块与表格「块名」不一致（block-mismatch）。`
+      + '请核对句柄是否来自当前图纸、块名列是否与图纸一致；修正表格后重新写回。')
+  }
+  if (failures.length > 0) {
+    warnings.push(`共 ${failures.length} 行未写入（见 failures），已写入 ${rowsWritten} 行。`)
+  }
   return jsonSafe({
     ok: true,
     action: 'writeback',
@@ -7575,13 +7873,24 @@ async function runBomWriteback(args, exec) {
     columns: tagColumns.map(column => column.name),
     rows: planRows.length,
     changed: raw.changed ?? 0,
+    // Additive (P4 H4): the actual per-file/row outcome, so a partially failed
+    // write-back (block-mismatch, missing block, write error, host timeout) is
+    // never reported as a clean success.
+    rowsWritten,
+    rowsCompleted,
     matched: results.filter(item => item.status === 'ok').length,
-    missing: results.filter(item => item.status === 'missing').length,
+    missing: results.filter(item => item.status === 'missing' || item.status === 'not-found').length,
+    failures,
+    blockMismatched,
     results,
     backup: raw.backup ?? null,
     saved: raw.saved === true,
     saveSkipped: raw.saveSkipped ?? '',
     elapsedMs: raw.elapsedMs,
+    ...(failures.length > 0
+      ? { hint: `有 ${failures.length} 行未写入：先看 failures 的 status/error；block-mismatch 说明句柄与块名列不一致，需要重新导出或修正表格。` }
+      : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   })
 }
 
@@ -7607,8 +7916,15 @@ function resolveToleranceSymbol(value) {
   const text = typeof value === 'string' ? value.trim() : ''
   if (!text) return null
   const lowered = text.toLowerCase()
-  if (TOLERANCE_SYMBOLS.includes(lowered)) return lowered
-  return TOLERANCE_ALIASES[text] ?? null
+  // TOLERANCE_SYMBOLS holds camelCase keys (`totalRunout`), so a plain
+  // `includes(lowered)` rejected exactly the symbol the error message advertised.
+  // Match case-insensitively against the canonical list and return its spelling.
+  const canonical = TOLERANCE_SYMBOLS.find(symbol => symbol.toLowerCase() === lowered)
+  if (canonical) return canonical
+  // Chinese aliases: trim (done above) and compare case-insensitively; a Latin
+  // alias written in different case must behave like the English key.
+  const alias = Object.keys(TOLERANCE_ALIASES).find(key => key.toLowerCase() === lowered)
+  return alias ? TOLERANCE_ALIASES[alias] : null
 }
 
 function symbolLayerFor(type, override) {
@@ -8066,7 +8382,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer 过滤、bbox:true 与 window 区域；text 支持 contains 与分页。实体读取走 worker 内 LISP dump 缓存，改图后自动失效；refresh=true 跳过缓存。',
+        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer 过滤、bbox:true 与 window 区域；text 支持 contains 与分页。读取走 worker dump 缓存，改图后失效；refresh=true 跳过缓存。',
     parameters: {
       what: {
         type: 'string',
@@ -8291,6 +8607,11 @@ const tools = [
         if (!code.trim()) throw new Error('cad_lisp 需要 code（源码）或 file（.lsp 路径）之一。')
         request.code = code
       }
+      // Host watchdog = caller timeout + 20s. The worker's own TimeoutMs only
+      // bounds the wait around SendCommand: a LISP expression already handed to
+      // AutoCAD cannot be interrupted from PowerShell, so the host kill (and the
+      // LISP-still-running wording in daemonTimeoutMessage) is the real ceiling
+      // (P4 H3, pairs with W11).
       return callCad('lisp', request, exec, seconds * 1000 + 20000)
     },
   },
@@ -8921,8 +9242,9 @@ const tools = [
       const summary = analysis.summary
       const fingerprint = snapshot.fingerprint
       const warnings = []
+      const entityLimit = Number(snapshot.raw?.entityLimit) || 20000
       if (summary.entitiesTruncated) {
-        warnings.push(`worker 只扫描了前 ${summary.entities} 个图元（该布局实际 ${summary.reportedEntities} 个，上限 20000）：`
+        warnings.push(`worker 只扫描了前 ${summary.entities} 个图元（该布局实际 ${summary.reportedEntities} 个，上限 ${entityLimit}）：`
           + '体检结果不完整，请缩小布局范围或先清理无关图元。')
       }
       const result = {
@@ -8937,7 +9259,12 @@ const tools = [
         layout: summary.layout,
         entities: summary.entities,
         reportedEntities: summary.reportedEntities,
+        // Additive (P4 H1): worker reportedCount/totalCount/truncated are surfaced
+        // flat, so a caller never mistakes a truncated scan for a full one.
+        reportedCount: summary.reportedCount,
+        totalCount: summary.totalCount,
         truncated: summary.entitiesTruncated,
+        entityLimit,
         layers: summary.layers,
         dimensions: summary.dimensions,
         blocks: summary.blocks,
@@ -8967,7 +9294,7 @@ const tools = [
         elapsedMs: Date.now() - started,
         ...(warnings.length > 0 ? { warnings } : {}),
         hint: summary.entitiesTruncated
-          ? '图元数超过 worker 扫描上限，体检只覆盖前 20000 个；不要据此认为图纸完全干净。'
+          ? `图元数超过 worker 扫描上限，体检只覆盖前 ${entityLimit} 个；不要据此认为图纸完全干净。`
           : analysis.issues.length === 0
             ? '图纸干净，可直接 cad_preview 看效果或 cad_batch_plot/cad_package 出图。'
             : `发现 ${summary.counts.error} 个错误、${summary.counts.warning} 个警告；先看 issues/suggestions，修正后再重新 cad_inspect。`,
@@ -10560,13 +10887,13 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-        description: '设置打印样式与页面：list 可用 CTB/STB，check 查看，apply 套用（monochrome.ctb 出黑白等）；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation、布局与线宽选项；apply 前校验样式存在。',
+        description: '设置打印样式与页面：list 可用 CTB/STB，check 查看，apply 套用（monochrome.ctb 出黑白等）；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation、布局与线宽。当前图纸默认只改内存，需 save:true 存盘；apply 前校验样式存在。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['list', 'check', 'apply'],
-        description: 'list 列出样式、check 只读检查、apply 套用并保存。',
+        description: 'list 列出样式、check 只读检查、apply 套用（是否存盘见 save）。',
       },
       drawings: {
         type: 'array',
@@ -10611,6 +10938,7 @@ const tools = [
       },
       save: {
         type: 'boolean',
+        description: 'apply 是否存盘；当前图纸省略时只改内存，paths/drawings 批量默认保存。',
       },
       dryRun: {
         type: 'boolean',
@@ -10651,7 +10979,26 @@ const tools = [
       }
       if (typeof args.save === 'boolean') request.save = args.save
       if (backupDir) request.backupDir = backupDir
-      return callCad('plot_style', request, exec)
+      const value = await callCad('plot_style', request, exec)
+      // Additive fallback (P4 H2): a worker that predates the `saved` field still
+      // reports it per file, so the tool always answers "did this really land on
+      // disk?" — the apply default for the active drawing is memory-only.
+      if (action === 'apply' && dryRun !== true && typeof value.saved !== 'boolean') {
+        const files = Array.isArray(value.files) ? value.files : []
+        value.saved = files.length > 0 && files.every(file => file?.saved === true)
+      }
+      // Say it explicitly when save was not requested for the active drawing
+      // (the worker also warns; this host-side wording covers a worker that only
+      // reports files[].saved). No duplicate warning when either side already has
+      // a memory-only notice.
+      if (action === 'apply' && dryRun !== true && value.saved === false && value.save === false) {
+        const warnings = Array.isArray(value.warnings) ? value.warnings : []
+        if (!warnings.some(text => /内存|memory/i.test(String(text)))) {
+          warnings.push('save=false：打印样式只改了当前图纸的内存副本，关闭图纸或丢弃修改后会丢失；需要落盘请传 save:true 重新执行。')
+        }
+        value.warnings = warnings
+      }
+      return value
     },
   },
   {
@@ -10999,7 +11346,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持 layout/paperSize/scale/rotation/center/plotArea/plotConfig/previewPng；save_as/export_dxf 可 version=2018/2013/2000/native；close 可传 path/all/discard。',
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/打印设备/预览图；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -11635,6 +11982,15 @@ export const __test = {
   closeTempDrawing,
   panelRoutePaths: () => Object.values(PANEL_ROUTES),
   panelDiagnostics: () => panelDiagnosticsPayload(),
+  // P4 audit regressions (host): review scan totals, duplicate confidence,
+  // tolerance-symbol aliases, BOM write-back outcome and the tool window.
+  duplicateKey,
+  resolveToleranceSymbol,
+  toleranceSymbolsForTest: () => [...TOLERANCE_SYMBOLS],
+  daemonTimeoutMessage,
+  bomWritebackFailures,
+  bomRowsWritten,
+  toolExecutionActive,
   // P1 host regressions (offline tests)
   buildPreviewMapping,
   buildDiffReportHtml,
@@ -11660,6 +12016,7 @@ export const __test = {
   panelReportTask,
   panelReportDirectory,
   panelTaskDeleteResponse,
+  panelRerunResponse,
   resolveWorkspaceDir,
   startActiveJob,
   finishActiveJob,

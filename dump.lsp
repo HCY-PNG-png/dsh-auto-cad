@@ -35,6 +35,31 @@
   (if (numberp v) (rtos v 2 digits) "")
 )
 
+;; Concatenate a list of strings. AutoLISP functions accept at most 255
+;; arguments, so (apply 'strcat parts) is only valid for short lists while a
+;; polyline can have thousands of vertices. The list is therefore merged
+;; pairwise (O(N log N) total copying) instead of appending to one growing
+;; string inside the vertex loop (that was O(N^2) per polyline).
+(defun dsh-join (parts / out)
+  (while (cdr parts)
+    (setq out nil)
+    (while parts
+      (if (cdr parts)
+        (progn
+          (setq out (cons (strcat (car parts) (cadr parts)) out))
+          (setq parts (cddr parts))
+        )
+        (progn
+          (setq out (cons (car parts) out))
+          (setq parts nil)
+        )
+      )
+    )
+    (setq parts (reverse out))
+  )
+  (if parts (car parts) "")
+)
+
 (defun dsh-text (s)
   (cond
     ((null s) "")
@@ -84,6 +109,47 @@
 (defun dsh-area (en)
   (setq *dsh-o* (vl-catch-all-apply 'vla-get-Area (list (vlax-ename->vla-object en))))
   (if (vl-catch-all-error-p *dsh-o*) "" (dsh-fixed *dsh-o* 9))
+)
+
+;; Vertices of a lightweight polyline as (x . y) pairs, collected in one pass
+;; over the entget list.
+(defun dsh-lw-points (ed / pts)
+  (setq pts nil)
+  (foreach it ed
+    (if (= (car it) 10)
+      (setq pts (cons (cons (car (cdr it)) (cadr (cdr it))) pts))
+    )
+  )
+  (reverse pts)
+)
+
+;; Shoelace area of 2D vertices given as (x . y) pairs. Open polylines are
+;; measured as if a straight line connected the endpoints (the documented
+;; behaviour of the Area property for open objects) and the result is the
+;; absolute area, so clockwise and counterclockwise outlines agree.
+(defun dsh-shoelace (pts / sum p q head)
+  (setq sum 0.0 head (car pts) p head)
+  (foreach q (cdr pts)
+    (setq sum (+ sum (- (* (car p) (cdr q)) (* (car q) (cdr p)))))
+    (setq p q)
+  )
+  (if (and head p)
+    (setq sum (+ sum (- (* (car p) (cdr head)) (* (car head) (cdr p)))))
+  )
+  (abs (* 0.5 sum))
+)
+
+;; Area of a lightweight polyline without a per-entity ActiveX round-trip: the
+;; dump used to call vla-get-Area (one COM call plus a VLA object per polyline),
+;; which dominated polyline-heavy drawings. A polyline with a bulge (DXF 42, an
+;; arc segment) still uses vla-get-Area because the exact circular-segment area
+;; is not part of the vertex formula; such polylines are rare, while plot
+;; boundaries / GIS polylines usually have none.
+(defun dsh-lw-area (en ed)
+  (if (assoc 42 ed)
+    (dsh-area en)
+    (dsh-fixed (dsh-shoelace (dsh-lw-points ed)) 9)
+  )
 )
 
 ;; The worker passes the drawing FullName it already resolved through COM. Reading
@@ -161,28 +227,48 @@
   (if (or (vl-catch-all-error-p nv) (null nv)) fallback nv)
 )
 
-;; Returns (text vertexCount coordinates dimensionCount).
-(defun dsh-polypts (en flags / co dims nv limit i x y z text)
+;; Returns (text vertexCount coordinates dimensionCount). The vertex text is
+;; collected in a list and joined once (dsh-join), and the coordinate list is
+;; walked with cdr instead of (nth ...): both were quadratic per polyline.
+;; AutoCAD reports the Coordinates of a legacy POLYLINE as x,y,z triples per
+;; vertex even for a plain 2D polyline, so the stride is derived from the array
+;; length and the vertex count; the DXF 70 flags only decide how many components
+;; are written out (2 for 2D, 3 for 3D/mesh).
+(defun dsh-poly-drop (lst n)
+  (while (and lst (> n 0))
+    (setq lst (cdr lst) n (1- n))
+  )
+  lst
+)
+
+(defun dsh-polypts (en flags / co dims nv per i rest parts text)
   (setq text "" nv 0 dims (dsh-poly-dims flags))
   (setq co (dsh-poly-coords-list en))
   (if co
     (progn
-      (setq limit (fix (/ (length co) dims)))
-      (setq nv (dsh-poly-nv en limit))
-      (if (or (< nv 0) (> nv limit)) (setq nv limit))
-      (setq i 0)
-      (while (< i nv)
-        (setq x (nth (* i dims) co))
-        (setq y (nth (1+ (* i dims)) co))
-        (if (= dims 3)
-          (progn
-            (setq z (nth (+ 2 (* i dims)) co))
-            (setq text (strcat text (dsh-fixed x 9) "," (dsh-fixed y 9) "," (dsh-fixed z 9) ","))
-          )
-          (setq text (strcat text (dsh-fixed x 9) "," (dsh-fixed y 9) ","))
+      (setq nv (dsh-poly-nv en 0))
+      (setq per 3)
+      (if (and (> nv 0) (zerop (rem (length co) nv))) (setq per (/ (length co) nv)))
+      (if (< per dims) (setq per dims))
+      (if (> (fix (/ (length co) per)) 0)
+        (progn
+          (if (< nv 1) (setq nv (fix (/ (length co) per))))
+          (if (> nv (fix (/ (length co) per))) (setq nv (fix (/ (length co) per))))
         )
+      )
+      (setq i 0 parts nil rest co)
+      (while (and rest (< i nv) (>= (length rest) 2))
+        (if (= dims 3)
+          (setq parts (cons (strcat (dsh-fixed (car rest) 9) ","
+                                    (dsh-fixed (cadr rest) 9) ","
+                                    (dsh-fixed (if (>= (length rest) 3) (caddr rest) 0.0) 9) ",") parts))
+          (setq parts (cons (strcat (dsh-fixed (car rest) 9) ","
+                                    (dsh-fixed (cadr rest) 9) ",") parts))
+        )
+        (setq rest (dsh-poly-drop rest per))
         (setq i (1+ i))
       )
+      (setq text (dsh-join (reverse parts)))
       (if (> (strlen text) 0) (setq text (substr text 1 (1- (strlen text)))))
     )
   )
@@ -229,18 +315,19 @@
   )
 )
 
-(defun dsh-lwpts (ed / pts n it)
-  (setq pts "" n 0)
-  (foreach it ed
-    (if (= (car it) 10)
-      (progn
-        (setq pts (strcat pts (dsh-fixed (car (cdr it)) 9) "," (dsh-fixed (cadr (cdr it)) 9) ","))
-        (setq n (1+ n))
-      )
+(defun dsh-lwpts (ed / parts pts)
+  ;; mapcar collects one string per vertex and dsh-join concatenates once; the
+  ;; old loop appended with (strcat pts ...), copying the accumulated string for
+  ;; every vertex (O(N^2) for a polyline with N vertices).
+  (setq parts
+    (mapcar
+      '(lambda (it) (strcat (dsh-fixed (car (cdr it)) 9) "," (dsh-fixed (cadr (cdr it)) 9) ","))
+      (vl-remove-if '(lambda (it) (/= (car it) 10)) ed)
     )
   )
+  (setq pts (dsh-join parts))
   (if (> (strlen pts) 0) (setq pts (substr pts 1 (1- (strlen pts)))))
-  (list pts n)
+  (list pts (length parts))
 )
 
 ;; Writes the META header plus one TSV row per entity. The walk used to live at
@@ -290,7 +377,7 @@
            (setq *dsh-lw* (dsh-lwpts *dsh-ed*))
            (setq *dsh-pts* (car *dsh-lw*) *dsh-vtx* (itoa (cadr *dsh-lw*)))
            (setq *dsh-cls* (if (= 1 (logand 1 (cond ((cdr (assoc 70 *dsh-ed*))) (t 0)))) "1" "0"))
-           (setq *dsh-ar* (dsh-area *dsh-en*)))
+           (setq *dsh-ar* (dsh-lw-area *dsh-en* *dsh-ed*)))
           ((= *dsh-typ* "POLYLINE")
            ;; Old-style 2D/3D polyline and polygon/polyface mesh: the DXF type is
            ;; always POLYLINE, the DXF 70 flag decides how many numbers per vertex.

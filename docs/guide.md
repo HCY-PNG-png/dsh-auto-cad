@@ -682,4 +682,21 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 中断恢复：陈旧 recover 标记只清不按键；`export_pdf`/worker 会清理 10 分钟前的临时残留；`pdf-render` 超过 24 MP 自动降宽并 WARN。
 - `npm run test:all` = 离线 + 集成（自动设置 `DSH_AUTO_CAD_IT=1`）。
 
-> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.37.0 段落。
+## v0.38 行为变化速查（P4 修复批次）
+
+- `cad_inspect`：review 结果新增 `reportedCount`（实际分析数）/`totalCount`（真实总数）/`entityLimit`（20000），截断时 warning；重复项分 `duplicate-entity`（高置信）与 `duplicate-entity-uncertain`（低置信，注明与 cad_clean 口径不同）。
+- `cad_query`：window 查询分块流式扫描，返回 `windowScan`；无过滤每页候选上限 12000，用 `nextOffset` 翻页。
+- `cad_edit`：handles 去重（返回 `duplicates`）；`set` 未知键/不支持的属性会报错、中途失败回滚；`cad_dim` 同样去重。
+- `cad_layer`：批量失败进 `failures[]` 并继续处理其余；dryRun 有 `wouldCreate`。
+- `cad_clean`：O(n log n) 去重、扫描完成后才删除（中断不改图）。
+- `cad_standard`：`check` 实测 DIMTXT/DIMASZ/DIMEXE/DIMGAP（`dimStyle.actual/expected/mismatches`）；`apply` 有错时 `overallOk=false`。
+- `cad_bom`：回写分批并返回 `rowsWritten/rowsCompleted/failures`；句柄模式校验「块名」列，不一致不写；table 的 layer/style 实测回读。
+- `cad_plot_style`：`apply` 返回 `saved`，只改内存时 warning；未保存改动的图纸保留打开。
+- `cad_xref`：支持文件搜索路径解析（`resolvedVia`）；UNC 路径不探测。
+- `cad_connect`/`cad_status`：区分「未运行」与「运行但拒绝自动化」（`AUTOCAD_BUSY`/`attachFailure`），recover 会先按 Esc。
+- LISP 通道按系统 ANSI 代码页（非 936 中文不再乱码）；LISP 超时提示「可能仍在运行、勿立即重发」，错误码 `TIMEOUT`。
+- `cad_pdf`：merge/extract 保留间接 `/OCProperties`；merge/extract/reorder 显式写出继承的 MediaBox/CropBox/Resources/Rotate。
+- 面板：工具执行期间缩略图刷新跳过、重跑返回 409。
+- 工具描述为 token 预算做了精简（`cad_file`/`cad_query`），参数信息仍在 schema 中，无行为变化。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.0 段落。

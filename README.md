@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.37.1</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.38.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.37.1-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.38.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -156,16 +156,16 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.37.1**（2026-12）
+- 当前版本：**v0.38.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.38.0**：审计剩余 25 条收尾（编辑去重/回滚、window 查询流式扫描、review 真实总数、clean 扫描后删除、LISP 编码按系统 ACP、BOM 分批与块名校验、xref 搜索路径、plot_style 落盘语义、CAD「运行但拒绝自动化」区分、PDF 间接图层与继承页面属性）。
 - **v0.37.0**：文档与代码逐条对齐（39 条）、低优先 94 条收尾（worker / 宿主 / 解析器 / 零件 / 模板）、审计状态「已修复 / 待修」视图、`test:all` 真正包含集成测试。
 - **v0.36.0**：工具参数契约（schema 必填/枚举/范围 + 未声明参数拒绝）、面板会话 token 与文件路由输出根限制、acadPath 白名单、多会话互斥与状态文件隔离、zip/PDF/PNG/xlsx 资源上限、旧式多段线与块属性读取、发版脚本与 CI 加固。
 - **v0.35.0**：查询/体检截断与布局校验、精确类型过滤、坐标严格校验、Esc 目标安全、批量出图副本保留外部参照 + INSUNITS、布局方向/视口图幅、标题识别阈值、PDF 增量 xref/页范围/加密处理、xlsx/csv 上限与编码、面板与发版脚本安全。
-- **v0.34.1**：批量出图/交付包不再误关用户图纸、`export_dxf` 不再重指向文档、`cad_preview` 只写 PNG、交付包重名去重与计数、备份 fail-closed、出图原子替换。
 
 ## 许可证与声明
 
