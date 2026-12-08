@@ -180,6 +180,7 @@ checkTrue('COM describe helpers stay removed from the worker', !workerText.inclu
 checkTrue('export_pdf plots through the command-line -PLOT command', workerText.includes('_.-PLOT'))
 checkTrue('export_pdf no longer calls COM Plot.PlotToFile', !workerText.includes('Plot.PlotToFile'))
 checkTrue('export_pdf plots saved drawings from a temporary copy', workerText.includes('dsh-export-'))
+checkTrue('export_pdf plots to a temporary file and copies the PDF out', workerText.includes('dsh-cad-plot-') && workerText.includes('Copy-Item -LiteralPath $plotPath -Destination $path'))
 checkTrue('command-line plot checks CMDACTIVE and LASTPROMPT', workerText.includes('(getvar "CMDACTIVE")') && workerText.includes('LASTPROMPT'))
 
 // Host and worker must agree on which ops keep the dump/host caches warm; a

@@ -116,6 +116,7 @@
 - 其余参数：`rotation`（0/90/180/270，映射为纵向/横向 + 上下颠倒）、`center`（模型空间默认 true；图纸空间本身居中、提示里没有 Center 选项）、`plotArea`（extents/display/limits/layout；布局固定按整页 layout 出图）、`paperSize`（DWG To PDF 规范名，省略则接受布局当前纸张）、`plotConfig`（默认 `DWG To PDF.pc3`）、`previewPng`（仅 Model 布局）。
 - 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，便于核对走了哪条路径。
 - 出图是同步的：脚本等 PDF 写完（大小稳定）再返回；命令若停在提示符（纸张名或设备不对），会检查 `CMDACTIVE`、按 Esc 清场，并报出停在哪个提示。
+- **交付的是副本**：`-PLOT` 先把 PDF 写到 `%TEMP%\dsh-cad-plot-<id>.pdf`，校验后再复制到你指定的路径。交付文件是全新副本、不带系统 PDF 阅读器的句柄，所以**同一路径可以反复导出覆盖**；出图用的临时文件可能被阅读器短暂占用，插件每次导出会顺带清理 10 分钟前的同类临时文件。
 - **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox（`cad_batch_plot` 已自动这样做）。
 
 ## 批量出图与合并（`cad_batch_plot`）

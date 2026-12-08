@@ -204,6 +204,23 @@ async function main() {
   assert(exported.validPdf === true && exported.engine === 'command-line', `export_pdf reported ${JSON.stringify({ validPdf: exported.validPdf, engine: exported.engine })}`)
   assert(exported.temporaryCopy === true && exported.sourceUntouched === true, 'export_pdf should plot a saved drawing from a temporary copy')
   assert(exported.drawingModified === false, 'export_pdf reported drawingModified=true')
+  // Re-exporting to the same path must work: the delivered PDF is a fresh copy,
+  // while the file AutoCAD itself writes is handed to the system PDF handler and
+  // stays locked for the session.
+  const exportedAgain = await request('file', {
+    action: 'export_pdf',
+    path: pdfPath,
+    layout: 'Model',
+    paperSize: 'ISO_A3_(420.00_x_297.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+  }, 240000)
+  assert(exportedAgain.validPdf === true, 'second export_pdf to the same path failed')
+  try {
+    rmSync(pdfPath)
+  } catch (error) {
+    throw new Error(`the delivered PDF is still locked after export: ${error.message}`)
+  }
   const statusAfterExport = await request('status', {})
   assert(statusAfterExport.document && statusAfterExport.document.saved === true, 'export_pdf left the open drawing unsaved')
   const layoutInfo = await request('layouts', {})

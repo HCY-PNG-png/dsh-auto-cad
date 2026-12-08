@@ -2514,7 +2514,23 @@ function Op-File($app, $a) {
             if ([System.IO.Path]::GetExtension($path).ToLowerInvariant() -ne '.pdf') { $path = $path + '.pdf' }
             $dir = [System.IO.Path]::GetDirectoryName($path)
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+            if (Test-Path -LiteralPath $path) {
+                try { Remove-Item -LiteralPath $path -Force -ErrorAction Stop }
+                catch { throw ("cannot overwrite " + $path + ": the file is being used by another process (close the PDF viewer and retry, or export to another path)") }
+            }
+            # The plot is written to a unique temporary name and then copied to the
+            # requested path: AutoCAD hands every plotted PDF to the system PDF
+            # handler, which can keep the plotted file open (and locked) for the rest
+            # of the session. The copy is a fresh file, so the delivered PDF is not
+            # locked and re-exporting to the same path keeps working.
+            $plotPath = Join-Path $env:TEMP ('dsh-cad-plot-' + [guid]::NewGuid().ToString('N').Substring(0, 10) + '.pdf')
+            $staleSw = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                foreach ($stale in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-plot-*.pdf' -File -ErrorAction SilentlyContinue)) {
+                    if ($stale.LastWriteTime -lt (Get-Date).AddMinutes(-10)) { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction SilentlyContinue }
+                    if ($staleSw.ElapsedMilliseconds -gt 800) { break }
+                }
+            } catch { }
             $wantPreviewPng = $false
             if ($null -ne $a.previewPng) { $wantPreviewPng = [bool]$a.previewPng }
             $previewSize = ''
@@ -2677,7 +2693,7 @@ function Op-File($app, $a) {
                     param([string]$Text)
                     return $Text.Replace('\', '\\').Replace('"', '\"')
                 }
-                $baseArg = & $escape ($path.Substring(0, $path.Length - 4).Replace('\', '/'))
+                $baseArg = & $escape ($plotPath.Substring(0, $plotPath.Length - 4).Replace('\', '/'))
                 # Verified prompt sequences on AutoCAD 2026 (Chinese UI):
                 #   model  : config, layout, device, media, units, orientation,
                 #            upside down, area, scale, offset, styles, style table,
@@ -2733,8 +2749,8 @@ function Op-File($app, $a) {
                 $prevLength = -1
                 $stable = 0
                 while ($waitSw.ElapsedMilliseconds -lt 60000) {
-                    if (Test-Path -LiteralPath $path) {
-                        $len = (Get-Item -LiteralPath $path).Length
+                    if (Test-Path -LiteralPath $plotPath) {
+                        $len = (Get-Item -LiteralPath $plotPath).Length
                         if ($len -gt 0 -and $len -eq $prevLength) {
                             $stable++
                             if ($stable -ge 2) { break }
@@ -2743,17 +2759,22 @@ function Op-File($app, $a) {
                     }
                     Start-Sleep -Milliseconds 250
                 }
-                $exists = Test-Path -LiteralPath $path
-                if (-not $exists) { throw ("the plot command finished but no PDF appeared at " + $path + "; check the paper size '" + $paperSize + "' and the layout '" + $layoutNative + "', and that " + $configName + " is installed") }
-                $bytes = (Get-Item -LiteralPath $path).Length
+                if (-not (Test-Path -LiteralPath $plotPath)) { throw ("the plot command finished but no PDF appeared at " + $plotPath + "; check the paper size '" + $paperSize + "' and the layout '" + $layoutNative + "', and that " + $configName + " is installed") }
                 $header = ''
-                $fs = [System.IO.File]::OpenRead($path)
+                $fs = [System.IO.File]::OpenRead($plotPath)
                 try {
                     $buf = New-Object byte[] 4
                     $n = $fs.Read($buf, 0, 4)
                     if ($n -gt 0) { $header = -join ($buf[0..($n - 1)] | ForEach-Object { [char]$_ }) }
                 } finally { $fs.Close() }
-                if ($header -ne '%PDF') { throw ("the plot wrote " + $path + " but it is not a PDF (use a PDF plot device such as DWG To PDF.pc3)") }
+                if ($header -ne '%PDF') { throw ("the plot wrote " + $plotPath + " but it is not a PDF (use a PDF plot device such as DWG To PDF.pc3)") }
+                # Deliver a fresh copy: the plotted file may still be held open by the
+                # system PDF handler that AutoCAD hands each plotted PDF to.
+                Copy-Item -LiteralPath $plotPath -Destination $path -Force
+                Remove-Item -LiteralPath $plotPath -Force -ErrorAction SilentlyContinue
+                $exists = Test-Path -LiteralPath $path
+                if (-not $exists) { throw ("the plot succeeded but the PDF could not be saved to " + $path) }
+                $bytes = (Get-Item -LiteralPath $path).Length
 
                 $savedAfter = $true
                 try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }

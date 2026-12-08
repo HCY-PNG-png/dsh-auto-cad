@@ -2,6 +2,13 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.32.1 出图交付修复：临时文件出图 + 复制交付（可重复导出）
+
+- **现象**：AutoCAD 每次出图都会把 PDF 交给系统默认 PDF 处理器（本机是 WPS PDF），被它打开的文件在会话内不能删除/覆盖——同一路径第二次 `export_pdf` 直接报 `FILE_LOCKED`，用户「导出→查看→再导出」的流程会卡住。
+- **修复**：`export_pdf` 先把 PDF 写到 `%TEMP%\dsh-cad-plot-<id>.pdf`，校验 `%PDF` 后再复制到用户指定路径，最后尝试删除临时文件。交付文件是全新副本、不带阅读器句柄，同一路径可以反复覆盖导出；临时文件可能被占用而暂时留在 `%TEMP%`，插件每次导出会顺带清理 10 分钟前的同类文件。
+- **错误提示**：目标 PDF 被阅读器打开时，预删除失败会返回可操作提示「cannot overwrite ...: the file is being used by another process (close the PDF viewer and retry, or export to another path)」，错误码仍为 `FILE_LOCKED`。
+- **测试**：`scripts/test-worker.mjs` 5b 增加「同一路径连续导出两次」与「交付 PDF 未被占用（可删除）」断言；`scripts/test-catalog.mjs` 增加临时文件 + 复制交付的实现门禁。
+
 ## v0.32 出图修复：export_pdf 改命令行 -PLOT，已保存图纸副本出图
 
 v0.30/v0.31 两轮尝试 export_pdf 都卡在环境上。这轮先做了干净环境验证，结论是 **COM `PlotToFile` 才是卡死来源**，命令行 `-PLOT` 引擎（`cad_preview`/`cad_batch_plot` 一直用的那条）是健康的：PNG 预览 1.1 s、A3 PDF 出图 2.7 s。
