@@ -2790,14 +2790,25 @@ function Op-Status($app) {
     $document.layouts = $layouts
     $data.document = $document
     $docs = @()
-    $dc = [int](Com { $app.Documents.Count }).Value
+    $dc = 0
+    try { $dc = [int](Com { $app.Documents.Count }).Value } catch { $dc = 0 }
     for ($i = 0; $i -lt $dc; $i++) {
-        $d = (Com { $app.Documents.Item($i) }).Value
-        $docs += [ordered]@{
-            name  = [string](Com { $d.Name }).Value
-            path  = [string](Com { $d.FullName }).Value
-            saved = [bool](Com { $d.Saved }).Value
+        # Right after a document is closed/opened the Documents collection can be
+        # briefly inconsistent: Count still reports the old size while Item(i)
+        # throws (or the object is momentarily null). Status is a diagnostic op,
+        # so retry briefly and skip an entry instead of failing the whole call
+        # with "cannot call a method on a null-valued expression".
+        $d = $null
+        for ($attempt = 0; $attempt -lt 4 -and $null -eq $d; $attempt++) {
+            try { $d = (Com { $app.Documents.Item($i) }).Value } catch { $d = $null }
+            if ($null -eq $d) { Start-Sleep -Milliseconds 120 }
         }
+        if ($null -eq $d) { continue }
+        $entry = [ordered]@{ name = ''; path = ''; saved = $true }
+        try { $entry.name = [string](Com { $d.Name }).Value } catch { }
+        try { $entry.path = [string](Com { $d.FullName }).Value } catch { }
+        try { $entry.saved = [bool](Com { $d.Saved }).Value } catch { }
+        $docs += $entry
     }
     $data.documents = $docs
     $vars = [ordered]@{}
@@ -2912,13 +2923,48 @@ function Op-TemplateDir($app) {
 }
 
 function Remove-MTextFormatCodes([string]$Text) {
-    # MTEXT stores formatting codes in the raw text (\fFont|...;, \H2.5x;,
-    # \P line breaks, {} groups). A contains search must not see them: font names
-    # produced false hits, and a code in the middle produced false misses.
+    # MTEXT stores formatting codes in the raw text. This mirrors the LISP
+    # stripper (dsh-c-strip in Get-CleanLispCode) so `cad_query text` and
+    # `cad_clean` agree on what the visible text is:
+    #   - \P \~ \\ \{ \} consume two characters;
+    #   - \f \F \H \h \W \w \Q \q \C \c \T \t \A \a \p \S \s consume up to ';';
+    #   - any other \<char> keeps <char>.
+    # The earlier regex (`\\[A-Za-z][^;]*;`) treated \P, \~, \\, \{ like a
+    # semicolon-terminated code and deleted the following text (a contains
+    # search for a phrase after a \P line break missed that text).
     if (-not $Text) { return '' }
-    $clean = [regex]::Replace($Text, '\\[A-Za-z][^;]*;', '')
-    $clean = $clean -replace '\\P', ' ' -replace '\\~', ' '
-    return $clean
+    $builder = New-Object System.Text.StringBuilder
+    $longCodes = @('f', 'F', 'H', 'h', 'W', 'w', 'Q', 'q', 'C', 'c', 'T', 't', 'A', 'a', 'p', 'S', 's')
+    $shortCodes = @('P', '~', '\', '{', '}')
+    $index = 0
+    $length = $Text.Length
+    while ($index -lt $length) {
+        $char = $Text[$index]
+        if ($char -ne '\') {
+            [void]$builder.Append($char)
+            $index += 1
+            continue
+        }
+        $next = ''
+        if ($index + 1 -lt $length) { $next = [string]$Text[$index + 1] }
+        if ($shortCodes -contains $next) {
+            $index += 2
+            continue
+        }
+        if ($longCodes -contains $next) {
+            $index += 2
+            while ($index -lt $length -and $Text[$index] -ne ';') { $index += 1 }
+            if ($index -lt $length) { $index += 1 }
+            continue
+        }
+        if ($next) {
+            [void]$builder.Append($next)
+            $index += 2
+        } else {
+            $index += 1
+        }
+    }
+    return $builder.ToString().Trim()
 }
 
 function Op-Query($app, $a) {
@@ -7989,6 +8035,10 @@ function Op-Diff {
             Copy-Item -LiteralPath $item.path -Destination $copyPath -Force
             $opened = Open-DocumentByPath -App $App -Path $copyPath
             $doc = $opened.Document
+            # Register the freshly opened copy before validating it: when the
+            # validation below throws, the finally block must still close it or
+            # the locked DWG keeps the temp folder from being removed.
+            $docs[$item.key] = $doc
             # Only the temporary copy may be reviewed here: any other document
             # (for example the active drawing after an open timeout) would compare
             # two revisions of an unrelated file.
@@ -7999,7 +8049,6 @@ function Op-Diff {
             }
             $null = Com { $App.ActiveDocument = $doc }
             $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
-            $docs[$item.key] = $doc
             $available[$item.key] = @(Get-DocumentLayoutNames -Document $doc)
         }
 
@@ -8752,17 +8801,42 @@ function Op-Rename {
     (if (vl-catch-all-error-p *dsh-it*)
       (setq *dsh-res* (strcat *dsh-res* (car *dsh-p*) "\tmissing\n"))
       (progn
+        (setq *dsh-err* nil)
         (setq *dsh-rr* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (cadr *dsh-p*))))
-        (if (and (vl-catch-all-error-p *dsh-rr*) (caddr *dsh-p*))
+        (if (vl-catch-all-error-p *dsh-rr*)
           (progn
-            ;; Case-only rename refused because the old name is still taken;
-            ;; rename to a temporary name first, then to the requested case.
-            (setq *dsh-tmp* (strcat (car *dsh-p*) "_dsh_case_tmp"))
-            (setq *dsh-rt* (vl-catch-all-apply 'vla-put-name (list *dsh-it* *dsh-tmp*)))
-            (if (not (vl-catch-all-error-p *dsh-rt*))
-              (setq *dsh-rr* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (cadr *dsh-p*)))))))
+            (setq *dsh-err* (vl-catch-all-error-message *dsh-rr*))
+            (if (caddr *dsh-p*)
+              (progn
+                ;; Case-only rename refused because the old name is still taken;
+                ;; rename to a temporary name first, then to the requested case.
+                (setq *dsh-tmp* (strcat (car *dsh-p*) "_dsh_case_tmp"))
+                (setq *dsh-rt* (vl-catch-all-apply 'vla-put-name (list *dsh-it* *dsh-tmp*)))
+                (if (vl-catch-all-error-p *dsh-rt*)
+                  (setq *dsh-err* (strcat *dsh-err* " (temporary name failed: " (vl-catch-all-error-message *dsh-rt*) ")"))
+                  (progn
+                    (setq *dsh-rr2* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (cadr *dsh-p*))))
+                    (if (vl-catch-all-error-p *dsh-rr2*)
+                      (progn
+                        ;; Put the original name back: a failed case-only rename
+                        ;; must not leave a *_dsh_case_tmp name in the drawing.
+                        (setq *dsh-rb* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (car *dsh-p*))))
+                        (if (vl-catch-all-error-p *dsh-rb*)
+                          (setq *dsh-err* (strcat (vl-catch-all-error-message *dsh-rr2*) "; the temporary name " *dsh-tmp* " could not be rolled back"))
+                          (setq *dsh-err* (strcat (vl-catch-all-error-message *dsh-rr2*) "; the original name was restored"))
+                        )
+                      )
+                      (setq *dsh-err* nil)
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
         (setq *dsh-res* (strcat *dsh-res* (car *dsh-p*) "\t"
-          (if (vl-catch-all-error-p *dsh-rr*) (strcat "ERR " (vl-catch-all-error-message *dsh-rr*)) "ok") "\n")))))
+          (if *dsh-err* (strcat "ERR " *dsh-err*) "ok") "\n"))
+      )))
   *dsh-res*)
 "@
             $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
@@ -10069,12 +10143,13 @@ function Op-Hatch {
         (setq *dsh-h-i* (1+ *dsh-h-i*)))
     )
   )
-  (setvar "HPNAME" __PATTERN__)
-  (setvar "HPSCALE" __SCALE__)
-  (setvar "HPANG" __ANGLE__)
-  (setvar "HPASSOC" 1)
   (if *dsh-h-spaceok*
-    (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (command "_.-HATCH" *dsh-h-pt* "")))))
+    (progn
+      (setvar "HPNAME" __PATTERN__)
+      (setvar "HPSCALE" __SCALE__)
+      (setvar "HPANG" __ANGLE__)
+      (setvar "HPASSOC" 1)
+      (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (command "_.-HATCH" *dsh-h-pt* ""))))))
     (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (error "could not switch AutoCAD to model space for the internal hatch point"))))))
   (setvar "HPNAME" *dsh-h-oldname*)
   (setvar "HPSCALE" *dsh-h-oldscl*)

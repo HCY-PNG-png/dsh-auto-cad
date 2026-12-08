@@ -4042,7 +4042,10 @@ const GB_FRAME_PAPER_MM = {
  */
 function validateCadFrameArgs(args) {
   if (args.insertion !== undefined) assertExactPoint(args.insertion, 'cad_frame insertion', 2)
-  const paperName = args.paper ?? 'A3'
+  // The worker trims and upper-cases `paper`; mirror that here so internal
+  // callers (panel rerun / runTool) are not rejected for "a3" or "A3 " while the
+  // worker would accept them (enum validation of model calls stays canonical).
+  const paperName = String(args.paper ?? 'A3').trim().toUpperCase()
   const size = GB_FRAME_PAPER_MM[paperName]
   if (!size) {
     throw invalidArgument(`cad_frame paper 必须是 A0、A1、A2、A3 或 A4（收到「${paperName}」）。`)

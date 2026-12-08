@@ -412,6 +412,22 @@ async function main() {
   }
   await request('edit', { action: 'delete', handles: [mtextDrawn.created[0].handle] })
 
+  console.log('3m2. cad_query text contains matches visible MTEXT text, not formatting codes (P3)')
+  // A \P line break followed by a phrase used to be swallowed by the format-code
+  // stripper, so a contains search for the phrase reported a false miss.
+  const formattedText = 'A\\P2.公差按GB/T1804-m;备注'
+  const formattedDrawn = await request('draw', {
+    entities: [{ type: 'mtext', position: [0, -45], width: 200, text: formattedText }],
+  })
+  assert(formattedDrawn.created && formattedDrawn.created.length === 1, `formatted MTEXT was not created: ${JSON.stringify(formattedDrawn.failed ?? {})}`)
+  const formattedQuery = await request('query', { what: 'text', contains: '公差按' })
+  assert(
+    formattedQuery.matches.some(row => String(row.handle ?? '') === String(formattedDrawn.created[0].handle)),
+    `cad_query text contains missed the text after a \\P line break: ${JSON.stringify(formattedQuery.matches).slice(0, 300)}`,
+  )
+  assert(formattedQuery.containsMatchesVisibleText === true, 'cad_query text did not report containsMatchesVisibleText')
+  await request('edit', { action: 'delete', handles: [formattedDrawn.created[0].handle] })
+
   console.log('3n. special layout names stay isolated in review (review.lsp wcmatch escape)')
   const specialLayouts = ['A3.1', 'FIG#1']
   for (const name of specialLayouts) {

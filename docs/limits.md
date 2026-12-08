@@ -119,14 +119,14 @@
 - **`cad_query` 的 `refresh` 与文字匹配**：`refresh:true` 现在同时绕过宿主缓存与 worker 内的整图 dump 缓存（工具描述「强制重新查询」成立）；`what:"text"` 的 `contains` 改为匹配**可见文本**（MTEXT 的格式码先剥离），返回 `containsMatchesVisibleText`/`textIsRaw` 说明口径。深翻页仍从头扫描匹配项。
 - **`cad_status` / `cad_ping` 的未打开图纸状态**：AutoCAD 已启动但一张图纸都没打开时返回 `connected:true`、`document:null`（status 带 `note` 与 warning），不再等约 15 秒后报「未连接」。
 - **`cad_file clear`**：`save:true` 且部分图元删不掉时**不保存**，结果带 `partial:true`/`saveSkipped` 并给 warning（避免把半清空的图纸写盘）。
-- **`cad_connect`**：`timeoutSeconds` 限制 5–180 秒，宿主看门狗按同一时限（默认 180s，不再固定 230s）；`visible:false` 对**本次启动**的实例真正生效（已有实例只在 `visible:true` 时强制显示）。显式的 `DSH_AUTO_CAD_SHELL` 选择不再弹 PowerShell 7 提示；指向不存在的路径/非 PowerShell 可执行文件会回退并给出诊断（`host.powershell.forced/reason`）。
+- **`cad_connect`**：`timeoutSeconds` 限制 5–180 秒，宿主看门狗按同一时限（默认 180s，不再固定 230s）；`visible:false` 对**本次启动**的实例真正生效（已有实例只在 `visible:true` 时强制显示）。显式的 `DSH_AUTO_CAD_SHELL` 选择不再弹 PowerShell 7 提示；指向不存在的路径/非 PowerShell 可执行文件会回退，并在 `cad_status` 的 issues 与 `host.powershell.forced` 里给出诊断。
 - **`cad_frame`**：`insertion` 必须恰好 2 项；边距必须有限且非负，左右/上下之和不得超图幅；`titleBlock:true` 时内框宽至少 180 mm（否则中文报错），不会再画出纸外或内框颠倒。
 - **`cad_standard`**：`apply` 会清除文字样式的多余大字体（`applied` 项新增 `oldBig/expectedBig`），未收敛时给具体项 warning；`check` 对**标注样式**只核对存在性（DIMTXT/DIMASZ 等被改坏不会报错），图层颜色比较考虑关闭状态（负颜色索引）。
 - **`cad_fonts`**：`mapping` 的键按「原串/文件名/去扩展名+扩展名」归一化匹配；映射目标字体不存在时写进 `errors`，不再静默回退。
 - **`cad_hatch`**：`point` 模式无论当前活动布局是什么，都切到模型空间创建填充（结束后恢复原布局），内部点按 WCS→UCS 转换，返回 `space:"Model"`；`entmod` 失败会回滚并报错。
 - **`cad_rename`**：仅大小写不同的改名不再被判为 `same` 静默跳过；AutoCAD 拒绝时经临时名重试。
 - **`cad_xref repair`**：成功判定改为「解析后的绝对路径一致」，AutoCAD 规范化存储形式（斜杠/大小写）只给 warning，不再把成功记成 failure。
-- **`cad_part`**：parts 构建器的 warning 会透传给 `warnings`（齿轮 101–120 齿不画齿形、`pressureAngle`/`hubWidth` 只记录等）；`bearing` 的 `balls` 必须是整数且钢球不重叠（过大时自动降球数并 warning）；`shaft` 的键槽必须落在端部倒角以内的有效区间（否则中文报错/自动夹取）；`requirePositive` 只接受数字或纯数字字符串（布尔/数组/对象报错）。
+- **`cad_part`**：parts 构建器的 warning 会透传给 `warnings`（齿轮 101–120 齿不画齿形、`pressureAngle`/`hubWidth` 只记录等）；`bearing` 的 `balls` 必须是 3–40 的整数，端视图下钢球会重叠时直接报错（不自动降球数；默认按 6–12 估算）；`shaft` 的键槽必须落在端部倒角以内的有效区间（否则中文报错/自动夹取）；`requirePositive` 只接受数字或纯数字字符串（布尔/数组/对象报错）。
 - **`gb-templates`**：清单读取会剥离 UTF-8 BOM；模板目录暂时不可达（如网络盘）时保留清单记录不再剪掉；AutoCAD 2025 的模板目录映射修正为 `R25.0`（2026 为 `R25.1`）。
 - **中断恢复的陈旧标记**：recover marker 超过 10 分钟、或 AutoCAD 进程在标记之后才启动时，下一次调用**只清标记不再盲按 Esc/Enter**（提示用 `cad_connect {recover:true}` 手动解卡）；`export_pdf` 每次导出会清理 10 分钟前的 `%TEMP%\dsh-cad-export-*`，临时副本删不掉时 warning 给路径；worker 启动时清理超过 10 分钟的 `dsh-cad-dump-/review-*.txt` 与 `dsh-cad-lisp-*`。
 - **`pdf-render`**：按页面尺寸估算渲染高度，超过 24 MP 像素上限时自动降宽并输出 `WARN`（宿主 30 秒超时仍是最终兜底）。
