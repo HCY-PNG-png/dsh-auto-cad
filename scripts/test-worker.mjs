@@ -370,7 +370,7 @@ async function main() {
   copyFileSync(tempDwg, textCopyPath)
   const textNoSave = await request('text', { paths: [textCopyPath], find: 'WORKER', replace: 'WORKER-2', dryRun: false, save: false })
   const textFile = Array.isArray(textNoSave.files) ? textNoSave.files[0] : null
-  assert(textFile && textFile.saved === false, `cad_text save=false reported ${JSON.stringify(textFile)}`)
+  assert(textFile && textFile.saved === false, `cad_text save=false reported ${JSON.stringify({ file: textFile, failures: textNoSave.failures, warnings: textNoSave.warnings })}`)
   assert(
     Array.isArray(textNoSave.leftOpen) && textNoSave.leftOpen.some(name => /worker-test-textcopy/i.test(String(name))),
     `cad_text save=false closed the modified drawing instead of leaving it open: ${JSON.stringify(textNoSave.leftOpen)}`,
