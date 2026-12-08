@@ -42,7 +42,10 @@ function Save-Choice([string]$value) {
         $dir = Split-Path -Parent $markerPath
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         $payload = [ordered]@{ state = $value; shownAt = (Get-Date).ToString('o') }
-        $payload | ConvertTo-Json | Set-Content -LiteralPath $markerPath -Encoding UTF8
+        # Write without a BOM: the host reads this marker as UTF-8 and a BOM in
+        # front of the JSON makes JSON.parse fail.
+        $json = $payload | ConvertTo-Json
+        [System.IO.File]::WriteAllText($markerPath, $json, $utf8)
     } catch { }
 }
 

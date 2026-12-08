@@ -181,6 +181,9 @@ function readZipDirectory(buffer) {
   if (centralOffset + centralSize > buffer.length) {
     throw new Error('zip 中央目录越界，xlsx 文件可能不完整')
   }
+  if (centralOffset > eocd) {
+    throw new Error('zip 中央目录偏移无效（位于中央目录结尾之后），xlsx 文件可能损坏')
+  }
   const entries = new Map()
   let pointer = centralOffset
   for (let index = 0; index < entryCount; index += 1) {
@@ -195,6 +198,11 @@ function readZipDirectory(buffer) {
     const extraLength = buffer.readUInt16LE(pointer + 30)
     const commentLength = buffer.readUInt16LE(pointer + 32)
     const localOffset = buffer.readUInt32LE(pointer + 42)
+    // Every declared length is attacker-controlled: a central entry whose name /
+    // extra field / comment would run past the file is corrupt, not "just short".
+    if (pointer + 46 + nameLength + extraLength + commentLength > buffer.length) {
+      throw new Error('zip 中央目录条目越界，xlsx 文件可能不完整')
+    }
     if (flags & ZIP_FLAG_ENCRYPTED) {
       throw new Error('xlsx 已加密，请先在 Excel 里取消密码保护再读取')
     }
@@ -206,6 +214,14 @@ function readZipDirectory(buffer) {
     }
     const name = buffer.toString('utf8', pointer + 46, pointer + 46 + nameLength)
     if (name && !name.endsWith('/')) {
+      // Two entries with the same name make "which file do I read" ambiguous
+      // (the last one used to win silently). Excel never writes duplicates.
+      if (entries.has(name)) {
+        throw new Error(`xlsx 里有重复的压缩包条目「${name}」，文件可能损坏或被篡改`)
+      }
+      if (localOffset + 30 > buffer.length) {
+        throw new Error(`zip 条目偏移越界：${name}（文件可能被截断）`)
+      }
       entries.set(name, { name, method, compressedSize, uncompressedSize, localOffset })
     }
     pointer += 46 + nameLength + extraLength + commentLength

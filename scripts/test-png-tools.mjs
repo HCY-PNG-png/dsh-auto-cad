@@ -88,8 +88,28 @@ function makePng({ width, height, colorType, bitDepth = 8, interlace = 0, raw, p
   return Buffer.concat(parts)
 }
 
-function paeth(a, b, c) {
-  const p = a + b - c
+/**
+ * Build a PNG whose IDAT payload is supplied verbatim (already-deflated), so a
+ * test can forge a bomb / a truncated deflate stream that makePng() cannot.
+ */
+function makePngWithIdat({ width, height, colorType, bitDepth = 8, interlace = 0, compressed }) {
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = bitDepth
+  ihdr[9] = colorType
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = interlace
+  return Buffer.concat([
+    PNG_SIGNATURE,
+    chunk('IHDR', ihdr),
+    chunk('IDAT', compressed),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+function paeth(a, b, c) {  const p = a + b - c
   const pa = Math.abs(p - a)
   const pb = Math.abs(p - b)
   const pc = Math.abs(p - c)
@@ -411,7 +431,81 @@ test('round-trip and malformed input errors', () => {
   assert.throws(() => encodePng({ width: 8, height: 6, data: 'nope' }), /must be a Buffer or Uint8Array/)
 })
 
-// ----------------------------------------------------------- 8. performance
+// ------------------------------------------- 8. decompression / pixel limits
+
+test('decodePng rejects absurd IHDR dimensions before inflating (pixel cap)', () => {
+  // 8193x8193 = 67,141,249 pixels > 64M pixel cap. The IDAT is one byte, so only
+  // the header check can reject this in bounded time/memory.
+  const huge = makePng({ width: 8193, height: 8193, colorType: 2, raw: Buffer.from([0]) })
+  const started = Date.now()
+  assert.throws(
+    () => decodePng(huge),
+    (error) => {
+      assert.match(error.message, /像素数过多/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+  assert.ok(Date.now() - started < 1000, 'header rejection is immediate')
+  // readPngInfo only reads the header, so it still reports the forged size.
+  assert.deepEqual(readPngInfo(huge), { width: 8193, height: 8193, bitDepth: 8, colorType: 2, interlace: 0 })
+})
+
+test('decodePng caps IDAT inflate at the size the IHDR declares (zip bomb)', () => {
+  // 2 MiB of zeros compresses to ~2 KiB; the IHDR claims a 8x6 RGB image, whose
+  // decoded size is 6*(8*3+1)=150 bytes. Without maxOutputLength the inflate
+  // would allocate the whole 2 MiB before the size check.
+  const bomb = makePng({ width: 8, height: 6, colorType: 2, raw: Buffer.alloc(2 * 1024 * 1024) })
+  assert.ok(bomb.length < 100 * 1024, `bomb fixture is small (${bomb.length} bytes)`)
+  const started = Date.now()
+  assert.throws(
+    () => decodePng(bomb),
+    (error) => {
+      assert.match(error.message, /压缩炸弹|超过声明尺寸/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+  assert.ok(Date.now() - started < 3000, 'inflate stops early instead of expanding 2 MiB')
+})
+
+test('decodePng reports a truncated IDAT deflate stream', () => {
+  const width = 8
+  const height = 6
+  const raw = filterScanlines(gradient(width, height), width, height, 3, [0])
+  const compressed = deflateSync(raw)
+  const truncated = makePngWithIdat({
+    width,
+    height,
+    colorType: 2,
+    compressed: compressed.subarray(0, Math.floor(compressed.length / 2)),
+  })
+  assert.throws(() => decodePng(truncated), /could not be decompressed/i)
+})
+
+test('encodePng and cropPng enforce the pixel cap before allocating pixels', () => {
+  assert.throws(
+    () => encodePng({ width: 8193, height: 8193, data: Buffer.alloc(0) }),
+    (error) => {
+      assert.match(error.message, /像素数过多/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+  assert.throws(() => encodePng({ width: 65535, height: 65535, data: Buffer.alloc(0) }), /像素数过多/)
+
+  const png = encodePng({ width: 8, height: 6, data: gradient(8, 6) })
+  assert.throws(() => cropPng(png, { x: 0, y: 0, width: 8193, height: 8193 }), /像素数过多/)
+  // Out-of-bounds rectangles are still reported against the real source size.
+  assert.throws(() => cropPng(png, { x: 7, y: 0, width: 2, height: 2 }), /exceeds image 8x6/)
+
+  // Normal images are unaffected by the new caps.
+  const decoded = decodePng(png)
+  assert.equal(decoded.width, 8)
+  assert.equal(decoded.height, 6)
+})
+
+// ----------------------------------------------------------- 9. performance
 
 test('performance sanity: 3840x2160 decode and encode each under 5 s', () => {
   const width = 3840

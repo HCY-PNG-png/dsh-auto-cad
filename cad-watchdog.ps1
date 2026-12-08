@@ -81,11 +81,11 @@ function Test-Once {
                 } catch { }
             }
             if (-not $clicked) {
-                try {
-                    $pattern = $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
-                    $pattern.Close()
-                    $clicked = $true
-                } catch { }
+                # No explicit OK/Yes button was found. Closing the window through
+                # WindowPattern is deliberately NOT attempted: it also dismisses
+                # dialogs this watchdog does not understand (possibly discarding
+                # the user's choice), so only log and leave the dialog alone.
+                Add-Content -LiteralPath $LogFile -Value "$(Get-Date -Format o) skipped AutoCAD dialog pid=$processId (no explicit OK button) text=$joined" -Encoding UTF8
             }
             if ($clicked) {
                 $dismissed += 1

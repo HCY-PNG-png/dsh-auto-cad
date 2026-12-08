@@ -5,6 +5,17 @@ param(
     [int]$Width = 1200
 )
 $ErrorActionPreference = 'Stop'
+# Bounds are enforced here as well as in the host: an extreme width makes the
+# WinRT renderer allocate a huge bitmap and get killed by the caller's timeout.
+if ($Page -lt 1) { throw "Page must be 1 or greater (got $Page)" }
+if ($Width -lt 200 -or $Width -gt 4000) { throw "Width must be between 200 and 4000 pixels (got $Width)" }
+# A failed render must not leave a half-written PNG (or a stale one) behind.
+trap {
+    try { Remove-Item -LiteralPath $OutputPath -Force -ErrorAction SilentlyContinue } catch { }
+    # Re-throw the original error record: a bare "throw" here would replace the
+    # message with "ScriptHalted" and hide the real reason from the caller.
+    throw $_
+}
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
@@ -53,4 +64,28 @@ try {
 } finally {
     $document = $null
 }
+# Verify what was rendered before the host renames it into the preview cache: a
+# failed/partial render must never become the cached PNG.
+$maxBytes = 64 * 1024 * 1024
+$rendered = $null
+try { $rendered = Get-Item -LiteralPath $OutputPath -ErrorAction Stop } catch { throw "the rendered PNG was not written: $OutputPath" }
+if ($rendered.Length -le 0) { throw "the rendered PNG is empty: $OutputPath" }
+if ($rendered.Length -gt $maxBytes) { throw ("the rendered PNG is larger than the 64 MiB limit (" + $rendered.Length + " bytes); request a smaller width") }
+$signature = New-Object byte[] 8
+$signatureRead = 0
+$stream = $null
+try {
+    $stream = [System.IO.File]::OpenRead($OutputPath)
+    $signatureRead = $stream.Read($signature, 0, $signature.Length)
+} finally {
+    if ($null -ne $stream) { $stream.Dispose() }
+}
+$expected = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+$isPng = ($signatureRead -eq 8)
+if ($isPng) {
+    for ($i = 0; $i -lt 8; $i++) {
+        if ($signature[$i] -ne $expected[$i]) { $isPng = $false; break }
+    }
+}
+if (-not $isPng) { throw "the rendered file is not a PNG (bad signature): $OutputPath" }
 Write-Output ("OK " + $Page + " " + $Width)

@@ -4,6 +4,15 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  # The AutoCAD integration test needs a runner with AutoCAD 2026 installed, so
+  # it never runs automatically: dispatch this workflow with integration=true on
+  # such a runner. Normal pushes/PRs stay fully offline.
+  workflow_dispatch:
+    inputs:
+      integration:
+        description: 'Run the AutoCAD worker integration test (DSH_AUTO_CAD_IT=1; needs AutoCAD 2026)'
+        type: boolean
+        default: false
 
 jobs:
   offline-tests:
@@ -21,19 +30,193 @@ jobs:
       # npm cache cannot be enabled here; keep the install step for future ones.
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-      - name: Syntax checks
+      - name: JavaScript syntax checks
         shell: pwsh
         run: |
-          node --check index.js
-          node --check client.js
-          node --check scripts/release.mjs
-          $errors = $null
-          $tokens = $null
-          $null = [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path 'cad-worker.ps1'), [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error ("{0}:{1} {2}" -f $_.Extent.StartLineNumber, $_.Extent.StartColumnNumber, $_.Message) }
-            exit 1
+          $files = @(
+            'index.js',
+            'client.js',
+            'scripts/release.mjs',
+            'scripts/test-release.mjs'
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Write-Host "::error::missing JavaScript file: $file"
+              exit 1
+            }
+            node --check $file
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Offline tests
         run: npm test
+      # The release helper is driven by scripts/test-release.mjs (pure/injected
+      # helpers only, no git/npm/network); run it explicitly until it is part of
+      # the test:offline chain in package.json.
+      - name: Release helper unit tests
+        run: node scripts/test-release.mjs
+
+  powershell-syntax:
+    # All worker/helper scripts must parse under both the Windows PowerShell 5.1
+    # that ships with Windows (the plugin invokes powershell.exe) and PowerShell 7,
+    # and stay ASCII-only so a non-ASCII literal cannot get mangled by either.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell syntax checks (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $files = @(
+            'cad-worker.ps1',
+            'gb-uninstall-prompt.ps1',
+            'cad-watchdog.ps1',
+            'pdf-render.ps1',
+            'notify-pwsh7.ps1'
+          )
+          $failed = $false
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Write-Host "::error::missing PowerShell file: $file"
+              $failed = $true
+              continue
+            }
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $file).Path, [ref]$tokens, [ref]$parseErrors)
+            if (($null -ne $parseErrors) -and ($parseErrors.Count -gt 0)) {
+              foreach ($parseError in $parseErrors) {
+                $line = $parseError.Extent.StartLineNumber
+                $column = $parseError.Extent.StartColumnNumber
+                Write-Host "::error file=$file,line=$line,col=$column::$($parseError.Message)"
+              }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "Windows PowerShell 5.1 parsed $($files.Count) file(s) with 0 errors."
+      - name: PowerShell syntax checks (PowerShell 7)
+        shell: pwsh
+        run: |
+          $files = @(
+            'cad-worker.ps1',
+            'gb-uninstall-prompt.ps1',
+            'cad-watchdog.ps1',
+            'pdf-render.ps1',
+            'notify-pwsh7.ps1'
+          )
+          $failed = $false
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Write-Host "::error::missing PowerShell file: $file"
+              $failed = $true
+              continue
+            }
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $file).Path, [ref]$tokens, [ref]$parseErrors)
+            if (($null -ne $parseErrors) -and ($parseErrors.Count -gt 0)) {
+              foreach ($parseError in $parseErrors) {
+                $line = $parseError.Extent.StartLineNumber
+                $column = $parseError.Extent.StartColumnNumber
+                Write-Host "::error file=$file,line=$line,col=$column::$($parseError.Message)"
+              }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "PowerShell 7 parsed $($files.Count) file(s) with 0 errors."
+      - name: PowerShell/LISP sources are ASCII-only
+        shell: pwsh
+        run: |
+          # gb-uninstall-prompt.ps1 is the one deliberate exception: it shows a
+          # Chinese WinForms dialog, so it is UTF-8 *with* BOM (checked below).
+          # Everything the AutoCAD worker loads (worker/watchdog/pdf-render/
+          # notify + the LISP dumps) must stay pure ASCII.
+          $files = @(
+            'cad-worker.ps1',
+            'cad-watchdog.ps1',
+            'pdf-render.ps1',
+            'notify-pwsh7.ps1',
+            'dump.lsp',
+            'review.lsp'
+          )
+          $failed = $false
+          foreach ($file in $files) {
+            if (-not (Test-Path -LiteralPath $file)) {
+              Write-Host "::error::missing source file: $file"
+              $failed = $true
+              continue
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)
+            for ($index = 0; $index -lt $bytes.Length; $index++) {
+              if ($bytes[$index] -ge 128) {
+                $byte = '{0:X2}' -f $bytes[$index]
+                Write-Host "::error file=$file::$file is not ASCII-only (byte 0x$byte at offset $index). Use an ASCII error code/message and map it to Chinese on the host side."
+                $failed = $true
+                break
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "All PowerShell/LISP sources are ASCII-only."
+
+      - name: Uninstall prompt keeps a UTF-8 BOM (Chinese dialog text)
+        shell: pwsh
+        run: |
+          # gb-uninstall-prompt.ps1 is started with `powershell.exe -File` on
+          # machines that may only have Windows PowerShell 5.1, which decodes a
+          # BOM-less script as ANSI and would mangle the Chinese dialog text.
+          # The file therefore must keep a UTF-8 BOM instead of being ASCII-only.
+          $file = 'gb-uninstall-prompt.ps1'
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)
+          $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+          if (-not $hasBom) {
+            Write-Host "::error file=$file::$file must start with a UTF-8 BOM (it contains Chinese dialog text and is run by Windows PowerShell 5.1)."
+            exit 1
+          }
+          Write-Host "$file keeps its UTF-8 BOM."
+
+  autocad-integration:
+    # Manual only: workflow_dispatch with integration=true. GitHub-hosted runners
+    # do not have AutoCAD, so the detection step skips the test with a clear
+    # notice instead of a confusing failure; run it on a self-hosted runner with
+    # AutoCAD 2026 to actually execute the worker integration suite.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.integration == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Detect AutoCAD
+        id: autocad
+        shell: pwsh
+        run: |
+          $available = 'false'
+          try {
+            $progId = Get-ItemProperty -Path 'Registry::HKEY_CLASSES_ROOT\AutoCAD.Application' -ErrorAction Stop
+            if ($null -ne $progId) { $available = 'true' }
+          } catch {
+            $available = 'false'
+          }
+          "available=$available" >> $env:GITHUB_OUTPUT
+          if ($available -ne 'true') {
+            Write-Host "::notice::SKIP - AutoCAD is not installed on this runner (no AutoCAD.Application COM ProgID). The AutoCAD integration test was not run; use a self-hosted Windows runner with AutoCAD 2026."
+          } else {
+            Write-Host "AutoCAD COM ProgID detected; the integration test requires AutoCAD 2026."
+          }
+      - name: AutoCAD integration test
+        if: ${{ steps.autocad.outputs.available == 'true' }}
+        env:
+          DSH_AUTO_CAD_IT: '1'
+          # Lets test-worker.mjs skip the export_pdf/plot step so no PDF reader
+          # window can block the runner.
+          DSH_AUTO_CAD_IT_NO_PLOT: '1'
+        run: npm run test:integration
+      - name: Explain the integration skip
+        if: ${{ steps.autocad.outputs.available != 'true' }}
+        shell: pwsh
+        run: |
+          Write-Host "SKIP - AutoCAD is unavailable on this runner, so DSH_AUTO_CAD_IT=1 npm run test:integration was not executed."
+          Write-Host "Re-run this workflow on a self-hosted Windows runner with AutoCAD 2026 installed: Actions -> ci -> Run workflow -> integration=true."

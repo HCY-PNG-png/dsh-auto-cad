@@ -24,16 +24,70 @@ try {
     exit 0
 }
 
-$files = @()
+# Only files recorded in the manifest may be deleted, and only when the path is
+# still inside a template folder this plugin installed into AND the content is
+# byte-identical to what was copied. The manifest lives in a user-writable
+# folder, so path containment, the template file name and the hash are all
+# verified here: a tampered or rolled-back manifest must never make this script
+# delete a file outside the template folders.
+function Get-NormalizedDirectory([string]$Path) {
+    try { return ([System.IO.Path]::GetFullPath($Path).TrimEnd('\') + '\') } catch { return '' }
+}
+
+$allowedRoots = New-Object System.Collections.Generic.List[string]
 foreach ($install in @($data.installs)) {
-    foreach ($file in @($install.files)) {
-        if ($file -and $file.path -and (Test-Path -LiteralPath $file.path)) { $files += $file }
+    $root = ''
+    try { $root = [string]$install.templateDir } catch { $root = '' }
+    if ($root) {
+        $normalized = Get-NormalizedDirectory $root
+        if ($normalized) { $allowedRoots.Add($normalized) }
     }
 }
-if ($files.Count -eq 0) { exit 0 }
+$legacyRoot = ''
+try { $legacyRoot = [string]$data.templateDir } catch { $legacyRoot = '' }
+if ($legacyRoot) {
+    $normalized = Get-NormalizedDirectory $legacyRoot
+    if ($normalized) { $allowedRoots.Add($normalized) }
+}
+
+function Test-AllowedTemplatePath([string]$FilePath) {
+    if (-not $FilePath) { return $false }
+    $full = ''
+    try { $full = [System.IO.Path]::GetFullPath($FilePath) } catch { return $false }
+    if (-not [System.IO.Path]::IsPathRooted($full)) { return $false }
+    # The plugin only installs GB standard sheet templates; never delete anything
+    # else even if the manifest names it.
+    $leaf = [System.IO.Path]::GetFileName($full)
+    if ($leaf -notmatch '^GB-A[0-9]+\.dwt$') { return $false }
+    if ($allowedRoots.Count -gt 0) {
+        foreach ($root in $allowedRoots) {
+            if ($full.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
+    # No templateDir recorded (old or damaged manifest): fall back to requiring
+    # an absolute path that really lives in a folder named "templates".
+    return (($full.Replace('/', '\')) -match '(?i)\\templates\\')
+}
+
+$files = @()
+$refused = 0
+foreach ($install in @($data.installs)) {
+    foreach ($file in @($install.files)) {
+        if (-not $file) { continue }
+        $filePath = ''
+        try { $filePath = [string]$file.path } catch { $filePath = '' }
+        if (-not $filePath) { continue }
+        if (-not (Test-AllowedTemplatePath $filePath)) { $refused += 1; continue }
+        if (Test-Path -LiteralPath $filePath) { $files += $file }
+    }
+}
+if ($files.Count -eq 0 -and $refused -eq 0) { exit 0 }
 
 $delete = $false
-if ($TestResponse -eq 'Keep') {
+if ($files.Count -eq 0) {
+    $delete = $false
+} elseif ($TestResponse -eq 'Keep') {
     $delete = $false
 } elseif ($TestResponse -eq 'Delete') {
     $delete = $true
@@ -53,35 +107,52 @@ $removed = 0
 $kept = 0
 if ($delete) {
     foreach ($file in $files) {
-        $current = (Get-FileHash -LiteralPath $file.path -Algorithm SHA256).Hash
-        if ($current -and $current -eq $file.sha256) {
-            Remove-Item -LiteralPath $file.path -Force
-            $removed += 1
+        $filePath = [string]$file.path
+        $current = ''
+        try { $current = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $current = '' }
+        if ($current -and $file.sha256 -and $current -eq [string]$file.sha256) {
+            try {
+                Remove-Item -LiteralPath $filePath -Force -ErrorAction Stop
+                $removed += 1
+            } catch {
+                # A failed delete must not count as removed (the old version
+                # reported success under $ErrorActionPreference='SilentlyContinue').
+                $kept += 1
+            }
         } else {
             $kept += 1
         }
     }
 }
 
-# Keep manifest records for files that still exist; remove the manifest when
-# nothing installed by the plugin remains.
+# Keep manifest records for files that still exist inside a recorded template
+# folder; drop anything else (including entries a corrupted manifest pointed
+# outside). Remove the manifest when nothing installed by the plugin remains.
 $remainingInstalls = @()
 foreach ($install in @($data.installs)) {
     $remainingFiles = @()
     foreach ($file in @($install.files)) {
-        if ($file -and $file.path -and (Test-Path -LiteralPath $file.path)) { $remainingFiles += $file }
+        if (-not $file) { continue }
+        $filePath = ''
+        try { $filePath = [string]$file.path } catch { $filePath = '' }
+        if (-not $filePath) { continue }
+        if (-not (Test-AllowedTemplatePath $filePath)) { continue }
+        if (Test-Path -LiteralPath $filePath) { $remainingFiles += $file }
     }
     if ($remainingFiles.Count -gt 0) {
         $install.files = $remainingFiles
         $remainingInstalls += $install
     }
 }
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 if ($remainingInstalls.Count -gt 0) {
     $data.installs = $remainingInstalls
-    $data | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Manifest -Encoding UTF8
+    $json = $data | ConvertTo-Json -Depth 8
+    [System.IO.File]::WriteAllText($Manifest, $json, $utf8NoBom)
 } else {
-    Remove-Item -LiteralPath $Manifest -Force
+    Remove-Item -LiteralPath $Manifest -Force -ErrorAction SilentlyContinue
 }
 
 $log = Join-Path $env:TEMP 'dsh-auto-cad-gb-uninstall.log'
-"$(Get-Date -Format o) delete=$delete removed=$removed kept=$kept" | Add-Content -LiteralPath $log -Encoding UTF8
+$logLine = "$(Get-Date -Format o) delete=$delete removed=$removed kept=$kept refused=$refused" + [Environment]::NewLine
+try { [System.IO.File]::AppendAllText($log, $logLine, $utf8NoBom) } catch { }

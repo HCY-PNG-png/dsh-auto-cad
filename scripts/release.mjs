@@ -42,6 +42,12 @@ const changelogPath = path.join(root, 'CHANGELOG.md')
 
 const readmePath = path.join(root, 'README.md')
 
+/** Invalid CLI input/config; the CLI reports it verbatim, tests catch it. */
+class UsageError extends Error {}
+
+const isDirectRun = Boolean(process.argv[1])
+  && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+
 /** Collect the version numbers advertised in README.md (badge + tagline + section). */
 function readmeVersionMarks() {
   if (!existsSync(readmePath)) return []
@@ -85,7 +91,7 @@ function syncReadmeVersion(targetText) {
   return true
 }
 
-const FLAGS = {
+const DEFAULT_FLAGS = {
   yes: false,
   dryRun: false,
   skipTests: false,
@@ -101,32 +107,54 @@ const FLAGS = {
   remoteGiven: false,
 }
 
-const positional = []
-for (const arg of process.argv.slice(2)) {
-  if (arg === '--yes' || arg === '-y') FLAGS.yes = true
-  else if (arg === '--dry-run') FLAGS.dryRun = true
-  else if (arg === '--skip-tests') FLAGS.skipTests = true
-  else if (arg === '--integration') FLAGS.integration = true
-  else if (arg === '--no-push') FLAGS.noPush = true
-  else if (arg === '--no-release') FLAGS.noRelease = true
-  else if (arg === '--resume') FLAGS.resume = true
-  else if (arg === '--current') FLAGS.current = true
-  else if (arg === '--allow-missing-changelog') FLAGS.allowMissingChangelog = true
-  else if (arg === '--verify-download') FLAGS.verifyDownload = true
-  else if (arg === '--keep-tarball') FLAGS.keepTarball = true
-  else if (arg.startsWith('--remote=')) {
-    FLAGS.remoteGiven = true
-    FLAGS.remote = arg.slice('--remote='.length).trim()
-  } else if (arg.startsWith('-')) fail(`未知参数：${arg}`)
-  else positional.push(arg)
+/**
+ * Parse CLI arguments without side effects (no git/npm/network/process.exit) so
+ * the parser itself can be covered by scripts/test-release.mjs. Invalid input
+ * throws a UsageError; the CLI wrapper reports it with fail().
+ */
+function parseArgs(argv) {
+  const flags = { ...DEFAULT_FLAGS }
+  const positional = []
+  for (const arg of argv) {
+    if (arg === '--yes' || arg === '-y') flags.yes = true
+    else if (arg === '--dry-run') flags.dryRun = true
+    else if (arg === '--skip-tests') flags.skipTests = true
+    else if (arg === '--integration') flags.integration = true
+    else if (arg === '--no-push') flags.noPush = true
+    else if (arg === '--no-release') flags.noRelease = true
+    else if (arg === '--resume') flags.resume = true
+    else if (arg === '--current') flags.current = true
+    else if (arg === '--allow-missing-changelog') flags.allowMissingChangelog = true
+    else if (arg === '--verify-download') flags.verifyDownload = true
+    else if (arg === '--keep-tarball') flags.keepTarball = true
+    else if (arg.startsWith('--remote=')) {
+      flags.remoteGiven = true
+      flags.remote = arg.slice('--remote='.length).trim()
+    } else if (arg.startsWith('-')) throw new UsageError(`未知参数：${arg}`)
+    else positional.push(arg)
+  }
+  // `--remote=` with an empty value used to fall through to "all remotes", which
+  // silently published to every host. An explicitly empty remote is an input
+  // error, not a request for the default.
+  if (flags.remoteGiven && !flags.remote) {
+    throw new UsageError('--remote 需要一个远端名（例如 --remote=origin）；传空值不会再默认发布到所有远端')
+  }
+  if (flags.dryRun) flags.yes = false
+  return { flags, positional }
 }
-// `--remote=` with an empty value used to fall through to "all remotes", which
-// silently published to every host. An explicitly empty remote is an input
-// error, not a request for the default.
-if (FLAGS.remoteGiven && !FLAGS.remote) {
-  fail('--remote 需要一个远端名（例如 --remote=origin）；传空值不会再默认发布到所有远端')
+
+// CLI state. The module is imported by scripts/test-release.mjs to exercise the
+// pure helpers, so argv parsing happens on a direct run only.
+let FLAGS = { ...DEFAULT_FLAGS }
+let positional = []
+if (isDirectRun) {
+  try {
+    ({ flags: FLAGS, positional } = parseArgs(process.argv.slice(2)))
+  } catch (error) {
+    if (error instanceof UsageError) fail(error.message)
+    throw error
+  }
 }
-if (FLAGS.dryRun) FLAGS.yes = false
 
 const isWindows = process.platform === 'win32'
 
@@ -147,6 +175,10 @@ function sh(command, args, options = {}) {
     encoding: 'utf8',
     stdio: options.stdio ?? 'pipe',
     shell: options.shell ?? false,
+    // Used by npmRun on Windows: the whole `cmd.exe /d /s /c <commandLine>`
+    // command line is passed as one verbatim argument (see quoteCommandArg), so
+    // libuv must not quote it a second time (audit #114).
+    windowsVerbatimArguments: options.windowsVerbatimArguments ?? false,
     env: { ...process.env, ...(options.env ?? {}) },
   })
   if (result.error) throw result.error
@@ -159,16 +191,44 @@ function sh(command, args, options = {}) {
   return (result.stdout ?? '').trim()
 }
 
+/**
+ * Quote one argument for a `cmd.exe /d /s /c <commandLine>` command line.
+ *
+ * The command line is handed to spawnSync as a single argv entry with
+ * `windowsVerbatimArguments: true`, so libuv must not quote it again — that
+ * second quoting pass is what corrupted `npm pack` arguments on machines whose
+ * TEMP/user directory contains a space (audit #114). We quote per cmd rules
+ * ourselves: only arguments cmd would split or interpret are wrapped in double
+ * quotes. cmd has no escape for a double quote inside the quoted form, so reject
+ * it instead of silently corrupting the argument (release.mjs never builds npm
+ * arguments from free-form text, so this is a defensive branch only).
+ */
 function quoteCommandArg(value) {
   const text = String(value)
-  return /[\s"&|<>^]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+  if (!/[\s"&|<>^()]/.test(text)) return text
+  if (text.includes('"')) throw new UsageError(`参数里不能包含双引号（无法安全地传给 cmd.exe）：${text}`)
+  return `"${text}"`
 }
 
-/** Run npm without relying on shell:true (Node warns about unescaped args). */
+/** The `npm.cmd ...` command line npmRun hands to cmd.exe on Windows. */
+function npmCommandLine(args) {
+  return ['npm.cmd', ...args].map(quoteCommandArg).join(' ')
+}
+
+/**
+ * Run npm without relying on shell:true (Node warns about unescaped args).
+ *
+ * On Windows npm is a .cmd shim, so cmd.exe has to resolve it; the command line
+ * is passed verbatim with our own quoting so a TEMP path containing spaces
+ * survives (spawnSync without windowsVerbatimArguments would add a second,
+ * incompatible quoting layer).
+ */
 function npmRun(args, options = {}) {
   if (isWindows) {
-    const commandLine = ['npm.cmd', ...args].map(quoteCommandArg).join(' ')
-    return sh(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', commandLine], options)
+    return sh(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', npmCommandLine(args)], {
+      ...options,
+      windowsVerbatimArguments: true,
+    })
   }
   return sh('npm', args, options)
 }
@@ -195,7 +255,7 @@ function bumpVersion(current, spec) {
   if (spec === 'patch') return [current[0], current[1], current[2] + 1]
   const explicit = semver(spec)
   if (explicit) return explicit
-  fail(`版本参数必须是 patch / minor / major 或 X.Y.Z（收到：${spec}）`)
+  throw new UsageError(`版本参数必须是 patch / minor / major 或 X.Y.Z（收到：${spec}）`)
 }
 
 /** CHANGELOG section (heading + body) for one version, or null. */
@@ -289,10 +349,16 @@ function cnbToken() {
 /**
  * Every supported GitHub/CNB remote becomes one release target. The same repo
  * reachable through two remotes is only released once.
+ *
+ * `remotes`/`options.remote`/`options.tokens` are injectable so the remote
+ * selection (including `--remote=<name>`) can be tested without real git
+ * remotes or real credentials.
  */
-function detectTargets() {
+function detectTargets(remotes = listRemotes(), options = {}) {
+  const remoteFilter = options.remote ?? FLAGS.remote
+  const tokens = options.tokens ?? {}
   const targets = []
-  for (const remote of listRemotes()) {
+  for (const remote of remotes) {
     const github = githubSlug(remote.url)
     const cnb = cnbSlug(remote.url)
     if (github) {
@@ -302,7 +368,7 @@ function detectTargets() {
         label: `GitHub ${github.owner}/${github.repo}`,
         apiBase: `https://api.github.com/repos/${github.owner}/${github.repo}`,
         webUrl: `https://github.com/${github.owner}/${github.repo}`,
-        token: githubToken(),
+        token: tokens.github ?? githubToken(),
         remoteTag: false,
         pushed: false,
         release: null,
@@ -316,7 +382,7 @@ function detectTargets() {
         label: `CNB ${cnb.path}`,
         apiBase: `https://api.cnb.cool/${cnb.path}`,
         webUrl: `https://cnb.cool/${cnb.path}`,
-        token: cnbToken(),
+        token: tokens.cnb ?? cnbToken(),
         remoteTag: false,
         pushed: false,
         release: null,
@@ -333,14 +399,14 @@ function detectTargets() {
     seen.add(key)
     unique.push(target)
   }
-  if (FLAGS.remote) {
-    const filtered = unique.filter(target => target.remote === FLAGS.remote)
+  if (remoteFilter) {
+    const filtered = unique.filter(target => target.remote === remoteFilter)
     if (filtered.length === 0) {
-      fail(`远程 ${FLAGS.remote} 不是 GitHub/CNB 仓库，或该远程不存在（可用：${unique.map(target => target.remote).join(', ') || '无'}）`)
+      throw new UsageError(`远程 ${remoteFilter} 不是 GitHub/CNB 仓库，或该远程不存在（可用：${unique.map(target => target.remote).join(', ') || '无'}）`)
     }
     return filtered
   }
-  if (unique.length === 0) fail('没有检测到 GitHub 或 CNB 远程，先 git remote add ...')
+  if (unique.length === 0) throw new UsageError('没有检测到 GitHub 或 CNB 远程，先 git remote add ...')
   return unique
 }
 
@@ -516,12 +582,18 @@ async function collectState() {
   const targetText = formatVersion(target)
   const tagName = `v${targetText}`
 
+  // The release-note fallback uses `git log <previousTag>..HEAD`. The tag for the
+  // new version is created later in main(), so looking the tag up there already
+  // returns the tag being released and the range is always empty (audit #115).
+  const previousTag = latestTag()
+
   const state = {
     currentText,
     current,
     target,
     targetText,
     tagName,
+    previousTag,
     pkg,
     branch: '',
     dirty: [],
@@ -600,7 +672,12 @@ function printPlan(state) {
   log(lines.join('\n'))
 }
 
-function printIssues(state) {
+/**
+ * Preflight issues. `flags`/`logger` are injectable so scripts/test-release.mjs
+ * can assert the CHANGELOG fallback and other input guards offline, without
+ * running the real release.
+ */
+function printIssues(state, flags = FLAGS, logger = log) {
   const errors = []
   const warnings = []
 
@@ -610,23 +687,23 @@ function printIssues(state) {
   if (state.branch !== 'master' && state.branch !== 'main') {
     warnings.push(`当前分支是 ${state.branch}，不是 master/main（照常推送该分支）`)
   }
-  if (!FLAGS.resume && state.localTag) errors.push(`本地已存在标签 ${state.tagName}`)
-  if (!FLAGS.resume) {
+  if (!flags.resume && state.localTag) errors.push(`本地已存在标签 ${state.tagName}`)
+  if (!flags.resume) {
     for (const target of state.targets) {
       if (target.remoteTag) errors.push(`远程 ${target.remote} 已存在标签 ${state.tagName}（${target.label}）`)
     }
   }
   const anyRemoteTag = state.targets.some(target => target.remoteTag)
-  if (FLAGS.resume && !state.localTag && !anyRemoteTag) {
+  if (flags.resume && !state.localTag && !anyRemoteTag) {
     errors.push(`--resume 需要 ${state.tagName} 标签已存在于本地或任一远程，但都没找到`)
   }
-  if (!state.changelog && !FLAGS.allowMissingChangelog && !FLAGS.resume) {
+  if (!state.changelog && !flags.allowMissingChangelog && !flags.resume) {
     errors.push(`CHANGELOG.md 里没有 "## v${state.targetText}" 段落：先写好并提交（或用 --allow-missing-changelog）`)
   }
-  if (!state.changelog && FLAGS.allowMissingChangelog) {
+  if (!state.changelog && flags.allowMissingChangelog) {
     warnings.push(`CHANGELOG 缺少 v${state.targetText}，发布说明将回退到 git log`)
   }
-  if (!FLAGS.noRelease && !FLAGS.noPush) {
+  if (!flags.noRelease && !flags.noPush) {
     // A Release that cannot be created is not a warning: the whole point of
     // `--yes` without --no-release is that every detected host gets one. Fail
     // the preflight before the push instead of reporting success at the end.
@@ -639,13 +716,15 @@ function printIssues(state) {
   for (const target of state.targets) {
     if (target.remoteTagError) warnings.push(`${target.label} 远端标签查询失败：${target.remoteTagError}`)
   }
-  const previousTag = latestTag()
-  if (previousTag && !FLAGS.resume) {
+  // Collected before the tag for the target version exists; using latestTag()
+  // here would be the same tag on a resumed run (see collectState / audit #115).
+  const previousTag = state.previousTag ?? ''
+  if (previousTag && !flags.resume) {
     const previous = semver(previousTag.replace(/^v/, ''))
     if (previous && compareVersions(state.current, previous) !== 0) {
       warnings.push(`package.json 版本 ${state.currentText} 与最近标签 ${previousTag} 不一致（发版前应已同步）`)
     }
-    if (FLAGS.current && previous && compareVersions(state.current, previous) <= 0) {
+    if (flags.current && previous && compareVersions(state.current, previous) <= 0) {
       errors.push(`--current 要求 package.json 版本 ${state.currentText} 高于最近标签 ${previousTag}`)
     }
   }
@@ -657,7 +736,7 @@ function printIssues(state) {
     const mismatched = [...new Set(readmeMarks)].filter(mark => mark !== state.targetText)
     if (mismatched.length > 0) {
       const listed = mismatched.map(mark => `v${mark}`).join('、')
-      if (FLAGS.current || FLAGS.resume) {
+      if (flags.current || flags.resume) {
         errors.push(`README.md 版本标记（${listed}）与目标版本 v${state.targetText} 不一致；--current/--resume 不改 README，请先更新 README 并提交，或改用普通发版（会自动同步）`)
       } else {
         warnings.push(`README.md 版本标记（${[...new Set(readmeMarks)].map(mark => `v${mark}`).join('、')}）将在发版提交时自动同步为 v${state.targetText}`)
@@ -666,13 +745,13 @@ function printIssues(state) {
   }
 
   if (warnings.length > 0) {
-    log('\n提醒：')
-    for (const warning of warnings) log(`  · ${warning}`)
+    logger('\n提醒：')
+    for (const warning of warnings) logger(`  · ${warning}`)
   }
   if (errors.length > 0) {
-    log('\n阻塞项：')
-    for (const error of errors) log(`  ✖ ${error}`)
-    log('')
+    logger('\n阻塞项：')
+    for (const error of errors) logger(`  ✖ ${error}`)
+    logger('')
     return false
   }
   return true
@@ -680,21 +759,26 @@ function printIssues(state) {
 
 // ------------------------------------------------------------ release notes
 
-function commitSubjects(fromTag, toRef = 'HEAD') {
+function commitSubjects(fromTag, toRef = 'HEAD', runGit = git) {
   try {
     const range = fromTag ? `${fromTag}..${toRef}` : toRef
-    return git('log', '--no-merges', '--pretty=format:- %s', range).split('\n').filter(Boolean)
+    return runGit('log', '--no-merges', '--pretty=format:- %s', range).split('\n').filter(Boolean)
   } catch {
     return []
   }
 }
 
-function releaseBody(state, tarballName, sha256) {
+function releaseBody(state, tarballName, sha256, { commitSubjects: listCommitSubjects = commitSubjects } = {}) {
   const sections = []
   if (state.changelog?.body) {
     sections.push(state.changelog.body)
   } else {
-    const subjects = commitSubjects(latestTag())
+    // Use the tag that existed before this release: collectState records it
+    // while the new tag does not exist yet. Looking the tag up here (the old
+    // latestTag() call) already returns the tag being released, so the git log
+    // range is always empty and the documented fallback silently disappears
+    // (audit #115).
+    const subjects = listCommitSubjects(state.previousTag)
     sections.push(subjects.length > 0 ? subjects.join('\n') : `- 版本 ${state.targetText}`)
   }
   const mirrors = state.targets.map(target => `- ${target.kind === 'github' ? 'GitHub' : 'CNB'}：${target.webUrl}`)
@@ -867,13 +951,15 @@ async function publishCnbRelease(target, context) {
  * Undo a version bump after a failure. `git checkout -- <path>` copies from the
  * index, and a failed `git commit` may already have staged the bump, so the
  * staged copy has to be reset before the working tree can be restored.
+ * `runGit` is injectable so scripts/test-release.mjs can assert the rollback
+ * sequence without a git repository or real commits.
  */
-function restoreVersionFiles(readmeChanged = false) {
+function restoreVersionFiles(readmeChanged = false, runGit = git) {
   const files = ['package.json']
   if (readmeChanged) files.push('README.md')
   for (const file of files) {
-    try { git('reset', '-q', 'HEAD', '--', file) } catch { }
-    try { git('checkout', '--', file) } catch { }
+    try { runGit('reset', '-q', 'HEAD', '--', file) } catch { }
+    try { runGit('checkout', '--', file) } catch { }
   }
 }
 
@@ -1091,16 +1177,41 @@ async function main() {
   }
 }
 
-const isDirectRun = Boolean(process.argv[1])
-  && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
-
 if (isDirectRun) {
   try {
     await main()
   } catch (error) {
+    // Input errors keep the exact pre-refactor message (fail() was called
+    // directly before the parsers were extracted for testing); everything else
+    // is an abort with a prefix.
+    if (error instanceof UsageError) fail(error.message)
     console.error(`\n✖ 发版中止：${error.message}`)
     process.exitCode = 1
   }
 }
 
 export { githubApi, uploadReleaseAsset, cnbApi, uploadCnbReleaseAsset }
+
+/**
+ * Internals for scripts/test-release.mjs (offline, pure helpers only). Nothing
+ * in the CLI uses this export; importing the module never runs a release.
+ */
+export const __test = {
+  UsageError,
+  DEFAULT_FLAGS,
+  parseArgs,
+  bumpVersion,
+  semver,
+  compareVersions,
+  quoteCommandArg,
+  npmCommandLine,
+  npmRun,
+  detectTargets,
+  githubSlug,
+  cnbSlug,
+  repoAccessError,
+  releaseBody,
+  commitSubjects,
+  restoreVersionFiles,
+  printIssues,
+}

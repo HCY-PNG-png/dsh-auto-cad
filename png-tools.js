@@ -19,6 +19,24 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
 /** Bytes per pixel for each supported PNG color type. */
 const CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }
 
+// Untrusted PNG limits. A forged IHDR can declare billions of pixels (the
+// decoder would allocate width*height*3 bytes before noticing the data is
+// bogus) and a tiny IDAT can inflate to GBs (deflate reaches ~1000:1). Both are
+// capped *before* the allocation/inflate: pixels for every operation that
+// produces an image, and the inflate output to the size the header implies plus a
+// small slack for the (rejected) "oversized" case.
+const MAX_PIXELS = 64 * 1024 * 1024
+const IDAT_SLACK_BYTES = 64 * 1024
+
+/** Reject dimensions whose pixel count exceeds MAX_PIXELS (Chinese error). */
+function assertPixelBudget(width, height, label) {
+  if (width > MAX_PIXELS || height > MAX_PIXELS || width * height > MAX_PIXELS) {
+    throw new Error(
+      `${label} 像素数过多：${width}x${height} 超过上限 ${MAX_PIXELS} 像素（疑似异常文件或压缩炸弹）`,
+    )
+  }
+}
+
 // ------------------------------------------------------------------ CRC32
 
 const CRC_TABLE = (() => {
@@ -239,6 +257,7 @@ export function decodePng(buffer, { verifyCrc = false } = {}) {
   if (interlace !== 0) throw new Error(`unsupported PNG: interlace=${interlace} (interlaced/Adam7 PNG is not supported)`)
   const bpp = CHANNELS[colorType]
   if (bpp === undefined) throw new Error(`unsupported PNG: colorType=${colorType}`)
+  assertPixelBudget(width, height, 'PNG 图像')
 
   let palette = null
   if (colorType === 3) {
@@ -253,15 +272,26 @@ export function decodePng(buffer, { verifyCrc = false } = {}) {
   const idat = chunks.filter((chunk) => chunk.type === 'IDAT')
   if (idat.length === 0) throw new Error('PNG has no IDAT chunk')
   const compressed = idat.length === 1 ? idat[0].data : Buffer.concat(idat.map((chunk) => chunk.data))
+  const rowBytes = width * bpp
+  const expected = height * (rowBytes + 1)
+  if (!Number.isSafeInteger(expected) || expected <= 0) {
+    throw new Error(`PNG image data size ${expected} for ${width}x${height} is not a safe integer`)
+  }
   let raw
   try {
-    raw = inflateSync(compressed)
+    // The header fixes the decoded size exactly; anything bigger than that plus
+    // a small slack for the "oversized" error below is a lie/bomb, so make zlib
+    // stop there instead of allocating whatever the IDAT expands to.
+    raw = inflateSync(compressed, { maxOutputLength: expected + IDAT_SLACK_BYTES })
   } catch (error) {
+    if (error?.code === 'ERR_BUFFER_TOO_LARGE' || /larger than|maxOutputLength|too large/i.test(error?.message ?? '')) {
+      throw new Error(
+        `PNG 图像数据解压后超过声明尺寸（${width}x${height} 期望 ${expected} 字节），疑似压缩炸弹`,
+      )
+    }
     throw new Error(`PNG image data could not be decompressed: ${error.message}`)
   }
 
-  const rowBytes = width * bpp
-  const expected = height * (rowBytes + 1)
   if (raw.length !== expected) {
     throw new Error(
       `PNG image data is ${raw.length < expected ? 'truncated' : 'oversized'}: expected ${expected} bytes for ${width}x${height}, got ${raw.length}`,
@@ -311,6 +341,7 @@ export function encodePng({ width, height, data } = {}) {
   if (!Number.isInteger(height) || height <= 0) {
     throw new Error(`encodePng: height must be a positive integer, got ${height}`)
   }
+  assertPixelBudget(width, height, 'encodePng 图像')
   const pixels = asBuffer(data, 'encodePng: data')
   const rowBytes = width * 3
   const expected = rowBytes * height
@@ -366,6 +397,7 @@ export function cropPng(buffer, { x, y, width, height } = {}) {
   }
   if (width <= 0 || height <= 0) throw new Error(`cropPng: width and height must be positive, got ${width}x${height}`)
   if (x < 0 || y < 0) throw new Error(`cropPng: x and y must not be negative, got (${x}, ${y})`)
+  assertPixelBudget(width, height, 'cropPng 结果')
 
   const source = decodePng(buffer)
   if (x + width > source.width || y + height > source.height) {

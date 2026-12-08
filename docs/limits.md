@@ -69,7 +69,7 @@
 - 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
 
 - **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。v0.34.1 起更严格：读不到图纸路径、或图纸路径存在但源文件不在磁盘上（网络盘断开、长路径权限不足等）也会直接 `BACKUP_FAILED` 中止，而不是静默跳过备份。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
-- **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload.json` 恢复原值并给出 warning。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
+- **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload-<会话tag>.json` 恢复原值并给出 warning（tag 每进程固定，避免多开 DSH 时互相覆盖）。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
 - **`cad_file export_pdf` 与未保存修改**：命令行的 `-PLOT` 会把图纸标记为已修改（`Saved` 只读、无法恢复；页面设置本身不会被写入），所以插件对「已保存且未修改」的图纸在临时副本上出图：副本同目录优先（保留相对外部参照），其次 `%TEMP%`，出图后关闭并删除，原图完全不动。有未保存修改或从未保存的图纸只能就地出图，出图后仍是「已修改」状态；结果的 `drawingModified` / `temporaryCopy` / `sourceUntouched` 字段会说明走了哪条路径。
 - **打印设备与对话框**：`export_pdf` 默认设备 `DWG To PDF.pc3`；换成非文件类绘图仪时命令行提示序列会不同，插件会报「停在哪个提示」并自动按 Esc，不会把 AutoCAD 卡在提示符上。以前 COM `PlotToFile` 在部分 AutoCAD 2026 安装上会卡在「打印作业进度」对话框（PDF 已生成但命令不返回），现在不再使用该路径；万一仍看到打印对话框，点「取消作业」或用 `cad_connect {recover:true}`。
 - **出图临时文件与占用**：AutoCAD 出图时会把 PDF 交给系统默认 PDF 处理器（例如 WPS PDF），被打开的文件在会话内不能删除/覆盖。`export_pdf` 因此先写 `%TEMP%\dsh-cad-plot-<id>.pdf` 再复制成交付文件：交付的是新副本，可以重复导出覆盖；临时文件可能暂时删不掉（插件每次导出会重试清理 10 分钟前的旧文件，退出 AutoCAD/阅读器后系统也会清 `%TEMP%`）。若目标 PDF 正被阅读器打开，会报 `FILE_LOCKED` 并提示关闭阅读器或换路径。v0.34.1 起先写临时文件、校验通过后才原子替换目标：参数/图幅/布局错误不会再先把上一版交付物删掉。
@@ -92,3 +92,24 @@
 - **`cad_pdf`**：加密 PDF 明确报「不支持」；增量更新 PDF 的 xref 现在新段优先并保留 generation；页范围先校验后展开（`1-999999999` 之类直接报错）；stamp 补偿页面 `/Rotate` 并合并继承资源；`readPdfPageBox` 取页序第一页。
 - **`cad_preview` 的坐标换算**：`origin` 现在包含居中留白（letterbox）的偏移，`px=(x-origin[0])*scale` 在非等比裁切下也成立。
 - **发版脚本**：无令牌/仓库不可读时预检直接阻塞（只推送不建 Release 需显式 `--no-release`）；远程 tag 缺失、Release 被跳过会计入 failures 并以非 0 退出；`--remote=` 空值报错；commit 失败会还原 `package.json`；临时目录会清理（`--keep-tarball` 保留）。
+
+## v0.36.0 新增/变化的行为限制（P2 修复批次）
+
+- **参数契约（37 个工具）**：每个工具的 schema 现在声明必填项、枚举、数值范围、数组长度，并在根级加 `additionalProperties: false`——**未声明的参数会被直接拒绝**（此前会被静默忽略）。参数不合法时宿主返回错误码 `INVALID_ARGUMENT` 与中文原因，不会下发到 AutoCAD。数值范围示例：`cad_query.limit` 1–20000、`cad_diff.tolerance` 0–1000、`cad_pdf.fontSize/numberSize` 4–500、`cad_undo.steps` 1–20、`cad_bench.sample` 50–5000、`cad_snapshot.keep` 0–200、`cad_inspect.maxSamples` 1–50。
+- **坐标与尺寸数组**：`position`/`insertion`/`displacement`/`base`/`p1`/`p2` 必须恰好 2 项，`window`/`bounds`/`viewCenter` 之外的窗口/边界必须恰好 4 项；缺项不再静默补 0（会报参数错误）。`scale`/`rowHeight`/`colWidth` 等必须为正数。
+- **空数组**：`cad_clean.steps`、`cad_text.types`、`cad_draw.entities`、`cad_command.commands`、`cad_layer.layers`、`cad_batch_plot`/`cad_package`/`cad_batch_attr`/`cad_plot_style` 的 `paths`/`drawings` 传空数组会报错（不再回退成"全部"或静默成功）。
+- **`cad_edit`**：`action:"set"` 必须传非空 `props`（至少一个可识别属性，拼错属性名会报错）；`handles` 与 `filter` 只能二选一；`move/copy` 需要恰好 2 项 `displacement`；`rotate` 需要有限角度；`scale.factor`、`props.height` 必须 > 0；`props.lineweight` 用合法枚举值。
+- **`cad_layer`**：`update` 遇到不存在的图层默认报错（该条进 `failed`、结果 `ok:false`），不再静默新建；需要自动新建时显式传 `createMissing:true`。`color` 限 1–255，`lineweight` 只接受合法枚举，属性写入失败会计入 `failed` 而不是只给 warning。
+- **`cad_draw`**：`entities` 一次最多 1000 条；整批包撤销标记（返回 `undoMarked`，超时被杀也能一次 UNDO 回退）；`arc` 支持 `angleUnit:"deg"`（默认弧度，未声明单位且 |角度| > 2π 时给 warning）；`polyline.points` 每个点必须是 2–3 个有限数字，`block.scale` 数组只允许 2/3 项；缺省数值字段（字高、半径、圆弧角度等）传 null/非数字会报错而不是补 0。
+- **属性（ATTRIB）与旧式多段线**：`cad_query what="text"` 现在能搜到块属性里的文字（标题栏/明细表参数）；`what="entities"/"count"` 的图元数与索引不含属性行（count 新增 `attributeCount`）。`cad_inspect` 新增顶层 `attributes`（`handle/layer/text`，最多 200 条）+ `attributeCount`，不计入 `entities`/`count`/`reportedCount`。旧式 `POLYLINE`（2D/3D/网格）在 `cad_query entities` 中返回 `points`（2D 对或 3D 三元组）与 `vertexCount`；`cad_inspect` 的旧式多段线坐标按 2D 对输出。
+- **`cad_connect.acadPath`**：必须是 `acad.exe` 的完整路径且真实存在；`.bat/.cmd/.ps1/.vbs/.js/.wsf/.hta/.msi`、目录和其它 exe 会被拒绝（错误在启动 PowerShell 前返回）。有注册表安装记录时还要求位于 AutoCAD 安装目录/Program Files 下。
+- **路径**：相对输出路径不允许用 `../` 逃出当前任务目录（需要外部路径请直接传绝对路径）；`cad_diff.reportName` 只取文件名并强制 `.html`，报告固定落在当前任务 `中间/`；`cad_file` 的 `export_pdf`/`export_dxf`/`save_as` 会强制/自动补齐对应扩展名，冲突扩展名报错，`version` 只接受白名单。
+- **面板安全**：面板路由现在要求会话 token（页面自动携带，`x-dsh-cad-token` 头或 `?token=`；用户无需操作），并只接受本机环回地址（`127.0.0.1`/`localhost`/`[::1]`）与同源请求——**用局域网 IP 或其它主机名打开 DSH 时面板接口会 403**；token 随插件进程变化，失效时刷新页面即可。`/file`、`/thumb`、`/pdf-preview` 只服务"记录在案且位于任务输出根（`CAD输出/`）内"的文件：用绝对路径输出到任务根外的交付物仍保留在面板记录里，但不提供预览/下载（403 `file is outside the task output root`）。`/file` 改为流式读取，大文件不再整本进内存。
+- **多会话互斥**：默认只允许一个 DSH 会话驱动 AutoCAD；第二个会话会收到 `AUTOCAD_LOCKED`（中文提示：等待或关闭另一会话）。确实需要并行时设 `DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1`（风险自担：两个会话可能互相打断命令），此时结果 `warnings` 里会出现 `AUTOCAD_LOCK_BYPASSED`。`%TEMP%` 的 secureload/pending-vars/plot-vars/recover/transaction 状态文件按会话 tag 隔离，多个 DSH 进程不再互相覆盖。面板历史（`panel-state.json`）改为文件锁 + 读回合并：两个会话同时写入时保留双方记录（各上限仍是 100 条操作 / 40 条出图），锁被占用超过约 2 秒时本次跳过写并 warning（不影响 CAD 调用）。
+- **事务与超时预算**：插件加载时若发现上一次崩溃留下的未提交事务（`dsh-cad-transaction-<tag>.json`）会给 warning，仅在确认 AutoCAD 进程仍存活时尝试回滚；`cad_transaction rollback/commit` 失败会保留事务与状态文件供重试（结果带可重试提示），成功才清除。每次调用的总耗时受工具 `timeoutMs` 预算约束：预算不足时会跳过 GB 模板安装（给 warning）、不再对 `AUTOCAD_BUSY` 做满额外的恢复重试，直接返回原始错误而不是超时。
+- **请求数上限**：`cad_batch_plot` 模型模式 `paths+drawings` 一次最多 500 张、`layouts` 模式最多 200 个布局页；`cad_package.paths` 最多 500 张。超限会报中文错误，请分批/分包。
+- **临时文件与缓存**：插件加载时清理 `%TEMP%` 里超过 24 小时的 `dsh-cad-*` 临时文件/目录（`DSH_AUTO_CAD_NO_TEMP_CLEANUP=1` 可关闭）；PDF 页面预览缓存按数量和总字节做 LRU（保留最近使用的最多 500 个、合计不超过 512 MiB），渲染失败的临时 PNG 会清理。`cad_package` 的 zip 改为流式写盘：单文件 ≤ 2 GiB、整包 ≤ 4 GiB、条目 ≤ 10000，超限报中文错误（请分卷交付）。
+- **PDF 页数与上限**：面板统计 PDF 页数改为 `readPdfPageCountFromFile`——先读尾部 512 KiB 的页树 `/Count`，读不到再按 1 MiB 分块扫描 `/Type /Page`（默认最多扫描 256 MiB，超限报错）。`stamp` 的字号限 4–500 pt（越界报错，不再静默夹取）；写入 PDF 的所有数字必须是绝对值 ≤ 1e9 的有限数；书签树/命名目标树上限 20000 个节点、深度 20、每层 500，环形引用跳过。
+- **PNG / XLSX 上限**：PNG 解码按 IHDR 期望尺寸限制解压输出（超出即「疑似压缩炸弹」），像素上限 64M（decode/encode/crop 都校验）；xlsx 的 zip 中央目录越界、条目越界、重复条目名都会报错（此前重复条目静默取后者）。
+- **零件参数**：`cad_part {type:"key"}` 要求 `length ≥ height`；`gear` 要求 `hubDiameter > bore` 且 `hubDiameter ≤ 齿根圆直径`，键槽深度超过 `(轮毂-轴孔)/2` 时自动收紧并在 `meta.keywayRequestedDepth`/`keywayDepthClamped` 标注；`spring` 要求 `wire < meanDiameter` 且 `freeLength > 簧丝×(turns+2×endTurns)`。
+- **发版脚本与 CI**：`npm pack` 在 TEMP/用户名含空格时可正常发版（cmd 引号修复）；Release 说明在 CHANGELOG 段落缺失时能正确回退到 git log；新增离线回归 `scripts/test-release.mjs`。CI 增加 PowerShell 5.1 与 7 双 AST 解析、worker/LISP 的 ASCII-only 与 `gb-uninstall-prompt.ps1` 的 BOM 门禁，以及 `workflow_dispatch` 的 `integration` 开关（默认关闭，需要自带 AutoCAD 的 runner）。

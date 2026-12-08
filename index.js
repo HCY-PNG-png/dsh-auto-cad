@@ -9,26 +9,31 @@
  */
 
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   accessSync,
+  closeSync,
   constants as FsConstants,
   copyFileSync,
+  createReadStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { Readable } from 'node:stream'
 import { deflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
+import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, readPdfPageCountFromFile, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell, resolveHeaderRow } from './bom-tools.js'
 import { checkDshVersion, detectDshVersion } from './dsh-version.js'
@@ -51,6 +56,14 @@ const DSH_CHECK = checkDshVersion(detectDshVersion())
 const workerPath = (process.env.DSH_AUTO_CAD_WORKER ?? '').trim()
   ? path.resolve(process.env.DSH_AUTO_CAD_WORKER.trim())
   : path.join(packageDir, 'cad-worker.ps1')
+
+// ------------------------------------------------------- session identity (K1)
+// Generated once per module load. Every worker request carries both fields so two
+// DSH sessions (two Host processes, or a plugin reload) never share the worker's
+// %TEMP% journals. The tag is 12 hex chars and matches the worker's
+// `^[A-Za-z0-9]{1,32}$` whitelist; a request without it falls back to "default".
+const sessionId = `${process.pid}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
+const sessionTag = createHash('sha1').update(sessionId).digest('hex').slice(0, 12)
 
 /** Non-PowerShell values ignored for DSH_AUTO_CAD_SHELL, kept for diagnostics. */
 let rejectedShellOverride = null
@@ -344,6 +357,22 @@ async function currentTask(workspaceDir, exec) {
 }
 
 /**
+ * True when `target` is a real descendant of `root` (same volume, not `root`
+ * itself). Used for every "must stay inside the task folder" decision: a plain
+ * startsWith comparison would accept `C:\任务` vs `C:\任务-备份`.
+ */
+function pathInside(root, target) {
+  try {
+    if (typeof root !== 'string' || typeof target !== 'string') return false
+    if (!path.isAbsolute(root) || !path.isAbsolute(target)) return false
+    const relative = path.relative(path.resolve(root), path.resolve(target))
+    return relative !== '' && !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)
+  } catch {
+    return false
+  }
+}
+
+/**
  * Turn a relative drawing path into one inside the current task folder. Absolute
  * paths pass through untouched, so existing callers keep working.
  * @param rawPath - the path the tool was called with.
@@ -359,7 +388,15 @@ async function resolveOutputPath(rawPath, kind, exec) {
   const workspaceDir = resolveWorkspaceDir(exec)
   const task = await currentTask(workspaceDir, exec)
   const targetDir = kind === 'test' ? task.testDir : task.deliverableDir
-  const absolutePath = path.join(targetDir, rawPath)
+  const absolutePath = path.resolve(targetDir, rawPath)
+  // A relative output path belongs to the current task folder. Normalizing
+  // "../.." used to leak deliverables (or overwrite arbitrary files) outside the
+  // workspace; keep the documented absolute-path escape hatch, but refuse a
+  // relative path that resolves outside the task folder.
+  if (!pathInside(targetDir, absolutePath)) {
+    throw new Error(`输出路径越界：相对路径「${rawPath}」解析后落在当前任务目录之外（${absolutePath}）。`
+      + '相对路径只能指向任务目录内的文件；要写到别处请直接传绝对路径。')
+  }
   mkdirSync(path.dirname(absolutePath), { recursive: true })
   return {
     absolutePath,
@@ -653,9 +690,63 @@ function resolveHardTimeout(op, args) {
   return limit
 }
 
+/**
+ * Total wall-clock budget one public tool may consume. The tool definitions are
+ * the single source of truth (same rule as resolveHardTimeout): the host aims to
+ * fire 10s before the Host's own tool timeout. Returns Infinity for internal
+ * ops that no tool exposes.
+ */
+function toolBudgetMs(toolName) {
+  const tool = toolName ? tools.find(entry => entry.name === toolName) : null
+  const timeout = tool?.timeoutMs
+  return Number.isFinite(timeout) && timeout > 0 ? Math.max(0, timeout - 10000) : Infinity
+}
+
+/** Milliseconds left of one tool's total budget (negative once it is spent). */
+function remainingToolBudgetMs(toolName, startedAt, now = Date.now()) {
+  const budget = toolBudgetMs(toolName)
+  if (!Number.isFinite(budget)) return Infinity
+  const elapsed = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : now))
+  return budget - elapsed
+}
+
+/**
+ * Whether the AUTOCAD_BUSY recovery (Esc/Enter + retry) still fits in the
+ * caller's total time budget. When it does not, returning the original busy
+ * error is better than blowing the tool timeout with a retry that cannot finish
+ * inside a single serialized worker call.
+ */
+const BUSY_RETRY_MIN_BUDGET_MS = 15000
+function busyRetryDecision(op, startedAt, now = Date.now()) {
+  const toolName = OP_TOOL_NAME[op] ?? null
+  const budgetMs = toolBudgetMs(toolName)
+  if (!Number.isFinite(budgetMs)) return { allowed: true, budgetMs, remainingMs: Infinity }
+  const remainingMs = remainingToolBudgetMs(toolName, startedAt, now)
+  return { allowed: remainingMs >= BUSY_RETRY_MIN_BUDGET_MS, budgetMs, remainingMs }
+}
+
+/**
+ * GB template installation runs after cad_connect/cad_status already spent part
+ * of their budget (its template-dir probe is a worker call). Skip it with a
+ * warning instead of letting the tool time out (#99).
+ */
+const GB_TEMPLATE_MIN_BUDGET_MS = 25000
+function gbTemplateBudgetDecision(toolName, startedAt, now = Date.now()) {
+  const budgetMs = toolBudgetMs(toolName)
+  if (!Number.isFinite(budgetMs)) return { allowed: true, budgetMs, remainingMs: Infinity }
+  const remainingMs = remainingToolBudgetMs(toolName, startedAt, now)
+  return { allowed: remainingMs >= GB_TEMPLATE_MIN_BUDGET_MS, budgetMs, remainingMs }
+}
+
+function budgetWarningText(remainingMs) {
+  const seconds = Math.max(0, Math.ceil((Number.isFinite(remainingMs) ? remainingMs : 0) / 1000))
+  return `剩余时间预算不足（约 ${seconds} 秒），已跳过 GB 模板安装；AutoCAD 连接本身已完成，可稍后调用 cad_status 或 cad_connect 重试模板安装。`
+}
+
 // When a call has to be killed while AutoCAD is stuck at a prompt, the worker on
-// the next call sees this marker, presses Esc once and continues.
-const RECOVER_MARKER_PATH = path.join(tmpdir(), 'dsh-cad-recover-needed.json')
+// the next call sees this marker, presses Esc once and continues. The file name
+// carries the session tag so two sessions cannot consume each other's marker.
+const RECOVER_MARKER_PATH = path.join(tmpdir(), `dsh-cad-recover-needed-${sessionTag}.json`)
 
 function markRecoverNeeded(reason) {
   try {
@@ -712,10 +803,18 @@ function daemonTimeoutMessage(op, args, limitMs) {
     + '也可以用 cad_connect 并传 recover=true 手动解卡。' + lastCommand
 }
 
+/**
+ * Forget the current warm worker process. A restarted daemon must not inherit
+ * the previous child's stderr (diagnostics would blame the new process for an
+ * old crash) or its listeners (a killed child that still holds the stdout pipe
+ * used to keep appending to `daemon.buffer` after the reset).
+ */
 function resetDaemon(error) {
   const child = daemon.child
   daemon.child = null
   daemon.buffer = ''
+  daemon.stderr = ''
+  daemon.everResponded = false
   if (daemon.idleTimer) {
     clearTimeout(daemon.idleTimer)
     daemon.idleTimer = null
@@ -727,6 +826,17 @@ function resetDaemon(error) {
   }
   daemon.pending.clear()
   if (child) {
+    // Detach the old process before killing it: its `close` handler checks
+    // `daemon.child !== child`, and removing the pipe listeners keeps a late
+    // chunk from a dying process out of the reset state. A fresh no-op error
+    // listener is re-attached so a late pipe 'error' cannot crash the Host.
+    try { child.stdout?.removeAllListeners?.('data') } catch { /* best effort */ }
+    try { child.stderr?.removeAllListeners?.('data') } catch { /* best effort */ }
+    try { child.stdout?.on?.('error', () => {}) } catch { /* best effort */ }
+    try { child.stderr?.on?.('error', () => {}) } catch { /* best effort */ }
+    try { child.removeAllListeners?.('close') } catch { /* best effort */ }
+    try { child.removeAllListeners?.('error') } catch { /* best effort */ }
+    try { child.on?.('error', () => {}) } catch { /* best effort */ }
     try { child.kill() } catch { /* already gone */ }
   }
 }
@@ -869,7 +979,7 @@ function runDaemonRequest(op, args, signal, limitMs) {
     daemon.pending.set(id, { resolve: finish(resolve), reject: finish(reject), timer, signal, onAbort })
     signal?.addEventListener('abort', onAbort, { once: true })
     try {
-      child.stdin.write(`${JSON.stringify({ id, op, args: args ?? {} })}\n`)
+      child.stdin.write(`${JSON.stringify({ id, op, args: args ?? {}, sessionId, sessionTag })}\n`)
     } catch {
       resetDaemon(daemonUnavailable())
     }
@@ -884,7 +994,7 @@ function runWorkerOnce(op, args, signal, limitMs) {
     }
     const workDir = mkdtempSync(path.join(tmpdir(), 'dsh-cad-'))
     const requestFile = path.join(workDir, 'request.json')
-    writeFileSync(requestFile, JSON.stringify({ op, args: args ?? {} }), 'utf8')
+    writeFileSync(requestFile, JSON.stringify({ op, args: args ?? {}, sessionId, sessionTag }), 'utf8')
     const child = spawn(
       powershellPath,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', workerPath, '-RequestFile', requestFile],
@@ -903,6 +1013,10 @@ function runWorkerOnce(op, args, signal, limitMs) {
     }
     const onAbort = () => {
       markRecoverNeeded('user-abort')
+      // Remove this call's %TEMP% request folder right away instead of waiting
+      // for the child's close event: a killed PowerShell may take a moment, and
+      // the folder must not survive the call (worker-killed cleanup).
+      try { rmSync(workDir, { recursive: true, force: true }) } catch { /* temp only */ }
       child.kill()
     }
     watchdog = setTimeout(() => {
@@ -989,18 +1103,34 @@ async function callCad(op, args, exec, hardTimeoutMs) {
       && ['query', 'status', 'fingerprint', 'review', 'title_scan', 'bom', 'preview', 'bench', 'thumb', 'template_dir'].includes(op)
       && !(op === 'preview' && args?.drawingModified === true)
     if (busyReadOnly) {
-      try {
-        await callCadSilent('recover', {}, exec, 30000)
-        const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
-        const value = { ok: true, ...(payload.data ?? {}) }
-        if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
-        if (!Array.isArray(value.warnings)) value.warnings = []
-        value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
-        recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
-        return value
-      } catch (retryError) {
-        coded = classifyCadError(retryError)
-        coded.message += '（已尝试自动恢复并重试一次）'
+      // The Esc/Enter recovery plus the retry are worker calls too: they must fit
+      // in what is left of the tool's total budget, otherwise the retry would
+      // push the whole call past the Host's tool timeout (#99). When it cannot
+      // fit, return the original busy error immediately.
+      const retryBudget = busyRetryDecision(op, started)
+      if (!retryBudget.allowed) {
+        coded.message += `（AUTOCAD_BUSY 自动恢复重试已跳过：剩余时间预算不足约 ${Math.max(0, Math.ceil(retryBudget.remainingMs / 1000))} 秒，重试会超出本次工具的超时上限。请稍后重试，或用 cad_connect {recover:true} 手动解卡后再调用。）`
+      } else {
+        try {
+          const recoverLimit = Number.isFinite(retryBudget.remainingMs)
+            ? Math.min(30000, Math.max(2000, Math.round(retryBudget.remainingMs / 2)))
+            : 30000
+          await callCadSilent('recover', {}, exec, recoverLimit)
+          const afterRecover = busyRetryDecision(op, started)
+          const retryLimit = Number.isFinite(afterRecover.remainingMs)
+            ? Math.max(5000, Math.min(hardTimeoutMs ?? resolveHardTimeout(op, args), Math.round(afterRecover.remainingMs)))
+            : hardTimeoutMs
+          const payload = await runWorker(op, args, exec?.signal, retryLimit)
+          const value = { ok: true, ...(payload.data ?? {}) }
+          if (Array.isArray(payload.warnings) && payload.warnings.length > 0) value.warnings = payload.warnings
+          if (!Array.isArray(value.warnings)) value.warnings = []
+          value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
+          recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
+          return value
+        } catch (retryError) {
+          coded = classifyCadError(retryError)
+          coded.message += '（已尝试自动恢复并重试一次）'
+        }
       }
     }
     recordPanelOperation(op, args, false, Date.now() - started, null, coded, exec)
@@ -1035,6 +1165,22 @@ const CAD_ERROR_CODES = [
 
 function classifyCadError(error) {
   const message = String(error?.message ?? error ?? '未知错误')
+  // K1 cross-process mutex (audit area): the worker refuses to drive AutoCAD
+  // while another live DSH session holds %TEMP%\dsh-cad-acad.lock. Turn the ASCII
+  // worker prefix into an actionable Chinese error; the bypass switch stays
+  // usable for users who really want two sessions in parallel.
+  const lockedMatch = /AUTOCAD_LOCKED_BY_OTHER_SESSION/i.test(message)
+  if (lockedMatch) {
+    const result = error instanceof Error ? error : new Error(message)
+    const detail = message.replace(/^[\s\S]*?AUTOCAD_LOCKED_BY_OTHER_SESSION\s*:?\s*/i, '').trim()
+    result.code = 'AUTOCAD_LOCKED'
+    result.message = '[AUTOCAD_LOCKED] 另一个 DSH 会话正在驱动 AutoCAD，本会话暂时无法独占。'
+      + '请等待对方结束，或关闭另一个会话后重试。'
+      + '确实需要并行时可设环境变量 DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1 强制并行'
+      + '（风险自担：两个会话可能互相打断命令）。'
+      + (detail ? `（worker 原文：${detail}）` : '')
+    return result
+  }
   let code = typeof error?.code === 'string' ? error.code : ''
   if (code === 'DAEMON_UNAVAILABLE') code = 'BRIDGE_UNAVAILABLE'
   if (!code) {
@@ -1080,19 +1226,81 @@ function stopDialogWatchdog() {
 }
 // An open transaction is one AutoCAD undo mark. Every tool is wrapped at
 // registration so a failed tool rolls back to that mark automatically.
-const TRANSACTION_STATE_PATH = path.join(tmpdir(), 'dsh-cad-transaction.json')
+const TRANSACTION_STATE_PATH = path.join(tmpdir(), `dsh-cad-transaction-${sessionTag}.json`)
 let activeTransaction = null
 
+/** Persist (or clear) the open-transaction marker; returns true on success. */
 function persistTransaction(tx) {
   try {
     if (!tx) {
       rmSync(TRANSACTION_STATE_PATH, { force: true })
-    } else {
-      writeFileSync(TRANSACTION_STATE_PATH, `${JSON.stringify(tx, null, 2)}\n`, 'utf8')
+      return !existsSync(TRANSACTION_STATE_PATH)
     }
-  } catch { /* best effort */ }
+    // Atomic write: a crash mid-write must not leave a half-parsed JSON marker
+    // that the next load would treat as "no orphan" and silently drop.
+    const temporary = `${TRANSACTION_STATE_PATH}.${process.pid}.tmp`
+    writeFileSync(temporary, `${JSON.stringify(tx, null, 2)}\n`, 'utf8')
+    renameSync(temporary, TRANSACTION_STATE_PATH)
+    return true
+  } catch {
+    return false
+  }
 }
 
+/**
+ * Read a transaction marker left by a previous host process (crash/reload). The
+ * file name carries this session's tag, so a marker found here belongs to a
+ * previous lifetime of this same session — never to a concurrent session.
+ */
+function readOrphanTransactionState() {
+  if (activeTransaction) return null
+  let text = ''
+  try { text = readFileSync(TRANSACTION_STATE_PATH, 'utf8') } catch { return null }
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/** AutoCAD pid recorded in the cross-session lock file, or null when unknown. */
+function acadLockHolderPid() {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(tmpdir(), 'dsh-cad-acad.lock'), 'utf8'))
+    const pid = Number(parsed?.acadPid)
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+/** Cheap process-existence probe (signal 0); EPERM means "alive but protected". */
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+/** Chinese warning for an orphaned transaction marker found at load time. */
+function orphanTransactionWarning(tx) {
+  const id = typeof tx?.id === 'string' && tx.id ? tx.id : '(未知事务)'
+  const document = typeof tx?.document === 'string' && tx.document ? `，文档「${tx.document}」` : ''
+  return `发现上次会话遗留的未结束事务 ${id}${document}（可能是插件崩溃或重载时留下的）。`
+    + '如果 AutoCAD 仍在运行，插件会尝试自动回滚到该事务的撤销标记；'
+    + '如果图纸状态不符合预期，请检查后手动处理（cad_transaction rollback 或 cad_undo）。'
+}
+
+/**
+ * Roll back the open transaction. On failure the transaction marker is KEPT
+ * (in memory and on disk) and the error carries `retryable: true`, so a transient
+ * COM/worker failure does not silently discard the user's recovery point.
+ */
 async function rollbackActiveTransaction(exec) {
   const tx = activeTransaction
   if (!tx) return { rolledBack: false, reason: 'no-active-transaction' }
@@ -1105,15 +1313,47 @@ async function rollbackActiveTransaction(exec) {
     persistTransaction(null)
     return { rolledBack: true, result }
   } catch (error) {
-    activeTransaction = null
-    persistTransaction(null)
-    return { rolledBack: false, error: error.message }
+    activeTransaction = tx
+    persistTransaction(tx)
+    const message = String(error?.message ?? error)
+    return {
+      rolledBack: false,
+      error: message,
+      retryable: true,
+      transaction: tx.id ?? null,
+      hint: '事务仍打开：可稍后调用 cad_transaction {action:"rollback"} 重试，或手动 cad_undo 回退。',
+    }
   }
+}
+
+/**
+ * Recover a transaction marker left by a previous host lifetime (audit #56).
+ * Only touch AutoCAD when it is confirmed running (its pid from the K1 lock
+ * file is alive): starting COM or pressing Esc in an unrelated/new AutoCAD
+ * session would be worse than leaving the marker for the user.
+ */
+async function recoverOrphanedTransaction(exec) {
+  const orphan = readOrphanTransactionState()
+  if (!orphan) return { found: false, recovered: false }
+  console.warn(`[dsh-auto-cad] ${orphanTransactionWarning(orphan)}`)
+  const acadPid = acadLockHolderPid()
+  if (acadPid === null || !isProcessAlive(acadPid)) {
+    return { found: true, recovered: false, reason: 'acad-not-confirmed', transaction: orphan }
+  }
+  activeTransaction = orphan
+  const rollback = await rollbackActiveTransaction(exec)
+  if (rollback.rolledBack) {
+    console.warn(`[dsh-auto-cad] 已自动回滚上次遗留的事务 ${orphan.id ?? ''}。`)
+    return { found: true, recovered: true, transaction: orphan }
+  }
+  console.warn(`[dsh-auto-cad] 上次遗留事务自动回滚失败：${rollback.error ?? rollback.reason ?? '未知错误'}`)
+  return { found: true, recovered: false, reason: 'rollback-failed', error: rollback.error, transaction: orphan }
 }
 
 async function withTransactionGuard(tool, args, exec) {
   const workerCallsBefore = workerCallSeq
   try {
+    validateToolArgs(tool.name, args)
     return await tool.execute(args, exec)
   } catch (raw) {
     const error = classifyCadError(raw)
@@ -1130,8 +1370,14 @@ async function withTransactionGuard(tool, args, exec) {
         const rollback = await rollbackActiveTransaction(exec)
         error.message += rollback.rolledBack
           ? '（事务已自动回滚到最后一次 begin 的标记）'
-          : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）`
+          : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）${rollback.hint ?? ''}`
         error.transactionRolledBack = rollback.rolledBack
+        if (!rollback.rolledBack) {
+          // #56: the marker survives a failed rollback, so the caller can retry
+          // instead of finding the transaction silently gone.
+          error.transactionStillOpen = true
+          error.retryable = true
+        }
       }
     }
     throw error
@@ -1299,6 +1545,120 @@ const gbManifestPath = path.join(panelDir, 'gb-templates-installed.json')
 let gbTemplatesInfo = null
 let gbUninstallPromptScheduled = false
 
+// ---------------------------------------------------- panel request security
+// The panel is served by the Host web carrier on a loopback port. Any page the
+// user's browser visits can try to reach that port, and a DNS-rebinding page
+// keeps its own Host header while resolving to 127.0.0.1, so every panel route
+// enforces three cheap checks:
+//   1. Host must be a loopback name (127.0.0.1/localhost/[::1]) — blocks rebinding;
+//   2. Sec-Fetch-Site must not be cross-site/same-site — blocks other origins;
+//   3. a per-process random token must be presented (header or ?token=), except
+//      on /panel and /diagnostics, which the client needs first in order to get
+//      the token. POST routes keep their Origin==Host check as a second layer.
+const panelToken = randomBytes(16).toString('hex')
+
+/** Case-tolerant header read for both web `Headers` and Node request headers. */
+function panelHeader(headers, name) {
+  if (!headers) return ''
+  const wanted = name.toLowerCase()
+  try {
+    if (typeof headers.get === 'function') return String(headers.get(name) ?? headers.get(wanted) ?? '')
+  } catch { /* plain object below */ }
+  const raw = headers[name] ?? headers[wanted]
+  if (Array.isArray(raw)) return String(raw[0] ?? '')
+  return typeof raw === 'string' ? raw : ''
+}
+
+/** Loopback Host check: `127.0.0.1[:port]`, `localhost[:port]`, `[::1][:port]`. */
+function isLoopbackHost(hostHeader) {
+  const text = String(hostHeader ?? '').trim()
+  if (!text) return false
+  let hostname = ''
+  try { hostname = new URL(`http://${text}`).hostname.toLowerCase() } catch { return false }
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1'
+}
+
+/**
+ * Host used for the loopback check. The Host header is authoritative (a DNS
+ * rebinding page keeps its own host name there). Some web carriers hand a
+ * rebuilt request to `resource` routes without the forbidden Host header; then
+ * fall back to the absolute request URL the carrier built, which still comes
+ * from the local carrier rather than from page JavaScript.
+ */
+function panelRequestHost(request) {
+  const header = panelHeader(request?.headers, 'host').trim()
+  if (header) return header
+  try { return new URL(String(request?.url ?? ''), 'http://127.0.0.1').host } catch { return '' }
+}
+
+function panelRequestToken(request) {
+  const headerToken = panelHeader(request?.headers, 'x-dsh-cad-token').trim()
+  if (headerToken) return headerToken
+  try {
+    return String(new URL(String(request?.url ?? ''), 'http://127.0.0.1').searchParams.get('token') ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
+function panelTokenMatches(candidate) {
+  const expected = Buffer.from(panelToken, 'utf8')
+  const given = Buffer.from(String(candidate ?? ''), 'utf8')
+  if (given.length !== expected.length) return false
+  try { return timingSafeEqual(given, expected) } catch { return false }
+}
+
+/**
+ * @returns {null} when the request may proceed, else `{status, error}` for a
+ * 403 JSON response. Kept pure (no Response) so offline tests can drive it.
+ */
+function panelRequestGuard(request, { requireToken = true } = {}) {
+  if (!isLoopbackHost(panelRequestHost(request))) {
+    return { status: 403, error: 'invalid panel host' }
+  }
+  const site = panelHeader(request?.headers, 'sec-fetch-site').trim().toLowerCase()
+  if (site === 'cross-site' || site === 'same-site') {
+    return { status: 403, error: 'cross-site panel request refused' }
+  }
+  if (requireToken && !panelTokenMatches(panelRequestToken(request))) {
+    return { status: 403, error: 'invalid panel token' }
+  }
+  return null
+}
+
+/** Turn a guard verdict into a JSON Response (for web `resource` routes). */
+function panelGuardResponse(request, options) {
+  const denied = panelRequestGuard(request, options)
+  return denied ? panelJson({ ok: false, error: denied.error }, denied.status) : null
+}
+
+const PANEL_JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+
+/** Write one JSON payload through the Node `handler` response surface. */
+function panelWriteJson(response, status, value) {
+  response.writeHead(status, PANEL_JSON_HEADERS)
+  response.end(JSON.stringify(value))
+}
+
+/**
+ * Shared POST-route guard: method, then token/Host/Sec-Fetch-Site, then the
+ * existing Origin==Host check (a token from a cross-origin page is useless once
+ * the hostname check fails, but defence in depth is cheap here).
+ * @returns {null|{status:number,error:string}}
+ */
+function panelPostRequestGuard(request, label = 'request') {
+  if (request?.method !== 'POST') return { status: 405, error: 'POST required' }
+  const denied = panelRequestGuard(request)
+  if (denied) return denied
+  const origin = panelHeader(request?.headers, 'origin').trim()
+  if (origin) {
+    let sameOrigin = false
+    try { sameOrigin = new URL(origin).host === panelRequestHost(request) } catch { sameOrigin = false }
+    if (!sameOrigin) return { status: 403, error: `cross-origin ${label} refused` }
+  }
+  return null
+}
+
 function installGbTemplatesFromFilesystem() {
   try {
     const dirs = detectFilesystemTemplateDirs()
@@ -1325,11 +1685,16 @@ function installGbTemplatesFromFilesystem() {
 
 /** Prefer the TemplatePath from AutoCAD's active profile, then add the standard
  * per-user folders as a fallback (AutoCAD may not be running yet). */
-async function resolveOfficialTemplateDirs(exec) {
+async function resolveOfficialTemplateDirs(exec, budgetMs) {
   const dirs = []
   let source = 'filesystem'
   try {
-    const probe = await callCadSilent('template_dir', {}, exec, 20000)
+    // The probe is a real worker call; cap it by what is left of the tool budget
+    // so template discovery can never push cad_connect/cad_status past timeout.
+    const probeLimit = Number.isFinite(budgetMs)
+      ? Math.max(1000, Math.min(20000, Math.floor(budgetMs) - 2000))
+      : 20000
+    const probe = await callCadSilent('template_dir', {}, exec, probeLimit)
     for (const item of Array.isArray(probe.paths) ? probe.paths : []) {
       if (typeof item === 'string' && item.trim()) dirs.push(item.trim())
     }
@@ -1348,9 +1713,10 @@ async function resolveOfficialTemplateDirs(exec) {
   return { dirs: unique, source }
 }
 
-async function ensureGbTemplates(exec) {
+async function ensureGbTemplates(exec, options = {}) {
   try {
-    const resolved = await resolveOfficialTemplateDirs(exec)
+    const budgetMs = Number.isFinite(options.budgetMs) ? options.budgetMs : Infinity
+    const resolved = await resolveOfficialTemplateDirs(exec, budgetMs)
     const result = installGbTemplates({
       packageDir,
       templateDirs: resolved.dirs,
@@ -1366,6 +1732,18 @@ async function ensureGbTemplates(exec) {
     gbTemplatesInfo = { ok: false, errors: [error.message], installed: [], skipped: [], templateDirs: [] }
     return gbTemplatesInfo
   }
+}
+
+/**
+ * Install/locate GB templates only when the calling tool still has enough time
+ * budget left (#99). Returns `{ skipped: true, decision }` when it had to stop;
+ * the caller adds a warning instead of letting the tool time out.
+ */
+async function ensureGbTemplatesWithinBudget(exec, toolName, startedAt) {
+  const decision = gbTemplateBudgetDecision(toolName, startedAt)
+  if (!decision.allowed) return { skipped: true, decision, info: gbTemplatesInfo }
+  const info = await ensureGbTemplates(exec, { budgetMs: decision.remainingMs })
+  return { skipped: false, decision, info }
 }
 
 function gbTemplatesSummary() {
@@ -1385,6 +1763,7 @@ function gbTemplatesSummary() {
  * remains, so the detached prompt can distinguish the two. */
 function scheduleGbUninstallPrompt() {
   try {
+    if (process.env.DSH_AUTO_CAD_NO_UNINSTALL_PROMPT === '1') return
     if (gbUninstallPromptScheduled) return
     if (!existsSync(gbManifestPath)) return
     const script = path.join(packageDir, 'gb-uninstall-prompt.ps1')
@@ -1482,7 +1861,7 @@ function emptyPanelState() {
   return { version: PANEL_STATE_VERSION, operations: [], plots: [], currentTask: null, currentWorkspace: null }
 }
 
-function loadPanelState() {
+function readPanelStateFile() {
   try {
     const parsed = JSON.parse(readFileSync(panelStatePath, 'utf8'))
     if (!Array.isArray(parsed.operations) || !Array.isArray(parsed.plots)) return emptyPanelState()
@@ -1498,6 +1877,10 @@ function loadPanelState() {
   } catch {
     return emptyPanelState()
   }
+}
+
+function loadPanelState() {
+  return readPanelStateFile()
 }
 
 let panelState = loadPanelState()
@@ -1593,6 +1976,21 @@ function panelThumbPayload() {
   return { name: thumbState.name, at: thumbState.at }
 }
 
+/**
+ * Panel-facing thumbnail state (audit low #98): the client used to show
+ * "生成中" forever when no thumbnail ever arrived. The host already tracks the
+ * in-flight/error state, so expose it as an additive field.
+ */
+function panelThumbStatus() {
+  const hasFile = Boolean(thumbState && existsSync(thumbState.file))
+  const state = thumbInFlight ? 'generating' : (thumbLastError && !hasFile ? 'failed' : hasFile ? 'ok' : 'idle')
+  return {
+    state,
+    error: state === 'failed' ? String(thumbLastError ?? '').slice(0, 300) : null,
+    at: thumbState?.at ?? (thumbLastAttempt ? new Date(thumbLastAttempt).toISOString() : null),
+  }
+}
+
 async function generateDrawingThumb() {
   if (thumbInFlight || activeJob) return
   thumbInFlight = true
@@ -1627,7 +2025,9 @@ function maybeRefreshThumb() {
   generateDrawingThumb().catch(() => {})
 }
 
-function panelThumbResponse() {
+function panelThumbResponse(request) {
+  const denied = panelGuardResponse(request)
+  if (denied) return denied
   if (!thumbState || !existsSync(thumbState.file)) {
     return panelJson({ ok: false, error: 'no drawing thumbnail yet' }, 404)
   }
@@ -1725,13 +2125,143 @@ function panelReportResponse() {
   }
 }
 
-function savePanelState() {
+// ------------------------------------------------- panel state concurrency
+// More than one DSH session can run this plugin against the same panel folder.
+// A plain read-modify-write used to let the later writer erase operations/plots
+// the other session had just recorded. Writers now take a short-lived lock file,
+// re-read the file inside the lock, merge by record id (local records first,
+// then the other process's unique records) and write atomically.
+const PANEL_STATE_LOCK_NAME = 'panel-state.lock'
+const PANEL_STATE_LOCK_RETRY_MS = 50
+const PANEL_STATE_LOCK_RETRIES = 40
+const PANEL_STATE_LOCK_STALE_MS = 5000
+
+/** Block the current thread for `ms`; only used while waiting for the tiny lock. */
+function sleepSync(ms) {
+  if (!(ms > 0)) return
   try {
-    mkdirSync(panelDir, { recursive: true })
-    const temporary = `${panelStatePath}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(panelState), 'utf8')
-    renameSync(temporary, panelStatePath)
-  } catch { /* the panel is a cache: never fail a CAD call because of it */ }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) { /* busy wait fallback */ }
+  }
+}
+
+function panelRecordKey(record) {
+  if (record && typeof record === 'object' && typeof record.id === 'string' && record.id) return `id:${record.id}`
+  try { return `raw:${JSON.stringify(record)}` } catch { return `raw:${Math.random()}` }
+}
+
+/** Local records first, then the other process's records that are not present yet. */
+function mergePanelRecords(localRecords, remoteRecords, limit) {
+  const out = []
+  const seen = new Set()
+  const all = [
+    ...(Array.isArray(localRecords) ? localRecords : []),
+    ...(Array.isArray(remoteRecords) ? remoteRecords : []),
+  ]
+  for (const record of all) {
+    if (!record || typeof record !== 'object') continue
+    const key = panelRecordKey(record)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(record)
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+function mergePanelState(local, remote) {
+  const base = local && typeof local === 'object' ? local : emptyPanelState()
+  const other = remote && typeof remote === 'object' ? remote : emptyPanelState()
+  // operations/plots merge by id, but the scalar "current task" is owned by THIS
+  // process: taking a non-null value back from disk would resurrect a task the
+  // user just cleared (cad_workspace forget / panel task delete).
+  const localTask = typeof base.currentTask === 'string' && base.currentTask ? base.currentTask : null
+  const localWorkspace = typeof base.currentWorkspace === 'string' && path.isAbsolute(base.currentWorkspace)
+    ? path.normalize(base.currentWorkspace)
+    : null
+  return {
+    version: PANEL_STATE_VERSION,
+    operations: mergePanelRecords(base.operations, other.operations, PANEL_OPERATION_LIMIT),
+    plots: mergePanelRecords(base.plots, other.plots, PANEL_PLOT_LIMIT),
+    currentTask: localTask,
+    currentWorkspace: localTask ? localWorkspace : null,
+  }
+}
+
+/**
+ * Create <panelDir>/panel-state.lock with O_EXCL. A lock older than 5s is stale
+ * (the writer crashed) and is taken over. Returns null when another live writer
+ * keeps the lock for the whole retry window — callers then skip the write.
+ */
+function acquirePanelStateLock(options = {}) {
+  const retries = Number.isSafeInteger(options.lockRetries) ? Math.max(0, options.lockRetries) : PANEL_STATE_LOCK_RETRIES
+  const retryMs = Number.isFinite(options.lockRetryMs) ? Math.max(1, options.lockRetryMs) : PANEL_STATE_LOCK_RETRY_MS
+  const staleMs = Number.isFinite(options.lockStaleMs) ? Math.max(1, options.lockStaleMs) : PANEL_STATE_LOCK_STALE_MS
+  const lockPath = path.join(panelDir, PANEL_STATE_LOCK_NAME)
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let fd = null
+    try {
+      fd = openSync(lockPath, 'wx')
+      try { writeSync(fd, `${JSON.stringify({ pid: process.pid, at: new Date().toISOString() })}\n`) } catch { /* advisory only */ }
+      return { fd, path: lockPath }
+    } catch (error) {
+      if (fd !== null) { try { closeSync(fd) } catch { /* best effort */ } }
+      if (error?.code !== 'EEXIST') return null
+      let stat = null
+      try { stat = statSync(lockPath) } catch { stat = null }
+      if (!stat) continue
+      if (Date.now() - stat.mtimeMs > staleMs) {
+        try { rmSync(lockPath, { force: true }) } catch { /* raced with the owner */ }
+        continue
+      }
+      if (attempt < retries) sleepSync(retryMs)
+    }
+  }
+  return null
+}
+
+function releasePanelStateLock(lock) {
+  if (!lock) return
+  try { closeSync(lock.fd) } catch { /* best effort */ }
+  try { rmSync(lock.path, { force: true }) } catch { /* best effort */ }
+}
+
+function writePanelStateFile(state) {
+  const temporary = `${panelStatePath}.${process.pid}.tmp`
+  writeFileSync(temporary, JSON.stringify(state), 'utf8')
+  renameSync(temporary, panelStatePath)
+}
+
+/**
+ * Run one panel-state transaction under the lock. `mutate` receives the merged
+ * state and may return a replacement (defaults to the merged state).
+ * @returns {boolean} true when the file was written.
+ */
+function withPanelStateLock(mutate, options = {}) {
+  try { mkdirSync(panelDir, { recursive: true }) } catch { return false }
+  const lock = acquirePanelStateLock(options)
+  if (!lock) {
+    // The panel is a cache: never fail or block a CAD call because of it.
+    console.warn('[dsh-auto-cad] 面板状态文件被其他进程占用，本次跳过写入（不影响 CAD 调用）。')
+    return false
+  }
+  try {
+    const merged = mergePanelState(panelState, readPanelStateFile())
+    const next = (typeof mutate === 'function' ? mutate(merged) : null) ?? merged
+    writePanelStateFile(next)
+    panelState = next
+    return true
+  } catch {
+    return false
+  } finally {
+    releasePanelStateLock(lock)
+  }
+}
+
+function savePanelState(options = {}) {
+  return withPanelStateLock(null, options)
 }
 
 function panelBaseName(value) {
@@ -1841,6 +2371,28 @@ function compactRerunArgs(args) {
   } catch { return null }
 }
 
+// ------------------------------------------------------ panel plot file policy
+// /file and /pdf-preview only serve files that belong to the task output root:
+// a plot recorded from an absolute path elsewhere (or a hand-edited state file)
+// must not turn the panel into a generic local-file browser.
+function plotPathInsideOutputRoot(filePath, workspaceDir) {
+  const dir = recordedWorkspaceDir({ workspaceDir })
+  if (!dir || typeof filePath !== 'string' || !filePath) return false
+  return pathInside(path.join(dir, outputRootName()), filePath)
+}
+
+/**
+ * Whether a recorded plot may be served. New records carry `insideOutputRoot`
+ * computed when the plot was made; legacy records are judged by their current
+ * path against the recorded workspace.
+ */
+function plotInsideOutputRoot(plot) {
+  if (typeof plot?.insideOutputRoot === 'boolean') return plot.insideOutputRoot
+  const workspaceDir = recordedWorkspaceDir(plot)
+  if (!workspaceDir || typeof plot?.path !== 'string' || !plot.path) return false
+  return pathInside(path.join(workspaceDir, outputRootName()), plot.path)
+}
+
 function collectPanelPlot(op, args, value) {  if (!value || value.ok !== true) return null
   const a = args ?? {}
   let plot = null
@@ -1867,7 +2419,8 @@ function collectPanelPlot(op, args, value) {  if (!value || value.ok !== true) r
   } else if (op === 'file' && a.action === 'export_pdf' && value.path) {
     let pages = value.pages ?? null
     if (pages === null || pages === undefined || !Number.isFinite(Number(pages)) || Number(pages) <= 0) {
-      try { pages = readPdfPageCount(readFileSync(value.path)) } catch { pages = null }
+      // export_pdf may not report a page count; read it without loading a large PDF.
+      try { pages = readPdfPageCountFromFile(value.path) } catch { pages = null }
     }
     plot = {
       kind: 'pdf',
@@ -1948,6 +2501,10 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
     if (plot) {
       plot.task = task
       if (workspaceDir) plot.workspaceDir = workspaceDir
+      // Decided once when the plot is recorded: /file and /pdf-preview only serve
+      // files inside the task output root (absolute-path outputs stay listed but
+      // are not readable through the panel).
+      plot.insideOutputRoot = plotPathInsideOutputRoot(plot.path, workspaceDir)
       panelState.plots.unshift(plot)
       panelState.plots = panelState.plots.slice(0, PANEL_PLOT_LIMIT)
     }
@@ -2176,7 +2733,9 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
     state.currentTask = null
     state.currentWorkspace = null
   }
-  if (state === panelState) savePanelState()
+  // A plain save would merge the other session's stale copies of these records
+  // back in, so the delete must also filter what is on disk inside the lock.
+  if (state === panelState) removePanelRecordsForTask(task)
 
   // Clear the persisted "current task" marker only when its workspace is known.
   const workspace = recorded.dir
@@ -2208,14 +2767,42 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   }
 }
 
-/** Drop plot records whose file no longer exists (deleted task/temp cleanup). */
+/**
+ * Drop plot records whose file no longer exists (deleted task/temp cleanup).
+ * The merge inside withPanelStateLock keeps records another session just wrote;
+ * a record is only removed when its file is really gone at this moment.
+ */
 function pruneMissingPanelPlots() {
-  const kept = panelState.plots.filter((plot) => {
-    try { return typeof plot?.path === 'string' && plot.path && existsSync(plot.path) } catch { return false }
+  const isMissing = (plot) => {
+    try { return !(typeof plot?.path === 'string' && plot.path && existsSync(plot.path)) } catch { return true }
+  }
+  // Fast path: nothing missing in memory, so no disk round-trip on every poll.
+  if (!panelState.plots.some(isMissing)) return false
+  return withPanelStateLock((state) => {
+    const kept = state.plots.filter(plot => !isMissing(plot))
+    if (kept.length === state.plots.length) return state
+    state.plots = kept
+    return state
   })
-  if (kept.length === panelState.plots.length) return
-  panelState.plots = kept
-  savePanelState()
+}
+
+/**
+ * Delete every panel record of one task from memory AND the state file.
+ * savePanelState() merges with what is on disk, so a delete must filter the
+ * merged snapshot inside the lock — otherwise the other session's copy of the
+ * record is merged right back and the task reappears after a refresh.
+ */
+function removePanelRecordsForTask(task) {
+  const wanted = String(task ?? '')
+  return withPanelStateLock((state) => {
+    state.operations = state.operations.filter(item => item.task !== wanted)
+    state.plots = state.plots.filter(item => item.task !== wanted)
+    if (state.currentTask === wanted) {
+      state.currentTask = null
+      state.currentWorkspace = null
+    }
+    return state
+  })
 }
 
 function panelPayload() {
@@ -2231,10 +2818,17 @@ function panelPayload() {
     dsh: DSH_CHECK,
     gbTemplates: gbTemplatesSummary(),
     generatedAt: new Date().toISOString(),
+    // K2: the client stores this and echoes it on every other panel route. It is
+    // deliberately only in the /panel (and /diagnostics) body, neither of which
+    // requires a token.
+    panelToken,
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
     activeJob: panelActiveJob(),
     drawingThumb: hasRecords ? panelThumbPayload() : null,
+    // Additive (low #98): lets the client show why no thumbnail arrived instead
+    // of a permanent "生成中".
+    drawingThumbStatus: hasRecords ? panelThumbStatus() : null,
     reportEndpoint: PANEL_ROUTES.report,
     rerunEndpoint: PANEL_ROUTES.rerun,
     taskDeleteEndpoint: PANEL_ROUTES.taskDelete,
@@ -2291,6 +2885,7 @@ function panelDiagnosticsPayload() {
   return {
     ok: true,
     generatedAt: new Date().toISOString(),
+    panelToken,
     plugin: {
       version: currentPluginVersion(),
       packageDir,
@@ -2354,11 +2949,22 @@ function panelJson(value, status = 200) {
 
 function panelFileResponse(request) {
   try {
+    const denied = panelGuardResponse(request)
+    if (denied) return denied
     const url = new URL(request.url, 'http://127.0.0.1')
     const id = url.searchParams.get('id') ?? ''
     const plot = panelState.plots.find(entry => entry.id === id)
     if (!plot || !plot.path) return panelJson({ ok: false, error: 'plot not found' }, 404)
-    if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
+    // Only serve files that belong to the task output root. The record itself is
+    // kept in panelState.plots (the panel still lists it); it just cannot be read
+    // through HTTP. Historical records without the flag are judged by path.
+    if (!plotInsideOutputRoot(plot)) {
+      return panelJson({ ok: false, error: 'file is outside the task output root', path: plot.path }, 403)
+    }
+    let stat = null
+    try { stat = statSync(plot.path) } catch { stat = null }
+    if (!stat) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
+    if (!stat.isFile()) return panelJson({ ok: false, error: 'file is not a regular file', path: plot.path }, 404)
     const extension = path.extname(plot.path).toLowerCase()
     const contentType = extension === '.png' ? 'image/png'
       : extension === '.pdf' ? 'application/pdf'
@@ -2367,10 +2973,15 @@ function panelFileResponse(request) {
     // `?download=1` forces a save dialog; the default stays inline so the same
     // route can back an <img> thumbnail and the in-panel preview.
     const disposition = url.searchParams.get('download') === '1' ? 'attachment' : 'inline'
-    return new Response(readFileSync(plot.path), {
+    // Stream the file: a large DWG/PDF used to be read entirely into the Host's
+    // memory before the first byte reached the browser.
+    const stream = createReadStream(plot.path)
+    stream.on('error', () => { try { stream.destroy() } catch { /* best effort */ } })
+    return new Response(Readable.toWeb(stream), {
       status: 200,
       headers: {
         'content-type': contentType,
+        'content-length': String(stat.size),
         'content-disposition': `${disposition}; filename*=UTF-8''${encodeURIComponent(panelBaseName(plot.path))}`,
         'cache-control': 'no-store',
       },
@@ -2417,6 +3028,57 @@ function pdfPreviewCacheKey(pdfPath, stat, page, width) {
   return createHash('sha1')
     .update(`${pdfPath}|${stat.size}|${stat.mtimeMs}|${page}|${width}`)
     .digest('hex')
+}
+
+// The PDF preview cache is unbounded on disk otherwise: a user browsing a large
+// plot page by page leaves one PNG per page/size behind forever. Keep it under
+// both a file-count and a byte budget (oldest mtime first) and sweep temporary
+// files a crashed render may have left (#61).
+const PDF_PREVIEW_CACHE_MAX_FILES = 500
+const PDF_PREVIEW_CACHE_MAX_BYTES = 512 * 1024 * 1024
+const PDF_PREVIEW_TMP_MAX_AGE_MS = 10 * 60 * 1000
+
+/**
+ * Enforce the PDF preview cache budget inside `dir`. Returns what was removed so
+ * offline tests can assert the eviction order without touching the real cache.
+ */
+function cleanupPdfPreviewCache(options = {}) {
+  const dir = typeof options.dir === 'string' && options.dir ? options.dir : panelPdfCacheDir
+  const maxFiles = Number.isFinite(options.maxFiles) ? Math.max(0, options.maxFiles) : PDF_PREVIEW_CACHE_MAX_FILES
+  const maxBytes = Number.isFinite(options.maxBytes) ? Math.max(0, options.maxBytes) : PDF_PREVIEW_CACHE_MAX_BYTES
+  const now = Number.isFinite(options.now) ? options.now : Date.now()
+  const tmpMaxAgeMs = Number.isFinite(options.tmpMaxAgeMs) ? Math.max(0, options.tmpMaxAgeMs) : PDF_PREVIEW_TMP_MAX_AGE_MS
+  const removed = []
+  const kept = []
+  let names = []
+  try { names = readdirSync(dir) } catch { return { dir, removed, kept: 0, bytes: 0 } }
+  for (const name of names) {
+    const full = path.join(dir, name)
+    let stat = null
+    try { stat = statSync(full) } catch { continue }
+    if (!stat.isFile()) continue
+    if (name.toLowerCase().endsWith('.tmp.png')) {
+      // In-flight renders use "*.tmp.png" too: only reclaim abandoned ones.
+      if (now - stat.mtimeMs > tmpMaxAgeMs) {
+        try { rmSync(full, { force: true }); removed.push(name) } catch { /* best effort */ }
+      }
+      continue
+    }
+    if (!name.toLowerCase().endsWith('.png')) continue
+    kept.push({ name, full, size: stat.size, mtimeMs: stat.mtimeMs })
+  }
+  kept.sort((a, b) => a.mtimeMs - b.mtimeMs)
+  let bytes = kept.reduce((sum, entry) => sum + entry.size, 0)
+  while (kept.length > maxFiles || bytes > maxBytes) {
+    const oldest = kept.shift()
+    if (!oldest) break
+    try {
+      rmSync(oldest.full, { force: true })
+      bytes -= oldest.size
+      removed.push(oldest.name)
+    } catch { /* keep counting it: a locked file stays until the next sweep */ }
+  }
+  return { dir, removed, kept: kept.length, bytes: Math.max(0, bytes) }
 }
 
 function runPdfPageRenderer(inputPath, outputPath, page, width) {
@@ -2484,15 +3146,22 @@ function resolvePdfPreviewPage(rawPage, pageCount) {
 
 async function panelPdfPreviewResponse(request) {
   try {
+    const denied = panelGuardResponse(request)
+    if (denied) return denied
     const url = new URL(request.url, 'http://127.0.0.1')
     const id = url.searchParams.get('id') ?? ''
     const plot = panelState.plots.find(entry => entry.id === id)
     if (!plot || !plot.path) return panelJson({ ok: false, error: 'plot not found' }, 404)
+    if (!plotInsideOutputRoot(plot)) {
+      return panelJson({ ok: false, error: 'file is outside the task output root', path: plot.path }, 403)
+    }
     if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
     if (!/\.pdf$/i.test(plot.path)) return panelJson({ ok: false, error: 'not a PDF plot' }, 400)
     const width = Math.max(320, Math.min(2400, Math.trunc(Number(url.searchParams.get('width')) || 1200)))
     let pageCount = null
-    try { pageCount = readPdfPageCount(readFileSync(plot.path)) } catch { pageCount = null }
+    // Streamed page count: a 200 MB plot must not be read into memory just to
+    // answer "how many pages" before rendering one of them.
+    try { pageCount = readPdfPageCountFromFile(plot.path) } catch { pageCount = null }
     const pageState = resolvePdfPreviewPage(url.searchParams.get('page'), pageCount)
     if (pageState.status !== 0) {
       return panelJson({
@@ -2510,15 +3179,22 @@ async function panelPdfPreviewResponse(request) {
       let task = pdfPreviewInflight.get(key)
       if (!task) {
         mkdirSync(panelPdfCacheDir, { recursive: true })
+        // Sweep abandoned *.tmp.png files and enforce the LRU budget before a
+        // new render adds another PNG to the folder.
+        try { cleanupPdfPreviewCache() } catch { /* cache hygiene is best-effort */ }
         const tempPath = `${cachePath}.${process.pid}-${Date.now()}.tmp.png`
         task = runPdfPageRendererQueued(plot.path, tempPath, page, width)
           .then(() => {
             try { renameSync(tempPath, cachePath) } catch {
               try { copyFileSync(tempPath, cachePath) } catch { /* serve nothing below */ }
-              try { rmSync(tempPath, { force: true }) } catch { }
             }
           })
-          .finally(() => pdfPreviewInflight.delete(key))
+          .finally(() => {
+            // The renderer failed (or the rename fell back to a copy): never
+            // leave the temporary PNG behind (audit #61).
+            try { rmSync(tempPath, { force: true }) } catch { /* temp only */ }
+            pdfPreviewInflight.delete(key)
+          })
         pdfPreviewInflight.set(key, task)
       }
       await task
@@ -2573,14 +3249,16 @@ function registerPanelRoutes(ctx) {
       disposers.push(webServer.register({
         kind: 'exact',
         path: PANEL_ROUTES.panel,
-        resource: async () => panelJson(panelPayload()),
+        // Bootstrap route: no token yet (the client reads panelToken from this
+        // body), but Host/Sec-Fetch-Site are still enforced.
+        resource: async request => panelGuardResponse(request, { requireToken: false }) ?? panelJson(panelPayload()),
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板路由注册失败：${error.message}`) }
     try {
       disposers.push(webServer.register({
         kind: 'exact',
         path: PANEL_ROUTES.diagnostics,
-        resource: async () => panelJson(panelDiagnosticsPayload()),
+        resource: async request => panelGuardResponse(request, { requireToken: false }) ?? panelJson(panelDiagnosticsPayload()),
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板诊断路由注册失败：${error.message}`) }
     try {
@@ -2595,28 +3273,19 @@ function registerPanelRoutes(ctx) {
         kind: 'exact',
         path: PANEL_ROUTES.reload,
         handler: async (request, response) => {
-          if (request.method !== 'POST') {
-            response.writeHead(405, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-            response.end(JSON.stringify({ ok: false, error: 'POST required' }))
+          const denied = panelPostRequestGuard(request, 'reload')
+          if (denied) {
+            panelWriteJson(response, denied.status, { ok: false, error: denied.error })
             return
           }
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
-            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
-            if (!sameOrigin) {
-              response.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-              response.end(JSON.stringify({ ok: false, error: 'cross-origin reload refused' }))
-              return
-            }
+          try {
+            const result = await panelReloadResponse()
+            const body = await result.text()
+            response.writeHead(result.status, PANEL_JSON_HEADERS)
+            response.end(body)
+          } catch (error) {
+            panelWriteJson(response, 500, { ok: false, error: String(error?.message ?? error) })
           }
-          const result = await panelReloadResponse()
-          const body = await result.text()
-          response.writeHead(result.status, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-          })
-          response.end(body)
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板重载路由注册失败：${error.message}`) }
@@ -2625,25 +3294,11 @@ function registerPanelRoutes(ctx) {
         kind: 'exact',
         path: PANEL_ROUTES.cancel,
         handler: async (request, response) => {
-          const writeJson = (status, value) => {
-            response.writeHead(status, {
-              'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
-            })
-            response.end(JSON.stringify(value))
-          }
-          if (request.method !== 'POST') {
-            writeJson(405, { ok: false, error: 'POST required' })
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'cancel')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
             return
-          }
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
-            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
-            if (!sameOrigin) {
-              writeJson(403, { ok: false, error: 'cross-origin cancel refused' })
-              return
-            }
           }
           const job = activeJob
           if (!job) {
@@ -2676,7 +3331,7 @@ function registerPanelRoutes(ctx) {
       disposers.push(webServer.register({
         kind: 'exact',
         path: PANEL_ROUTES.thumb,
-        resource: async () => panelThumbResponse(),
+        resource: async request => panelThumbResponse(request),
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板缩略图路由注册失败：${error.message}`) }
     try {
@@ -2691,33 +3346,20 @@ function registerPanelRoutes(ctx) {
         kind: 'exact',
         path: PANEL_ROUTES.report,
         handler: async (request, response) => {
-          const writeJson = (status, value) => {
-            response.writeHead(status, {
-              'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
-            })
-            response.end(JSON.stringify(value))
-          }
-          if (request.method !== 'POST') {
-            writeJson(405, { ok: false, error: 'POST required' })
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'report')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
             return
           }
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
-            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
-            if (!sameOrigin) {
-              writeJson(403, { ok: false, error: 'cross-origin report refused' })
-              return
-            }
+          try {
+            const result = await panelReportResponse()
+            const body = await result.text()
+            response.writeHead(result.status, PANEL_JSON_HEADERS)
+            response.end(body)
+          } catch (error) {
+            writeJson(500, { ok: false, error: String(error?.message ?? error) })
           }
-          const result = await panelReportResponse()
-          const body = await result.text()
-          response.writeHead(result.status, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-          })
-          response.end(body)
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板报告路由注册失败：${error.message}`) }
@@ -2726,25 +3368,11 @@ function registerPanelRoutes(ctx) {
         kind: 'exact',
         path: PANEL_ROUTES.rerun,
         handler: async (request, response) => {
-          const writeJson = (status, value) => {
-            response.writeHead(status, {
-              'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
-            })
-            response.end(JSON.stringify(value))
-          }
-          if (request.method !== 'POST') {
-            writeJson(405, { ok: false, error: 'POST required' })
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'rerun')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
             return
-          }
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
-            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
-            if (!sameOrigin) {
-              writeJson(403, { ok: false, error: 'cross-origin rerun refused' })
-              return
-            }
           }
           try {
             const body = await readRequestJson(request)
@@ -2766,25 +3394,11 @@ function registerPanelRoutes(ctx) {
         kind: 'exact',
         path: PANEL_ROUTES.taskDelete,
         handler: async (request, response) => {
-          const writeJson = (status, value) => {
-            response.writeHead(status, {
-              'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
-            })
-            response.end(JSON.stringify(value))
-          }
-          if (request.method !== 'POST') {
-            writeJson(405, { ok: false, error: 'POST required' })
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'task delete')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
             return
-          }
-          const origin = request.headers.origin
-          if (origin) {
-            let sameOrigin = false
-            try { sameOrigin = new URL(origin).host === request.headers.host } catch { sameOrigin = false }
-            if (!sameOrigin) {
-              writeJson(403, { ok: false, error: 'cross-origin task delete refused' })
-              return
-            }
           }
           try {
             const body = await readRequestJson(request)
@@ -2811,11 +3425,20 @@ function registerPanelRoutes(ctx) {
       console.warn('[dsh-auto-cad] 面板路由未注册：webServer 服务不可用')
       return
     }
+    // A repeated apply() must not attach the same routes twice to one carrier.
+    if (panelRouteServer === webServer) return
     try {
       const dispose = install(webServer)
-      if (typeof webCtx.effect === 'function') webCtx.effect(() => dispose)
+      panelRouteServer = webServer
+      if (typeof webCtx.effect === 'function') {
+        webCtx.effect(() => () => {
+          try { dispose() } catch { /* best effort */ }
+          if (panelRouteServer === webServer) panelRouteServer = null
+        })
+      }
       reportPanelRoutes({ ok: true, stage: 'attach', routes: Object.values(PANEL_ROUTES) })
     } catch (error) {
+      panelRouteServer = null
       reportPanelRoutes({ ok: false, stage: 'attach', error: String(error?.message ?? error) })
       console.warn(`[dsh-auto-cad] 面板路由注册失败：${error?.message ?? error}`)
     }
@@ -2836,6 +3459,424 @@ function registerPanelRoutes(ctx) {
     }
   }
   attach(ctx)
+}
+
+// ------------------------------------------------------------ input contract
+// DSH gives the model a JSON Schema for every tool, but the schema is advisory:
+// the Host must still enforce the cross-field rules JSON Schema cannot express
+// (action + coordinates, handles XOR filter, extension + action) and reject
+// shapes the worker used to silently coerce ("position":[100] becoming y=0, an
+// empty array meaning "everything"). Every message is Chinese and actionable,
+// and the checks run before a worker process is started, so a bad call never
+// waits on AutoCAD. `scripts/test-host.mjs` covers each rule.
+
+/** AutoCAD LineWeight enum values accepted by the worker (0.00–2.11 mm + by-layer/block/default). */
+const LINE_WEIGHT_VALUES = new Set([-3, -2, -1, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211])
+const CAD_FILE_ACTIONS = ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'clear', 'close', 'list']
+const CAD_EDIT_ACTIONS = ['set', 'delete', 'move', 'copy', 'rotate', 'scale', 'mirror']
+const CAD_EDIT_PROP_KEYS = ['layer', 'layerColor', 'color', 'linetype', 'lineweight', 'text', 'height', 'rotation']
+
+function invalidArgument(message) {
+  const error = new Error(message)
+  error.code = 'INVALID_ARGUMENT'
+  return error
+}
+
+function describeValue(value) {
+  if (value === null) return 'null'
+  if (value === undefined) return 'undefined'
+  if (typeof value === 'string') return `字符串「${value}」`
+  if (typeof value === 'number') return String(value)
+  if (Array.isArray(value)) return `数组（${value.length} 项）`
+  return `类型 ${typeof value}`
+}
+
+function assertFiniteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw invalidArgument(`${label} 必须是有限数字（收到 ${describeValue(value)}）。`)
+  }
+  return value
+}
+
+function assertInteger(value, label) {
+  assertFiniteNumber(value, label)
+  if (!Number.isSafeInteger(value)) throw invalidArgument(`${label} 必须是整数（收到 ${value}）。`)
+  return value
+}
+
+function assertNumberRange(value, label, min, max) {
+  assertFiniteNumber(value, label)
+  if (value < min || value > max) throw invalidArgument(`${label} 必须在 ${min}–${max} 之间（收到 ${value}）。`)
+  return value
+}
+
+function assertPositiveNumber(value, label) {
+  assertFiniteNumber(value, label)
+  if (!(value > 0)) throw invalidArgument(`${label} 必须大于 0（收到 ${value}）。`)
+  return value
+}
+
+/** [x,y] / [x0,y0,x1,y1] must be exactly `count` finite numbers (no silent zero fill). */
+function assertExactPoint(value, label, count = 2) {
+  if (!Array.isArray(value)) {
+    throw invalidArgument(`${label} 必须是 ${count} 个数字的数组 [${count === 4 ? 'x0,y0,x1,y1' : 'x,y'}]（收到 ${describeValue(value)}）。`)
+  }
+  if (value.length !== count) {
+    throw invalidArgument(`${label} 必须恰好 ${count} 项（收到 ${value.length} 项）；缺少或多余的坐标不会再被补 0 或忽略。`)
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    if (typeof value[index] !== 'number' || !Number.isFinite(value[index])) {
+      throw invalidArgument(`${label}[${index}] 必须是有限数字（收到 ${describeValue(value[index])}）。`)
+    }
+  }
+  return value.slice()
+}
+
+/** A supplied array may not be empty; an empty array used to mean "all/default". */
+function assertNonEmptyArray(value, label) {
+  if (!Array.isArray(value)) throw invalidArgument(`${label} 必须是数组（收到 ${describeValue(value)}）。`)
+  if (value.length === 0) throw invalidArgument(`${label} 不能为空数组；请传至少一项，或省略该参数使用默认行为。`)
+  return value
+}
+
+function assertEnum(value, label, allowed) {
+  if (!allowed.includes(value)) throw invalidArgument(`${label} 必须是 ${allowed.join('/')} 之一（收到 ${describeValue(value)}）。`)
+  return value
+}
+
+/** True when the path carries an extension other than `wanted`. */
+function hasConflictingExtension(rawPath, wanted) {
+  const extension = path.extname(String(rawPath ?? '')).toLowerCase()
+  return extension !== '' && extension !== wanted
+}
+
+function validateCadQueryArgs(args) {
+  const what = String(args.what ?? '').toLowerCase()
+  if (args.handles !== undefined && !Array.isArray(args.handles)) {
+    throw invalidArgument(`cad_query handles 必须是字符串数组（收到 ${describeValue(args.handles)}）。`)
+  }
+  const handles = Array.isArray(args.handles) ? args.handles : []
+  if (handles.length > 0 && what !== 'bbox') {
+    throw invalidArgument(`cad_query 的 handles 只用于 what="bbox"；当前 what="${what}" 会忽略句柄，请改用 what:"bbox"（按句柄取几何），或去掉 handles。`)
+  }
+  if (what === 'bbox') {
+    if (handles.length === 0) throw invalidArgument('cad_query what="bbox" 需要 handles（1–500 个实体句柄）；没有句柄请改用 what="extents" 或 entities。')
+    if (handles.length > 500) throw invalidArgument(`cad_query what="bbox" 一次最多 500 个句柄（收到 ${handles.length} 个），请分批查询。`)
+    if (handles.some(item => typeof item !== 'string' || !item.trim())) {
+      throw invalidArgument('cad_query handles 里每一项都必须是非空句柄字符串。')
+    }
+  }
+  if (args.window !== undefined) assertExactPoint(args.window, 'cad_query window', 4)
+}
+
+function validateCadEditArgs(args) {
+  const action = String(args.action ?? '').toLowerCase()
+  assertEnum(action, 'cad_edit action', CAD_EDIT_ACTIONS)
+  if (args.handles !== undefined && !Array.isArray(args.handles)) {
+    throw invalidArgument(`cad_edit handles 必须是字符串数组（收到 ${describeValue(args.handles)}）。`)
+  }
+  const handles = Array.isArray(args.handles) ? args.handles : []
+  if (handles.length > 500) throw invalidArgument(`cad_edit handles 一次最多 500 个（收到 ${handles.length} 个），请分批处理。`)
+  const filter = args.filter
+  const hasFilter = filter !== undefined && filter !== null
+  if (hasFilter && (typeof filter !== 'object' || Array.isArray(filter))) {
+    throw invalidArgument(`cad_edit filter 必须是对象 {layer?, type?, limit?}（收到 ${describeValue(filter)}）。`)
+  }
+  const hasNonEmptyFilter = hasFilter && Object.keys(filter).length > 0
+  if (handles.length > 0 && hasNonEmptyFilter) {
+    throw invalidArgument('cad_edit 的 handles 与 filter 不能同时使用：请二选一（按句柄精确改，或按图层/类型筛选）。')
+  }
+  if (handles.length === 0 && !hasNonEmptyFilter) {
+    throw invalidArgument('cad_edit 需要 handles（句柄数组）或 filter={layer,type,limit} 之一来指定目标图元，否则不知道要改哪些对象。')
+  }
+  if (handles.some(item => typeof item !== 'string' || !item.trim())) {
+    throw invalidArgument('cad_edit handles 里每一项都必须是非空句柄字符串。')
+  }
+  if (action === 'set') {
+    const props = args.props
+    if (props === undefined || props === null || typeof props !== 'object' || Array.isArray(props)) {
+      throw invalidArgument('cad_edit action="set" 需要 props 对象；例如 props:{height:5}。没有 props 的 set 不会修改任何东西。')
+    }    const keys = Object.keys(props)
+    if (keys.length === 0) {
+      throw invalidArgument('cad_edit action="set" 的 props 不能为空：至少传一个属性（layer/layerColor/color/linetype/lineweight/text/height/rotation）。')
+    }
+    const unknown = keys.filter(key => !CAD_EDIT_PROP_KEYS.includes(key))
+    if (unknown.length > 0) {
+      throw invalidArgument(`cad_edit props 含未知属性：${unknown.join('、')}；可用属性：${CAD_EDIT_PROP_KEYS.join('/')}。`)
+    }
+    if (props.height !== undefined) assertPositiveNumber(props.height, 'cad_edit props.height')
+    if (props.rotation !== undefined) assertFiniteNumber(props.rotation, 'cad_edit props.rotation')
+    if (props.lineweight !== undefined) {
+      assertInteger(props.lineweight, 'cad_edit props.lineweight')
+      if (!LINE_WEIGHT_VALUES.has(props.lineweight)) {
+        throw invalidArgument(`cad_edit props.lineweight 不是合法的 AutoCAD 线宽值（收到 ${props.lineweight}）；常用值：-3（默认）/25/35/50。`)
+      }
+    }
+  }
+  if (action !== 'set' && args.props !== undefined && args.props !== null) {
+    const props = args.props
+    if (typeof props !== 'object' || Array.isArray(props) || Object.keys(props).length > 0) {
+      throw invalidArgument(`cad_edit 的 props 只用于 action="set"（当前 action="${action}" 不会读 props）；需要改属性请用 set。`)
+    }
+  }
+  if (action === 'move' || action === 'copy') {
+    if (args.displacement === undefined) throw invalidArgument(`cad_edit action="${action}" 需要 displacement:[dx,dy]。`)
+    assertExactPoint(args.displacement, 'cad_edit displacement', 2)
+  }
+  if (action === 'rotate') {
+    if (args.angle === undefined) throw invalidArgument('cad_edit action="rotate" 需要 angle（旋转角，弧度）。')
+    assertFiniteNumber(args.angle, 'cad_edit angle')
+    if (args.base !== undefined) assertExactPoint(args.base, 'cad_edit base', 2)
+  }
+  if (action === 'scale') {
+    if (args.factor === undefined) throw invalidArgument('cad_edit action="scale" 需要 factor（比例因子，>0）。')
+    assertPositiveNumber(args.factor, 'cad_edit factor')
+    if (args.base !== undefined) assertExactPoint(args.base, 'cad_edit base', 2)
+  }
+  if (action === 'mirror') {
+    if (args.p1 === undefined || args.p2 === undefined) {
+      throw invalidArgument('cad_edit action="mirror" 需要 p1 与 p2（镜像线的两个端点，各恰好 2 个数字）。')
+    }
+    assertExactPoint(args.p1, 'cad_edit p1', 2)
+    assertExactPoint(args.p2, 'cad_edit p2', 2)
+  }
+}
+
+function validateCadLayerArgs(args) {
+  const action = String(args.action ?? 'list').toLowerCase()
+  assertEnum(action, 'cad_layer action', ['list', 'create', 'update', 'move'])
+  if (args.createMissing !== undefined && typeof args.createMissing !== 'boolean') {
+    throw invalidArgument(`cad_layer createMissing 必须是布尔值（收到 ${describeValue(args.createMissing)}）。`)
+  }
+  if (args.layers !== undefined) {
+    if (!Array.isArray(args.layers)) throw invalidArgument(`cad_layer layers 必须是数组（收到 ${describeValue(args.layers)}）。`)
+    if (args.layers.length === 0) {
+      throw invalidArgument('cad_layer layers 不能为空数组：create/update 请传至少一个图层；list/move 请省略 layers。')
+    }
+  }
+  if ((action === 'create' || action === 'update') && (!Array.isArray(args.layers) || args.layers.length === 0)) {
+    throw invalidArgument(`cad_layer action="${action}" 需要非空 layers 数组，例如 [{name:"轮廓", color:1}]。`)
+  }
+  if (Array.isArray(args.layers)) {
+    args.layers.forEach((layer, index) => {
+      if (!layer || typeof layer !== 'object' || Array.isArray(layer)) {
+        throw invalidArgument(`cad_layer layers[${index}] 必须是对象，例如 {name:"轮廓", color:1}（收到 ${describeValue(layer)}）。`)
+      }
+      if (layer.name !== undefined && (typeof layer.name !== 'string' || !layer.name.trim())) {
+        throw invalidArgument(`cad_layer layers[${index}].name 必须是非空字符串。`)
+      }
+      if (action !== 'move' && (typeof layer.name !== 'string' || !layer.name.trim())) {
+        throw invalidArgument(`cad_layer layers[${index}] 缺少 name（图层名）。`)
+      }
+      if (layer.color !== undefined) {
+        assertInteger(layer.color, `cad_layer layers[${index}].color`)
+        if (layer.color < 1 || layer.color > 255) {
+          throw invalidArgument(`cad_layer layers[${index}].color 必须在 1–255 之间（ACI 颜色，收到 ${layer.color}）。`)
+        }
+      }
+      if (layer.lineweight !== undefined) {
+        assertInteger(layer.lineweight, `cad_layer layers[${index}].lineweight`)
+        if (!LINE_WEIGHT_VALUES.has(layer.lineweight)) {
+          throw invalidArgument(`cad_layer layers[${index}].lineweight 不是合法的 AutoCAD 线宽值（收到 ${layer.lineweight}）；常用值：-3、25、35、50。`)
+        }
+      }
+    })
+  }
+  if (action === 'move' && (typeof args.to !== 'string' || !args.to.trim())) {
+    throw invalidArgument('cad_layer action="move" 需要 to（目标图层名）。')
+  }
+}
+
+function validatePositionalArrayArgs(name, args, label, key, count) {
+  if (args[key] !== undefined) assertExactPoint(args[key], `${name} ${label ?? key}`, count)
+}
+
+function validateToolArgs(name, args) {
+  if (args === undefined || args === null) args = {}
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    throw invalidArgument(`${name} 的参数必须是对象（收到 ${describeValue(args)}）。`)
+  }
+  switch (name) {
+    case 'cad_query':
+      validateCadQueryArgs(args)
+      break
+    case 'cad_edit':
+      validateCadEditArgs(args)
+      break
+    case 'cad_draw':
+      assertNonEmptyArray(args.entities, 'cad_draw entities')
+      if (args.entities.length > 1000) {
+        throw invalidArgument(`cad_draw 一次最多 1000 个图元（收到 ${args.entities.length} 个）；请分批调用，避免超时后留下半批图元。`)
+      }
+      break
+    case 'cad_command':
+      assertNonEmptyArray(args.commands, 'cad_command commands')
+      break
+    case 'cad_clean':
+      if (args.steps !== undefined) assertNonEmptyArray(args.steps, 'cad_clean steps')
+      break
+    case 'cad_undo':
+      if (args.steps !== undefined) {
+        assertInteger(args.steps, 'cad_undo steps')
+        assertNumberRange(args.steps, 'cad_undo steps', 1, 20)
+      }
+      break
+    case 'cad_text':
+      if (args.types !== undefined) assertNonEmptyArray(args.types, 'cad_text types')
+      if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_text paths')
+      if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_text drawings')
+      break
+    case 'cad_layer':
+      validateCadLayerArgs(args)
+      break
+    case 'cad_symbol': {
+      validatePositionalArrayArgs('cad_symbol', args, 'position', 'position', 2)
+      if (args.datums !== undefined) {
+        if (!Array.isArray(args.datums)) throw invalidArgument(`cad_symbol datums 必须是字符串数组（收到 ${describeValue(args.datums)}）。`)
+        if (args.datums.length > 3) throw invalidArgument(`cad_symbol datums 最多 3 个基准字母（收到 ${args.datums.length} 个）。`)
+      }
+      break
+    }
+    case 'cad_part': {
+      validatePositionalArrayArgs('cad_part', args, 'position', 'position', 2)
+      if (args.scale !== undefined) assertNumberRange(args.scale, 'cad_part scale', 0.01, 100)
+      break
+    }
+    case 'cad_layout': {
+      const action = String(args.action ?? '').toLowerCase()
+      assertEnum(action, 'cad_layout action', ['list', 'create', 'viewport', 'export'])
+      if (args.bounds !== undefined) assertExactPoint(args.bounds, 'cad_layout bounds', 4)
+      if (args.viewCenter !== undefined) assertExactPoint(args.viewCenter, 'cad_layout viewCenter', 2)
+      if (action === 'export') {
+        if (typeof args.layout !== 'string' || !args.layout.trim()) throw invalidArgument('cad_layout action="export" 需要 layout（要出图的布局名）。')
+        if (typeof args.path !== 'string' || !args.path.trim()) throw invalidArgument('cad_layout action="export" 需要 path（PDF 输出路径）。')
+      }
+      break
+    }
+    case 'cad_frame':
+      if (args.insertion !== undefined) assertExactPoint(args.insertion, 'cad_frame insertion', 2)
+      break
+    case 'cad_hatch':
+      if (args.point !== undefined) assertExactPoint(args.point, 'cad_hatch point', 2)
+      break
+    case 'cad_preview':
+      if (args.window !== undefined) assertExactPoint(args.window, 'cad_preview window', 4)
+      break
+    case 'cad_batch_plot': {
+      if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_batch_plot paths')
+      if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_batch_plot drawings')
+      // Request-size caps: one call holds the AutoCAD bridge (and a progress
+      // stream) for minutes; huge lists used to run past every timeout. Layout
+      // mode is capped harder because each drawing contributes all its layouts.
+      const layouts = args.layouts
+      const layoutMode = layouts === 'all' || (Array.isArray(layouts) && layouts.length > 0)
+      const pathCount = Array.isArray(args.paths) ? args.paths.length : 0
+      const drawingCount = Array.isArray(args.drawings) ? args.drawings.length : 0
+      const targetCount = pathCount + drawingCount
+      const limit = layoutMode ? 200 : 500
+      if (targetCount > limit) {
+        throw invalidArgument(
+          `cad_batch_plot ${layoutMode ? '布局' : '模型'}模式一次最多 ${limit} 张图纸（收到 ${targetCount} 张：paths ${pathCount} + drawings ${drawingCount}）。`
+          + '请分批调用，避免单次调用长时间占用 AutoCAD 并超时。',
+        )
+      }
+      break
+    }
+    case 'cad_package': {
+      assertNonEmptyArray(args.paths, 'cad_package paths')
+      if (args.paths.length > 500) {
+        throw invalidArgument(`cad_package 一次最多 500 张图纸（收到 ${args.paths.length} 张）。请分批打包，或拆成多个交付包。`)
+      }
+      break
+    }
+    case 'cad_batch_attr':
+      if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_batch_attr paths')
+      if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_batch_attr drawings')
+      break
+    case 'cad_plot_style':
+      if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_plot_style paths')
+      if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_plot_style drawings')
+      break
+    case 'cad_bom': {
+      const action = String(args.action ?? 'extract').toLowerCase()
+      assertEnum(action, 'cad_bom action', ['extract', 'writeback', 'write-table'])
+      if (action === 'write-table') {
+        if (args.insertion !== undefined) assertExactPoint(args.insertion, 'cad_bom insertion', 2)
+        if (args.columnWidths !== undefined) {
+          assertNonEmptyArray(args.columnWidths, 'cad_bom columnWidths')
+          args.columnWidths.forEach((width, index) => assertPositiveNumber(width, `cad_bom columnWidths[${index}]`))
+        }
+        if (args.rowHeight !== undefined) assertPositiveNumber(args.rowHeight, 'cad_bom rowHeight')
+        if (args.colWidth !== undefined) assertPositiveNumber(args.colWidth, 'cad_bom colWidth')
+      }
+      if (args.sheetIndex !== undefined) {
+        assertInteger(args.sheetIndex, 'cad_bom sheetIndex')
+        if (args.sheetIndex < 1) throw invalidArgument(`cad_bom sheetIndex 从 1 开始（收到 ${args.sheetIndex}）。`)
+      }
+      if (args.headerRow !== undefined) {
+        assertInteger(args.headerRow, 'cad_bom headerRow')
+        if (args.headerRow < 1) throw invalidArgument(`cad_bom headerRow 从 1 开始（收到 ${args.headerRow}）。`)
+      }
+      break
+    }
+    case 'cad_file': {
+      const action = String(args.action ?? '').toLowerCase()
+      assertEnum(action, 'cad_file action', CAD_FILE_ACTIONS)
+      const rawPath = typeof args.path === 'string' ? args.path.trim() : ''
+      const pathActions = ['open', 'save_as', 'export_pdf', 'export_dxf']
+      if (pathActions.includes(action) && !rawPath) {
+        throw invalidArgument(`cad_file action="${action}" 需要 path。`)
+      }
+      if (action === 'export_pdf' && hasConflictingExtension(rawPath, '.pdf')) {
+        throw invalidArgument(`cad_file export_pdf 只能输出 .pdf 文件（path="${rawPath}"）；请把文件名改成 .pdf 或省略扩展名（会自动补 .pdf）。`)
+      }
+      if (action === 'export_dxf' && hasConflictingExtension(rawPath, '.dxf')) {
+        throw invalidArgument(`cad_file export_dxf 只能输出 .dxf 文件（path="${rawPath}"）；请把文件名改成 .dxf 或省略扩展名（会自动补 .dxf）。`)
+      }
+      if (action === 'save_as' && hasConflictingExtension(rawPath, '.dwg')) {
+        throw invalidArgument(`cad_file save_as 只能保存为 .dwg 文件（path="${rawPath}"）。`)
+      }
+      if ((action === 'save_as' || action === 'export_dxf') && args.version !== undefined) {
+        assertEnum(String(args.version).toLowerCase(), 'cad_file version', ['native', '2018', '2013', '2000'])
+      }
+      break
+    }
+    case 'cad_snapshot':
+      if (args.keep !== undefined) assertNumberRange(args.keep, 'cad_snapshot keep', 0, 200)
+      break
+    default:
+      break
+  }
+}
+
+
+/**
+ * Accept only a real acad.exe. `cad_connect {start:true, acadPath}` used to pass
+ * any existing path straight to Start-Process, so a `.bat`/`.cmd`/`.ps1` (or a
+ * directory) could launch an arbitrary program and then wait 3 minutes for COM
+ * to appear. Reject it immediately, before any PowerShell process starts.
+ */
+function assertAcadExecutablePath(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === '') return undefined
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    throw invalidArgument(`acadPath 必须是非空字符串（acad.exe 的完整路径），收到 ${describeValue(rawValue)}。`)
+  }
+  const value = rawValue.trim()
+  if (/[\u0000-\u001f"]/.test(value)) throw invalidArgument('acadPath 含有非法控制字符或引号，不能作为可执行文件路径。')
+  const extension = path.extname(value).toLowerCase()
+  if (['.bat', '.cmd', '.ps1', '.psm1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.hta', '.msi'].includes(extension)) {
+    throw invalidArgument(`acadPath 不能是可执行脚本/安装包（${extension}）：${value}。请传 acad.exe 的完整路径。`)
+  }
+  if (!path.isAbsolute(value)) throw invalidArgument(`acadPath 必须是完整绝对路径（收到「${value}」）。`)
+  const baseName = path.basename(value)
+  if (baseName.toLowerCase() !== 'acad.exe') {
+    throw invalidArgument(`acadPath 必须指向 acad.exe（当前文件名是「${baseName}」）。例如 C:\\Program Files\\Autodesk\\AutoCAD 2026\\acad.exe。`)
+  }
+  let stat = null
+  try { stat = statSync(value) } catch { stat = null }
+  if (!stat) throw invalidArgument(`acadPath 指向的文件不存在：${value}`)
+  if (!stat.isFile()) throw invalidArgument(`acadPath 必须是文件，不能是目录：${value}`)
+  return path.normalize(value)
 }
 
 
@@ -2861,6 +3902,11 @@ function toParameterSchema(spec) {
     type: 'object',
     properties,
     ...(required.length > 0 ? { required } : {}),
+    // Added once here instead of per tool: an undeclared parameter used to be
+    // accepted silently and then dropped or misrouted, so the model only learns
+    // about its typo at the worker. Host dispatch still tolerates extra keys
+    // (see validateToolArgs), but the advertised contract is exact.
+    additionalProperties: false,
   }
 }
 
@@ -3012,11 +4058,10 @@ function computeExtents(entities) {
         // Old-style POLYLINE is the only type that can be a 3D polyline (its DXF
         // type is still POLYLINE); an odd coordinate count proves 3D triples.
         step = 3
-      } else if (type === 'POLYLINE' && values.length % 6 === 0) {
-        // 3D polyline with an even vertex count is indistinguishable from a 2D
-        // one without the DXF 70 flag; keep the 2D reading and mark it approximate.
-        approximate = true
       }
+      // review.lsp now always emits 2D pairs for POLYLINE (a 3D/mesh vertex is
+      // reduced to its x,y), so an even coordinate count is a plain 2D vertex
+      // list — no longer "possibly 3D" and no longer approximate.
       for (let i = 0; i + 1 < values.length; i += step) push(values[i], values[i + 1])
     }
   }
@@ -3997,12 +5042,35 @@ async function generateDiffMarkedCopies(afterPath, entries, exec, stamp, prefix)
   return { marked, warnings, dir: outDir }
 }
 
+/**
+ * cad_diff's `reportName` is a FILE NAME, not a path (audit #91): it used to be
+ * handed to resolveOutputPath untouched, so `../index.js` or an absolute path
+ * could overwrite arbitrary files. Keep only the basename, force a .html suffix
+ * and let writeDiffReport verify the final location is the task's 中间/.
+ */
+function diffReportFileName(rawName, stamp) {
+  const fallback = `差异报告-${stamp}.html`
+  if (typeof rawName !== 'string' || !rawName.trim()) return fallback
+  const parts = rawName.trim().split(/[\\/]+/)
+  const base = parts[parts.length - 1]
+    .replace(/[:*?"<>|\u0000-\u001f]/g, '_')
+    .trim()
+  if (!base || base === '.' || base === '..') return fallback
+  const stem = base.replace(/\.html?$/i, '')
+  return `${stem || '差异报告'}.html`
+}
+
 /** Write the HTML report into the task's 中间/ folder. */
 async function writeDiffReport({ mode, before, after, sections, missingBefore = [], missingAfter = [], name }, exec, stamp) {
   const html = buildDiffReportHtml({ title: `图纸差异报告${name ? ` · ${name}` : ''}`, mode, before, after, sections, missingBefore, missingAfter })
-  const fileName = typeof name === 'string' && name.trim() ? name.trim() : `差异报告-${stamp}.html`
+  const fileName = diffReportFileName(name, stamp)
   const output = await resolveOutputPath(fileName, 'test', exec)
-  mkdirSync(path.dirname(output.absolutePath), { recursive: true })
+  // Defense in depth: even a sanitized name must land inside the current task's
+  // 中间/ folder. An absolute/hand-built output object is refused instead of
+  // silently writing outside the task.
+  if (!output.routed || !pathInside(output.testDir, output.absolutePath)) {
+    throw invalidArgument(`差异报告只能写到当前任务的 中间/ 目录内（拒绝：「${fileName}」→ ${output.absolutePath}）。`)
+  }
   writeFileSync(output.absolutePath, html, 'utf8')
   return output.absolutePath
 }
@@ -4288,71 +5356,185 @@ function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0
 }
 
-/** Minimal ZIP writer (deflate) so a deliverable folder becomes one archive. */
+// Explicit ZIP limits. The format here is plain ZIP (no ZIP64), so sizes and
+// offsets must stay inside 32-bit fields: 2 GiB per file and 4 GiB per archive
+// keep every offset representable, with a readable Chinese error when exceeded.
+const ZIP_MAX_ENTRIES = 10000
+const ZIP_MAX_ENTRY_BYTES = 2 * 1024 * 1024 * 1024
+const ZIP_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+const ZIP_MAX_OFFSET = 0xfffffff0
+
+function formatByteSize(bytes) {
+  const value = Number(bytes)
+  if (!Number.isFinite(value)) return '?'
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(2)} MiB`
+  return `${Math.round(value)} 字节`
+}
+
+/** writeSync may write fewer bytes than requested; loop until the buffer is out. */
+function writeAllSync(fd, buffer) {
+  let written = 0
+  while (written < buffer.length) {
+    written += writeSync(fd, buffer, written, buffer.length - written)
+  }
+}
+
+/**
+ * Minimal ZIP writer (deflate) so a deliverable folder becomes one archive.
+ *
+ * Entries are written one at a time with openSync/writeSync: the archive is no
+ * longer accumulated in a chunks array and concatenated in memory, so peak
+ * memory is one entry (plus its deflate output) instead of the whole package.
+ * Each entry is either `{ name, data: Buffer|string }` (in-memory, used by the
+ * .xlsx writer) or `{ name, path }` (read from disk one file at a time).
+ */
 function createZip(entries, targetPath) {
+  const list = Array.isArray(entries) ? entries : []
+  if (list.length > ZIP_MAX_ENTRIES) {
+    throw new Error(`zip 条目过多：${list.length} 个，最多 ${ZIP_MAX_ENTRIES} 个。请减少文件数量（可分成多个包），或只打包需要的文件。`)
+  }
+  // Preflight every entry BEFORE opening the target: an over-limit package must
+  // fail without leaving a half-written .zip behind and without reading a huge
+  // file into memory just to discover the limit.
+  const prepared = []
+  let totalBytes = 0
+  for (let index = 0; index < list.length; index += 1) {
+    const entry = list[index]
+    if (!entry || typeof entry !== 'object') {
+      throw new Error(`zip 第 ${index + 1} 个条目无效：需要 { name, data } 或 { name, path } 对象。`)
+    }
+    const name = typeof entry.name === 'string' ? entry.name.trim() : ''
+    if (!name) throw new Error(`zip 第 ${index + 1} 个条目缺少 name（压缩包内的文件路径）。`)
+    const nameBuffer = Buffer.from(name, 'utf8')
+    if (nameBuffer.length > 0xffff) throw new Error(`zip 条目名过长（${nameBuffer.length} 字节，上限 65535）：${name.slice(0, 80)}…`)
+    let data = null
+    let filePath = null
+    let size = 0
+    if (entry.data !== undefined && entry.data !== null) {
+      data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data), 'utf8')
+      size = data.length
+    } else if (typeof entry.path === 'string' && entry.path) {
+      filePath = entry.path
+      let stat = null
+      try { stat = statSync(filePath) } catch (error) {
+        throw new Error(`zip 找不到要打包的文件：${filePath}（${error.message}）。`)
+      }
+      if (!stat.isFile()) throw new Error(`zip 只能打包普通文件，不能是目录：${filePath}。`)
+      size = stat.size
+    } else {
+      throw new Error(`zip 条目「${name}」缺少 data 或 path：请传内存内容或磁盘文件路径。`)
+    }
+    if (size > ZIP_MAX_ENTRY_BYTES) {
+      throw new Error(`zip 单个文件超过 2 GiB 上限：${name}（${formatByteSize(size)}）。请改用分卷打包，或先压缩/拆分该文件。`)
+    }
+    totalBytes += size
+    if (totalBytes > ZIP_MAX_TOTAL_BYTES) {
+      throw new Error(`zip 整包超过 4 GiB 上限（已累计 ${formatByteSize(totalBytes)}，含「${name}」）。请分卷打包或减少内容。`)
+    }
+    prepared.push({ name, nameBuffer, data, filePath, size })
+  }
   const now = new Date()
   const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2)) & 0xffff
   const dosDate = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xffff
-  const chunks = []
   const central = []
+  let fd = null
   let offset = 0
-  for (const entry of entries) {
-    const nameBuffer = Buffer.from(entry.name, 'utf8')
-    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data ?? ''), 'utf8')
-    const compressed = deflateRawSync(data)
-    const checksum = crc32(data)
-    const local = Buffer.alloc(30)
-    local.writeUInt32LE(0x04034b50, 0)
-    local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(0x0800, 6)
-    local.writeUInt16LE(8, 8)
-    local.writeUInt16LE(dosTime, 10)
-    local.writeUInt16LE(dosDate, 12)
-    local.writeUInt32LE(checksum, 14)
-    local.writeUInt32LE(compressed.length, 18)
-    local.writeUInt32LE(data.length, 22)
-    local.writeUInt16LE(nameBuffer.length, 26)
-    local.writeUInt16LE(0, 28)
-    const localOffset = offset
-    chunks.push(local, nameBuffer, compressed)
-    offset += local.length + nameBuffer.length + compressed.length
-    const directory = Buffer.alloc(46)
-    directory.writeUInt32LE(0x02014b50, 0)
-    directory.writeUInt16LE(20, 4)
-    directory.writeUInt16LE(20, 6)
-    directory.writeUInt16LE(0x0800, 8)
-    directory.writeUInt16LE(8, 10)
-    directory.writeUInt16LE(dosTime, 12)
-    directory.writeUInt16LE(dosDate, 14)
-    directory.writeUInt32LE(checksum, 16)
-    directory.writeUInt32LE(compressed.length, 20)
-    directory.writeUInt32LE(data.length, 24)
-    directory.writeUInt16LE(nameBuffer.length, 28)
-    directory.writeUInt16LE(0, 30)
-    directory.writeUInt16LE(0, 32)
-    directory.writeUInt16LE(0, 34)
-    directory.writeUInt16LE(0, 36)
-    directory.writeUInt32LE(0, 38)
-    directory.writeUInt32LE(localOffset, 42)
-    central.push(directory, nameBuffer)
+  try {
+    fd = openSync(targetPath, 'w')
+    for (const item of prepared) {
+      let data = item.data
+      if (!data) {
+        try { data = readFileSync(item.filePath) } catch (error) {
+          throw new Error(`zip 读取文件失败：${item.filePath}（${error.message}）。`)
+        }
+        if (data.length > ZIP_MAX_ENTRY_BYTES) {
+          throw new Error(`zip 单个文件超过 2 GiB 上限：${item.name}（${formatByteSize(data.length)}）。请改用分卷打包。`)
+        }
+        if (data.length !== item.size) {
+          // The file changed between statSync and readFileSync: re-check the
+          // totals against the bytes actually written.
+          totalBytes += data.length - item.size
+          item.size = data.length
+          if (totalBytes > ZIP_MAX_TOTAL_BYTES) {
+            throw new Error(`zip 整包超过 4 GiB 上限（${formatByteSize(totalBytes)}）；文件在打包过程中变大了，请重试或分卷打包。`)
+          }
+        }
+      }
+      const compressed = deflateRawSync(data)
+      const checksum = crc32(data)
+      const local = Buffer.alloc(30)
+      local.writeUInt32LE(0x04034b50, 0)
+      local.writeUInt16LE(20, 4)
+      local.writeUInt16LE(0x0800, 6)
+      local.writeUInt16LE(8, 8)
+      local.writeUInt16LE(dosTime, 10)
+      local.writeUInt16LE(dosDate, 12)
+      local.writeUInt32LE(checksum, 14)
+      local.writeUInt32LE(compressed.length, 18)
+      local.writeUInt32LE(data.length, 22)
+      local.writeUInt16LE(item.nameBuffer.length, 26)
+      local.writeUInt16LE(0, 28)
+      const localOffset = offset
+      writeAllSync(fd, local)
+      writeAllSync(fd, item.nameBuffer)
+      writeAllSync(fd, compressed)
+      offset += local.length + item.nameBuffer.length + compressed.length
+      if (offset > ZIP_MAX_OFFSET) {
+        throw new Error(`zip 输出超过 4 GiB 上限（普通 ZIP 的 32 位偏移上限）。请分卷打包或减少内容。`)
+      }
+      const directory = Buffer.alloc(46)
+      directory.writeUInt32LE(0x02014b50, 0)
+      directory.writeUInt16LE(20, 4)
+      directory.writeUInt16LE(20, 6)
+      directory.writeUInt16LE(0x0800, 8)
+      directory.writeUInt16LE(8, 10)
+      directory.writeUInt16LE(dosTime, 12)
+      directory.writeUInt16LE(dosDate, 14)
+      directory.writeUInt32LE(checksum, 16)
+      directory.writeUInt32LE(compressed.length, 20)
+      directory.writeUInt32LE(data.length, 24)
+      directory.writeUInt16LE(item.nameBuffer.length, 28)
+      directory.writeUInt16LE(0, 30)
+      directory.writeUInt16LE(0, 32)
+      directory.writeUInt16LE(0, 34)
+      directory.writeUInt16LE(0, 36)
+      directory.writeUInt32LE(0, 38)
+      directory.writeUInt32LE(localOffset, 42)
+      central.push({ directory, nameBuffer: item.nameBuffer })
+      // Release the entry buffer before the next file is read.
+      item.data = null
+    }
+    const centralOffset = offset
+    let centralSize = 0
+    for (const part of central) {
+      writeAllSync(fd, part.directory)
+      writeAllSync(fd, part.nameBuffer)
+      centralSize += part.directory.length + part.nameBuffer.length
+    }
+    if (centralOffset + centralSize > 0xffffffff) {
+      throw new Error('zip 中央目录超过 4 GiB 上限（普通 ZIP 的 32 位偏移上限）。请分卷打包或减少内容。')
+    }
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0)
+    end.writeUInt16LE(0, 4)
+    end.writeUInt16LE(0, 6)
+    end.writeUInt16LE(prepared.length, 8)
+    end.writeUInt16LE(prepared.length, 10)
+    end.writeUInt32LE(centralSize, 12)
+    end.writeUInt32LE(centralOffset, 16)
+    end.writeUInt16LE(0, 20)
+    writeAllSync(fd, end)
+    offset = centralOffset + centralSize + end.length
+  } catch (error) {
+    try { if (fd !== null) closeSync(fd) } catch { /* best effort */ }
+    fd = null
+    try { rmSync(targetPath, { force: true }) } catch { /* best effort */ }
+    throw error
+  } finally {
+    try { if (fd !== null) closeSync(fd) } catch { /* best effort */ }
   }
-  const centralOffset = offset
-  let centralSize = 0
-  for (const part of central) {
-    chunks.push(part)
-    centralSize += part.length
-  }
-  const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0)
-  end.writeUInt16LE(0, 4)
-  end.writeUInt16LE(0, 6)
-  end.writeUInt16LE(entries.length, 8)
-  end.writeUInt16LE(entries.length, 10)
-  end.writeUInt32LE(centralSize, 12)
-  end.writeUInt32LE(centralOffset, 16)
-  end.writeUInt16LE(0, 20)
-  chunks.push(end)
-  writeFileSync(targetPath, Buffer.concat(chunks))
+  return { entries: prepared.length, bytes: offset }
 }
 
 /** Host-only PDF tool: info / merge / extract / split, no AutoCAD involved. */
@@ -4967,82 +6149,85 @@ async function runPackage(args, exec) {
   mkdirSync(dwgDir, { recursive: true })
   if (wantDxf) mkdirSync(dxfDir, { recursive: true })
   const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-cad-package-'))
-  for (let index = 0; index < paths.length; index += 1) {
-    const source = paths[index]
-    const stem = stems[index]
-    const copyPath = path.join(tempRoot, `${stem}-${index + 1}.dwg`)
-    const dxfPath = wantDxf ? path.join(dxfDir, `${stem}.dxf`) : null
-    let opened = false
-    let closePath = copyPath
-    let closeDiscard = true
-    let dwgPath = null
-    let fonts = null
-    try {
-      copyFileSync(source, copyPath)
-      await callCad('file', { action: 'open', path: copyPath }, exec)
-      opened = true
-      if (wantFonts) {
-        try {
-          const fontReport = await callCad('fonts', { fix: false }, exec)
-          fonts = {
-            missingCount: fontReport.missingCount ?? 0,
-            missingStyles: (Array.isArray(fontReport.styles) ? fontReport.styles : [])
-              .filter(style => style.missing)
-              .map(style => style.name),
-          }
-        } catch (error) {
-          fonts = { error: error.message }
-        }
-      }
-      if (nativeCopy) {
-        dwgPath = path.join(dwgDir, `${stem}.dwg`)
-        copyFileSync(source, dwgPath)
-        let copied = null
-        try { copied = statSync(dwgPath) } catch { copied = null }
-        if (!copied || copied.size === 0) throw new Error(`复制 DWG 失败：${dwgPath}`)
-        if (wantDxf) {
+  try {
+    for (let index = 0; index < paths.length; index += 1) {
+      const source = paths[index]
+      const stem = stems[index]
+      const copyPath = path.join(tempRoot, `${stem}-${index + 1}.dwg`)
+      const dxfPath = wantDxf ? path.join(dxfDir, `${stem}.dxf`) : null
+      let opened = false
+      let closePath = copyPath
+      let closeDiscard = true
+      let dwgPath = null
+      let fonts = null
+      try {
+        copyFileSync(source, copyPath)
+        await callCad('file', { action: 'open', path: copyPath }, exec)
+        opened = true
+        if (wantFonts) {
           try {
-            const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
-            if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
-            else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
+            const fontReport = await callCad('fonts', { fix: false }, exec)
+            fonts = {
+              missingCount: fontReport.missingCount ?? 0,
+              missingStyles: (Array.isArray(fontReport.styles) ? fontReport.styles : [])
+                .filter(style => style.missing)
+                .map(style => style.name),
+            }
           } catch (error) {
-            failures.push({ stage: 'dxf', target: source, error: error.message })
+            fonts = { error: error.message }
           }
         }
-      } else {
-        const saved = await callCad('file', {
-          action: 'save_as',
-          path: path.join(dwgDir, `${stem}-${version}.dwg`),
-          version,
-        }, exec)
-        dwgPath = saved.path ?? null
-        let savedStat = null
-        try { savedStat = dwgPath ? statSync(dwgPath) : null } catch { savedStat = null }
-        if (!savedStat || savedStat.size === 0) throw new Error(`另存 DWG 失败（未生成文件）：${dwgPath ?? '(无路径)'}`)
-        // AutoCAD re-associates the document with the file passed to SaveAs.
-        closePath = dwgPath
-        closeDiscard = false
-        if (wantDxf) {
-          try {
-            const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
-            if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
-            else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
-          } catch (error) {
-            failures.push({ stage: 'dxf', target: source, error: error.message })
+        if (nativeCopy) {
+          dwgPath = path.join(dwgDir, `${stem}.dwg`)
+          copyFileSync(source, dwgPath)
+          let copied = null
+          try { copied = statSync(dwgPath) } catch { copied = null }
+          if (!copied || copied.size === 0) throw new Error(`复制 DWG 失败：${dwgPath}`)
+          if (wantDxf) {
+            try {
+              const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
+              if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
+              else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
+            } catch (error) {
+              failures.push({ stage: 'dxf', target: source, error: error.message })
+            }
+          }
+        } else {
+          const saved = await callCad('file', {
+            action: 'save_as',
+            path: path.join(dwgDir, `${stem}-${version}.dwg`),
+            version,
+          }, exec)
+          dwgPath = saved.path ?? null
+          let savedStat = null
+          try { savedStat = dwgPath ? statSync(dwgPath) : null } catch { savedStat = null }
+          if (!savedStat || savedStat.size === 0) throw new Error(`另存 DWG 失败（未生成文件）：${dwgPath ?? '(无路径)'}`)
+          // AutoCAD re-associates the document with the file passed to SaveAs.
+          closePath = dwgPath
+          closeDiscard = false
+          if (wantDxf) {
+            try {
+              const dxf = await callCad('file', { action: 'export_dxf', path: dxfPath, version }, exec)
+              if (dxf?.path && existsSync(dxf.path)) dxfs.push({ source, path: dxf.path, name: `${stem}.dxf` })
+              else failures.push({ stage: 'dxf', target: source, error: 'DXF 未生成' })
+            } catch (error) {
+              failures.push({ stage: 'dxf', target: source, error: error.message })
+            }
           }
         }
-      }
-      dwgs.push({ source, name: stem, dwgPath, fonts })
-    } catch (error) {
-      failures.push({ stage: 'dwg', target: source, error: error.message })
-    } finally {
-      if (opened) {
-        const closed = await closeTempDrawing(exec, closePath, closeDiscard)
-        if (!closed.closed) failures.push({ stage: 'close', target: closePath, error: closed.error ?? closed.reason ?? 'close failed' })
+        dwgs.push({ source, name: stem, dwgPath, fonts })
+      } catch (error) {
+        failures.push({ stage: 'dwg', target: source, error: error.message })
+      } finally {
+        if (opened) {
+          const closed = await closeTempDrawing(exec, closePath, closeDiscard)
+          if (!closed.closed) failures.push({ stage: 'close', target: closePath, error: closed.error ?? closed.reason ?? 'close failed' })
+        }
       }
     }
+  } finally {
+    try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* temp only */ }
   }
-  try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
   // AutoCAD save_as leaves a .bak beside an existing target; keep the package clean.
   try {
     for (const entry of readdirSync(dwgDir)) {
@@ -5107,11 +6292,15 @@ async function runPackage(args, exec) {
     }
     walk(packageDir)
     const zipPath = path.join(path.dirname(packageDir), `${safeName}.zip`)
+    // Pass paths, not buffers: createZip reads and deflates one file at a time
+    // instead of loading the whole deliverable into memory at once.
     createZip(files.map(file => ({
       name: path.relative(packageDir, file).split(path.sep).join('/'),
-      data: readFileSync(file),
+      path: file,
     })), zipPath)
-    zip = { path: zipPath, bytes: readFileSync(zipPath).length, files: files.length }
+    let zipBytes = null
+    try { zipBytes = statSync(zipPath).size } catch { zipBytes = null }
+    zip = { path: zipPath, bytes: zipBytes, files: files.length }
   }
 
   if (!hasProducts) {
@@ -5329,7 +6518,9 @@ function writeXlsxFile(targetPath, sheets) {
   entries.push({ name: 'xl/_rels/workbook.xml.rels', data: Buffer.from('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + workbookRels.join('') + '</Relationships>', 'utf8') })
   entries.push({ name: 'xl/styles.xml', data: Buffer.from(styles, 'utf8') })
   createZip(entries, targetPath)
-  return { sheets: prepared.map(sheet => sheet.name), bytes: readFileSync(targetPath).length }
+  let bytes = null
+  try { bytes = statSync(targetPath).size } catch { bytes = null }
+  return { sheets: prepared.map(sheet => sheet.name), bytes }
 }
 
 // --------------------------------------------------------- batch by layout
@@ -6312,19 +7503,17 @@ function normalizePreviewTarget(rawPath) {
 const tools = [
   {
     name: 'cad_connect',
-    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 可在未运行时启动（约 20-40 秒）；recover=true 会抢前台按 Esc/Enter 解开卡住的命令或对话框。',
+    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 未运行时启动（约 20-40 秒）；recover=true 抢前台按 Esc/Enter 解锁卡住的命令。',
     parameters: {
       start: {
         type: 'boolean',
-        description: '为 true 时在没有运行实例的情况下启动 AutoCAD；默认 false。',
       },
       recover: {
         type: 'boolean',
-        description: '为 true 时抢前台按 Esc/Enter 解锁卡住的命令或对话框。',
       },
       acadPath: {
         type: 'string',
-        description: 'acad.exe 完整路径（未运行时启动用）。',
+        description: '必须是 acad.exe 的完整路径（存在且是文件；拒绝 .bat/.cmd/.ps1 与目录），未运行时启动用。',
       },
       visible: {
         type: 'boolean',
@@ -6339,15 +7528,25 @@ const tools = [
     timeoutMs: 240000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
+      const startedAt = Date.now()
       const value = await callCad('connect', {
         start: args.start === true,
         recover: args.recover === true,
-        acadPath: args.acadPath,
+        acadPath: assertAcadExecutablePath(args.acadPath),
         visible: args.visible,
         timeoutSeconds: args.timeoutSeconds,
       }, exec)
-      await ensureGbTemplates(exec)
-      return { ...value, gbTemplates: gbTemplatesSummary() }
+      // The template probe is another worker call; keep it inside the tool's
+      // total budget instead of timing out after a successful connect (#99).
+      const gb = await ensureGbTemplatesWithinBudget(exec, 'cad_connect', startedAt)
+      const result = { ...value, gbTemplates: gbTemplatesSummary() }
+      if (gb.skipped) {
+        result.warnings = [
+          ...(Array.isArray(value.warnings) ? value.warnings : []),
+          budgetWarningText(gb.decision.remainingMs),
+        ]
+      }
+      return result
     },
   },
   {
@@ -6358,6 +7557,7 @@ const tools = [
     timeoutMs: 60000,
     isConcurrencySafe: () => false,
     execute: async (_args, exec) => {
+      const startedAt = Date.now()
       const host = probeHostEnvironment()
       const workspaceDir = resolveWorkspaceDir(exec)
       const root = path.join(workspaceDir, outputRootName())
@@ -6370,12 +7570,15 @@ const tools = [
       if (!host.ok) return disconnected
       try {
         const value = await callCad('status', {}, exec)
-        await ensureGbTemplates(exec)
+        const gb = await ensureGbTemplatesWithinBudget(exec, 'cad_status', startedAt)
         return {
           ...value,
           environment: mergeEnvironment(value.environment, host),
           workspace,
           gbTemplates: gbTemplatesSummary(),
+          ...(gb.skipped
+            ? { warnings: [...(Array.isArray(value.warnings) ? value.warnings : []), budgetWarningText(gb.decision.remainingMs)] }
+            : {}),
         }
       } catch (error) {
         const environment = mergeEnvironment(
@@ -6406,26 +7609,30 @@ const tools = [
       },
       contains: {
         type: 'string',
-        description: 'what=text 时的关键字，忽略大小写；省略则返回所有文字。',
+        description: 'what=text 的关键字，忽略大小写。',
       },
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=variables 时要读取的系统变量名列表；省略则读一组常用变量。',
+        description: 'what=variables 的系统变量名列表；省略读常用变量。',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: '1–500 个实体句柄（来自 cad_query/cad_inspect）。',
+        minItems: 1,
+        maxItems: 500,
+        description: '1–500 个实体句柄（仅 what="bbox" 使用）。',
       },
       bbox: {
         type: 'boolean',
-        description: 'entities 是否为每个图元附加包围盒 [minX,minY,maxX,maxY]，默认 false（大图会慢）。',
+        description: 'entities 附带包围盒 [minX,minY,maxX,maxY]（大图会慢）。',
       },
       window: {
         type: 'array',
         items: { type: 'number' },
-        description: 'entities 只返回包围盒与此窗口 [x0,y0,x1,y1]（图纸单位 mm）相交的图元；会自动启用 bbox。',
+        minItems: 4,
+        maxItems: 4,
+        description: '只返回与该窗口 [x0,y0,x1,y1] 相交的图元（mm），自动启用 bbox。',
       },
       layout: {
         type: 'string',
@@ -6434,13 +7641,16 @@ const tools = [
       },
       limit: {
         type: 'integer',
+        minimum: 1,
+        maximum: 20000,
       },
       offset: {
         type: 'integer',
+        minimum: 0,
       },
       refresh: {
         type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新查询（默认 false）。',
+        description: '为 true 时跳过缓存，强制重新查询。',
       },
     },
     output,
@@ -6484,13 +7694,15 @@ const tools = [
   },
   {
     name: 'cad_draw',
-        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim（dim 支持 aligned/linear/radial/diametric/angular/arc）；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间。',
+        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim（dim 支持 aligned/linear/radial/diametric/angular/arc；arc 的 angleUnit 支持 rad/deg，默认弧度）；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间。',
     parameters: {
       entities: {
         type: 'array',
         required: true,
         items: { type: 'object' },
-        description: '图元定义数组，每项必须含 type。',
+        minItems: 1,
+        maxItems: 1000,
+        description: '图元定义数组，每项必须含 type；arc 的 angleUnit 支持 rad/deg（默认弧度）；一次最多 1000 个。',
       },
       layout: {
         type: 'string',
@@ -6531,6 +7743,8 @@ const tools = [
       },
       timeoutSeconds: {
         type: 'integer',
+        minimum: 5,
+        maximum: 90,
         description: '单条命令的等待上限，默认 20 秒，范围 5-90 秒；整次调用的硬上限是本值再加 15 秒。超过后脚本会发 Esc 取消该命令并报错。',
       },      drawing: {
         type: 'string',
@@ -6576,6 +7790,8 @@ const tools = [
       },
       timeoutSeconds: {
         type: 'integer',
+        minimum: 5,
+        maximum: 120,
         description: '等待执行完成的上限，默认 30 秒。',
       },      drawing: {
         type: 'string',
@@ -6623,12 +7839,14 @@ const tools = [
       window: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 4,
+        maxItems: 4,
         description: '只渲染模型空间的一个窗口 [x0,y0,x1,y1]（图纸单位 mm，x1>x0、y1>y0）；仅 rotation=0 可用。',
       },
       size: {
         type: 'string',
         enum: ['auto', 'preview', 'hd', 'fhd', 'qhd', '4k', '8k'],
-        description: '预览分辨率档位，默认 auto（<=320mm 用 hd、<=500mm 用 fhd、更大用 4k）。',
+        description: '分辨率档位，默认 auto（<=320mm hd、<=500mm fhd、更大 4k）。',
       },
       media: {
         type: 'string',
@@ -6772,7 +7990,7 @@ const tools = [
   },
   {
     name: 'cad_edit',
-        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles（来自 cad_query/cad_inspect）或 filter={layer,type,limit}。set 可改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步，改前自动备份。',
+        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles（来自 cad_query/cad_inspect）或 filter={layer,type,limit}。set 改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步，改前自动备份。',
     parameters: {
       action: {
         type: 'string',
@@ -6783,11 +8001,12 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: '要编辑的图元句柄数组（来自 cad_query / cad_inspect）。与 filter 二选一。',
+        maxItems: 500,
+        description: '要编辑的图元句柄数组（来自 cad_query / cad_inspect），最多 500 个。与 filter 二选一。',
       },
       filter: {
         type: 'object',
-        description: '筛选 {layer?, type?, limit?}；type 见工具说明。',
+        description: '筛选 {layer?, type?, limit?}；与 handles 二选一。',
         properties: {
           layer: { type: 'string' },
           type: { type: 'string' },
@@ -6801,7 +8020,7 @@ const tools = [
       },
       props: {
         type: 'object',
-        description: 'set 动作要修改的属性；只改传入的字段。',
+        description: 'set 动作要修改的属性（至少一个）；只改传入的字段。',
         properties: {
           layer: { type: 'string' },
           layerColor: { type: 'integer' },
@@ -6809,18 +8028,22 @@ const tools = [
           linetype: { type: 'string' },
           lineweight: { type: 'integer' },
           text: { type: 'string' },
-          height: { type: 'number' },
+          height: { type: 'number', exclusiveMinimum: 0 },
           rotation: { type: 'number' },
         },
       },
       displacement: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: 'move/copy 的位移 [dx,dy]。',
       },
       base: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: 'rotate/scale 的基点 [x,y]，默认 [0,0]。',
       },
       angle: {
@@ -6828,17 +8051,22 @@ const tools = [
       },
       factor: {
         type: 'number',
-        description: 'scale 的比例因子。',
+        exclusiveMinimum: 0,
+        description: 'scale 的比例因子，必须 > 0。',
       },
       p1: {
         type: 'array',
         items: { type: 'number' },
-        description: 'mirror 镜像线的第一个点。',
+        minItems: 2,
+        maxItems: 2,
+        description: 'mirror 镜像线的第一个点 [x,y]。',
       },
       p2: {
         type: 'array',
         items: { type: 'number' },
-        description: 'mirror 镜像线的第二个点。',
+        minItems: 2,
+        maxItems: 2,
+        description: 'mirror 镜像线的第二个点 [x,y]。',
       },
       keepSource: {
         type: 'boolean',
@@ -6860,16 +8088,21 @@ const tools = [
       action: {
         type: 'string',
         enum: ['list', 'create', 'update', 'move'],
-        description: 'list（默认）、create/update（批量改图层属性）、move（对象迁层）。',
+        description: 'list（默认）、create/update 改属性、move 迁层对象。',
       },
       layers: {
         type: 'array',
+        minItems: 1,
         items: {
           type: 'object',
           properties: {
             name: { type: 'string', description: '图层名。' },
-            color: { type: 'integer', description: 'ACI 颜色 1-255。' },
-            lineweight: { type: 'integer', description: '线宽枚举值，例如 25=0.25、35=0.35、50=0.50；-3=默认。' },
+            color: { type: 'integer', minimum: 1, maximum: 255, description: 'ACI 颜色 1-255。' },
+            lineweight: {
+              type: 'integer',
+              enum: [-3, -2, -1, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211],
+              description: '线宽枚举值（25=0.25、50=0.50；-3=默认）。',
+            },
             linetype: { type: 'string', description: '线型名，例如 Continuous、CENTER、DASHED。' },
             frozen: { type: 'boolean', description: '是否冻结。' },
             locked: { type: 'boolean', description: '是否锁定。' },
@@ -6881,6 +8114,10 @@ const tools = [
           required: ['name'],
         },
         description: 'create/update 的图层属性数组。',
+      },
+      createMissing: {
+        type: 'boolean',
+        description: 'update 时图层不存在是否自动新建；默认 false（不存在则报错）。',
       },
       from: {
         type: 'string',
@@ -6923,6 +8160,7 @@ const tools = [
       return callCad('layer', {
         action,
         layers: args.layers,
+        createMissing: args.createMissing === true,
         from: args.from,
         to: args.to,
         handles: args.handles,
@@ -7039,6 +8277,8 @@ const tools = [
     parameters: {
       steps: {
         type: 'integer',
+        minimum: 1,
+        maximum: 20,
         description: '撤销步数，默认 1，范围 1-20。',
       },      drawing: {
         type: 'string',
@@ -7124,14 +8364,18 @@ const tools = [
       },
       minTextHeight: {
         type: 'number',
+        minimum: 0,
         description: '文字最小高度（mm），默认 2.5。',
       },
       minSize: {
         type: 'number',
+        minimum: 0,
         description: '最小线长/半径（mm），默认 0.01。',
       },
       maxSamples: {
         type: 'integer',
+        minimum: 1,
+        maximum: 50,
         description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
       },
       overlapChecks: {
@@ -7218,6 +8462,10 @@ const tools = [
         sheet: summary.sheet,
         textHeightMin: summary.textHeightMin,
         blockAttributes: summary.blockAttributes,
+        // Attribute (ATTRIB) values read by review.lsp: reported separately so
+        // entities/count keep their old meaning (K3). Capped at 200 by the worker.
+        attributeCount: Number(snapshot.raw?.attributeCount) || 0,
+        attributes: Array.isArray(snapshot.raw?.attributes) ? snapshot.raw.attributes : [],
         healthy: summary.counts.error === 0,
         issueCount: analysis.issues.length,
         counts: summary.counts,
@@ -7250,10 +8498,14 @@ const tools = [
       drawings: {
         type: 'array',
         items: { type: 'string' },
+        maxItems: 500,
+        description: '已打开图纸名列表；与 paths 合计最多 500 张（layouts 模式 200 张）。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
+        maxItems: 500,
+        description: 'DWG 路径列表；与 drawings 合计最多 500 张（layouts 模式 200 张）。',
       },
       name: {
         type: 'string',
@@ -7264,6 +8516,8 @@ const tools = [
       },
       marginMm: {
         type: 'number',
+        minimum: 0,
+        maximum: 20,
       },
       media: {
         type: 'string',
@@ -7279,7 +8533,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: 'layouts 模式下的布局打印比例，默认 1:1（视口比例已在布局里设好时用 1:1）。',
+        description: 'layouts 模式打印比例，默认 1:1。',
       },
       previewPng: {
         type: 'boolean',
@@ -7295,11 +8549,11 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射图名，例如 {"10_减速器装配图":"减速器装配图"}；优先于标题栏自动读取。',
+        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从临时副本识别图名（默认 false；先读块属性，再按线+文字标题栏启发式；读不到回退文件名）。',
+        description: '是否从临时副本识别图名（默认 false；先块属性，再文字启发式；读不到回退文件名）。',
       },
       titleTag: {
         type: 'string',
@@ -7544,11 +8798,13 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: '打印比例，如 1:1、1:2、1:5、2:1；模型尺寸 = 图纸尺寸 × 分母/分子，默认 1:1。',
+        description: '打印比例，如 1:1、1:2；模型尺寸 = 图纸尺寸 × 分母/分子。',
       },
       insertion: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: '图框左下角在模型空间的插入点 [x,y]，默认 [0,0]。',
       },
       landscape: {
@@ -7574,10 +8830,10 @@ const tools = [
           sheetCount: { type: 'string' },
         },
       },
-      marginLeft: { type: 'number', description: '左边距（mm，图纸单位），默认 A0/A1/A2/A3/A4 为 25。' },
-      marginRight: { type: 'number', description: '右边距（mm），默认 A0/A1 为 10，其它为 5。' },
-      marginTop: { type: 'number', description: '上边距（mm），默认 A0/A1 为 10，其它为 5。' },
-      marginBottom: { type: 'number', description: '下边距（mm），默认 A0/A1 为 10，其它为 5。' },
+      marginLeft: { type: 'number', description: '左边距（mm），默认 25。' },
+      marginRight: { type: 'number', description: '右边距（mm），默认 5（A0/A1 为 10）。' },
+      marginTop: { type: 'number', description: '上边距（mm），默认 5（A0/A1 为 10）。' },
+      marginBottom: { type: 'number', description: '下边距（mm），默认 5（A0/A1 为 10）。' },
     },
     output,
     timeoutMs: 120000,
@@ -7627,10 +8883,12 @@ const tools = [
     parameters: {
       before: {
         type: 'string',
+        required: true,
         description: '旧版 DWG 路径或整个文件夹。相对路径按当前工作区解析。',
       },
       after: {
         type: 'string',
+        required: true,
         description: '新版 DWG 路径或整个文件夹（与 before 同为文件或同为文件夹）。',
       },
       layout: {
@@ -7650,10 +8908,14 @@ const tools = [
       },
       tolerance: {
         type: 'number',
-        description: '坐标比较容差（mm），默认 0.001。',
+        minimum: 0,
+        maximum: 1000,
+        description: '坐标容差（mm），默认 0.001，范围 0–1000。',
       },
       detailLimit: {
         type: 'integer',
+        minimum: 1,
+        maximum: 500,
         description: '每类最多返回多少条明细，默认 50，最大 500。',
       },
     },
@@ -7693,8 +8955,12 @@ const tools = [
       }
       const wantMark = args.mark === true
       const stamp = timestampName()
-      const reportName = typeof args.reportName === 'string' && args.reportName.trim() ? args.reportName.trim() : undefined
+      const requestedReportName = typeof args.reportName === 'string' && args.reportName.trim() ? args.reportName.trim() : undefined
+      const reportName = requestedReportName ? diffReportFileName(requestedReportName, stamp) : undefined
       const featureWarnings = []
+      if (requestedReportName && reportName !== requestedReportName) {
+        featureWarnings.push(`reportName 只能是文件名（不能带目录/扩展名以外的路径）：已按「${reportName}」写入当前任务的 中间/。`)
+      }
 
       if (!beforeDir) {
         const comparison = await compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec, wantMark)
@@ -7877,6 +9143,10 @@ const tools = [
       layout: {
         type: 'string',
       },
+      name: {
+        type: 'string',
+        description: 'create 的布局名（与 layout 等价，二选一）。',
+      },
       paper: {
         type: 'string',
         enum: ['A0', 'A1', 'A2', 'A3', 'A4'],
@@ -7892,15 +9162,21 @@ const tools = [
       bounds: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 4,
+        maxItems: 4,
         description: 'viewport 的图纸范围 [x0,y0,x1,y1]（mm，左下角原点）；省略则按 margin 铺满。',
       },
       margin: {
         type: 'number',
+        minimum: 0,
+        maximum: 100,
         description: 'viewport 默认范围距纸边的边距（mm），默认 10。',
       },
       viewCenter: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: '视口目标点 [x,y]（模型坐标）；省略则用模型范围中心。',
       },
       clear: {
@@ -7990,11 +9266,11 @@ const tools = [
       target: {
         type: 'string',
         enum: ['layers', 'blocks', 'textstyles', 'dimstyles', 'layouts'],
-        description: 'scope=drawing 时要重命名的对象类型；scope=files 时忽略。',
+        description: 'scope=drawing 的对象类型；files 忽略。',
       },
       mapping: {
         type: 'object',
-        description: '精确映射 {旧名: 新名}。图纸内用对象名；文件用文件名（含扩展名）或去扩展名的文件名，新名字不带扩展名时沿用原扩展名。',
+        description: '精确映射 {旧名: 新名}；文件可省略扩展名（沿用原扩展名）。',
       },
       rule: {
         type: 'object',
@@ -8057,6 +9333,7 @@ const tools = [
       steps: {
         type: 'array',
         items: { type: 'string', enum: ['duplicates', 'zero', 'text', 'purge', 'audit'] },
+        minItems: 1,
         description: '要执行的清理步骤，默认全部；传子集可只做其中几项，例如 ["purge","audit"]。',
       },
       dryRun: {
@@ -8084,16 +9361,18 @@ const tools = [
       point: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: '闭合边界内部的一个点 [x,y]；与 boundary 二选一。',
       },
       boundary: {
         type: 'array',
         items: { type: 'string' },
-        description: '一个闭合实体的句柄；与 point 二选一。由多条线组成的边界请改用 point。',
+        description: '一个闭合实体的句柄；与 point 二选一。',
       },
       pattern: {
         type: 'string',
-        description: '剖面线图案名，默认 ANSI31；机械图常用 ANSI31（45°斜线）、ANSI32、ANSI37。',
+        description: '图案名，默认 ANSI31（机械图常用）。',
       },
       solid: {
         type: 'boolean',
@@ -8101,7 +9380,7 @@ const tools = [
       },
       scale: {
         type: 'number',
-        description: '图案比例，默认 1；图幅大或图元小可以调大/调小。',
+        description: '图案比例，默认 1。',
       },
       angle: {
         type: 'number',
@@ -8150,7 +9429,9 @@ const tools = [
       position: {
         type: 'array',
         items: { type: 'number' },
-        description: '插入点 [x,y]，默认 [0,0]；粗糙度符号的尖点、基准三角形的尖端、箭头的箭头尖都在这个点上；公差框格是左下角。',
+        minItems: 2,
+        maxItems: 2,
+        description: '插入点 [x,y]，默认 [0,0]；符号尖点/基准三角形尖端/箭头尖/公差框格左下角。',
       },
       height: {
         type: 'number',
@@ -8167,15 +9448,16 @@ const tools = [
       },
       value: {
         type: 'string',
-        description: '粗糙度值（默认 "Ra 6.3"）/公差值（tolerance 必填）/中心孔文字；"" 只画符号。',
+        description: 'roughness 默认 "Ra 6.3"；tolerance 必填；centerHole 默认 GB/T 4459.5 说明；其它类型只画符号。',
       },
       symbol: {
         type: 'string',
-        description: '公差项目：见 enum，也接受中文名（直线度/平面度/…）。',
+        description: '公差项目：见 enum，也接受中文名。',
       },
       datums: {
         type: 'array',
         items: { type: 'string' },
+        maxItems: 3,
         description: 'tolerance 的基准字母，最多 3 个（如 ["A","B"]）；省略只画“符号 + 公差值”两格。',
       },
       leader: {
@@ -8185,7 +9467,7 @@ const tools = [
       variant: {
         type: 'string',
         enum: ['removed', 'basic', 'none'],
-        description: '粗糙度符号变形：removed 去除材料（默认）、basic 基本符号、none 不去除材料。',
+        description: 'removed 去除材料（默认）、basic 基本符号、none 不去除材料。',
       },
       annotate: {
         type: 'boolean',
@@ -8211,7 +9493,16 @@ const tools = [
         : [0, 0]
       if (!Number.isFinite(position[0]) || !Number.isFinite(position[1])) throw new Error('position 必须是 [x,y] 数字数组。')
       const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'A'
-      const symbolText = typeof args.value === 'string' ? args.value : 'Ra 6.3'
+      // Default per type (audit #94): centerHole used to inherit the roughness
+      // value, so an omitted value wrote "Ra 6.3" as the center-hole note. Only
+      // roughness and centerHole have a documented default; empty means "just
+      // the symbol" for every other type.
+      const defaultSymbolText = type === 'roughness'
+        ? 'Ra 6.3'
+        : type === 'centerHole'
+          ? '中心孔 B2/6.3 GB/T 4459.5'
+          : ''
+      const symbolText = typeof args.value === 'string' ? args.value : defaultSymbolText
       const variant = ['removed', 'basic', 'none'].includes(args.variant) ? args.variant : 'removed'
       const annotate = args.annotate !== false
       const filled = args.filled === true
@@ -8299,6 +9590,8 @@ const tools = [
       position: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: '插入点 [x,y]，默认 [0,0]（零件局部原点的位置）。',
       },
       rotation: {
@@ -8306,6 +9599,8 @@ const tools = [
       },
       scale: {
         type: 'number',
+        minimum: 0.01,
+        maximum: 100,
         description: '整体缩放比例，默认 1，范围 0.01-100。',
       },
     },
@@ -8417,6 +9712,8 @@ const tools = [
     parameters: {
       sample: {
         type: 'integer',
+        minimum: 50,
+        maximum: 5000,
         description: '逐图元扫描的样本数，默认 500，范围 50–5000。',
       },
       drawing: {
@@ -8526,6 +9823,7 @@ const tools = [
       attributes: {
         type: 'object',
         required: true,
+        minProperties: 1,
         description: '属性 {tag: 新值}，值支持 {filename}/{date} 等占位符。',
       },
       dryRun: {
@@ -8589,11 +9887,12 @@ const tools = [
       },
       style: {
         type: 'string',
-        description: '把匹配到的文字统一改成这个文字样式（样式必须已存在）。',
+        description: '统一改成这个文字样式（必须已存在）。',
       },
       types: {
         type: 'array',
         items: { type: 'string', enum: ['text', 'mtext', 'attrib'] },
+        minItems: 1,
         description: '要处理的文字类型，默认 ["text","mtext","attrib"]。',
       },
       layer: {
@@ -8689,7 +9988,7 @@ const tools = [
       },
       watermark: {
         type: 'string',
-        description: 'stamp 的水印文字（如 "DRAFT"、"SAMPLE"；只支持 Latin-1 字符，含中文会被替换成 ?）。',
+        description: 'stamp 水印文字（仅 Latin-1，中文会变 ?）。',
       },
       pageNumbers: {
         type: 'boolean',
@@ -8697,11 +9996,15 @@ const tools = [
       },
       fontSize: {
         type: 'number',
-        description: 'stamp 水印字号，默认 56。',
+        minimum: 4,
+        maximum: 500,
+        description: 'stamp 水印字号，默认 56，范围 4–500。',
       },
       numberSize: {
         type: 'number',
-        description: 'stamp 页码字号，默认 10。',
+        minimum: 4,
+        maximum: 500,
+        description: 'stamp 页码字号，默认 10，范围 4–500。',
       },
       title: {
         type: 'string',
@@ -8750,7 +10053,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['list', 'check', 'apply'],
-        description: '要执行的操作：list 列出可用样式、check 只读检查、apply 套用并保存。',
+        description: 'list 列出样式、check 只读检查、apply 套用并保存。',
       },
       drawings: {
         type: 'array',
@@ -8763,7 +10066,7 @@ const tools = [
       layouts: {
         type: 'array',
         items: { type: 'string' },
-        description: '要处理的布局名列表，默认 ["all"]（Model + 全部图纸空间布局）；大小写不敏感。',
+        description: '要处理的布局名列表，默认 ["all"]；大小写不敏感。',
       },
       style: {
         type: 'string',
@@ -8884,6 +10187,8 @@ const tools = [
       insertion: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 2,
+        maxItems: 2,
         description: 'write-table：TABLE 插入点 [x,y]（模型单位），默认 [0,0]。',
       },
       rowHeight: {
@@ -8897,6 +10202,7 @@ const tools = [
       columnWidths: {
         type: 'array',
         items: { type: 'number' },
+        minItems: 1,
         description: 'write-table：逐列宽度数组；省略按内容自动计算。',
       },
       layer: {
@@ -8914,10 +10220,12 @@ const tools = [
       },
       sheetIndex: {
         type: 'integer',
+        minimum: 1,
         description: 'writeback/write-table：xlsx 的工作表序号（1 起）；与 sheet 二选一，sheet 优先。',
       },
       headerRow: {
         type: 'integer',
+        minimum: 1,
       },
       fillMerged: {
         type: 'boolean',
@@ -9084,7 +10392,8 @@ const tools = [
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: 'DWG 文件路径列表；必须都是存在的 .dwg 文件（目录会被拒绝）。重名文件会自动加序号，不会互相覆盖。',
+        maxItems: 500,
+        description: 'DWG 文件路径列表（最多 500 张）；必须都是存在的 .dwg 文件（目录会被拒绝）。重名文件会自动加序号，不会互相覆盖。',
       },
       name: {
         type: 'string',
@@ -9177,7 +10486,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持 layout/paperSize/scale(如 1:1)/rotation/center/plotArea/plotConfig/previewPng，同步打印；clear 默认只改内存；save_as/export_dxf 可 version=2018/2013/2000/native；close 可传 path/all/discard。',
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持 layout/paperSize/scale/rotation/center/plotArea/plotConfig/previewPng；save_as/export_dxf 可 version=2018/2013/2000/native；close 可传 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -9190,6 +10499,7 @@ const tools = [
       },
       version: {
         type: 'string',
+        enum: ['native', '2018', '2013', '2000'],
         description: '文件版本：2018/2013/2000/native；返回 fileVersion 与 validDxf。',
       },
       layout: {
@@ -9211,12 +10521,12 @@ const tools = [
       },
       scaleEnum: {
         type: 'integer',
-        description: '已废弃：命令行出图不支持 StandardScale 枚举，请改用 scale。',
+        description: '已废弃：改用 scale。',
       },
       plotArea: {
         type: 'string',
         enum: ['extents', 'display', 'limits', 'layout'],
-        description: 'export_pdf 的打印范围，默认 extents（图形范围）。模型空间有效；layout 使用布局自带的设置。',
+        description: '打印范围，默认 extents；模型空间有效，layout 用布局自带设置。',
       },
       rotation: {
         type: 'integer',
@@ -9243,7 +10553,7 @@ const tools = [
       },
       template: {
         type: 'string',
-        description: 'action=new 时从国标模板新建：可传 "GB-A3"、"A3"、"GB-A3.dwt" 或 .dwt 路径；省略则普通新建。',
+        description: 'action=new 时的国标模板："GB-A3"/"A3"/.dwt 路径；省略则普通新建。',
       },
       drawing: {
         type: 'string',
@@ -9256,6 +10566,18 @@ const tools = [
       const request = { ...args }
       delete request.kind
       delete request.template
+      const action = String(args.action ?? '').toLowerCase()
+      // The output type is fixed by the action (audit: export_pdf/export_dxf).
+      // A bare name gets the documented suffix; a conflicting extension was
+      // already rejected in validateToolArgs.
+      const forcedExtension = action === 'export_pdf' ? '.pdf'
+        : action === 'export_dxf' ? '.dxf'
+          : action === 'save_as' ? '.dwg'
+            : ''
+      if (forcedExtension && typeof request.path === 'string' && request.path.trim()) {
+        const trimmed = request.path.trim()
+        if (!path.extname(trimmed)) request.path = `${trimmed}${forcedExtension}`
+      }
       if (String(args.action) === 'new' && typeof args.template === 'string' && args.template.trim()) {
         const wanted = args.template.trim()
         const direct = /\.dwt$/i.test(wanted) && (path.isAbsolute(wanted) || wanted.includes('\\') || wanted.includes('/'))
@@ -9325,7 +10647,7 @@ const tools = [
       },
       task: {
         type: 'string',
-        description: 'begin 的任务名，会作为文件夹名（自动清理 Windows 非法字符）。省略时用当前图纸名，没有图纸则用"任务"。',
+        description: 'begin 的任务名（会作为文件夹名，自动清理非法字符）；省略用当前图纸名或"任务"。',
       },
     },
     output,
@@ -9401,7 +10723,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['list', 'restore', 'prune', 'capture'],
-        description: '要执行的操作：list 列历史、restore 回滚、prune 清理、capture 手动拍快照。',
+        description: 'list 列历史、restore 回滚、prune 清理、capture 立即拍。',
       },
       snapshot: {
         type: 'string',
@@ -9413,6 +10735,8 @@ const tools = [
       },
       keep: {
         type: 'integer',
+        minimum: 0,
+        maximum: 200,
         description: 'prune 时每张图纸保留最近几份，默认 20，范围 0–200。',
       },
       label: {
@@ -9574,6 +10898,93 @@ function selectedTools() {
   return tools.filter(tool => CORE_TOOL_NAMES.has(tool.name))
 }
 
+// ----------------------------------------------------- startup housekeeping
+// The plugin leaves short-lived files under %TEMP% (one-shot worker request
+// folders, export copies, transaction markers, worker backups). A crashed or
+// killed session can leave them behind, so at load time remove the ones older
+// than a day. The cross-session AutoCAD lock is never touched (another session
+// may be using it right now), and the sweep is best-effort/silent.
+const TEMP_CLEANUP_MAX_AGE_MS = 24 * 60 * 60 * 1000
+const TEMP_STATE_PREFIX = 'dsh-cad-'
+const TEMP_STATE_EXEMPT = new Set(['dsh-cad-acad.lock'])
+
+/**
+ * @param {{root?:string, now?:number, maxAgeMs?:number, prefix?:string}} [options]
+ *   options exist for offline tests; production calls this with no arguments.
+ * @returns {{skipped:boolean, removed:string[], failed:string[]}}
+ */
+function cleanupStaleTempState(options = {}) {
+  if (process.env.DSH_AUTO_CAD_NO_TEMP_CLEANUP === '1') {
+    return { skipped: true, reason: 'DSH_AUTO_CAD_NO_TEMP_CLEANUP=1', removed: [], failed: [] }
+  }
+  const root = typeof options.root === 'string' && options.root ? options.root : tmpdir()
+  const now = Number.isFinite(options.now) ? options.now : Date.now()
+  const maxAgeMs = Number.isFinite(options.maxAgeMs) ? Math.max(0, options.maxAgeMs) : TEMP_CLEANUP_MAX_AGE_MS
+  const prefix = typeof options.prefix === 'string' && options.prefix ? options.prefix : TEMP_STATE_PREFIX
+  const removed = []
+  const failed = []
+  let names = []
+  try { names = readdirSync(root) } catch { return { skipped: false, removed, failed } }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue
+    if (TEMP_STATE_EXEMPT.has(name.toLowerCase())) continue
+    const full = path.join(root, name)
+    let stat = null
+    try { stat = statSync(full) } catch { continue }
+    const mtimeMs = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0
+    if (now - mtimeMs <= maxAgeMs) continue
+    try {
+      rmSync(full, { recursive: true, force: true })
+      removed.push(name)
+    } catch {
+      failed.push(name)
+    }
+  }
+  return { skipped: false, removed, failed }
+}
+
+// ------------------------------------------------------- plugin lifecycle
+// apply() may run again on the already-imported module (bundle re-enable), and a
+// dispose can fire more than once (effect + 'dispose' event). Keep both paths
+// idempotent: the teardown work runs once until the next apply, routes are only
+// attached once per webServer instance, and tools are not re-registered on the
+// same registry.
+let disposed = false
+let lifecycleHooksInstalled = false
+let toolRegistry = null
+let panelRouteServer = null
+
+/** Called at the top of apply(): a new lifetime starts, dispose may run again. */
+function beginApplyLifecycle() {
+  disposed = false
+}
+
+/** One-shot teardown shared by ctx.effect and the 'dispose' event. */
+function runDispose() {
+  if (disposed) return false
+  disposed = true
+  try { stopDaemon() } catch { /* best effort */ }
+  try { stopDialogWatchdog() } catch { /* best effort */ }
+  // A real uninstall removes the plugin folder; a reload keeps it and the
+  // detached prompt exits silently in that case.
+  try { scheduleGbUninstallPrompt() } catch { /* best effort */ }
+  lifecycleHooksInstalled = false
+  panelRouteServer = null
+  toolRegistry = null
+  return true
+}
+
+/** Register the Host lifecycle hooks at most once per lifetime. */
+function installLifecycleHooks(ctx) {
+  if (lifecycleHooksInstalled) return false
+  lifecycleHooksInstalled = true
+  try {
+    if (typeof ctx?.effect === 'function') ctx.effect(() => runDispose)
+  } catch { /* older Hosts may throw on effect */ }
+  try { ctx?.on?.('dispose', () => { runDispose() }) } catch { /* best effort */ }
+  return true
+}
+
 /**
  * Register every cad_* tool on the Host tool registry.
  *
@@ -9584,11 +10995,21 @@ function selectedTools() {
  */
 export function apply(ctx) {
   pluginCtx = ctx
+  beginApplyLifecycle()
   // A bundle re-enable can re-run apply() on the already imported module, so
   // reset the per-load runtime state (the warm worker is disabled on dispose and
   // the drawing caches must not leak across reloads) and refresh the panel cache.
   resetRuntimeStateForReload()
   panelState = loadPanelState()
+  // Housekeeping before any worker can write new %TEMP% state this process owns.
+  try { cleanupStaleTempState() } catch { /* startup cleanup is best-effort */ }
+  // Audit #56: a transaction marker from a previous plugin lifetime means the
+  // last session ended with an open undo mark. Warn always; only touch AutoCAD
+  // when it is confirmed running (recoverOrphanedTransaction checks the K1 lock).
+  try {
+    const recovery = recoverOrphanedTransaction(null)
+    if (recovery && typeof recovery.catch === 'function') recovery.catch(() => { /* recovery is best-effort */ })
+  } catch { /* best effort */ }
   const environment = probeHostEnvironment()
   if (!environment.ok) {
     console.warn(`[dsh-auto-cad] 运行环境不满足要求，cad_* 工具会直接报错：\n${describeBlockingIssues(environment.issues)}`)
@@ -9611,26 +11032,20 @@ export function apply(ctx) {
   }
   // Stop the warm worker when the plugin is unloaded so a reload does not leave
   // an orphaned PowerShell process behind. Both lifecycle styles are attempted
-  // because older Hosts expose only one of them. The same hook starts a delayed
-  // uninstall prompt; if the plugin directory still exists (reload/disable) the
-  // prompt exits silently, while a real removal offers to keep or delete the
-  // GB templates this plugin installed.
-  try {
-    const dispose = () => {
-      stopDaemon()
-      stopDialogWatchdog()
-      scheduleGbUninstallPrompt()
+  // because older Hosts expose only one of them.
+  installLifecycleHooks(ctx)
+  // Register the tool catalog once per Host registry: a second apply() on the
+  // same module must not add duplicate tools.
+  if (toolRegistry !== ctx.tools) {
+    for (const tool of selectedTools()) {
+      const execute = tool.execute
+      ctx.tools.register({
+        ...tool,
+        execute: (args, exec) => withTransactionGuard({ ...tool, execute }, args, exec),
+        parameters: toParameterSchema(tool.parameters),
+      })
     }
-    if (typeof ctx.effect === 'function') ctx.effect(() => dispose)
-    ctx.on?.('dispose', dispose)
-  } catch { /* disposal is best-effort */ }
-  for (const tool of selectedTools()) {
-    const execute = tool.execute
-    ctx.tools.register({
-      ...tool,
-      execute: (args, exec) => withTransactionGuard({ ...tool, execute }, args, exec),
-      parameters: toParameterSchema(tool.parameters),
-    })
+    toolRegistry = ctx.tools ?? null
   }
   registerPanelRoutes(ctx)
 }
@@ -9706,6 +11121,29 @@ export const __test = {
   applyProgressFrame,
   isFileInputAction,
   resolveFileRequestPath,
+  // P2 audit regressions: input contract, path containment, panel security.
+  validateToolArgs,
+  assertAcadExecutablePath,
+  diffReportFileName,
+  writeDiffReport,
+  pathInside,
+  resolveOutputPath,
+  readPdfPageCountFromFile,
+  plotPathInsideOutputRoot,
+  plotInsideOutputRoot,
+  panelToken: () => panelToken,
+  panelStateForTest: () => panelState,
+  panelRequestGuard,
+  panelPostRequestGuard,
+  isLoopbackHost,
+  panelFileResponse,
+  panelThumbResponse,
+  panelPdfPreviewResponse,
+  panelThumbStatus,
+  sessionId: () => sessionId,
+  sessionTag: () => sessionTag,
+  sessionStatePaths: () => ({ recoverMarker: RECOVER_MARKER_PATH, transaction: TRANSACTION_STATE_PATH }),
+  toolSchemas: () => Object.fromEntries(tools.map(tool => [tool.name, toParameterSchema(tool.parameters ?? {})])),
   toolModifiesDrawing,
   shouldRollbackTransaction,
   resetRuntimeStateForReload,
@@ -9713,6 +11151,55 @@ export const __test = {
   alignBatchPlotResults,
   resolveTitleOverride,
   combineTitleOverrides,
+  // P2-A2 host resources/state/lifecycle regressions (offline tests).
+  createZip,
+  writeXlsxFile,
+  zipLimits: () => ({
+    maxEntries: ZIP_MAX_ENTRIES,
+    maxEntryBytes: ZIP_MAX_ENTRY_BYTES,
+    maxTotalBytes: ZIP_MAX_TOTAL_BYTES,
+  }),
+  formatByteSize,
+  cleanupPdfPreviewCache,
+  panelPdfCacheDir: () => panelPdfCacheDir,
+  cleanupStaleTempState,
+  tempStateExempt: () => Array.from(TEMP_STATE_EXEMPT),
+  panelPaths: () => ({ dir: panelDir, state: panelStatePath, lock: path.join(panelDir, PANEL_STATE_LOCK_NAME) }),
+  savePanelState,
+  loadPanelState,
+  readPanelStateFile,
+  mergePanelState,
+  mergePanelRecords,
+  pruneMissingPanelPlots,
+  acquirePanelStateLock,
+  releasePanelStateLock,
+  sleepSync,
+  toolBudgetMs,
+  remainingToolBudgetMs,
+  busyRetryDecision,
+  gbTemplateBudgetDecision,
+  budgetWarningText,
+  ensureGbTemplates,
+  ensureGbTemplatesWithinBudget,
+  persistTransaction,
+  readOrphanTransactionState,
+  orphanTransactionWarning,
+  recoverOrphanedTransaction,
+  rollbackActiveTransaction,
+  transactionStateForTest: () => ({ active: activeTransaction, path: TRANSACTION_STATE_PATH }),
+  setActiveTransactionForTest: (tx) => { activeTransaction = tx ?? null; return activeTransaction },
+  installLifecycleHooks,
+  runDispose,
+  beginApplyLifecycle,
+  lifecycleState: () => ({
+    disposed,
+    lifecycleHooksInstalled,
+    panelRouteAttached: Boolean(panelRouteServer),
+    toolRegistryBound: Boolean(toolRegistry),
+  }),
+  daemonForTest: () => daemon,
+  isProcessAlive,
+  acadLockHolderPid,
   cacheStats: () => ({
     review: reviewRawCache.size,
     query: queryResultCache.size,

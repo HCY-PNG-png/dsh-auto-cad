@@ -18,6 +18,54 @@ window.__ModuleLoader__.load({
     const PDF_PREVIEW_ENDPOINT = '/dsh-auto-cad/pdf-preview'
     const DIAGNOSTICS_ENDPOINT = '/dsh-auto-cad/diagnostics'
 
+    // ---------------------------------------------------------- panel token
+    // K2: the host mints a random token per plugin load and returns it in the
+    // /panel payload; every other route then requires it — in the
+    // `x-dsh-cad-token` header for fetch calls, or in the `token` query
+    // parameter for <img>/<a> URLs (browsers cannot attach headers to those).
+    // An older host does not return a token: in that case nothing is added and
+    // the previous token-less behaviour is preserved instead of failing.
+    const PANEL_TOKEN_HEADER = 'x-dsh-cad-token'
+    let panelToken = ''
+
+    function rememberPanelToken(value) {
+      if (typeof value === 'string' && value && value !== panelToken) panelToken = value
+    }
+
+    // Append `token=` to a resource URL, picking `?` or `&` from the URL. The
+    // URL is returned untouched while no token is known (older host).
+    function withPanelToken(url) {
+      const base = String(url ?? '')
+      if (!panelToken || !base) return base
+      return `${base}${base.includes('?') ? '&' : '?'}token=${encodeURIComponent(panelToken)}`
+    }
+
+    // Single entry point for panel API calls so the token header is never
+    // forgotten; callers keep the plain fetch(url, options) shape.
+    function panelFetch(url, options) {
+      const request = options && typeof options === 'object' ? options : {}
+      if (!panelToken) return fetch(url, request)
+      const headers = Object.assign({}, request.headers, { [PANEL_TOKEN_HEADER]: panelToken })
+      return fetch(url, Object.assign({}, request, { headers }))
+    }
+
+    // A 403 from a panel route means the host security gate rejected the call:
+    // a stale token, a non-loopback Host, a cross-site origin, or a file outside
+    // the task output root. Turn the raw status/English code into an actionable
+    // Chinese message instead of showing "HTTP 403"/"invalid panel token".
+    function panelHttpError(response, payload, fallback) {
+      const detail = typeof payload?.error === 'string' ? payload.error.trim() : ''
+      if (response?.status === 403) {
+        if (/token/i.test(detail)) return '面板安全 token 失效，请刷新页面后重试'
+        if (/host/i.test(detail)) return '面板接口拒绝访问：Host 不是环回地址，请用 127.0.0.1 或 localhost 打开面板'
+        if (/cross-site|sec-fetch/i.test(detail)) return '面板接口拒绝了跨站请求，请从 DSH 面板本身打开'
+        if (/outside the task output root/i.test(detail)) return '文件位于任务输出目录之外，面板不提供预览（记录仍在）'
+        return `面板接口拒绝访问（403）${detail ? `：${detail}` : '：请用 127.0.0.1 或 localhost 打开面板'}`
+      }
+      if (detail) return detail
+      return fallback || `HTTP ${response?.status ?? '?'}`
+    }
+
     const KIND_LABEL = {
       preview: '预览 PNG',
       batch: '批量出图 PDF',
@@ -49,7 +97,12 @@ window.__ModuleLoader__.load({
     const IMAGE_RETRY_LIMIT = 1
     // How long to keep saying "缩略图生成中…" before admitting the background
     // generation has not produced anything (older hosts never report the error).
-    const THUMB_GENERATING_TIMEOUT_MS = 20000
+    // Newer hosts send `drawingThumbStatus` and the card shows that reason
+    // instead of waiting this out (audit #180).
+    const THUMB_GENERATING_TIMEOUT_MS = 60000
+    // States of `drawingThumbStatus.state` (host contract: idle|generating|ok|
+    // failed). Unknown values fall back to the timeout-based placeholder.
+    const THUMB_FAILED_STATES = ['failed', 'error', 'failure', 'fail']
 
     // The desktop shell loads the page in Electron and cannot open a new window
     // for this app: `target="_blank"` was the reason clicking a plot looked
@@ -228,6 +281,10 @@ window.__ModuleLoader__.load({
 .cadp-thumb-meta{display:flex;align-items:baseline;gap:3px 12px;flex-wrap:wrap;min-width:0;max-width:100%;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-thumb-name{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
 .cadp-thumb-at{white-space:nowrap}
+/* Host-reported thumbnail generation failure (audit #180): a warning surface
+   instead of the neutral "still generating" placeholder. */
+.cadp-thumb-empty-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 40%,var(--dsw-alias-border-l2,#d1d5db));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 7%,var(--dsw-alias-bg-layer-2,#f5f6f8))}
+.cadp-thumb-note{max-width:100%;font-size:11px;color:var(--dsw-alias-state-warning-primary,#b45309);overflow-wrap:anywhere}
 /* A saved report path can be long; let the notice wrap instead of widening
    the panel. Applies to every banner, not only the report result. */
 .cadp-banner > span:last-child{min-width:0;overflow-wrap:anywhere}
@@ -271,8 +328,10 @@ window.__ModuleLoader__.load({
       return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
     }
 
+    // Resource URLs go through `withPanelToken`: <img src> and download links
+    // cannot carry the token header, so the host accepts the query parameter.
     function fileUrl(id) {
-      return `${FILE_ENDPOINT}?id=${encodeURIComponent(id)}`
+      return withPanelToken(`${FILE_ENDPOINT}?id=${encodeURIComponent(id)}`)
     }
 
     // The host regenerates the current-drawing preview in the background, so a
@@ -280,7 +339,7 @@ window.__ModuleLoader__.load({
     // `at` (older host) still yields a usable URL without the query suffix.
     function drawingThumbUrl(thumb) {
       const at = typeof thumb?.at === 'string' ? thumb.at : ''
-      return at ? `${THUMB_ENDPOINT}?t=${encodeURIComponent(at)}` : THUMB_ENDPOINT
+      return withPanelToken(at ? `${THUMB_ENDPOINT}?t=${encodeURIComponent(at)}` : THUMB_ENDPOINT)
     }
 
     function isImagePlot(plot) {
@@ -294,7 +353,7 @@ window.__ModuleLoader__.load({
     // PDF pages are rasterized by the host (WinRT) and cached per page/width;
     // the URL is stable for a given file mtime, so <img> caching is safe.
     function pdfPageUrl(id, page, width) {
-      return `${PDF_PREVIEW_ENDPOINT}?id=${encodeURIComponent(id)}&page=${encodeURIComponent(page)}&width=${encodeURIComponent(width)}`
+      return withPanelToken(`${PDF_PREVIEW_ENDPOINT}?id=${encodeURIComponent(id)}&page=${encodeURIComponent(page)}&width=${encodeURIComponent(width)}`)
     }
 
     function plotMeta(plot) {
@@ -384,11 +443,15 @@ window.__ModuleLoader__.load({
         const seq = ++loadSeq.current
         if (isManual) setManual(true)
         try {
-          const response = await fetch(PANEL_ENDPOINT, { cache: 'no-store' })
-          if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const payload = await response.json()
+          const response = await panelFetch(PANEL_ENDPOINT, { cache: 'no-store' })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(panelHttpError(response, payload))
           if (!payload?.ok) throw new Error(payload?.error || '面板数据不可用')
           if (seq !== loadSeq.current) return
+          // K2: keep the panel token the host advertises; remember it before
+          // setData so the render that consumes fileUrl/drawingThumbUrl already
+          // has it (the first paint of every <img> must carry the token).
+          rememberPanelToken(payload.panelToken)
           setData(payload)
           setError('')
           setRefreshedAt(new Date())
@@ -452,13 +515,13 @@ window.__ModuleLoader__.load({
         // two cancels; the host would only write the flag once anyway.
         setCancelling(true)
         try {
-          const response = await fetch(CANCEL_ENDPOINT, {
+          const response = await panelFetch(CANCEL_ENDPOINT, {
             method: 'POST',
             cache: 'no-store',
             credentials: 'same-origin',
           })
           const payload = await response.json().catch(() => null)
-          if (!response.ok || payload?.ok === false) throw new Error(payload?.error || `HTTP ${response.status}`)
+          if (!response.ok || payload?.ok === false) throw new Error(panelHttpError(response, payload))
           // Keep `activeJob` in the local data: the host is the source of truth
           // and the next poll decides when the job has actually stopped.
           setNotice(CANCEL_REQUESTED_NOTICE)
@@ -480,7 +543,7 @@ window.__ModuleLoader__.load({
           const endpoint = typeof data?.reportEndpoint === 'string' && data.reportEndpoint
             ? data.reportEndpoint
             : REPORT_ENDPOINT
-          const response = await fetch(endpoint, {
+          const response = await panelFetch(endpoint, {
             method: 'POST',
             cache: 'no-store',
             credentials: 'same-origin',
@@ -489,8 +552,8 @@ window.__ModuleLoader__.load({
           if (!response.ok || payload?.ok === false) {
             // A host without the report route answers 404 or HTML; a bare
             // "HTTP 404" would be a confusing thing to show here.
-            const reason = payload?.error
-              || (response.status === 404 ? '当前插件版本不支持导出报告' : `HTTP ${response.status}`)
+            const reason = panelHttpError(response, payload,
+              response.status === 404 ? '当前插件版本不支持导出报告' : undefined)
             throw new Error(reason)
           }
           const reportPath = typeof payload?.path === 'string' ? payload.path : ''
@@ -514,15 +577,21 @@ window.__ModuleLoader__.load({
           const endpoint = typeof data?.diagnosticsEndpoint === 'string' && data.diagnosticsEndpoint
             ? data.diagnosticsEndpoint
             : DIAGNOSTICS_ENDPOINT
-          const response = await fetch(endpoint, { cache: 'no-store', credentials: 'same-origin' })
+          const response = await panelFetch(endpoint, { cache: 'no-store', credentials: 'same-origin' })
           const payload = await response.json().catch(() => null)
           if (!response.ok || payload?.ok === false) {
-            const reason = payload?.error
-              || (response.status === 404 ? '当前插件版本不支持导出诊断' : `HTTP ${response.status}`)
+            const reason = panelHttpError(response, payload,
+              response.status === 404 ? '当前插件版本不支持导出诊断' : undefined)
             throw new Error(reason)
           }
           const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-          const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+          // /diagnostics also advertises the panel token (it is a bootstrap
+          // route). Keep it out of the downloaded file: the token is a session
+          // credential and the diagnostics bundle is meant to be shareable.
+          rememberPanelToken(payload?.panelToken)
+          const diagnosticsPayload = Object.assign({}, payload)
+          delete diagnosticsPayload.panelToken
+          const blob = new Blob([JSON.stringify(diagnosticsPayload, null, 2)], { type: 'application/json' })
           const url = URL.createObjectURL(blob)
           const anchor = document.createElement('a')
           anchor.href = url
@@ -569,7 +638,7 @@ window.__ModuleLoader__.load({
         rerunBusy.current = true
         setRerunning(operationId)
         try {
-          const response = await fetch(endpoint, {
+          const response = await panelFetch(endpoint, {
             method: 'POST',
             cache: 'no-store',
             credentials: 'same-origin',
@@ -578,8 +647,8 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json().catch(() => null)
           if (!response.ok || payload?.ok === false) {
-            const reason = payload?.error
-              || (response.status === 404 ? '当前插件版本不支持重跑' : `HTTP ${response.status}`)
+            const reason = panelHttpError(response, payload,
+              response.status === 404 ? '当前插件版本不支持重跑' : undefined)
             throw new Error(reason)
           }
           const summary = typeof payload?.summary === 'string' && payload.summary.trim()
@@ -619,7 +688,7 @@ window.__ModuleLoader__.load({
         taskDeleteBusy.current = true
         setDeletingTask(task)
         try {
-          const response = await fetch(endpoint, {
+          const response = await panelFetch(endpoint, {
             method: 'POST',
             cache: 'no-store',
             credentials: 'same-origin',
@@ -627,28 +696,40 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ task, deleteFiles: deleteFiles === true }),
           })
           const payload = await response.json().catch(() => null)
-          if (!response.ok || payload?.ok === false) {
-            throw new Error(payload?.error || `HTTP ${response.status}`)
-          }
-          const removed = Number(payload?.removedOperations) || 0
-          const removedPlots = Number(payload?.removedPlots) || 0
           const warnings = Array.isArray(payload?.warnings)
             ? payload.warnings.map(item => String(item ?? '').trim()).filter(Boolean)
             : []
-          // The host returns ok:true even when the output folder (or the
-          // workspace "current task") could not be cleaned up; the reasons are
-          // in payload.warnings. Never show a plain success banner in that case.
+          const folder = typeof payload?.folder === 'string' ? payload.folder : ''
+          if (!response.ok || payload?.ok === false) {
+            // A failed folder delete keeps the history so the user can retry;
+            // the host's warnings say what is still there. Show both instead of
+            // collapsing everything into a bare HTTP status.
+            const reason = [
+              panelHttpError(response, payload),
+              folder ? `目录：${folder}` : '',
+              ...(warnings.length > 0 ? [`宿主提醒：${warnings.join('；')}`] : []),
+            ].filter(Boolean).join('；')
+            throw new Error(reason)
+          }
+          const removed = Number(payload?.removedOperations) || 0
+          const removedPlots = Number(payload?.removedPlots) || 0
+          const plotsText = removedPlots > 0 ? `、${removedPlots} 条出图记录` : ''
+          // The host returns ok:true even when the output folder is already gone
+          // or the workspace "current task" marker could not be cleared; the
+          // reasons are in payload.warnings. Never show a plain success banner
+          // in that case (audit: deleting a task must not look fully clean when
+          // the output files are still on disk).
+          const filesKept = deleteFiles === true && payload?.folderDeleted !== true
           const filesText = deleteFiles === true
             ? (payload?.folderDeleted === true
               ? '，输出文件已删除'
-              : warnings.length > 0 ? '，但输出文件未删除' : '，输出目录不存在或未删除')
+              : `；记录已移除，但输出文件未删除${folder ? `（目录：${folder}）` : ''}`)
             : ''
-          const plotsText = removedPlots > 0 ? `、${removedPlots} 条出图记录` : ''
+          const filesReason = filesKept && warnings.length === 0
+            ? '；原因：输出目录不存在（没有文件需要删除）'
+            : ''
           const warningText = warnings.length > 0 ? `；宿主提醒：${warnings.join('；')}` : ''
-          const cleanupHint = deleteFiles === true && warnings.length > 0 && payload?.folderDeleted !== true
-            ? '（输出目录可稍后手动清理）'
-            : ''
-          setNotice(`${warnings.length > 0 ? '⚠ ' : ''}已删除任务「${task}」（移除 ${removed} 条调用记录${plotsText}${filesText}）${warningText}${cleanupHint}`)
+          setNotice(`${warnings.length > 0 || filesKept ? '⚠ ' : ''}已删除任务「${task}」（移除 ${removed} 条调用记录${plotsText}）${filesText}${filesReason}${warningText}`)
           load(true)
           return payload
         } catch (deleteError) {
@@ -667,9 +748,9 @@ window.__ModuleLoader__.load({
         setError('')
         setNotice('正在重载插件…')
         try {
-          const response = await fetch(RELOAD_ENDPOINT, { method: 'POST', cache: 'no-store' })
+          const response = await panelFetch(RELOAD_ENDPOINT, { method: 'POST', cache: 'no-store' })
           const payload = await response.json().catch(() => null)
-          if (!response.ok || payload?.ok === false) throw new Error(payload?.error || `HTTP ${response.status}`)
+          if (!response.ok || payload?.ok === false) throw new Error(panelHttpError(response, payload))
           setNotice('插件已重载，正在刷新页面…')
           window.setTimeout(() => {
             try { window.location.reload() } catch { /* 页面刷新被阻止时保留提示，用户可手动刷新 */ }
@@ -845,17 +926,36 @@ window.__ModuleLoader__.load({
           metaItems))
     }
 
+    // Newer hosts explain why the background thumbnail generation keeps failing
+    // (paper space only, AutoCAD not connected, worker timeout) through
+    // `drawingThumbStatus`; older hosts only omit the thumbnail, so the card
+    // falls back to a timeout-based downgrade instead of lying forever.
+    function thumbStatusInfo(status) {
+      const source = status && typeof status === 'object' && !Array.isArray(status) ? status : null
+      if (!source) return { failed: false, error: '', at: '' }
+      const state = String(source.state ?? '').toLowerCase()
+      const error = typeof source.error === 'string' ? source.error.trim() : ''
+      const at = typeof source.at === 'string' || typeof source.at === 'number' ? source.at : ''
+      return {
+        // A status object that only carries an error still counts as a failure.
+        failed: THUMB_FAILED_STATES.includes(state) || (state === '' && Boolean(error)),
+        error,
+        at,
+      }
+    }
+
     // The host generates one preview of the drawing currently being worked on
     // and refreshes it in the background, so `drawingThumb` can be null on the
     // first poll. The card is rendered regardless and shows a placeholder that
     // the next poll replaces with the image — no extra request from the panel.
     // A failed image retries once (the host may be busy or the cache entry may
     // have been pruned) and then explains the failure, including the most common
-    // reasons; older hosts never report the background error, so "生成中" also
-    // downgrades to "暂不可用" after a while instead of lying forever.
-    function CurrentDrawingCard({ thumb }) {
+    // reasons; an older host never reports the background error, so "生成中"
+    // also downgrades to "暂不可用" after a while instead of lying forever.
+    function CurrentDrawingCard({ thumb, status, onRetry }) {
       const name = typeof thumb?.name === 'string' ? thumb.name : ''
       const at = typeof thumb?.at === 'string' ? thumb.at : ''
+      const statusInfo = thumbStatusInfo(status)
       const baseSrc = drawingThumbUrl(thumb)
       const [broken, setBroken] = React.useState(false)
       const [retry, setRetry] = React.useState(0)
@@ -868,13 +968,15 @@ window.__ModuleLoader__.load({
       }, [baseSrc])
       const hasThumb = Boolean(name || at)
       React.useEffect(() => {
-        if (hasThumb) {
-          setWaitedLong(false)
-          return undefined
-        }
-        const timer = window.setTimeout(() => setWaitedLong(true), THUMB_GENERATING_TIMEOUT_MS)
+        setWaitedLong(false)
+        if (hasThumb || statusInfo.failed) return undefined
+        // `status.at` marks when the current attempt started: a panel reload
+        // must not restart the full wait window from zero.
+        const startedAt = typeof statusInfo.at === 'number' ? statusInfo.at : Date.parse(statusInfo.at)
+        const elapsed = Number.isNaN(startedAt) ? 0 : Math.max(0, Date.now() - startedAt)
+        const timer = window.setTimeout(() => setWaitedLong(true), Math.max(0, THUMB_GENERATING_TIMEOUT_MS - elapsed))
         return () => window.clearTimeout(timer)
-      }, [hasThumb])
+      }, [hasThumb, statusInfo.failed, statusInfo.at])
       const retryCurrent = React.useCallback(() => {
         setBroken(false)
         setRetry(current => current + 1)
@@ -885,12 +987,24 @@ window.__ModuleLoader__.load({
       const showImage = hasThumb && !broken
       const atText = at ? formatTime(at) : ''
       // A missing payload and a failed image are different situations: the host
-      // is still generating, versus the image could not be loaded.
+      // is still generating, the background generation reported an error, or
+      // the image itself could not be loaded.
       const placeholder = hasThumb
         ? '缩略图加载失败（可能仅支持模型空间，或 AutoCAD 未连接/图纸未保存）；稍后会自动重试'
-        : waitedLong
-          ? '缩略图暂不可用（生成失败或当前布局为图纸空间；仅支持模型空间），稍后会自动重试'
-          : '缩略图生成中…'
+        : statusInfo.failed
+          ? `缩略图生成失败${statusInfo.error ? `：${statusInfo.error}` : '（仅支持模型空间；AutoCAD 未连接或图纸未保存时也会失败）'}，稍后会自动重试`
+          : waitedLong
+            ? '缩略图暂时不可用（仅支持模型空间；可能生成失败或 AutoCAD 未连接），稍后会自动重试'
+            : '缩略图生成中…'
+      const canRetry = broken || (!hasThumb && statusInfo.failed)
+      // A background retry needs a fresh poll (the host regenerates the image on
+      // its own); a broken <img> just needs the same URL requested again.
+      const retryAction = broken || typeof onRetry !== 'function' ? retryCurrent : onRetry
+      // A stale preview can stay on screen while its refresh keeps failing;
+      // surface the reason instead of silently serving the old image.
+      const staleNote = statusInfo.failed && hasThumb && !broken
+        ? `缩略图刷新失败${statusInfo.error ? `：${statusInfo.error}` : ''}（当前显示上次成功生成的图）`
+        : ''
       return h('section', { className: 'cadp-section cadp-thumb-section', 'aria-label': '当前图纸' },
         h('div', { className: 'cadp-section-head' },
           h('h2', { className: 'cadp-h2' }, '当前图纸'),
@@ -910,21 +1024,25 @@ window.__ModuleLoader__.load({
                 else setBroken(true)
               },
             })
-            : h('div', { className: 'cadp-thumb-empty', role: 'status' },
+            : h('div', {
+              className: !hasThumb && statusInfo.failed ? 'cadp-thumb-empty cadp-thumb-empty-warn' : 'cadp-thumb-empty',
+              role: 'status',
+            },
               h('span', null, placeholder),
-              broken
+              canRetry
                 ? h('button', {
                   type: 'button',
                   className: 'cadp-btn',
                   style: { marginTop: 8, padding: '3px 10px', fontSize: 11 },
-                  onClick: retryCurrent,
+                  onClick: retryAction,
                 }, '重试')
                 : null),
           name
             ? h('div', { className: 'cadp-thumb-meta' },
               h('span', { className: 'cadp-thumb-name', title: name }, name),
               atText ? h('span', { className: 'cadp-thumb-at' }, `生成于 ${atText}`) : null)
-            : null))
+            : null,
+          staleNote ? h('div', { className: 'cadp-thumb-note' }, staleNote) : null))
     }
 
     function PlotCard({ plot, onOpen, terms }) {
@@ -980,7 +1098,7 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
             h(DocGlyph, null),
             h('span', null, failedThumb
-              ? '预览加载失败（文件可能被移动、渲染超时或暂时被占用）'
+              ? '预览加载失败（文件可能被移动/删除、位于任务输出目录之外，或渲染超时/被占用）'
               : (KIND_LABEL[plot.kind] || 'PDF'))),
       h('div', { className: 'cadp-card-body' },
         h('div', { className: 'cadp-card-name' }, h(Highlight, { text: plot.name, terms })),
@@ -1015,7 +1133,7 @@ window.__ModuleLoader__.load({
         failed
           ? h('div', { className: 'cadp-dialog-note' },
             h(DocGlyph, { size: 34 }),
-            h('div', { className: 'cadp-dialog-note-main' }, 'PDF 页面渲染失败（文件可能已被移动或损坏）。'),
+            h('div', { className: 'cadp-dialog-note-main' }, 'PDF 页面渲染失败（文件可能已被移动/损坏，或位于任务输出目录之外）。'),
             h('div', null, '可以先「下载」到本地再打开。'))
           : h('div', { className: 'cadp-pdf-stage' },
             loading
@@ -1092,7 +1210,9 @@ window.__ModuleLoader__.load({
       const image = isImagePlot(plot) && !broken
       const pdf = isPdfPlot(plot)
       const meta = [KIND_LABEL[plot.kind] || '出图', formatTime(plot.at)].concat(plotMeta(plot)).filter(Boolean)
-      const noteText = broken ? '图片加载失败，文件可能已被移动或删除。' : '这个文件无法在面板内直接预览。'
+      const noteText = broken
+        ? '图片加载失败，文件可能已被移动/删除，或位于任务输出目录之外（面板只预览任务目录内的出图）。'
+        : '这个文件无法在面板内直接预览。'
       const noteHint = IS_DESKTOP_APP
         ? '用「下载」保存到本地后再打开。'
         : '用「下载」保存，或用「在浏览器中打开」。'
@@ -1400,7 +1520,11 @@ window.__ModuleLoader__.load({
             dshCheck && dshCheck.status !== 'ok' ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-error-primary,#dc2626)', marginTop: '5px' } }),
               h('span', null, `DSH 版本检查：${dshCheck.message || '当前 DSH 版本与本插件验证版本不匹配'}`)) : null,
-            hasRecords ? h(CurrentDrawingCard, { thumb: drawingThumb }) : null,
+            hasRecords ? h(CurrentDrawingCard, {
+              thumb: drawingThumb,
+              status: data?.drawingThumbStatus,
+              onRetry: () => load(true),
+            }) : null,
             tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
               h('button', {
                 type: 'button',

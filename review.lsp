@@ -10,6 +10,10 @@
 ;;   9 y2 10 radius 11 text 12 height 13 closed 14 points 15 block
 ;;   16 attrsEmpty 17 attrsTotal 18 measurement
 ;; Do not add, remove or reorder columns: the worker maps them by position.
+;; Legacy POLYLINE (2D/3D/mesh) coordinates are normalized to x,y pairs so the
+;; host extents math stays 2D; ATTRIB rows are appended after every primary row
+;; (type ATTRIB, value in column 11, tag in column 15) and are excluded from the
+;; entity list/count by the worker.
 ;; Real-valued columns are written with rtos in decimal format (no scientific
 ;; notation, precision comparable to dump.lsp); vl-princ-to-string printed only
 ;; six significant digits and switched to scientific notation for large
@@ -158,6 +162,43 @@
   (list *dsh-total* *dsh-empty*)
 )
 
+;; Appends one row per attribute value owned by an INSERT. The row keeps the same
+;; 19 columns as a primary entity so the worker can map it by position; it is
+;; written after every primary row and the worker keeps it out of the entity
+;; list/count (only text search and the attribute summary read it).
+(defun dsh-write-attr-rows (en / ed at ad p)
+  (setq ed (entget en))
+  (if (and ed (= 1 (cdr (assoc 66 ed))))
+    (progn
+      (setq at (entnext en))
+      (while (and at (setq ad (entget at)) (/= (cdr (assoc 0 ad)) "SEQEND"))
+        (if (= (cdr (assoc 0 ad)) "ATTRIB")
+          (progn
+            (setq p (cdr (assoc 10 ad)))
+            (write-line
+              (strcat "ATTRIB" (chr 9)
+                      (dsh-text (cdr (assoc 5 ad))) (chr 9)
+                      (dsh-text (cdr (assoc 8 ad))) (chr 9)
+                      (dsh-num (cdr (assoc 62 ad))) (chr 9)
+                      (dsh-text (cdr (assoc 6 ad))) (chr 9)
+                      (dsh-num (cdr (assoc 370 ad))) (chr 9)
+                      (if (listp p) (dsh-rnum (car p)) "") (chr 9)
+                      (if (listp p) (dsh-rnum (cadr p)) "") (chr 9)
+                      "" (chr 9) "" (chr 9) "" (chr 9)
+                      (dsh-text (cdr (assoc 1 ad))) (chr 9)
+                      (dsh-rnum (cdr (assoc 40 ad))) (chr 9)
+                      "" (chr 9) "" (chr 9)
+                      (dsh-text (cdr (assoc 2 ad))) (chr 9)
+                      "" (chr 9) "" (chr 9) "")
+              *dsh-f*)
+          )
+        )
+        (setq at (entnext at))
+      )
+    )
+  )
+)
+
 ;; Writes the META header, one TSV row per selected entity and the LAYER table.
 ;; The walk used to live at file scope and the file handle was closed only on
 ;; the success path, so one LISP error leaked the AutoLISP handle (and left a
@@ -198,14 +239,31 @@
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
            (setq *dsh-rad* (dsh-rnum (cdr (assoc 40 *dsh-ed*)))))
           ((wcmatch *dsh-typ* "*POLYLINE")
+           ;; Legacy POLYLINE keeps DXF type "POLYLINE" for 2D, 3D and mesh
+           ;; variants; the DXF 70 flag says how many numbers describe a vertex
+           ;; (2 for a plain 2D polyline, 3 for a 3D polyline or a mesh). Only
+           ;; x,y pairs are emitted so the host extents math stays 2D, and
+           ;; NumberOfVertices bounds the walk for meshes whose coordinate array
+           ;; also carries face records.
            (setq *dsh-obj* (vlax-ename->vla-object *dsh-en*))
+           (setq *dsh-flags* (cond ((cdr (assoc 70 *dsh-ed*))) (t 0)))
+           (setq *dsh-dims* (if (or (/= 0 (logand *dsh-flags* 8)) (/= 0 (logand *dsh-flags* 16)) (/= 0 (logand *dsh-flags* 64))) 3 2))
            (setq *dsh-co* (vl-catch-all-apply 'vla-get-coordinates (list *dsh-obj*)))
            (if (not (vl-catch-all-error-p *dsh-co*))
              (progn
                (if (= (type *dsh-co*) 'variant) (setq *dsh-co* (vlax-variant-value *dsh-co*)))
                (if (= (type *dsh-co*) 'safearray) (setq *dsh-co* (vlax-safearray->list *dsh-co*)))
-               (setq *dsh-pts* (apply 'strcat
-                 (mapcar '(lambda (v) (strcat (dsh-rnum v) ",")) *dsh-co*)))
+               (setq *dsh-nv* (vl-catch-all-apply 'vla-get-NumberOfVertices (list *dsh-obj*)))
+               (if (or (vl-catch-all-error-p *dsh-nv*) (null *dsh-nv*))
+                 (setq *dsh-nv* (fix (/ (length *dsh-co*) *dsh-dims*)))
+               )
+               (setq *dsh-pts* "" *dsh-i2* 0)
+               (while (and (< *dsh-i2* *dsh-nv*) (< (1+ (* *dsh-i2* *dsh-dims*)) (length *dsh-co*)))
+                 (setq *dsh-pts* (strcat *dsh-pts*
+                   (dsh-rnum (nth (* *dsh-i2* *dsh-dims*) *dsh-co*)) ","
+                   (dsh-rnum (nth (1+ (* *dsh-i2* *dsh-dims*)) *dsh-co*)) ","))
+                 (setq *dsh-i2* (1+ *dsh-i2*))
+               )
                (if (> (strlen *dsh-pts*) 0)
                  (setq *dsh-pts* (substr *dsh-pts* 1 (1- (strlen *dsh-pts*))))
                )
@@ -250,6 +308,19 @@
                   *dsh-cls* (chr 9) *dsh-pts* (chr 9) *dsh-blk* (chr 9)
                   *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes*)
           *dsh-f*)
+      )
+    )
+    (setq *dsh-i* (1+ *dsh-i*))
+  )
+  ;; Attribute values (INSERT sub-entities) are appended after every primary row;
+  ;; the worker keeps them out of the entity list/count and only reads them for
+  ;; text search and the attribute summary.
+  (setq *dsh-i* 0)
+  (while (< *dsh-i* *dsh-count*)
+    (setq *dsh-en* (ssname *dsh-ss* *dsh-i*))
+    (if (setq *dsh-ed* (entget *dsh-en*))
+      (if (= (cdr (assoc 0 *dsh-ed*)) "INSERT")
+        (dsh-write-attr-rows *dsh-en*)
       )
     )
     (setq *dsh-i* (1+ *dsh-i*))

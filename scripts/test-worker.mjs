@@ -10,7 +10,7 @@
  * `npm test` only runs the offline suites; use `npm run test:integration`.
  */
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -18,6 +18,13 @@ if (process.env.DSH_AUTO_CAD_IT !== '1') {
   console.log('SKIP - set DSH_AUTO_CAD_IT=1 to run the AutoCAD worker integration test')
   process.exit(0)
 }
+
+// The integration test acts as a host session. A fixed sessionTag keeps the
+// worker's per-session %TEMP% state (journals, recover marker, lock) isolated
+// from any real DSH session and lets the journal assertions name the file.
+const SESSION_ID = 'worker-it'
+const SESSION_TAG = 'workerit'
+const noPlot = process.env.DSH_AUTO_CAD_IT_NO_PLOT === '1'
 
 const root = path.resolve(import.meta.dirname, '..')
 const workerScript = path.join(root, 'cad-worker.ps1')
@@ -85,7 +92,7 @@ function request(op, args = {}, timeoutMs = 120000) {
       reject(new Error(`worker op ${op} timed out after ${timeoutMs} ms`))
     }, timeoutMs)
     pending.set(id, { resolve, reject, timer })
-    child.stdin.write(`${JSON.stringify({ id, op, args })}\n`)
+    child.stdin.write(`${JSON.stringify({ id, op, args, sessionId: SESSION_ID, sessionTag: SESSION_TAG })}\n`)
   })
 }
 
@@ -96,6 +103,17 @@ function assert(condition, message) {
 async function main() {
   console.log('1. connect/start AutoCAD')
   await request('connect', { start: true, visible: true }, 240000)
+  // K1: the cross-session lock file is written for this test session (unless the
+  // multi-instance bypass is active, in which case the worker only warns).
+  if (process.env.DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE !== '1') {
+    const lockPath = path.join(os.tmpdir(), 'dsh-cad-acad.lock')
+    assert(existsSync(lockPath), 'worker did not write the cross-session lock file')
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
+    assert(lock.sessionTag === SESSION_TAG, `lock sessionTag is ${lock.sessionTag}`)
+    assert(Number(lock.pid) > 0, 'lock has no owner pid')
+  } else {
+    console.log('   (note: DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1, lock check skipped)')
+  }
 
   console.log('2. create a temporary drawing and draw entities')
   const created = await request('file', { action: 'new' })
@@ -415,7 +433,7 @@ async function main() {
   assert(backupError.includes('backup failed'), `draw with an unusable backup dir did not fail closed: "${backupError}"`)
   const countAfterBadBackup = (await request('query', { what: 'count' })).total
   assert(countAfterBadBackup === countBeforeBadBackup, `failed backup still modified the drawing (${countBeforeBadBackup} -> ${countAfterBadBackup})`)
-  const secureLoadJournal = path.join(os.tmpdir(), 'dsh-cad-secureload.json')
+  const secureLoadJournal = path.join(os.tmpdir(), `dsh-cad-secureload-${SESSION_TAG}.json`)
   const secureLoadBefore = await request('lisp', { code: '(getvar "SECURELOAD")' })
   assert(typeof secureLoadBefore.result === 'string', 'lisp SECURELOAD probe returned no result')
   assert(!existsSync(secureLoadJournal), 'normal lisp call left a SECURELOAD journal behind')
@@ -451,6 +469,9 @@ async function main() {
   assert(readFileSync(guardedPath).toString('latin1') === 'SENTINEL', 'preview overwrote the non-PNG target')
   assert(existsSync(`${guardedPath}.png`), 'preview did not write the .png next to the target')
 
+  if (noPlot) {
+    console.log('SKIP - DSH_AUTO_CAD_IT_NO_PLOT=1: export_pdf plot steps skipped (this avoids triggering the system PDF reader)')
+  } else {
   console.log('5b. export_pdf (command-line -PLOT engine, temporary copy)')
   await request('file', { action: 'save' })
   // H7/FILEDIA: the plot lowers FILEDIA/BACKGROUNDPLOT to 0 and restores them;
@@ -516,6 +537,7 @@ async function main() {
     `export_pdf did not restore BACKGROUNDPLOT (${plotVarsBefore.variables?.BACKGROUNDPLOT} -> ${plotVarsAfter.variables?.BACKGROUNDPLOT})`,
   )
 
+  }
   console.log('6. clear + verify empty')
   await request('file', { action: 'clear', layout: 'Model', save: false })
   const empty = await request('query', { what: 'count' })
@@ -536,6 +558,19 @@ try {
 } finally {
   try { child.stdin.end() } catch { }
   try { child.kill() } catch { }
-  try { rmSync(tempDir, { recursive: true, force: true }) } catch { }
+  // A failed or interrupted run must not leave %TEMP%\dsh-cad-worker-test-*
+  // directories (or this run's session lock file) behind.
+  try {
+    const tempRoot = os.tmpdir()
+    for (const entry of readdirSync(tempRoot)) {
+      if (!entry.startsWith('dsh-cad-worker-test-')) continue
+      try { rmSync(path.join(tempRoot, entry), { recursive: true, force: true }) } catch { }
+    }
+  } catch { }
+  try {
+    const lockPath = path.join(os.tmpdir(), 'dsh-cad-acad.lock')
+    const lockText = readFileSync(lockPath, 'utf8')
+    if (lockText.includes(`"sessionTag":"${SESSION_TAG}"`)) rmSync(lockPath, { force: true })
+  } catch { }
 }
 

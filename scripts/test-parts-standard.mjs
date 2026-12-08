@@ -286,6 +286,15 @@ test('key 非法参数报中文错误', () => {
   expectChinese('key width=0', () => buildKey({ width: 0 }), /width/)
   expectChinese('key height=-2', () => buildKey({ height: -2 }), /height/)
   expectChinese('key length=0', () => buildKey({ length: 0 }), /length/)
+  // 审计 #102：L < H 时 A 型圆头键的直线反向、两端半圆重叠（轮廓自交）。
+  expectChinese('key length<height', () => buildKey({ width: 8, height: 10, length: 6 }), /键长|length/)
+})
+
+test('key 键长 = 键高（最短合法 A 型键）仍可生成且通过 assertEntities', () => {
+  const result = buildKey({ width: 8, height: 10, length: 10 })
+  checkPart('key-min-length', result)
+  assert.equal(countType(result.entities, 'arc'), 2)
+  approx(outlineBounds(result.entities).height, 10, 1e-9, '键高')
 })
 
 // ------------------------------------------------------------------ pin
@@ -426,6 +435,23 @@ test('spring 非法参数报中文错误', () => {
   expectChinese('spring turns 非整数', () => buildSpring({ turns: 6.5 }), /turns/)
   expectChinese('spring freeLength 太小', () => buildSpring({ freeLength: 5 }), /freeLength/)
   expectChinese('spring endTurns 过大', () => buildSpring({ endTurns: 5 }), /endTurns/)
+  // 审计 #104：物理不可行的组合必须报错，而不是画出负内径/穿过轴线的弹簧。
+  expectChinese('spring wire>meanDiameter', () => buildSpring({ wire: 25, meanDiameter: 20 }), /簧丝|wire/)
+  expectChinese('spring wire=meanDiameter', () => buildSpring({ wire: 20, meanDiameter: 20 }), /簧丝|wire/)
+  expectChinese(
+    'spring freeLength<solidLength',
+    () => buildSpring({ wire: 2, turns: 30, freeLength: 20 }),
+    /并紧高度|freeLength/,
+  )
+})
+
+test('spring 自由高度必须大于并紧高度：边界附近仍合法', () => {
+  // wire=2, turns=6, endTurns=1 → solidLength = 2*(6+2) = 16 mm.
+  const solid = 2 * (6 + 2 * 1)
+  const boundary = buildSpring({ freeLength: solid + 1 })
+  checkPart('spring-boundary', boundary)
+  assert.ok(boundary.meta.freeLength > boundary.meta.solidLength, '自由高度大于并紧高度')
+  assert.ok(boundary.meta.solidLength === solid, '并紧高度公式不变')
 })
 
 // ------------------------------------------------------------------ shared

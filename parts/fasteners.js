@@ -17,6 +17,7 @@ import {
   text,
   translate,
   LAYERS,
+  assertEntities,
   optionalPositive,
   requirePositive,
 } from './helpers.js'
@@ -369,6 +370,14 @@ export function buildKey(params = {}) {
   const width = requirePositive(params.width, 'width（键宽）', 8)
   const height = requirePositive(params.height, 'height（键高）', 7)
   const length = requirePositive(params.length, 'length（键长）', 40)
+  // A 型（圆头）键的两端半圆半径是 height/2，两条直边的区间是 radius..length-radius：
+  // L < H 时直线反向、两端半圆重叠，轮廓自交（审计 #102）。
+  if (length < height) {
+    throw new Error(
+      `键长 length（${length} mm）必须不小于键高 height（${height} mm）：A 型圆头键的两端半圆半径为 height/2，`
+      + '键长更短时轮廓会自交',
+    )
+  }
   const view = option(params.view, 'view', ['side', 'end', 'both'], 'side')
   const label = flag(params.label)
   const heightText = labelHeight(Math.max(width, height))
@@ -386,6 +395,8 @@ export function buildKey(params = {}) {
     const anchor = view === 'end' ? [0, -(height / 2 + heightText * 0.8 + 2)] : [length / 2, -(height / 2 + heightText * 0.8 + 2)]
     entities.push(text(`键 ${width}×${height}×${length}`, anchor, heightText))
   }
+
+  assertEntities(entities, 'key')
 
   return {
     entities,

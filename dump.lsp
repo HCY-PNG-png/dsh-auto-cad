@@ -1,7 +1,9 @@
 ;; dsh-auto-cad entity dump for the worker read cache.
-;; The worker sets two globals before loading this file:
-;;   dsh-layout  layout tab name to scan, e.g. "Model"
-;;   dsh-out     absolute output file path (forward slashes)
+;; The worker sets three globals before loading this file:
+;;   dsh-layout   layout tab name to scan, e.g. "Model"
+;;   dsh-out      absolute output file path (forward slashes)
+;;   dsh-docname  FullName of the drawing to read (forward slashes). When it is
+;;                empty the active document is used (old worker compatibility).
 ;; Entities are walked with vlax-for over the space collection (ModelSpace or the
 ;; layout's Block), so the row order and index match the COM Item(i) order the
 ;; tools used before. Every output line is tab separated and parsed by
@@ -14,6 +16,14 @@
 ;;   23 dimKind 24 measurement 25 dimStyle 26 flags
 ;; The column count/order is a contract with cad-worker.ps1
 ;; (Convert-DumpRowToEntity); do not add, remove or reorder columns here.
+;; Two row kinds are appended AFTER every primary entity row, so an entity that
+;; is not an attribute keeps its original row index:
+;;   - POLYLINE (old-style 2D/3D polyline): type POLYLINE, points are x,y pairs
+;;     for a 2D polyline and x,y,z triples for a 3D polyline / mesh.
+;;   - ATTRIB (an attribute value owned by an INSERT): type ATTRIB, the value is
+;;     in column 15, column 22 carries the attribute tag, columns 9-14 and 18-21
+;;     are empty. The worker marks these rows and only uses them for text
+;;     search, so entity lists/counts stay unchanged.
 ;; ASCII only: AutoCAD reads LISP source as ANSI and the worker keeps embedded
 ;; code ASCII-only (Chinese text is data and is written as GBK by AutoCAD).
 
@@ -76,6 +86,149 @@
   (if (vl-catch-all-error-p *dsh-o*) "" (dsh-fixed *dsh-o* 9))
 )
 
+;; The worker passes the drawing FullName it already resolved through COM. Reading
+;; that document instead of the active one keeps the dump cache aligned with the
+;; drawing the caller asked for even when the user switches drawings mid-call.
+;; The comparison is case-insensitive and treats "\" and "/" as the same
+;; separator, because LISP prints FullName with backslashes while the prelude
+;; hands over forward slashes so no escape sequences appear in the source.
+(defun dsh-doc-fullname (doc)
+  (if doc
+    (progn
+      (setq *dsh-dn* (vl-catch-all-apply 'vla-get-FullName (list doc)))
+      (if (vl-catch-all-error-p *dsh-dn*) "" (if *dsh-dn* *dsh-dn* ""))
+    )
+    ""
+  )
+)
+
+(defun dsh-find-document (name / docs doc found target)
+  (if (or (null name) (= name ""))
+    (vla-get-ActiveDocument (vlax-get-acad-object))
+    (progn
+      (setq target (strcase name))
+      (setq docs (vla-get-Documents (vlax-get-acad-object)))
+      (vlax-for doc docs
+        (if (null found)
+          (if (= (strcase (vl-string-translate "\\" "/" (dsh-doc-fullname doc))) target)
+            (setq found doc)
+          )
+        )
+      )
+      (if (null found)
+        (vlax-for doc docs
+          (if (null found)
+            (progn
+              (setq *dsh-dn* (vl-catch-all-apply 'vla-get-Name (list doc)))
+              (if (and (not (vl-catch-all-error-p *dsh-dn*)) *dsh-dn*
+                       (= (strcase *dsh-dn*) target))
+                (setq found doc)
+              )
+            )
+          )
+        )
+      )
+      found
+    )
+  )
+)
+
+;; Old-style POLYLINE objects (2D, 3D and meshes) report their vertices through
+;; vla-get-Coordinates: pairs for a 2D polyline and triples for a 3D polyline or
+;; a polygon/polyface mesh. NumberOfVertices bounds the walk so a polyface mesh
+;; (whose coordinate array also carries face records) still reports only vertices.
+(defun dsh-poly-dims (flags)
+  (if (or (/= 0 (logand flags 8)) (/= 0 (logand flags 16)) (/= 0 (logand flags 64))) 3 2)
+)
+
+(defun dsh-poly-coords (en)
+  (setq *dsh-po* (vl-catch-all-apply 'vla-get-coordinates (list (vlax-ename->vla-object en))))
+  (cond
+    ((vl-catch-all-error-p *dsh-po*) nil)
+    ((= (type *dsh-po*) 'variant) (vlax-variant-value *dsh-po*))
+    (t *dsh-po*)
+  )
+)
+
+(defun dsh-poly-coords-list (en / co)
+  (setq co (dsh-poly-coords en))
+  (if (= (type co) 'safearray) (setq co (vlax-safearray->list co)))
+  (if (= (type co) 'list) co nil)
+)
+
+(defun dsh-poly-nv (en fallback / nv)
+  (setq nv (vl-catch-all-apply 'vla-get-NumberOfVertices (list (vlax-ename->vla-object en))))
+  (if (or (vl-catch-all-error-p nv) (null nv)) fallback nv)
+)
+
+;; Returns (text vertexCount coordinates dimensionCount).
+(defun dsh-polypts (en flags / co dims nv limit i x y z text)
+  (setq text "" nv 0 dims (dsh-poly-dims flags))
+  (setq co (dsh-poly-coords-list en))
+  (if co
+    (progn
+      (setq limit (fix (/ (length co) dims)))
+      (setq nv (dsh-poly-nv en limit))
+      (if (or (< nv 0) (> nv limit)) (setq nv limit))
+      (setq i 0)
+      (while (< i nv)
+        (setq x (nth (* i dims) co))
+        (setq y (nth (1+ (* i dims)) co))
+        (if (= dims 3)
+          (progn
+            (setq z (nth (+ 2 (* i dims)) co))
+            (setq text (strcat text (dsh-fixed x 9) "," (dsh-fixed y 9) "," (dsh-fixed z 9) ","))
+          )
+          (setq text (strcat text (dsh-fixed x 9) "," (dsh-fixed y 9) ","))
+        )
+        (setq i (1+ i))
+      )
+      (if (> (strlen text) 0) (setq text (substr text 1 (1- (strlen text)))))
+    )
+  )
+  (list text nv co dims)
+)
+
+;; Appends one ATTRIB row for every attribute value owned by an INSERT. Attributes
+;; are sub-entities (entnext chain until SEQEND), so they are not part of the
+;; space collection; walking them here makes cad_query what=text find the title
+;; block / parts-list values that only exist as attribute text.
+(defun dsh-write-attr-rows (en / ed at ad p)
+  (setq ed (entget en))
+  (if (and ed (= 1 (cdr (assoc 66 ed))))
+    (progn
+      (setq at (entnext en))
+      (while (and at (setq ad (entget at)) (/= (cdr (assoc 0 ad)) "SEQEND"))
+        (if (= (cdr (assoc 0 ad)) "ATTRIB")
+          (progn
+            (setq p (cdr (assoc 10 ad)))
+            (write-line
+              (strcat "ATTRIB" (chr 9)
+                      (dsh-text (cdr (assoc 5 ad))) (chr 9)
+                      (dsh-text (cdr (assoc 8 ad))) (chr 9)
+                      (dsh-num (cdr (assoc 62 ad))) (chr 9)
+                      (dsh-text (cdr (assoc 6 ad))) (chr 9)
+                      (dsh-num (cdr (assoc 370 ad))) (chr 9)
+                      (dsh-ptx p) (chr 9) (dsh-pty p) (chr 9) (dsh-ptz p) (chr 9)
+                      "" (chr 9) "" (chr 9) "" (chr 9)
+                      "" (chr 9) "" (chr 9) "" (chr 9)
+                      (dsh-text (cdr (assoc 1 ad))) (chr 9)
+                      (dsh-fixed (cdr (assoc 40 ad)) 9) (chr 9)
+                      (dsh-deg (cond ((cdr (assoc 50 ad))) (t 0))) (chr 9)
+                      "" (chr 9) "" (chr 9) "" (chr 9)
+                      "" (chr 9)
+                      (dsh-text (cdr (assoc 2 ad))) (chr 9)
+                      "" (chr 9) "" (chr 9) "" (chr 9)
+                      (dsh-num (cdr (assoc 70 ad))))
+              *dsh-f*)
+          )
+        )
+        (setq at (entnext at))
+      )
+    )
+  )
+)
+
 (defun dsh-lwpts (ed / pts n it)
   (setq pts "" n 0)
   (foreach it ed
@@ -115,6 +268,7 @@
         (setq *dsh-txt* "" *dsh-hgt* "" *dsh-rot* "")
         (setq *dsh-cls* "" *dsh-vtx* "" *dsh-ar* "" *dsh-pts* "")
         (setq *dsh-blk* "" *dsh-dk* "" *dsh-mes* "" *dsh-sty* "")
+        (setq *dsh-pco* nil *dsh-pl-flags* 0)
         (setq *dsh-flg* (dsh-num (cdr (assoc 70 *dsh-ed*))))
         (cond
           ((= *dsh-typ* "LINE")
@@ -137,6 +291,18 @@
            (setq *dsh-pts* (car *dsh-lw*) *dsh-vtx* (itoa (cadr *dsh-lw*)))
            (setq *dsh-cls* (if (= 1 (logand 1 (cond ((cdr (assoc 70 *dsh-ed*))) (t 0)))) "1" "0"))
            (setq *dsh-ar* (dsh-area *dsh-en*)))
+          ((= *dsh-typ* "POLYLINE")
+           ;; Old-style 2D/3D polyline and polygon/polyface mesh: the DXF type is
+           ;; always POLYLINE, the DXF 70 flag decides how many numbers per vertex.
+           (setq *dsh-pl-flags* (cond ((cdr (assoc 70 *dsh-ed*))) (t 0)))
+           (setq *dsh-pl* (dsh-polypts *dsh-en* *dsh-pl-flags*))
+           (setq *dsh-pts* (car *dsh-pl*) *dsh-vtx* (itoa (cadr *dsh-pl*)) *dsh-pco* (caddr *dsh-pl*))
+           (setq *dsh-cls* (if (= 1 (logand 1 *dsh-pl-flags*)) "1" "0"))
+           (setq *dsh-ar* (dsh-area *dsh-en*))
+           (if (and *dsh-pco* (>= (length *dsh-pco*) 2))
+             (setq *dsh-x1* (dsh-fixed (car *dsh-pco*) 9)
+                   *dsh-y1* (dsh-fixed (cadr *dsh-pco*) 9)
+                   *dsh-z1* (if (>= (length *dsh-pco*) 3) (dsh-fixed (caddr *dsh-pco*) 9) "0"))))
           ((= *dsh-typ* "TEXT")
            (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
            (setq *dsh-hgt* (dsh-fixed (cdr (assoc 40 *dsh-ed*)) 9))
@@ -180,12 +346,25 @@
       )
     )
   )
+  ;; Attribute values live in the INSERT sub-entity chain and are appended after
+  ;; every primary row, so an entity that is not an attribute keeps its index.
+  (vlax-for *dsh-obj* *dsh-space*
+    (setq *dsh-en* (vlax-vla-object->ename *dsh-obj*))
+    (if (setq *dsh-ed* (entget *dsh-en*))
+      (if (= (cdr (assoc 0 *dsh-ed*)) "INSERT")
+        (dsh-write-attr-rows *dsh-en*)
+      )
+    )
+  )
 )
 
 ;; Layout resolution and open/close are deliberately outside the write helper:
 ;; an unknown layout or an unwritable %TEMP% path must fail before a handle is
 ;; opened, and every failure after that still closes the handle.
-(setq *dsh-doc* (vla-get-ActiveDocument (vlax-get-acad-object)))
+(setq *dsh-doc* (dsh-find-document dsh-docname))
+(if (null *dsh-doc*)
+  (error (strcat "document not found: " dsh-docname))
+)
 (if (= dsh-layout "Model")
   (setq *dsh-space* (vla-get-ModelSpace *dsh-doc*))
   (setq *dsh-space* (vla-get-Block (vla-item (vla-get-Layouts *dsh-doc*) dsh-layout)))

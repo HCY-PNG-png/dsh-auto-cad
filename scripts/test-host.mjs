@@ -6,9 +6,11 @@
  * policy lookups. Importing index.js only builds the tool catalog; `apply()` and
  * any CAD/PowerShell work stay untouched.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
+import { inflateRawSync } from 'node:zlib'
 import { __test } from '../index.js'
 
 let failures = 0
@@ -22,6 +24,17 @@ function checkTrue(label, value) {
 }
 
 // ------------------------------------------------------- classifyCadError
+const locked = __test.classifyCadError(new Error(
+  'AUTOCAD_LOCKED_BY_OTHER_SESSION: pid 111 (session a1b2c3d4e5f6) is using AutoCAD right now (holder pid 222, last heartbeat 3s ago)',
+))
+check('classifies the cross-session AutoCAD lock', locked.code, 'AUTOCAD_LOCKED')
+checkTrue('lock error explains the other session', /另一个 DSH 会话正在驱动 AutoCAD/.test(locked.message))
+checkTrue('lock error suggests waiting or closing the other session', /等待对方结束|关闭另一个会话后重试/.test(locked.message))
+checkTrue('lock error documents the multi-instance bypass', /DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1/.test(locked.message))
+checkTrue('lock error keeps the worker detail', /holder pid 222/.test(locked.message))
+const lockedTwice = __test.classifyCadError(locked)
+check('lock classification is idempotent', lockedTwice.code, 'AUTOCAD_LOCKED')
+check('lock classification does not duplicate the prefix', (lockedTwice.message.match(/\[AUTOCAD_LOCKED\]/g) ?? []).length, 1)
 const cases = [
   ['not accepting automation calls', 'AUTOCAD_BUSY'],
   ['AutoCAD is busy with an active command', 'AUTOCAD_BUSY'],
@@ -558,6 +571,718 @@ try {
   const missingMap = __test.collectDwgMap(path.join(tempWorkspace('dsh-cad-p1-map-'), 'does-not-exist'), '', mapErrors)
   check('diff: unreadable directory is not silently empty', mapErrors.length, 1)
   check('diff: unreadable directory yields no pairs', missingMap.size, 0)
+
+  // ------------------------------------------- session identity (K1, host side)
+  const sessionTag = __test.sessionTag()
+  check('K1: session tag is 12 hex chars', /^[0-9a-f]{12}$/.test(sessionTag), true)
+  check('K1: session id starts with the host pid', __test.sessionId().startsWith(`${process.pid}-`), true)
+  const { createHash } = await import('node:crypto')
+  check('K1: session tag is derived from the session id', createHash('sha1').update(__test.sessionId()).digest('hex').slice(0, 12), sessionTag)
+  const sessionPaths = __test.sessionStatePaths()
+  check('K1: recover marker is session-scoped', sessionPaths.recoverMarker, path.join(os.tmpdir(), `dsh-cad-recover-needed-${sessionTag}.json`))
+  check('K1: transaction state is session-scoped', sessionPaths.transaction, path.join(os.tmpdir(), `dsh-cad-transaction-${sessionTag}.json`))
+
+  // =====================================================================
+  // P2 audit regressions (host, offline). A1: schema tightening, cross-field
+  // argument contract, path containment, acadPath whitelist and the panel
+  // token/Host/Sec-Fetch-Site matrix. Nothing here starts AutoCAD or the worker.
+  // =====================================================================
+  function checkNoThrow(label, fn) {
+    let message = ''
+    try { fn() } catch (error) { message = String(error?.message ?? error) }
+    const ok = message === ''
+    if (!ok) failures += 1
+    console.log(`${ok ? 'ok' : 'FAIL'} - ${label}${ok ? '' : ` (threw ${JSON.stringify(message)})`}`)
+  }
+  function checkAsyncThrows(label, promise, pattern) {
+    return promise.then(
+      () => { failures += 1; console.log(`FAIL - ${label} (did not throw)`) },
+      (error) => {
+        const message = String(error?.message ?? error)
+        const ok = pattern.test(message)
+        if (!ok) failures += 1
+        console.log(`${ok ? 'ok' : 'FAIL'} - ${label}${ok ? '' : ` (message ${JSON.stringify(message)})`}`)
+      },
+    )
+  }
+  function checkAsyncNoThrow(label, promise) {
+    return promise.then(
+      () => console.log(`ok - ${label}`),
+      (error) => { failures += 1; console.log(`FAIL - ${label} (threw ${JSON.stringify(String(error?.message ?? error))})`) },
+    )
+  }
+  const validate = (name, args) => __test.validateToolArgs(name, args)
+
+  // ------------------------------------------------- schema tightening (A1-1)
+  const toolSchemas = __test.toolSchemas()
+  const schemaNames = Object.keys(toolSchemas)
+  check('A1: every tool exposes a schema', schemaNames.length, 37)
+  check('A1: root additionalProperties:false on all 37 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 37)
+  check('A1: cad_status keeps an empty properties map', JSON.stringify(toolSchemas.cad_status.properties), '{}')
+  check('A1: schema properties stay under a root object', schemaNames.every(name => toolSchemas[name].type === 'object' && toolSchemas[name].properties), true)
+  // required: semantic must-haves are declared, not just enforced in execute.
+  check('A1: cad_query.what required', JSON.stringify(toolSchemas.cad_query.required), JSON.stringify(['what']))
+  check('A1: cad_draw.entities required', JSON.stringify(toolSchemas.cad_draw.required), JSON.stringify(['entities']))
+  check('A1: cad_diff.before/after required', JSON.stringify(toolSchemas.cad_diff.required), JSON.stringify(['before', 'after']))
+  check('A1: cad_edit.action required', JSON.stringify(toolSchemas.cad_edit.required), JSON.stringify(['action']))
+  check('A1: cad_file.action required', JSON.stringify(toolSchemas.cad_file.required), JSON.stringify(['action']))
+  check('A1: cad_package.paths required', JSON.stringify(toolSchemas.cad_package.required), JSON.stringify(['paths']))
+  // closed value sets use enum (compact spelling so the token budget holds).
+  check('A1: cad_query.what enum has 9 kinds', toolSchemas.cad_query.properties.what.enum.length, 9)
+  check('A1: cad_file enum includes export_pdf', toolSchemas.cad_file.properties.action.enum.includes('export_pdf'), true)
+  check('A1: cad_file version enum is closed', JSON.stringify(toolSchemas.cad_file.properties.version.enum), JSON.stringify(['native', '2018', '2013', '2000']))
+  check('A1: cad_package dwgVersion enum is closed', JSON.stringify(toolSchemas.cad_package.properties.dwgVersion.enum), JSON.stringify(['native', '2018', '2013', '2000']))
+  check('A1: cad_preview.size enum is closed', JSON.stringify(toolSchemas.cad_preview.properties.size.enum), JSON.stringify(['auto', 'preview', 'hd', 'fhd', 'qhd', '4k', '8k']))
+  // numeric ranges (audit #80/#90/#92/#93 and the sizes/limits list).
+  check('A1: cad_draw entities maxItems 1000', toolSchemas.cad_draw.properties.entities.maxItems, 1000)
+  check('A1: cad_draw entities minItems 1', toolSchemas.cad_draw.properties.entities.minItems, 1)
+  check('A1: cad_query handles maxItems 500', toolSchemas.cad_query.properties.handles.maxItems, 500)
+  check('A1: cad_query limit range', `${toolSchemas.cad_query.properties.limit.minimum}/${toolSchemas.cad_query.properties.limit.maximum}`, '1/20000')
+  check('A1: cad_query offset minimum 0', toolSchemas.cad_query.properties.offset.minimum, 0)
+  check('A1: cad_edit handles maxItems 500', toolSchemas.cad_edit.properties.handles.maxItems, 500)
+  check('A1: cad_diff tolerance range', `${toolSchemas.cad_diff.properties.tolerance.minimum}/${toolSchemas.cad_diff.properties.tolerance.maximum}`, '0/1000')
+  check('A1: cad_diff detailLimit range', `${toolSchemas.cad_diff.properties.detailLimit.minimum}/${toolSchemas.cad_diff.properties.detailLimit.maximum}`, '1/500')
+  check('A1: cad_pdf fontSize range', `${toolSchemas.cad_pdf.properties.fontSize.minimum}/${toolSchemas.cad_pdf.properties.fontSize.maximum}`, '4/500')
+  check('A1: cad_pdf numberSize range', `${toolSchemas.cad_pdf.properties.numberSize.minimum}/${toolSchemas.cad_pdf.properties.numberSize.maximum}`, '4/500')
+  check('A1: cad_undo steps range', `${toolSchemas.cad_undo.properties.steps.minimum}/${toolSchemas.cad_undo.properties.steps.maximum}`, '1/20')
+  check('A1: cad_inspect maxSamples range', `${toolSchemas.cad_inspect.properties.maxSamples.minimum}/${toolSchemas.cad_inspect.properties.maxSamples.maximum}`, '1/50')
+  check('A1: cad_bench sample range', `${toolSchemas.cad_bench.properties.sample.minimum}/${toolSchemas.cad_bench.properties.sample.maximum}`, '50/5000')
+  check('A1: cad_snapshot keep range', `${toolSchemas.cad_snapshot.properties.keep.minimum}/${toolSchemas.cad_snapshot.properties.keep.maximum}`, '0/200')
+  check('A1: cad_layer color range', `${toolSchemas.cad_layer.properties.layers.items.properties.color.minimum}/${toolSchemas.cad_layer.properties.layers.items.properties.color.maximum}`, '1/255')
+  check('A1: cad_layer lineweight enum', toolSchemas.cad_layer.properties.layers.items.properties.lineweight.enum.includes(50), true)
+  check('A1: cad_layer lineweight rejects an arbitrary number', toolSchemas.cad_layer.properties.layers.items.properties.lineweight.enum.includes(37), false)
+  check('K1/B: cad_layer exposes createMissing as a boolean', toolSchemas.cad_layer.properties.createMissing?.type, 'boolean')
+  check('K1/B: cad_layer createMissing description documents the default', /默认 false/.test(String(toolSchemas.cad_layer.properties.createMissing?.description ?? '')), true)
+  check('A1: cad_draw entities description documents arc angleUnit', /angleUnit/.test(String(toolSchemas.cad_draw.properties.entities.description ?? '')), true)
+  check('A1: cad_edit factor is exclusiveMinimum 0', toolSchemas.cad_edit.properties.factor.exclusiveMinimum, 0)
+  check('A1: cad_edit props.height is exclusiveMinimum 0', toolSchemas.cad_edit.properties.props.properties.height.exclusiveMinimum, 0)
+  check('A1: cad_bom headerRow minimum 1', toolSchemas.cad_bom.properties.headerRow.minimum, 1)
+  check('A1: cad_batch_attr attributes minProperties 1', toolSchemas.cad_batch_attr.properties.attributes.minProperties, 1)
+  // coordinate arrays: exact length, no silent zero fill (audit #93, K5).
+  const exactPairs = [
+    ['cad_edit', 'displacement'], ['cad_edit', 'base'], ['cad_edit', 'p1'], ['cad_edit', 'p2'],
+    ['cad_symbol', 'position'], ['cad_part', 'position'], ['cad_frame', 'insertion'],
+    ['cad_hatch', 'point'], ['cad_layout', 'viewCenter'], ['cad_bom', 'insertion'],
+  ]
+  check(
+    'A1: 2-item coordinate arrays declare minItems/maxItems 2',
+    exactPairs.filter(([tool, key]) => toolSchemas[tool].properties[key].minItems === 2 && toolSchemas[tool].properties[key].maxItems === 2).length,
+    exactPairs.length,
+  )
+  const exactQuads = [['cad_query', 'window'], ['cad_preview', 'window'], ['cad_layout', 'bounds']]
+  check(
+    'A1: 4-item coordinate arrays declare minItems/maxItems 4',
+    exactQuads.filter(([tool, key]) => toolSchemas[tool].properties[key].minItems === 4 && toolSchemas[tool].properties[key].maxItems === 4).length,
+    exactQuads.length,
+  )
+  check('A1: acadPath description says acad.exe', /acad\.exe/.test(toolSchemas.cad_connect.properties.acadPath.description), true)
+  check('A1: cad_draw description documents arc angleUnit', /angleUnit/.test(__test.toolList().find(tool => tool.name === 'cad_draw').description), true)
+
+  // ------------------------------------- cross-field argument contract (A1-2)
+  const invalidArgs = [
+    // cad_query (audit #79)
+    ['cad_query handles on what=entities', 'cad_query', { what: 'entities', handles: ['2A'] }, /只用于 what="bbox"/],
+    ['cad_query bbox without handles', 'cad_query', { what: 'bbox' }, /需要 handles/],
+    ['cad_query bbox over 500 handles', 'cad_query', { what: 'bbox', handles: Array.from({ length: 501 }, (_, index) => `H${index}`) }, /最多 500/],
+    ['cad_query window of 3', 'cad_query', { what: 'entities', window: [0, 0, 1] }, /恰好 4 项/],
+    // cad_edit (audit #81/#82)
+    ['cad_edit set without props', 'cad_edit', { action: 'set', handles: ['2A'] }, /需要 props/],
+    ['cad_edit set with empty props', 'cad_edit', { action: 'set', handles: ['2A'], props: {} }, /不能为空/],
+    ['cad_edit set with a typo prop', 'cad_edit', { action: 'set', handles: ['2A'], props: { heigth: 5 } }, /未知属性/],
+    ['cad_edit set height 0', 'cad_edit', { action: 'set', handles: ['2A'], props: { height: 0 } }, /必须大于 0/],
+    ['cad_edit handles + filter', 'cad_edit', { action: 'delete', handles: ['2A'], filter: { layer: 'OUTLINE' } }, /不能同时使用/],
+    ['cad_edit without targets', 'cad_edit', { action: 'delete' }, /需要 handles/],
+    ['cad_edit move without displacement', 'cad_edit', { action: 'move', handles: ['2A'] }, /需要 displacement/],
+    ['cad_edit move with 1-item displacement', 'cad_edit', { action: 'move', handles: ['2A'], displacement: [100] }, /恰好 2 项/],
+    ['cad_edit rotate with a non-number angle', 'cad_edit', { action: 'rotate', handles: ['2A'], angle: 'x' }, /必须是有限数字/],
+    ['cad_edit rotate with a 1-item base', 'cad_edit', { action: 'rotate', handles: ['2A'], angle: 1, base: [1] }, /恰好 2 项/],
+    ['cad_edit scale factor 0', 'cad_edit', { action: 'scale', handles: ['2A'], factor: 0 }, /必须大于 0/],
+    ['cad_edit scale with a 3-item base', 'cad_edit', { action: 'scale', handles: ['2A'], factor: 2, base: [0, 0, 0] }, /恰好 2 项/],
+    ['cad_edit mirror without p1/p2', 'cad_edit', { action: 'mirror', handles: ['2A'] }, /需要 p1 与 p2/],
+    ['cad_edit mirror with a 1-item p1', 'cad_edit', { action: 'mirror', handles: ['2A'], p1: [1], p2: [2, 2] }, /恰好 2 项/],
+    ['cad_edit invalid lineweight', 'cad_edit', { action: 'set', handles: ['2A'], props: { lineweight: 37 } }, /线宽/],
+    ['cad_edit props on a delete', 'cad_edit', { action: 'delete', handles: ['2A'], props: { height: 5 } }, /props 只用于 action="set"/],
+    // cad_layer (audit #83)
+    ['cad_layer update with empty layers', 'cad_layer', { action: 'update', layers: [] }, /不能为空数组/],
+    ['cad_layer color 0', 'cad_layer', { action: 'update', layers: [{ name: 'X', color: 0 }] }, /1–255/],
+    ['cad_layer color 999', 'cad_layer', { action: 'create', layers: [{ name: 'X', color: 999 }] }, /1–255/],
+    ['cad_layer invalid lineweight', 'cad_layer', { action: 'update', layers: [{ name: 'X', lineweight: 7 }] }, /线宽/],
+    ['cad_layer move without to', 'cad_layer', { action: 'move', from: '0' }, /目标图层名/],
+    ['cad_layer createMissing as a string', 'cad_layer', { action: 'update', layers: [{ name: 'X' }], createMissing: 'true' }, /必须是布尔值/],
+    // coordinate passthrough (#93/#94)
+    ['cad_symbol position of 1', 'cad_symbol', { type: 'roughness', position: [100] }, /恰好 2 项/],
+    ['cad_symbol too many datums', 'cad_symbol', { type: 'tolerance', datums: ['A', 'B', 'C', 'D'] }, /最多 3 个/],
+    ['cad_part position of 3', 'cad_part', { type: 'gear', position: [0, 0, 0] }, /恰好 2 项/],
+    ['cad_bom insertion of 1', 'cad_bom', { action: 'write-table', insertion: [100] }, /恰好 2 项/],
+    ['cad_bom columnWidths with 0', 'cad_bom', { action: 'write-table', columnWidths: [0] }, /必须大于 0/],
+    ['cad_bom headerRow 0', 'cad_bom', { headerRow: 0 }, /从 1 开始/],
+    ['cad_layout bounds of 3', 'cad_layout', { action: 'viewport', bounds: [0, 0, 100] }, /恰好 4 项/],
+    ['cad_layout viewCenter of 1', 'cad_layout', { action: 'viewport', viewCenter: [0] }, /恰好 2 项/],
+    ['cad_layout export without path', 'cad_layout', { action: 'export', layout: 'Sheet' }, /需要 path/],
+    ['cad_frame insertion of 1', 'cad_frame', { insertion: [0] }, /恰好 2 项/],
+    ['cad_hatch point of 1', 'cad_hatch', { point: [10] }, /恰好 2 项/],
+    ['cad_preview window of 5', 'cad_preview', { window: [0, 0, 1, 1, 2] }, /恰好 4 项/],
+    // empty arrays must never mean "everything" (audit #92, K5)
+    ['cad_draw entities []', 'cad_draw', { entities: [] }, /不能为空数组/],
+    ['cad_draw over 1000 entities', 'cad_draw', { entities: Array.from({ length: 1001 }, () => ({ type: 'point' })) }, /最多 1000/],
+    ['cad_command commands []', 'cad_command', { commands: [] }, /不能为空数组/],
+    ['cad_clean steps []', 'cad_clean', { steps: [] }, /不能为空数组/],
+    ['cad_text types []', 'cad_text', { types: [] }, /不能为空数组/],
+    ['cad_text paths []', 'cad_text', { paths: [] }, /不能为空数组/],
+    ['cad_batch_plot paths []', 'cad_batch_plot', { paths: [] }, /不能为空数组/],
+    ['cad_batch_plot drawings []', 'cad_batch_plot', { drawings: [] }, /不能为空数组/],
+    ['cad_package paths []', 'cad_package', { paths: [] }, /不能为空数组/],
+    ['cad_batch_attr paths []', 'cad_batch_attr', { paths: [], attributes: {} }, /不能为空数组/],
+    ['cad_plot_style drawings []', 'cad_plot_style', { action: 'check', drawings: [] }, /不能为空数组/],
+    // cad_file action/extension conflicts
+    ['cad_file export_pdf with .dwg', 'cad_file', { action: 'export_pdf', path: '装配图.dwg' }, /只能输出 \.pdf/],
+    ['cad_file export_dxf with .pdf', 'cad_file', { action: 'export_dxf', path: '装配图.pdf' }, /只能输出 \.dxf/],
+    ['cad_file save_as with .pdf', 'cad_file', { action: 'save_as', path: '装配图.pdf' }, /只能保存为 \.dwg/],
+    ['cad_file save_as bad version', 'cad_file', { action: 'save_as', path: 'a.dwg', version: '2010' }, /version 必须是/],
+    ['cad_file open without path', 'cad_file', { action: 'open' }, /需要 path/],
+    ['cad_file unknown action', 'cad_file', { action: 'explode' }, /action 必须是/],
+    ['cad_snapshot keep over 200', 'cad_snapshot', { action: 'prune', keep: 999 }, /必须在 0–200/],
+    ['cad_undo steps 0', 'cad_undo', { steps: 0 }, /必须在 1–20/],
+  ]
+  for (const [label, tool, args, pattern] of invalidArgs) {
+    checkThrows(`A1: rejects ${label}`, () => validate(tool, args), pattern)
+  }
+  const validArgs = [
+    ['cad_query bbox with handles', 'cad_query', { what: 'bbox', handles: ['2A', '2B'] }],
+    ['cad_query window of 4', 'cad_query', { what: 'entities', window: [0, 0, 10, 10] }],
+    ['cad_edit set with a prop', 'cad_edit', { action: 'set', handles: ['2A'], props: { height: 5 } }],
+    ['cad_edit move with a pair', 'cad_edit', { action: 'move', handles: ['2A'], displacement: [10, 20] }],
+    ['cad_edit rotate with a pair base', 'cad_edit', { action: 'rotate', handles: ['2A'], angle: 0.5, base: [1, 2] }],
+    ['cad_edit mirror with two pairs', 'cad_edit', { action: 'mirror', handles: ['2A'], p1: [0, 0], p2: [1, 1] }],
+    ['cad_layer update color 200', 'cad_layer', { action: 'update', layers: [{ name: '轮廓', color: 200 }] }],
+    ['cad_layer create lineweight 50', 'cad_layer', { action: 'create', layers: [{ name: '轮廓', lineweight: 50 }] }],
+    ['cad_layer update with createMissing', 'cad_layer', { action: 'update', layers: [{ name: '轮廓', color: 1 }], createMissing: true }],
+    ['cad_symbol position pair', 'cad_symbol', { type: 'roughness', position: [100, 50] }],
+    ['cad_part position pair', 'cad_part', { type: 'gear', position: [100, 50] }],
+    ['cad_file export_pdf bare name (host appends .pdf)', 'cad_file', { action: 'export_pdf', path: '装配图' }],
+    ['cad_file export_pdf with .pdf', 'cad_file', { action: 'export_pdf', path: '装配图.pdf' }],
+    ['cad_file save_as native', 'cad_file', { action: 'save_as', path: 'a.dwg', version: 'native' }],
+    ['cad_draw one entity', 'cad_draw', { entities: [{ type: 'line' }] }],
+    ['cad_diff with defaults', 'cad_diff', { before: 'a.dwg', after: 'b.dwg' }],
+    ['cad_layout viewport with bounds', 'cad_layout', { action: 'viewport', bounds: [0, 0, 100, 100] }],
+    ['cad_bom extract', 'cad_bom', { action: 'extract' }],
+    ['cad_clean default steps', 'cad_clean', {}],
+    ['cad_text default types', 'cad_text', {}],
+    ['cad_batch_plot model mode', 'cad_batch_plot', {}],
+  ]
+  for (const [label, tool, args] of validArgs) {
+    checkNoThrow(`A1: accepts ${label}`, () => validate(tool, args))
+  }
+
+  // ------------------------------------------------------- acadPath (#78, A1-3)
+  const acadDir = tempWorkspace('dsh-cad-p2-acad-')
+  const fakeAcad = path.join(acadDir, 'acad.exe')
+  writeFileSync(fakeAcad, 'MZ', 'ascii')
+  mkdirSync(path.join(acadDir, 'acad.exe.dir', 'acad.exe'), { recursive: true })
+  const acadDirPath = path.join(acadDir, 'acad.exe.dir', 'acad.exe')
+  const otherExe = path.join(acadDir, 'notepad.exe')
+  writeFileSync(otherExe, 'MZ', 'ascii')
+  checkThrows('A1: acadPath rejects .bat', () => __test.assertAcadExecutablePath(path.join(acadDir, 'start.bat')), /不能是可执行脚本/)
+  checkThrows('A1: acadPath rejects .cmd', () => __test.assertAcadExecutablePath(path.join(acadDir, 'start.cmd')), /不能是可执行脚本/)
+  checkThrows('A1: acadPath rejects .ps1', () => __test.assertAcadExecutablePath(path.join(acadDir, 'start.ps1')), /不能是可执行脚本/)
+  checkThrows('A1: acadPath rejects a non-acad.exe', () => __test.assertAcadExecutablePath(otherExe), /必须指向 acad\.exe/)
+  checkThrows('A1: acadPath rejects a directory named acad.exe', () => __test.assertAcadExecutablePath(acadDirPath), /不能是目录|必须是文件/)
+  checkThrows('A1: acadPath rejects a missing file', () => __test.assertAcadExecutablePath(path.join(acadDir, 'missing', 'acad.exe')), /不存在/)
+  checkThrows('A1: acadPath rejects a relative path', () => __test.assertAcadExecutablePath('acad.exe'), /完整绝对路径/)
+  check('A1: acadPath accepts a real acad.exe path', __test.assertAcadExecutablePath(fakeAcad), path.normalize(fakeAcad))
+  check('A1: acadPath omitted stays undefined', __test.assertAcadExecutablePath(undefined), undefined)
+  // The tool itself must reject the path before any worker/COM call.
+  let connectBadPath = ''
+  try {
+    await __test.runTool(__test.findTool('cad_connect'), { start: true, acadPath: path.join(acadDir, 'start.bat') }, { workspaceDir: acadDir })
+  } catch (error) { connectBadPath = String(error?.message ?? error) }
+  checkTrue('A1: cad_connect rejects a script acadPath up front', /不能是可执行脚本/.test(connectBadPath))
+
+  // ------------------------------------------- output path containment (#69, A1-3)
+  const pathWs = tempWorkspace('dsh-cad-p2-path-')
+  const pathTaskDir = path.join(pathWs, 'CAD输出', '任务')
+  mkdirSync(path.join(pathTaskDir, '交付'), { recursive: true })
+  mkdirSync(path.join(pathTaskDir, '中间'), { recursive: true })
+  writeFileSync(
+    path.join(pathWs, 'CAD输出', '.dsh-cad-workspace.json'),
+    JSON.stringify({ version: 1, current: '任务', tasks: { 任务: { dir: '任务' } } }),
+    'utf8',
+  )
+  await checkAsyncThrows(
+    'A1: relative output path may not escape via ../',
+    __test.resolveOutputPath('../../../../Windows/evil.png', 'test', { workspaceDir: pathWs }),
+    /越界/,
+  )
+  await checkAsyncThrows(
+    'A1: relative output path may not escape into the workspace root',
+    __test.resolveOutputPath('../..', 'deliverable', { workspaceDir: pathWs }),
+    /越界/,
+  )
+  await checkAsyncNoThrow(
+    'A1: nested relative output path stays allowed',
+    __test.resolveOutputPath(path.join('子目录', 'a.png'), 'test', { workspaceDir: pathWs }),
+  )
+  const routedNested = await __test.resolveOutputPath(path.join('子目录', 'a.png'), 'test', { workspaceDir: pathWs })
+  check('A1: nested relative path resolves inside 中间', __test.pathInside(path.join(pathTaskDir, '中间'), routedNested.absolutePath), true)
+  const absoluteOutside = path.join(pathWs, '外部', 'b.png')
+  const absoluteResult = await __test.resolveOutputPath(absoluteOutside, 'test', { workspaceDir: pathWs })
+  check('A1: absolute paths keep the documented escape hatch', absoluteResult.routed, false)
+  check('A1: absolute path result unchanged', absoluteResult.absolutePath, absoluteOutside)
+
+  // ------------------------------------------------- diff report name (#91)
+  check('A1: reportName keeps only the basename', __test.diffReportFileName('../../../index.js', 'T'), 'index.js.html')
+  check('A1: reportName forces .html', __test.diffReportFileName('差异报告', 'T'), '差异报告.html')
+  check('A1: reportName keeps a real .html name', __test.diffReportFileName('差异报告.HTML', 'T'), '差异报告.html')
+  check('A1: reportName appends .html after a foreign extension', __test.diffReportFileName('x.txt', 'T'), 'x.txt.html')
+  check('A1: reportName falls back on a bare ..', __test.diffReportFileName('..', 'T'), '差异报告-T.html')
+  check('A1: reportName falls back when empty', __test.diffReportFileName('  ', 'T'), '差异报告-T.html')
+  check('A1: reportName strips Windows-invalid characters', __test.diffReportFileName('a<b>c:d.html', 'T'), 'a_b_c_d.html')
+  const reportPath = await __test.writeDiffReport(
+    { mode: 'single', before: 'a.dwg', after: 'b.dwg', sections: [], name: '../../evil' },
+    { workspaceDir: pathWs },
+    'T',
+  )
+  check('A1: diff report lands under 中间 even with a traversal name', __test.pathInside(path.join(pathTaskDir, '中间'), reportPath), true)
+  check('A1: diff report basename is sanitized', path.basename(reportPath), 'evil.html')
+  check('A1: diff report is plain html on disk', /<html/i.test(readFileSync(reportPath, 'utf8')), true)
+
+  // ------------------------------------------------ computeExtents 2D POLYLINE
+  // review.lsp now emits 2D pairs only; a 3-vertex POLYLINE (6 numbers) must not
+  // be flagged approximate anymore.
+  const polyThree = __test.computeExtents([{ type: 'POLYLINE', points: '0,0,10,0,5,8' }])
+  check('extents: 3-vertex POLYLINE is not approximate', polyThree?.approximate, false)
+  check('extents: 3-vertex POLYLINE max', JSON.stringify(polyThree?.max), JSON.stringify([10, 8]))
+  const poly3dTriples = __test.computeExtents([{ type: 'POLYLINE', points: '0,0,9,10,10,9,20,20,9' }])
+  check('extents: odd coordinate count still parses 3D triples', JSON.stringify(poly3dTriples?.max), JSON.stringify([20, 20]))
+
+  // ------------------------------------------- readPdfPageCountFromFile wiring
+  const pdfWs = tempWorkspace('dsh-cad-p2-pdfcount-')
+  const { createTextPdfPage, mergePdfs, readPdfPageCount } = await import('../pdf-tools.js')
+  const pdfOne = createTextPdfPage([{ text: 'PAGE ONE', size: 28, x: 120, y: 420 }])
+  const pdfTwo = createTextPdfPage([{ text: 'PAGE TWO', size: 28, x: 120, y: 420 }])
+  const twoPagePdf = mergePdfs([pdfOne, pdfTwo], {})
+  const twoPagePath = path.join(pdfWs, 'two-pages.pdf')
+  writeFileSync(twoPagePath, twoPagePdf)
+  check('A1: streamed page counter counts a real 2-page PDF', __test.readPdfPageCountFromFile(twoPagePath), 2)
+  check('A1: streamed page counter matches the buffer reader', __test.readPdfPageCountFromFile(twoPagePath), readPdfPageCount(twoPagePdf))
+
+  // -------------------------------------------------- panel security (K2, A1-3)
+  const token = __test.panelToken()
+  check('K2: panel token is 32 hex chars', /^[0-9a-f]{32}$/.test(token), true)
+  check('K2: /panel payload carries the token', __test.panelDiagnostics().panelToken, token)
+  const panelUrl = (pathName, { tokenValue = token, extra = '' } = {}) => {
+    const url = new URL(`http://127.0.0.1${pathName}`)
+    if (tokenValue) url.searchParams.set('token', tokenValue)
+    return url.toString()
+  }
+  const panelReq = ({ pathName = '/dsh-auto-cad/file', tokenValue = token, host = '127.0.0.1:52364', headers = {}, method = 'GET', origin } = {}) => ({
+    method,
+    url: panelUrl(pathName, { tokenValue }),
+    headers: { host, ...(origin ? { origin } : {}), ...headers },
+  })
+  check('K2: loopback 127.0.0.1 host accepted', __test.isLoopbackHost('127.0.0.1:62364'), true)
+  check('K2: localhost host accepted', __test.isLoopbackHost('localhost:62364'), true)
+  check('K2: IPv6 loopback host accepted', __test.isLoopbackHost('[::1]:62364'), true)
+  check('K2: a real DNS name is not loopback', __test.isLoopbackHost('evil.example.com'), false)
+  check('K2: a rebinding suffix is not loopback', __test.isLoopbackHost('127.0.0.1.evil.example.com'), false)
+  check('K2: missing Host is not loopback', __test.isLoopbackHost(''), false)
+  const allow = (request, options) => __test.panelRequestGuard(request, options) === null
+  check('K2: token header accepted', allow(panelReq({ tokenValue: '', headers: { 'x-dsh-cad-token': token } })), true)
+  check('K2: token query param accepted', allow(panelReq({})), true)
+  check('K2: same-origin Sec-Fetch-Site accepted', allow(panelReq({ headers: { 'sec-fetch-site': 'same-origin' } })), true)
+  check('K2: Sec-Fetch-Site none accepted', allow(panelReq({ headers: { 'sec-fetch-site': 'none' } })), true)
+  const denyCases = [
+    ['missing token', panelReq({ tokenValue: '' }), {}, /invalid panel token/],
+    ['wrong token', panelReq({ tokenValue: 'deadbeef' }), {}, /invalid panel token/],
+    ['missing token on the bootstrap route still needs a loopback Host', panelReq({ pathName: '/dsh-auto-cad/panel', tokenValue: '' }), { requireToken: false }, null],
+    ['non-loopback Host', panelReq({ host: 'evil.example.com' }), {}, /invalid panel host/],
+    ['cross-site fetch', panelReq({ headers: { 'sec-fetch-site': 'cross-site' } }), {}, /cross-site/],
+    ['same-site fetch', panelReq({ headers: { 'sec-fetch-site': 'same-site' } }), {}, /cross-site/],
+  ]
+  for (const [label, request, options, pattern] of denyCases) {
+    const verdict = __test.panelRequestGuard(request, options)
+    if (pattern === null) {
+      check(`K2: ${label}`, verdict, null)
+    } else {
+      check(`K2: ${label} is 403`, verdict?.status, 403)
+      checkTrue(`K2: ${label} reason`, pattern.test(String(verdict?.error ?? '')))
+    }
+  }
+  check('K2: /panel without a token is allowed', __test.panelRequestGuard(panelReq({ pathName: '/dsh-auto-cad/panel', tokenValue: '' }), { requireToken: false }), null)
+  // Some web carriers hand `resource` routes a rebuilt request without the
+  // forbidden Host header; the absolute URL is then the fallback for the check.
+  check('K2: missing Host falls back to the absolute request URL host', __test.panelRequestGuard({
+    url: panelUrl('/dsh-auto-cad/file'),
+    headers: {},
+  }), null)
+  check('K2: missing Host with a non-loopback URL host is refused', __test.panelRequestGuard({
+    url: `http://evil.example.com/dsh-auto-cad/file?token=${token}`,
+    headers: {},
+  })?.error, 'invalid panel host')
+  check('K2: /panel still refuses a cross-site fetch', __test.panelRequestGuard(
+    panelReq({ pathName: '/dsh-auto-cad/panel', tokenValue: '', headers: { 'sec-fetch-site': 'cross-site' } }),
+    { requireToken: false },
+  )?.status, 403)
+  check('K2: POST guard rejects GET', __test.panelPostRequestGuard(panelReq({ method: 'GET' }), 'reload')?.status, 405)
+  check('K2: POST guard requires a token', __test.panelPostRequestGuard(panelReq({ method: 'POST', tokenValue: '' }), 'reload')?.error, 'invalid panel token')
+  check('K2: POST guard rejects a cross-origin Origin', __test.panelPostRequestGuard(
+    panelReq({ method: 'POST', origin: 'http://evil.example.com' }),
+    'reload',
+  )?.error, 'cross-origin reload refused')
+  check('K2: POST guard accepts the same origin', __test.panelPostRequestGuard(
+    panelReq({ method: 'POST', origin: 'http://127.0.0.1:52364' }),
+    'reload',
+  ), null)
+
+  // /file: token, plot lookup, output-root containment, streamed body.
+  const fileWs = tempWorkspace('dsh-cad-p2-file-')
+  const insideFile = path.join(fileWs, 'CAD输出', '任务', '交付', '预览.txt')
+  mkdirSync(path.dirname(insideFile), { recursive: true })
+  writeFileSync(insideFile, 'hello-stream', 'utf8')
+  const outsideFile = path.join(fileWs, 'outside.txt')
+  writeFileSync(outsideFile, 'nope', 'utf8')
+  const panelPlots = [
+    { id: 'p2-inside', path: insideFile, workspaceDir: fileWs, task: '任务' },
+    { id: 'p2-outside', path: outsideFile, workspaceDir: fileWs, task: '任务' },
+    { id: 'p2-flag-false', path: insideFile, workspaceDir: fileWs, task: '任务', insideOutputRoot: false },
+  ]
+  const savedPanelPlots = __test.panelStateForTest().plots
+  __test.panelStateForTest().plots = panelPlots
+  try {
+    const noToken = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=p2-inside', tokenValue: '' }))
+    check('K2: /file rejects a missing token', noToken.status, 403)
+    check('K2: /file token error text', (await noToken.json()).error, 'invalid panel token')
+    const badHost = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=p2-inside', host: 'evil.example.com' }))
+    check('K2: /file rejects a non-loopback Host', badHost.status, 403)
+    const unknownPlot = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=nope' }))
+    check('K2: /file 404 for an unknown plot', unknownPlot.status, 404)
+    const outside = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=p2-outside' }))
+    check('K2: /file refuses a plot outside the output root', outside.status, 403)
+    check('K2: /file outside-root error text', (await outside.json()).error, 'file is outside the task output root')
+    const flagged = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=p2-flag-false' }))
+    check('K2: /file honors a recorded insideOutputRoot=false', flagged.status, 403)
+    const served = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=p2-inside' }))
+    check('K2: /file serves a plot inside the output root', served.status, 200)
+    check('K2: /file streams with a content-length', served.headers.get('content-length'), String(Buffer.byteLength('hello-stream')))
+    check('K2: /file body is the file content', await served.text(), 'hello-stream')
+    check('K2: plotInsideOutputRoot judges a legacy record by path', __test.plotInsideOutputRoot({ path: insideFile, workspaceDir: fileWs }), true)
+    check('K2: plotInsideOutputRoot rejects an outside legacy path', __test.plotInsideOutputRoot({ path: outsideFile, workspaceDir: fileWs }), false)
+    check('K2: plotInsideOutputRoot trusts a recorded true flag', __test.plotInsideOutputRoot({ path: insideFile, insideOutputRoot: true }), true)
+    // /pdf-preview guards before it ever touches a PDF or spawns a renderer.
+    const pdfOutside = path.join(fileWs, 'outside.pdf')
+    writeFileSync(pdfOutside, '%PDF-1.4', 'ascii')
+    __test.panelStateForTest().plots = [{ id: 'p2-pdf-out', path: pdfOutside, workspaceDir: fileWs }]
+    const pdfNoToken = await __test.panelPdfPreviewResponse(panelReq({ pathName: '/dsh-auto-cad/pdf-preview?id=p2-pdf-out', tokenValue: '' }))
+    check('K2: /pdf-preview rejects a missing token', pdfNoToken.status, 403)
+    const pdfOutsideRoot = await __test.panelPdfPreviewResponse(panelReq({ pathName: '/dsh-auto-cad/pdf-preview?id=p2-pdf-out' }))
+    check('K2: /pdf-preview refuses a PDF outside the output root', pdfOutsideRoot.status, 403)
+    check('K2: /pdf-preview outside-root error text', (await pdfOutsideRoot.json()).error, 'file is outside the task output root')
+    // /thumb is an image route: token comes from the query string.
+    const thumbNoToken = __test.panelThumbResponse(panelReq({ pathName: '/dsh-auto-cad/thumb', tokenValue: '' }))
+    check('K2: /thumb rejects a missing token', thumbNoToken.status, 403)
+    const thumbWithToken = __test.panelThumbResponse(panelReq({ pathName: '/dsh-auto-cad/thumb' }))
+    check('K2: /thumb with a token has no thumbnail yet', thumbWithToken.status, 404)
+    // The streaming implementation must not read the whole file into memory.
+    const hostSource = readFileSync(path.resolve(import.meta.dirname, '..', 'index.js'), 'utf8')
+    checkTrue('K2: /file streams through createReadStream', hostSource.includes('createReadStream(plot.path)') && hostSource.includes('Readable.toWeb'))
+    checkTrue('K2: /file no longer readFileSyncs the plot', !/function panelFileResponse[\s\S]{0,2000}readFileSync\(plot\.path\)/.test(hostSource))
+  } finally {
+    __test.panelStateForTest().plots = savedPanelPlots
+  }
+
+  // =====================================================================
+  // P2-A2 host resources / state / lifecycle (offline, no worker/AutoCAD).
+  // =====================================================================
+  const indexSource = readFileSync(path.resolve(import.meta.dirname, '..', 'index.js'), 'utf8')
+
+  // ------------------------------------------------- createZip: streaming+limits
+  /** Minimal ZIP reader: enough to prove createZip output is a real archive. */
+  function readLocalZip(buffer) {
+    let eocd = -1
+    for (let offset = buffer.length - 22; offset >= 0; offset -= 1) {
+      if (buffer.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break }
+    }
+    if (eocd < 0) throw new Error('zip: no end-of-central-directory record')
+    const count = buffer.readUInt16LE(eocd + 10)
+    const centralSize = buffer.readUInt32LE(eocd + 12)
+    const centralOffset = buffer.readUInt32LE(eocd + 16)
+    if (centralOffset + centralSize > buffer.length) throw new Error('zip: central directory out of bounds')
+    const entries = new Map()
+    let pointer = centralOffset
+    for (let index = 0; index < count; index += 1) {
+      if (buffer.readUInt32LE(pointer) !== 0x02014b50) throw new Error('zip: bad central directory signature')
+      const method = buffer.readUInt16LE(pointer + 10)
+      const compressedSize = buffer.readUInt32LE(pointer + 20)
+      const nameLength = buffer.readUInt16LE(pointer + 28)
+      const extraLength = buffer.readUInt16LE(pointer + 30)
+      const commentLength = buffer.readUInt16LE(pointer + 32)
+      const localOffset = buffer.readUInt32LE(pointer + 42)
+      const name = buffer.toString('utf8', pointer + 46, pointer + 46 + nameLength)
+      const localNameLength = buffer.readUInt16LE(localOffset + 26)
+      const localExtraLength = buffer.readUInt16LE(localOffset + 28)
+      const dataStart = localOffset + 30 + localNameLength + localExtraLength
+      const raw = buffer.subarray(dataStart, dataStart + compressedSize)
+      entries.set(name, method === 8 ? inflateRawSync(raw) : Buffer.from(raw))
+      pointer += 46 + nameLength + extraLength + commentLength
+    }
+    return entries
+  }
+
+  const zipWs = tempWorkspace('dsh-cad-p2-zip-')
+  const zipPath = path.join(zipWs, 'deliverable.zip')
+  const zipFileA = path.join(zipWs, 'a.txt')
+  const zipFileB = path.join(zipWs, 'b.bin')
+  writeFileSync(zipFileA, 'hello zip', 'utf8')
+  writeFileSync(zipFileB, Buffer.from([0, 1, 2, 3, 4]))
+  const zipInfo = __test.createZip([
+    { name: 'DWG/a.txt', path: zipFileA },
+    { name: 'memory.txt', data: Buffer.from('memory entry', 'utf8') },
+    { name: 'DWG/b.bin', path: zipFileB },
+  ], zipPath)
+  check('A2: createZip reports the entry count', zipInfo.entries, 3)
+  checkTrue('A2: createZip reports the written byte count', zipInfo.bytes > 0 && zipInfo.bytes === statSync(zipPath).size)
+  const zipEntries = readLocalZip(readFileSync(zipPath))
+  check('A2: streamed zip has all entries', zipEntries.size, 3)
+  check('A2: streamed zip round-trips a path entry', zipEntries.get('DWG/a.txt')?.toString('utf8'), 'hello zip')
+  check('A2: streamed zip round-trips an in-memory entry', zipEntries.get('memory.txt')?.toString('utf8'), 'memory entry')
+  check('A2: streamed zip round-trips a binary entry', zipEntries.get('DWG/b.bin')?.equals(Buffer.from([0, 1, 2, 3, 4])), true)
+  // .xlsx goes through the same writer with in-memory Buffer entries: it must
+  // still be readable by the bom-tools reader (flat ZIP, deflate, central dir).
+  const { readXlsxSheet } = await import('../bom-tools.js')
+  const xlsxPath = path.join(zipWs, 'book.xlsx')
+  const xlsxInfo = __test.writeXlsxFile(xlsxPath, [{ name: '明细表', rows: [['序号', '名称'], ['1', '螺栓']] }])
+  check('A2: writeXlsxFile reports its sheet', xlsxInfo.sheets.join(','), '明细表')
+  check('A2: writeXlsxFile bytes come from statSync', xlsxInfo.bytes, statSync(xlsxPath).size)
+  const xlsxRead = readXlsxSheet(readFileSync(xlsxPath))
+  check('A2: xlsx written through createZip reads back', JSON.stringify(xlsxRead.rows), JSON.stringify([['序号', '名称'], ['1', '螺栓']]))
+  checkTrue('A2: createZip no longer accumulates Buffer.concat(chunks)', !indexSource.includes('Buffer.concat(chunks)'))
+  checkTrue('A2: createZip writes entries through the fd (no Buffer.concat)', indexSource.includes('writeAllSync(fd, local)') && indexSource.includes('writeAllSync(fd, compressed)'))
+  checkTrue('A2: runPackage passes file paths (not buffers) to createZip', /createZip\(files\.map\(file => \(\{\s*\n\s*name: path\.relative\(packageDir, file\)/.test(indexSource))
+  // Explicit limits: entry count, single file size, archive size. The over-size
+  // files are sparse (ftruncate) so the test never allocates/writes gigabytes.
+  const zipLimits = __test.zipLimits()
+  check('A2: zip entry limit is 10000', zipLimits.maxEntries, 10000)
+  check('A2: zip single-file limit is 2 GiB', zipLimits.maxEntryBytes, 2 * 1024 ** 3)
+  check('A2: zip archive limit is 4 GiB', zipLimits.maxTotalBytes, 4 * 1024 ** 3)
+  const tooManyZip = path.join(zipWs, 'too-many.zip')
+  checkThrows('A2: zip rejects more than 10000 entries', () => __test.createZip(
+    Array.from({ length: zipLimits.maxEntries + 1 }, (_, index) => ({ name: `e${index}.txt`, data: '' })),
+    tooManyZip,
+  ), /条目过多/)
+  checkTrue('A2: rejected over-entry zip leaves no file', !existsSync(tooManyZip))
+  const sparseFile = (name, size) => {
+    const target = path.join(zipWs, name)
+    const fd = openSync(target, 'w')
+    try { ftruncateSync(fd, size) } finally { closeSync(fd) }
+    return target
+  }
+  const bigFile = sparseFile('big.bin', zipLimits.maxEntryBytes + 1)
+  const bigZip = path.join(zipWs, 'big.zip')
+  checkThrows('A2: zip rejects a single file over 2 GiB', () => __test.createZip([{ name: 'big.bin', path: bigFile }], bigZip), /超过 2 GiB/)
+  checkTrue('A2: rejected 2 GiB zip leaves no file', !existsSync(bigZip))
+  rmSync(bigFile, { force: true })
+  const halfGiB = Math.floor(1.5 * 1024 ** 3)
+  const hugeParts = [0, 1, 2].map(index => ({ name: `part${index}.bin`, path: sparseFile(`part${index}.bin`, halfGiB) }))
+  const hugeZip = path.join(zipWs, 'huge.zip')
+  checkThrows('A2: zip rejects an archive over 4 GiB', () => __test.createZip(hugeParts, hugeZip), /超过 4 GiB/)
+  checkTrue('A2: rejected 4 GiB zip leaves no file', !existsSync(hugeZip))
+  for (const part of hugeParts) rmSync(part.path, { force: true })
+
+  // ---------------------------------------------- PDF preview cache LRU (#61)
+  const cacheDir = path.join(zipWs, 'pdf-preview-cache')
+  mkdirSync(cacheDir, { recursive: true })
+  const baseTime = Date.now() - 60 * 60 * 1000
+  const seedCacheFile = (name, size, ageMs) => {
+    const target = path.join(cacheDir, name)
+    writeFileSync(target, Buffer.alloc(size, 7))
+    const when = new Date(baseTime - ageMs)
+    utimesSync(target, when, when)
+    return target
+  }
+  // Five real PNGs, oldest first: count limit keeps the three newest.
+  seedCacheFile('a.png', 10, 50000)
+  seedCacheFile('b.png', 10, 40000)
+  seedCacheFile('c.png', 10, 30000)
+  seedCacheFile('d.png', 10, 20000)
+  seedCacheFile('e.png', 10, 10000)
+  seedCacheFile('crash.tmp.png', 10, 11 * 60 * 1000)
+  // A tmp file with a current mtime belongs to an in-flight render: never remove.
+  writeFileSync(path.join(cacheDir, 'inflight.tmp.png'), Buffer.alloc(10, 7))
+  const lruCount = __test.cleanupPdfPreviewCache({ dir: cacheDir, maxFiles: 3, maxBytes: 1024 ** 3 })
+  check('A2: PDF cache LRU evicts the oldest files', lruCount.removed.filter(name => !name.endsWith('.tmp.png')).sort().join(','), 'a.png,b.png')
+  check('A2: PDF cache LRU keeps the newest files', readdirSync(cacheDir).filter(name => name.endsWith('.png') && !name.endsWith('.tmp.png')).sort().join(','), 'c.png,d.png,e.png')
+  check('A2: stale *.tmp.png is removed before rendering', lruCount.removed.includes('crash.tmp.png'), true)
+  check('A2: stale *.tmp.png no longer exists', existsSync(path.join(cacheDir, 'crash.tmp.png')), false)
+  check('A2: in-flight *.tmp.png is left alone', existsSync(path.join(cacheDir, 'inflight.tmp.png')), true)
+  // Byte budget: 3 x 60 bytes with a 100-byte ceiling keeps only the newest.
+  const byteDir = path.join(zipWs, 'pdf-cache-bytes')
+  mkdirSync(byteDir, { recursive: true })
+  for (const [name, ageMs] of [['old.png', 3000], ['mid.png', 2000], ['new.png', 1000]]) {
+    const target = path.join(byteDir, name)
+    writeFileSync(target, Buffer.alloc(60, 1))
+    const when = new Date(Date.now() - ageMs)
+    utimesSync(target, when, when)
+  }
+  const byteSweep = __test.cleanupPdfPreviewCache({ dir: byteDir, maxFiles: 10, maxBytes: 100 })
+  check('A2: PDF cache byte budget evicts old files', byteSweep.removed.sort().join(','), 'mid.png,old.png')
+  check('A2: PDF cache byte budget keeps the newest file', readdirSync(byteDir).join(','), 'new.png')
+  check('A2: missing PDF cache dir is harmless', __test.cleanupPdfPreviewCache({ dir: path.join(zipWs, 'no-such-cache') }).removed.length, 0)
+
+  // -------------------------------------- startup %TEMP% cleanup (24h, lock kept)
+  const sweepRoot = path.join(zipWs, 'temp-root')
+  mkdirSync(sweepRoot, { recursive: true })
+  const oldStamp = new Date(Date.now() - 25 * 60 * 60 * 1000)
+  const freshStamp = new Date(Date.now() - 60 * 1000)
+  const seedTempEntry = (name, stamp, directory = false) => {
+    const target = path.join(sweepRoot, name)
+    if (directory) mkdirSync(target, { recursive: true })
+    writeFileSync(directory ? path.join(target, 'inside.json') : target, 'temp', 'utf8')
+    utimesSync(target, stamp, stamp)
+    return target
+  }
+  seedTempEntry('dsh-cad-old-dir', oldStamp, true)
+  seedTempEntry('dsh-cad-old-file.json', oldStamp)
+  seedTempEntry('dsh-cad-fresh.txt', freshStamp)
+  seedTempEntry('dsh-cad-acad.lock', oldStamp)
+  seedTempEntry('unrelated-old.txt', oldStamp)
+  const sweep = __test.cleanupStaleTempState({ root: sweepRoot })
+  check('A2: startup cleanup removes only stale dsh-cad entries', sweep.removed.sort().join(','), 'dsh-cad-old-dir,dsh-cad-old-file.json')
+  check('A2: startup cleanup keeps fresh files', existsSync(path.join(sweepRoot, 'dsh-cad-fresh.txt')), true)
+  check('A2: startup cleanup never touches the AutoCAD lock', existsSync(path.join(sweepRoot, 'dsh-cad-acad.lock')), true)
+  check('A2: startup cleanup ignores unrelated temp files', existsSync(path.join(sweepRoot, 'unrelated-old.txt')), true)
+  const disabledFile = seedTempEntry('dsh-cad-old-disabled.txt', oldStamp)
+  process.env.DSH_AUTO_CAD_NO_TEMP_CLEANUP = '1'
+  try {
+    const disabledSweep = __test.cleanupStaleTempState({ root: sweepRoot })
+    check('A2: DSH_AUTO_CAD_NO_TEMP_CLEANUP=1 skips the sweep', disabledSweep.skipped, true)
+    check('A2: disabled cleanup leaves stale files alone', existsSync(disabledFile), true)
+  } finally {
+    delete process.env.DSH_AUTO_CAD_NO_TEMP_CLEANUP
+  }
+
+  // ----------------------------------------------- timeout total budget (#99)
+  const connectTimeouts = __test.findTool('cad_connect').timeoutMs
+  check('A2: tool budget is timeoutMs minus 10s', __test.toolBudgetMs('cad_connect'), connectTimeouts - 10000)
+  check('A2: fresh connect budget allows template install', __test.gbTemplateBudgetDecision('cad_connect', Date.now()).allowed, true)
+  const spentGb = __test.gbTemplateBudgetDecision('cad_connect', Date.now() - 10 * 60 * 1000)
+  check('A2: spent connect budget skips template install', spentGb.allowed, false)
+  checkTrue('A2: GB skip warning is Chinese and actionable', /剩余时间预算不足/.test(__test.budgetWarningText(spentGb.remainingMs)) && /cad_status/.test(__test.budgetWarningText(spentGb.remainingMs)))
+  const skippedInstall = await __test.ensureGbTemplatesWithinBudget(null, 'cad_connect', Date.now() - 10 * 60 * 1000)
+  check('A2: skipped template install reports skipped', skippedInstall.skipped, true)
+  check('A2: busy retry allowed with a fresh query budget', __test.busyRetryDecision('query', Date.now()).allowed, true)
+  const spentBusy = __test.busyRetryDecision('query', Date.now() - 10 * 60 * 1000)
+  check('A2: busy retry skipped when the budget is spent', spentBusy.allowed, false)
+  checkTrue('A2: busy retry budget has a positive floor', __test.remainingToolBudgetMs('cad_query', Date.now()) > 0)
+  // Every worker op's watchdog ceiling must stay under the owning tool budget.
+  const toolTimeoutByName = new Map(__test.toolList().map(tool => [tool.name, tool.timeoutMs]))
+  const budgetOverrun = Object.entries(__test.opToolNames()).filter(([op, toolName]) => {
+    const timeout = toolTimeoutByName.get(toolName)
+    if (!Number.isFinite(timeout)) return false
+    return __test.resolveHardTimeout(op, {}) > Math.max(15000, timeout - 10000)
+  }).map(([op]) => op)
+  check('A2: every op watchdog ceiling fits its tool budget', budgetOverrun.join(','), '')
+
+  // ----------------------------------------- batch request-count caps (A2-3)
+  const pathList = (count, prefix = 'p') => Array.from({ length: count }, (_, index) => `${prefix}${index}.dwg`)
+  checkThrows('A2: cad_batch_plot model mode caps at 500 drawings', () => __test.validateToolArgs('cad_batch_plot', { paths: pathList(501) }), /最多 500 张/)
+  check('A2: cad_batch_plot accepts exactly 500 drawings', __test.validateToolArgs('cad_batch_plot', { paths: pathList(500) }), undefined)
+  checkThrows('A2: cad_batch_plot layouts mode caps at 200 drawings', () => __test.validateToolArgs('cad_batch_plot', { paths: pathList(201), layouts: ['all'] }), /最多 200 张/)
+  check('A2: cad_batch_plot accepts exactly 200 layouts-mode drawings', __test.validateToolArgs('cad_batch_plot', { paths: pathList(200), layouts: ['all'] }), undefined)
+  checkThrows('A2: cad_batch_plot counts paths+drawings together', () => __test.validateToolArgs('cad_batch_plot', { paths: pathList(300), drawings: pathList(201, 'd') }), /最多 500 张/)
+  checkThrows('A2: cad_package caps at 500 drawings', () => __test.validateToolArgs('cad_package', { paths: pathList(501) }), /最多 500 张/)
+  check('A2: cad_package accepts exactly 500 drawings', __test.validateToolArgs('cad_package', { paths: pathList(500) }), undefined)
+
+  // ------------------------------------------- daemon reset (lifecycle hygiene)
+  {
+    const fakeDaemon = __test.daemonForTest()
+    const fakeStdout = new EventEmitter()
+    fakeStdout.setEncoding = () => {}
+    const fakeStderr = new EventEmitter()
+    fakeStderr.setEncoding = () => {}
+    const fakeChild = new EventEmitter()
+    fakeChild.stdout = fakeStdout
+    fakeChild.stderr = fakeStderr
+    fakeChild.stdin = new EventEmitter()
+    fakeChild.killed = false
+    fakeChild.kill = () => { fakeChild.killed = true }
+    fakeStdout.on('data', () => {})
+    fakeStderr.on('data', () => {})
+    fakeDaemon.child = fakeChild
+    fakeDaemon.buffer = 'leftover-stdout'
+    fakeDaemon.stderr = 'old crash text'
+    fakeDaemon.everResponded = true
+    __test.resetDaemon(new Error('test reset'))
+    check('A2: resetDaemon clears leftover stdout buffer', fakeDaemon.buffer, '')
+    check('A2: resetDaemon clears the old stderr', fakeDaemon.stderr, '')
+    check('A2: resetDaemon resets everResponded', fakeDaemon.everResponded, false)
+    check('A2: resetDaemon detaches old stdout listeners', fakeStdout.listenerCount('data'), 0)
+    check('A2: resetDaemon detaches old stderr listeners', fakeStderr.listenerCount('data'), 0)
+    check('A2: resetDaemon kills the old child', fakeChild.killed, true)
+  }
+
+  // ------------------------------------------------ lifecycle idempotency (A2-2)
+  {
+    process.env.DSH_AUTO_CAD_NO_UNINSTALL_PROMPT = '1'
+    try {
+      __test.beginApplyLifecycle()
+      let effectCount = 0
+      const makeCtx = () => ({
+        effectCount: 0,
+        disposeListeners: 0,
+        effect(callback) { effectCount += 1; this.effectCount += 1; this.effectDispose = callback(); return this.effectDispose },
+        on(name) { if (name === 'dispose') this.disposeListeners += 1 },
+      })
+      const firstCtx = makeCtx()
+      check('A2: first lifecycle hook install registers hooks', __test.installLifecycleHooks(firstCtx), true)
+      check('A2: repeated apply does not re-register hooks', __test.installLifecycleHooks(firstCtx), false)
+      check('A2: effect() is registered exactly once', effectCount, 1)
+      check('A2: dispose listener is registered exactly once', firstCtx.disposeListeners, 1)
+      check('A2: first dispose runs', __test.runDispose(), true)
+      check('A2: repeated dispose is a no-op', __test.runDispose(), false)
+      check('A2: dispose marks the module disposed', __test.lifecycleState().disposed, true)
+      __test.beginApplyLifecycle()
+      check('A2: apply() resets the disposed flag', __test.lifecycleState().disposed, false)
+      const secondCtx = makeCtx()
+      check('A2: hooks install again after apply', __test.installLifecycleHooks(secondCtx), true)
+    } finally {
+      delete process.env.DSH_AUTO_CAD_NO_UNINSTALL_PROMPT
+    }
+  }
+
+  // ------------------------------------- panel-state merge (pure, multi-process)
+  {
+    const remoteWorkspace = path.join(zipWs, 'remote-ws')
+    const localState = {
+      version: 1,
+      operations: [{ id: 'l1', at: 'local-1' }, { id: 'l2', at: 'local-2' }],
+      plots: [{ id: 'lp1', path: 'local.png' }],
+      currentTask: '本地任务',
+      currentWorkspace: null,
+    }
+    const remoteState = {
+      version: 1,
+      operations: [{ id: 'r1', at: 'remote-1' }, { id: 'l1', at: 'local-1' }],
+      plots: [{ id: 'rp1', path: 'remote.png' }, { id: 'lp1', path: 'local.png' }],
+      currentTask: '远端任务',
+      currentWorkspace: remoteWorkspace,
+    }
+    const merged = __test.mergePanelState(localState, remoteState)
+    check('A2: merge keeps local records first', merged.operations.map(record => record.id).join(','), 'l1,l2,r1')
+    check('A2: merge keeps remote-unique plot records', merged.plots.map(record => record.id).join(','), 'lp1,rp1')
+    check('A2: merge dedupes records by id', merged.operations.length, 3)
+    check('A2: merge prefers the local current task', merged.currentTask, '本地任务')
+    check('A2: merge does not invent a workspace for the local task', merged.currentWorkspace, null)
+    const clearedMerge = __test.mergePanelState({
+      version: 1,
+      operations: [],
+      plots: [],
+      currentTask: null,
+      currentWorkspace: null,
+    }, remoteState)
+    check('A2: merge does not resurrect a cleared current task', clearedMerge.currentTask, null)
+    check('A2: cleared task state also clears the workspace', clearedMerge.currentWorkspace, null)
+    check('A2: prune is a no-op for existing plot files', __test.pruneMissingPanelPlots(), false)
+  }
 } finally {
   for (const dir of tempWorkspaces) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }

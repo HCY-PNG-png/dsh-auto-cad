@@ -2,6 +2,19 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.36.0 健壮性、安全与资源修复（审计 P2）
+
+本版处理内部安全审计列出的 P2（输入契约 / 全局状态 / 安全面 / 资源上限）问题，行为变化详见 `docs/limits.md` 的 v0.36.0 段落。
+
+- **输入契约（37 个工具）**：schema 补齐 `required`、`enum`、`minimum`/`maximum`、`exclusiveMinimum`、`minItems`/`maxItems`、`minProperties`，并在根级加 `additionalProperties:false`（未声明参数直接拒绝）；`execute` 入口统一跨字段校验（handles 与 filter 二选一、`set` 必须 `props`、坐标数组精确 2/4 项、空数组报错、factor/height 正数、color/lineweight 枚举、`cad_file` 扩展名与版本白名单、`cad_pdf` 字号 4–500 等），失败统一 `INVALID_ARGUMENT` 与中文原因。
+- **worker 严格转换**：新增 `ConvertTo-BoolStrict/NumberStrict/IntStrict/PointStrict`，替换 77 处静默强转（布尔参数传字符串、坐标缺项、NaN/Infinity 一律报错）；`arc` 支持 `angleUnit`（rad/deg，默认弧度，|角度| > 2π 未声明单位时 warning）；`polyline.points`/`block.scale` 形状校验；`cad_layer update` 不再自动建图层（新增 `createMissing:true`），非法 color/lineweight 与属性失败计入 `failed`；`cad_draw` 整批包撤销标记（`undoMarked`）。
+- **全局状态与并发**：`%TEMP%` 的 secureload / pending-vars / plot-vars / recover-needed / transaction 状态文件按会话 tag 隔离，journal 记录 `FullName`；`%TEMP%\dsh-cad-acad.lock` 跨进程互斥（PID + 心跳 + 90 秒过期），冲突返回 `AUTOCAD_LOCKED` 中文提示，`DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1` 可绕过；`panel-state.json` 写入加文件锁 + 读回合并 + 原子替换；`apply()`/`dispose` 幂等；启动时发现孤儿事务给 warning 并保留可重试状态。
+- **安全面**：面板路由加会话 token（`x-dsh-cad-token` 头或 `?token=`，`/panel`/`/diagnostics` 负责下发）+ Host 仅环回 + `Sec-Fetch-Site` 拒绝跨站（修 DNS rebinding 面）；`/file`、`/thumb`、`/pdf-preview` 只服务记录在案且位于任务输出根内的文件（根外 403），`/file` 改流式读取；`cad_connect.acadPath` 只接受 `acad.exe`（拒绝脚本/其它 exe，有注册表时校验安装目录）；`Ensure-RotHelper` 的缓存 DLL 移到 `%LOCALAPPDATA%\dsh-auto-cad\rot-helper\` 并做 sha256 校验；`gb-uninstall-prompt.ps1` 删除前校验模板根目录 + `GB-A*.dwt` 白名单 + hash，删除失败不再计成功；`cad-watchdog.ps1` 移除 `WindowPattern.Close` 兜底；`pdf-render.ps1` 宽度 200–4000、输出 ≤ 64 MiB 且校验 PNG 头。
+- **资源与恢复**：`createZip` 改流式写盘（不再整包 `Buffer.concat`）并加单文件 2 GiB / 整包 4 GiB / 条目 10000 上限；插件加载时清理 24 小时前的 `%TEMP%\dsh-cad-*`（`DSH_AUTO_CAD_NO_TEMP_CLEANUP=1` 关闭）；PDF 预览缓存 LRU（≤ 500 个且 ≤ 512 MiB）+ 失败临时文件清理；新增 `readPdfPageCountFromFile`（尾部 `/Count` 优先 + 1 MiB 分块扫描，大 PDF 不再整本入内存）；PDF 书签/命名目标树节点预算；PNG 解压与像素（64M）上限；xlsx zip 中央目录/条目越界与重复条目名校验。批量请求加上限（`cad_batch_plot` 模型 500 / layouts 200、`cad_package` 500），每次调用受工具超时总预算约束（预算不足会跳过 GB 模板安装与 BUSY 额外重试并给 warning）。
+- **LISP 与查询**：`dump.lsp` 改用 worker 传入的 `dsh-docname`（多文档不再错位）；旧式 `POLYLINE`（2D/3D/网格）返回 `points`/`vertexCount`；INSERT 属性值（ATTRIB）进入 `cad_query what:"text"` 与 `cad_inspect` 的新增 `attributes`（不计入 `entities`/`count`）。
+- **发版与 CI**：`release.mjs` 修复 TEMP/用户名含空格时 `npm pack` 的 cmd 引号（`windowsVerbatimArguments`）、Release 说明改用打 tag 前记录的 `previousTag` 回退 git log；新增离线回归 `scripts/test-release.mjs`（68 项）；CI 增加 PowerShell 5.1/7 双 AST 解析、worker/LISP 的 ASCII-only 与卸载提示的 BOM 门禁、`workflow_dispatch` 的 `integration` 开关（默认关闭，需自带 AutoCAD 的 runner 并设 `DSH_AUTO_CAD_IT_NO_PLOT=1`）。
+- **测试**：`test-host`/`test-host-safety` 新增约 180 条断言（schema 契约、非法参数矩阵、acadPath、路径越界、面板 token/Host/Sec-Fetch-Site 矩阵、`/file` 流式、会话 tag、`AUTOCAD_LOCKED` 分类）；`test-pdf-ops`/`test-bom-tools`/`test-png-tools`/`test-parts-*` 新增 24 条（页数一致性、zip bomb、PNG bomb、零件非法组合）；`test-release` 新增 68 项；`test-worker` 新增 `DSH_AUTO_CAD_IT_NO_PLOT=1` 与临时残留清理。离线测试全绿。
+
 ## v0.35.0 正确性与交付修复（审计 P1）
 
 本版处理内部安全审计列出的 P1（静默错结果 / 交付正确性）问题，行为变化详见 `docs/limits.md` 的 v0.35.0 段落。

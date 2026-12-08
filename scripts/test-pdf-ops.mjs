@@ -1,6 +1,9 @@
 // Regression tests for the page operations in pdf-tools.js: rotatePdf / reorderPdf.
 // Run with: node scripts/test-pdf-ops.mjs
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { deflateSync, inflateSync } from 'node:zlib'
 import {
   createTextPdfPage,
@@ -11,6 +14,7 @@ import {
   readPdfOutlines,
   readPdfPageBox,
   readPdfPageCount,
+  readPdfPageCountFromFile,
   reorderPdf,
   rotatePdf,
   stampPdf,
@@ -648,6 +652,242 @@ test('an unresolvable bookmark keeps its title with pageIndex null instead of th
   ], { rootId: 1 })
   assert.deepEqual(readPdfOutlines(pdf), [{ title: 'Ghost', pageIndex: null }])
 })
+
+// ------------------------------------- page count from file (streaming helper)
+
+// Temp files for readPdfPageCountFromFile; removed right after the tests below.
+const PAGE_COUNT_TMP = mkdtempSync(join(tmpdir(), 'dsh-pdf-page-count-'))
+
+function writeTempPdf(name, buffer) {
+  const file = join(PAGE_COUNT_TMP, name)
+  writeFileSync(file, buffer)
+  return file
+}
+
+test('readPdfPageCountFromFile matches readPdfPageCount on written PDFs', () => {
+  const twoPage = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 4, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 1191] >>' },
+  ], { rootId: 1 })
+  for (const [name, pdf, expected] of [
+    ['fixture.pdf', fixture, PAGE_COUNT],
+    ['one.pdf', one, 1],
+    ['two-page.pdf', twoPage, 2],
+  ]) {
+    const file = writeTempPdf(name, pdf)
+    assert.equal(readPdfPageCountFromFile(file), expected, `${name}: streaming count`)
+    assert.equal(readPdfPageCountFromFile(file), readPdfPageCount(pdf), `${name}: agrees with the buffer reader`)
+    assert.equal(parsePdf(pdf).pageOrder.length, expected, `${name}: parser page order`)
+  }
+  // Options object is accepted (and the default maxBytes used when omitted).
+  assert.equal(readPdfPageCountFromFile(writeTempPdf('opts.pdf', fixture), { maxBytes: 1024 * 1024 }), PAGE_COUNT)
+  // Invalid arguments produce Chinese errors instead of reading the file.
+  assert.throws(() => readPdfPageCountFromFile(''), /filePath/)
+  assert.throws(() => readPdfPageCountFromFile(writeTempPdf('bad-opt.pdf', one), { maxBytes: 0 }), /maxBytes/)
+  assert.throws(() => readPdfPageCountFromFile(writeTempPdf('bad-opt2.pdf', one), { maxBytes: Number.NaN }), /maxBytes/)
+  assert.throws(() => readPdfPageCountFromFile(writeTempPdf('bad-opt3.pdf', one), { maxBytes: '1024' }), /maxBytes/)
+})
+
+test('readPdfPageCountFromFile falls back to a chunked scan when the tail has no /Count', () => {
+  // The page tree sits at the start of the file; a ~700 KiB stream pushes it out
+  // of the 512 KiB tail, so the file helper must stream-scan instead.
+  const big = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'A'.repeat(700 * 1024)) },
+  ], { rootId: 1 })
+  assert.ok(big.length > 512 * 1024, `fixture must exceed the tail window (${big.length} bytes)`)
+  const file = writeTempPdf('big-tail.pdf', big)
+  const started = Date.now()
+  assert.equal(readPdfPageCountFromFile(file), 1, 'scan finds the single /Type /Page object')
+  assert.equal(readPdfPageCountFromFile(file), readPdfPageCount(big), 'agrees with the buffer reader')
+  assert.ok(Date.now() - started < 3000, 'the scan is bounded and quick')
+})
+
+test('readPdfPageCountFromFile ignores an unreasonable page-tree /Count', () => {
+  // /Count 200000 exceeds MAX_EXPANDED_PAGES: not trusted, so the fallback scan
+  // (which counts page objects) decides and both readers still agree.
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 200000 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+  ], { rootId: 1 })
+  const file = writeTempPdf('unreasonable-count.pdf', pdf)
+  assert.equal(readPdfPageCountFromFile(file), 1)
+  assert.equal(readPdfPageCountFromFile(file), readPdfPageCount(pdf))
+})
+
+test('readPdfPageCountFromFile scopes /Count to the page tree, not a nearby /Outlines', () => {
+  // The /Outlines object sits right before the page tree and has its own
+  // /Count 7; a naive "first /Count in a window" heuristic would return 7.
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>' },
+    { id: 5, body: '<< /Type /Outlines /Count 7 /First 6 0 R /Last 6 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 4, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Title (Chapter) /Parent 5 0 R /Dest [3 0 R /Fit] >>' },
+  ], { rootId: 1 })
+  const file = writeTempPdf('outline-count.pdf', pdf)
+  assert.equal(readPdfPageCountFromFile(file), 2, 'page-tree /Count wins over the adjacent outlines /Count')
+  assert.equal(readPdfPageCountFromFile(file), readPdfPageCount(pdf))
+})
+
+test('readPdfPageCountFromFile enforces maxBytes with a Chinese error', () => {  const big = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'B'.repeat(700 * 1024)) },
+  ], { rootId: 1 })
+  const file = writeTempPdf('max-bytes.pdf', big)
+  assert.throws(
+    () => readPdfPageCountFromFile(file, { maxBytes: 100 * 1024 }),
+    (error) => {
+      assert.match(error.message, /文件过大/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+  // The tail /Count fast path is allowed to answer even when the file is larger
+  // than maxBytes, because it never scans the whole file.
+  const withCount = writeTempPdf('tail-count.pdf', buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+  ], { rootId: 1 }))
+  assert.equal(readPdfPageCountFromFile(withCount, { maxBytes: 10 }), 1)
+})
+
+test('readPdfPageCountFromFile agrees with readPdfPageCount on every operation output', () => {
+  const variants = [
+    ['merged', fixture, PAGE_COUNT],
+    ['rotated', rotatePdf(fixture, { degrees: 90 }), PAGE_COUNT],
+    ['reordered', reorderPdf(fixture, { order: [3, 1, 2] }), PAGE_COUNT],
+    ['extracted', extractPdfPages(fixture, [2, 0]), 2],
+    ['stamped', stampPdf(fixture, { watermark: 'X', pageNumbers: true }), PAGE_COUNT],
+    ['cropped', cropPdf(fixture, { widthMm: 190, heightMm: 277 }).buffer, PAGE_COUNT],
+  ]
+  for (const [name, pdf, expected] of variants) {
+    const file = writeTempPdf(`ops-${name}.pdf`, pdf)
+    assert.equal(readPdfPageCountFromFile(file), expected, `${name}: streamed count`)
+    assert.equal(readPdfPageCountFromFile(file), readPdfPageCount(pdf), `${name}: agrees with the buffer reader`)
+  }
+})
+
+test('readPdfOutlines stops at its recursion limit on a cyclic /First chain', () => {  const objects = [
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Type /Outlines /Count 1 /First 7 0 R /Last 7 0 R >>' },
+  ]
+  for (let id = 7; id <= 40; id += 1) {
+    // Every item points its /First at the next one; the last one loops back to 7.
+    objects.push({ id, body: `<< /Title (Node ${id}) /Parent 6 0 R /First ${id === 40 ? 7 : id + 1} 0 R >>` })
+  }
+  const pdf = buildClassicPdf(objects, { rootId: 1 })
+  const started = Date.now()
+  const outlines = readPdfOutlines(pdf)
+  assert.ok(outlines.length > 0, 'at least the first levels are read')
+  assert.ok(outlines.length <= 21, `recursion depth is capped (got ${outlines.length} entries)`)
+  assert.ok(Date.now() - started < 2000, 'a cyclic outline chain cannot hang the reader')
+})
+
+test('readPdfOutlines survives a cyclic named-destination name tree', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names 10 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Type /Outlines /Count 1 /First 7 0 R /Last 7 0 R >>' },
+    { id: 7, body: '<< /Title (Loop) /Parent 6 0 R /Dest (missing) >>' },
+    { id: 10, body: '<< /Dests 11 0 R >>' },
+    { id: 11, body: '<< /Kids [12 0 R] >>' },
+    { id: 12, body: '<< /Kids [11 0 R 10 0 R] >>' },
+  ], { rootId: 1 })
+  const started = Date.now()
+  assert.deepEqual(readPdfOutlines(pdf), [{ title: 'Loop', pageIndex: null }])
+  assert.ok(Date.now() - started < 2000, 'a cyclic name tree cannot hang the reader')
+})
+
+test('corrupt xref offsets are reported instead of silently producing 0 pages', () => {
+  const missingXref = Buffer.from('%PDF-1.4\n1 0 obj\n<< >>\nendobj\n', 'latin1')
+  assert.throws(() => parsePdf(missingXref), /xref|classic/i)
+  assert.throws(() => readPdfPageBox(missingXref), /xref|classic|MediaBox/i)
+
+  const brokenStartxref = Buffer.from(
+    buildSamplePdf({ content: 'BROKEN' }).toString('latin1').replace(/startxref\s+\d+/, 'startxref 9999999'),
+    'latin1',
+  )
+  assert.throws(() => parsePdf(brokenStartxref), /xref|classic|\/Root|catalog/i)
+  assert.throws(() => rotatePdf(brokenStartxref, { degrees: 90 }), /xref|classic|\/Root|catalog/i)
+})
+
+// ---------------------------------------- stamp font sizes / PDF number range
+
+test('stampPdf validates fontSize/numberSize (4–500) instead of emitting exponent tokens', () => {
+  for (const bad of [0, 3, 3.99, 501, 1e21, Number.NaN, Number.POSITIVE_INFINITY, 'large']) {
+    assert.throws(
+      () => stampPdf(fixture, { watermark: 'X', fontSize: bad }),
+      (error) => {
+        assert.match(error.message, /fontSize/)
+        assert.match(error.message, /[\u4e00-\u9fa5]/)
+        return true
+      },
+      `fontSize ${String(bad)} should be rejected`,
+    )
+  }
+  assert.throws(() => stampPdf(fixture, { pageNumbers: true, numberSize: 3 }), /numberSize/)
+  assert.throws(() => stampPdf(fixture, { pageNumbers: true, numberSize: 501 }), /numberSize/)
+  assert.throws(() => stampPdf(fixture, { pageNumbers: true, numberSize: 1e21 }), /numberSize/)
+
+  // Boundary values are accepted and written as plain decimal numbers.
+  for (const size of [4, 500]) {
+    const stamped = stampPdf(fixture, { watermark: 'X', fontSize: size })
+    assertValidPdf(stamped)
+    assert.match(pageContent(stamped, 0), new RegExp(` ${size} Tf`), `fontSize ${size} Tf`)
+  }
+  const numbered = stampPdf(fixture, { pageNumbers: true, numberSize: 4 })
+  assert.match(pageContent(numbered, 0), / 4 Tf/, 'numberSize 4 Tf')
+  // Defaults (56 / 10) still apply when the options are omitted.
+  const defaults = stampPdf(fixture, { watermark: 'X', pageNumbers: true })
+  assert.match(pageContent(defaults, 0), / 56 Tf/)
+  assert.match(pageContent(defaults, 0), / 10 Tf/)
+})
+
+test('PDF numbers in the exponent range are rejected instead of written as 1e+30', () => {
+  const hugeBox = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1e30 1e30] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'HUGE') },
+  ], { rootId: 1 })
+  assert.throws(
+    () => cropPdf(hugeBox, { widthMm: 190, heightMm: 277 }),
+    (error) => {
+      assert.match(error.message, /数值无效/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+  assert.throws(() => createTextPdfPage([], { widthPt: 1e21, heightPt: 842 }), /widthPt/)
+  assert.throws(() => createTextPdfPage([], { widthPt: 595.28, heightPt: Number.NaN }), /heightPt/)
+  assert.throws(() => createTextPdfPage([], { widthPt: 0, heightPt: 842 }), /正数/)
+  assert.throws(() => createTextPdfPage([], { widthPt: 1e30, heightPt: 842 }), /widthPt/)
+  // A forged page size must also be rejected before a stamp writes exponent tokens.
+  assert.throws(() => stampPdf(hugeBox, { watermark: 'X' }), /无效/)
+  // Normal sizes still produce a plain MediaBox without exponent notation.
+  const normal = createTextPdfPage([{ text: 'OK', size: 12, x: 10, y: 10 }], { widthPt: 595.28, heightPt: 841.89 })
+  assert.match(normal.toString('latin1'), /\/MediaBox \[0 0 595\.28 841\.89\]/)
+  assert.doesNotMatch(normal.toString('latin1'), /e[+-]\d/)
+})
+
+try {
+  rmSync(PAGE_COUNT_TMP, { recursive: true, force: true })
+} catch {
+  // Temp cleanup is best-effort; the OS removes %TEMP% leftovers.
+}
 
 // ------------------------------------------------------------------ report
 

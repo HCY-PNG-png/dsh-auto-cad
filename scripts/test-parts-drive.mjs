@@ -102,6 +102,55 @@ await test('齿轮：非法参数抛中文错误', () => {
   assertChineseError(() => buildGear({ teeth: 121 }), 'teeth=121')
   assertChineseError(() => buildGear({ module: -1 }), 'module=-1')
   assertChineseError(() => buildGear({ bore: 0 }), 'bore=0')
+  // 审计 #103：轮毂直径必须大于轴孔、且不大于齿根圆。
+  assertChineseError(() => buildGear({ module: 2, teeth: 20, hubDiameter: 8 }), 'hubDiameter<bore')
+  assertChineseError(() => buildGear({ module: 2, teeth: 20, hubDiameter: 100 }), 'hubDiameter>齿根圆')
+  // 轴孔过大时缺省轮毂直径会小于孔，无法生成（bore=34 < df=35 仍通过上面的孔径检查）。
+  assertChineseError(() => buildGear({ module: 2, teeth: 20, bore: 34 }), 'bore 过大（缺省轮毂<孔）')
+})
+
+await test('齿轮：键槽深度按轮毂可用空间收紧并在 meta 标注（审计 #103）', () => {
+  // bore=30 → 缺省轮毂 33.25（受齿根圆 0.95 限制），轮毂半径-孔半径仅 1.625 mm，
+  // 缺省键槽深 4.8 mm 会画到轮毂圆之外。
+  const clamped = buildGear({ module: 2, teeth: 20, bore: 30 })
+  assertEntities(clamped.entities, 'gear-clamped')
+  const room = (clamped.meta.hubDiameter - 30) / 2
+  assert.ok(room > 0, `轮毂半径应大于孔半径（可用空间 ${room}）`)
+  assert.ok(
+    clamped.meta.keywayDepth <= room + 1e-6,
+    `键槽深度 ${clamped.meta.keywayDepth} 不应超过轮毂可用空间 ${room}`,
+  )
+  assert.equal(clamped.meta.keywayDepthClamped, true)
+  assert.ok(clamped.meta.keywayRequestedDepth > clamped.meta.keywayDepth, 'meta 保留夹取前的深度')
+  // 端视图键槽顶线：y = 孔半径 + 深度，不得越过轮毂圆半径。
+  const topY = 30 / 2 + clamped.meta.keywayDepth
+  assert.ok(topY <= clamped.meta.hubDiameter / 2 + 1e-6, `槽顶 y=${topY} 应 ≤ 轮毂半径 ${clamped.meta.hubDiameter / 2}`)
+  assert.ok(
+    outlineLines(clamped.entities).some(
+      (entity) => Math.abs(entity.start[1] - topY) < 1e-6 && Math.abs(entity.end[1] - topY) < 1e-6,
+    ),
+    '端视图应画出键槽顶线',
+  )
+
+  // 显式给出过大的键槽深度同样收紧，而不是画到轮毂外。
+  const explicit = buildGear({ module: 2, teeth: 20, hubDiameter: 18, keywayDepth: 10 })
+  assert.equal(explicit.meta.keywayDepthClamped, true)
+  assert.ok(
+    Math.abs(explicit.meta.keywayDepth - (18 - 10) / 2) < 1e-9,
+    `显式深度应夹到 (hub-bore)/2 = 4，实际 ${explicit.meta.keywayDepth}`,
+  )
+
+  // 常规参数不夹取，meta 标明未夹取。
+  const normal = buildGear({ module: 2, teeth: 20, hubDiameter: 18 })
+  assert.equal(normal.meta.keywayDepthClamped, false)
+  assert.ok(Math.abs(normal.meta.keywayDepth - 1.8) < 1e-9, '缺省键槽深 = 0.6×键槽宽')
+})
+
+await test('齿轮：hubDiameter 等于齿根圆直径（上限边界）仍合法', () => {
+  const edge = buildGear({ module: 2, teeth: 20, hubDiameter: 35 })
+  assertEntities(edge.entities, 'gear-hub-edge')
+  assert.equal(edge.meta.hubDiameter, 35)
+  assert.equal(edge.meta.keywayDepthClamped, false)
 })
 
 // ---------------------------------------------------------------- 阶梯轴

@@ -21,14 +21,49 @@ const MAX_EXPANDED_PAGES = 100_000
 const MAX_XREF_SECTIONS = 200
 const MAX_INFLATED_STREAM = 64 * 1024 * 1024
 const MAX_TOTAL_INFLATED_CONTENT = 256 * 1024 * 1024
+// Bookmark trees and named-destination trees are untrusted: a depth limit alone
+// does not bound work when siblings point back into the same sub-tree (each node
+// can be reached through "First" and "Next"), so a total-node budget and a
+// visited set are applied as well.
+const MAX_PDF_OUTLINE_ITEMS = 20_000
+const MAX_PDF_OUTLINE_DEPTH = 20
+const MAX_PDF_OUTLINE_SIBLINGS = 500
+// A PDF number may not carry an exponent (`1e+21 Tf` is invalid syntax), and
+// `Number#toFixed` switches to exponent notation at 1e21. Coordinates far below
+// that are already implausible for a plot (1e9 pt ≈ 35 000 km), so anything
+// outside ±1e9 is treated as corrupt input instead of being written out.
+const MAX_PDF_NUMBER = 1e9
+const MAX_STAMP_FONT_SIZE = 500
+const MIN_STAMP_FONT_SIZE = 4
+
+// `readPdfPageCountFromFile`: the page-tree `/Count` is usually in the last
+// chunk of the file, so a 512 KiB tail read avoids scanning large PDFs. When the
+// tail does not carry it (page tree before a huge stream, incremental updates),
+// fall back to a chunked `/Type /Page` scan with a hard byte budget and a small
+// overlap so a token split across two chunks is still counted once.
+const PDF_PAGE_COUNT_TAIL_BYTES = 512 * 1024
+const PDF_PAGE_COUNT_SCAN_CHUNK = 1024 * 1024
+const PDF_PAGE_COUNT_SCAN_OVERLAP = 32
+const DEFAULT_PDF_PAGE_COUNT_MAX_BYTES = 256 * 1024 * 1024
 
 const ENCRYPTED_PDF_ERROR = '加密 PDF 不支持（检测到 /Encrypt）：请先另存为未加密 PDF 再操作'
 
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { inflateSync } from 'node:zlib'
+
+/** Reject numbers that cannot be written as a plain PDF number token. */
+function assertPdfNumber(value, label = 'PDF 数值') {
+  const number = Number(value)
+  if (!Number.isFinite(number) || Math.abs(number) > MAX_PDF_NUMBER) {
+    throw new Error(`${label}无效：${JSON.stringify(value)}（必须是绝对值不超过 ${MAX_PDF_NUMBER} 的有限数）`)
+  }
+  return number
+}
 
 /** Format a number for a PDF array without exponent notation. */
 function pdfNumber(value) {
-  const fixed = value.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
+  const number = assertPdfNumber(value)
+  const fixed = number.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
   return fixed === '-0' ? '0' : fixed
 }
 
@@ -1086,6 +1121,22 @@ function graphicsStackImbalance(pageDict, objects, budget) {
 }
 
 /**
+ * Validate a stamp font size (pt). Silent clamping used to turn `fontSize: 1e21`
+ * into a `1e+21 Tf` token, which is invalid PDF number syntax; an out-of-range
+ * size is now a readable Chinese error instead.
+ */
+function resolveStampFontSize(value, fallback, label) {
+  if (value === undefined || value === null || value === '') return fallback
+  const size = Number(value)
+  if (!Number.isFinite(size) || size < MIN_STAMP_FONT_SIZE || size > MAX_STAMP_FONT_SIZE) {
+    throw new Error(
+      `${label} 必须在 ${MIN_STAMP_FONT_SIZE}–${MAX_STAMP_FONT_SIZE} 之间（单位 pt），收到 ${JSON.stringify(value)}`,
+    )
+  }
+  return size
+}
+
+/**
  * Add a text watermark and/or "n / N" page numbers to every page.
  *
  * The stamp is written as an extra content stream on top of the existing page
@@ -1122,8 +1173,8 @@ export function stampPdf(buffer, { watermark = '', pageNumbers = false, fontSize
   const escapeText = pdfLiteralText(text)
   const inflateBudget = { used: 0 }
 
-  const watermarkSize = Math.min(500, Math.max(8, Number(fontSize) || 56))
-  const pageNumberSize = Math.min(500, Math.max(6, Number(numberSize) || 10))
+  const watermarkSize = resolveStampFontSize(fontSize, 56, '水印字号 fontSize')
+  const pageNumberSize = resolveStampFontSize(numberSize, 10, '页码字号 numberSize')
 
   for (let index = 0; index < pageCount; index += 1) {
     const pageId = source.pageOrder[index]
@@ -1139,6 +1190,12 @@ export function stampPdf(buffer, { watermark = '', pageNumbers = false, fontSize
     }
 
     const box = visiblePageBox(dict, objects)
+    // A forged /MediaBox (e.g. `[0 0 1e30 1e30]`) would otherwise be written into
+    // the appended content stream as an exponent token, which is invalid PDF.
+    assertPdfNumber(box.x0, '页面 MediaBox 坐标')
+    assertPdfNumber(box.y0, '页面 MediaBox 坐标')
+    assertPdfNumber(box.x1, '页面 MediaBox 坐标')
+    assertPdfNumber(box.y1, '页面 MediaBox 坐标')
     const compensation = rotationCompensation(pageRotation(dict, objects), box)
     const display = compensation
 
@@ -1368,6 +1425,7 @@ function collectNamedDestinations(source) {
   const destinations = new Map()
   const objects = source.objects
   const addEntry = (name, value) => {
+    if (destinations.size >= MAX_PDF_OUTLINE_ITEMS) return
     const key = decodePdfName(name)
     if (key && value && !destinations.has(key)) destinations.set(key, value)
   }
@@ -1413,8 +1471,11 @@ function collectNamedDestinations(source) {
       cursor = value.end
     }
   }
+  const visitedTrees = new Set()
+  let treeBudget = MAX_PDF_OUTLINE_ITEMS
   const addDestsValue = (value, depth = 0) => {
-    if (value === null || value === undefined || depth > 8) return
+    if (value === null || value === undefined || depth > 8 || treeBudget <= 0) return
+    treeBudget -= 1
     const text = String(value).trim()
     if (text.startsWith('[')) {
       addNameTreePairs(text)
@@ -1424,7 +1485,12 @@ function collectNamedDestinations(source) {
     const kids = readPdfValueForKey(text, 'Kids', objects)
     if (kids) {
       for (const match of kids.matchAll(/(\d+)\s+\d+\s+R/g)) {
-        const object = objects.get(Number(match[1]))
+        const id = Number(match[1])
+        // Name trees are supposed to be trees; a cycle would otherwise make the
+        // recursion exponential (depth limit alone does not bound the work).
+        if (visitedTrees.has(id)) continue
+        visitedTrees.add(id)
+        const object = objects.get(id)
         if (object) addDestsValue(object.dict, depth + 1)
       }
       return
@@ -1459,12 +1525,19 @@ export function readPdfOutlines(buffer) {
   const pageIndex = new Map(source.pageOrder.map((id, index) => [id, index]))
   const namedDestinations = collectNamedDestinations(source)
   const entries = []
+  const visited = new Set()
+  let inspected = 0
   const walk = (startId, depth) => {
-    if (depth > 20 || !startId) return
+    if (depth > MAX_PDF_OUTLINE_DEPTH || !startId) return
     let current = startId
     let guard = 0
-    while (current && guard < 500) {
+    while (current && guard < MAX_PDF_OUTLINE_SIBLINGS) {
       guard += 1
+      // A corrupt outline can reach the same object through several paths; only
+      // walk it once so the traversal stays linear in the number of objects.
+      if (visited.has(current) || inspected >= MAX_PDF_OUTLINE_ITEMS) break
+      visited.add(current)
+      inspected += 1
       const object = source.objects.get(current)
       if (!object) break
       const titleMatch = /\/Title\s*(<[0-9A-Fa-f\s]+>|\((?:\\.|[^)\\]|\\(?:[()\\]|\d{1,3}))*\))/.exec(object.dict)
@@ -1820,6 +1893,11 @@ function pdfUtf16BeHex(text) {
  *   {type:'rule', x1, y1, x2, y2, width, rgb}
  */
 export function createTextPdfPage(items, { widthPt = 595.28, heightPt = 841.89 } = {}) {
+  const pageWidth = assertPdfNumber(widthPt, 'PDF 页面宽度 widthPt')
+  const pageHeight = assertPdfNumber(heightPt, 'PDF 页面高度 heightPt')
+  if (!(pageWidth > 0) || !(pageHeight > 0)) {
+    throw new Error(`PDF 页面宽高必须是正数，收到 ${pageWidth} x ${pageHeight} pt`)
+  }
   const operations = []
   for (const item of items ?? []) {
     const color = Array.isArray(item.rgb) ? item.rgb.map(value => Number(value).toFixed(3)).join(' ') : '0.100 0.120 0.160'
@@ -1842,7 +1920,7 @@ export function createTextPdfPage(items, { widthPt = 595.28, heightPt = 841.89 }
     { id: 2, dict: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', stream: null },
     {
       id: 3,
-      dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${Number(widthPt).toFixed(2)} ${Number(heightPt).toFixed(2)}] /Resources << /Font << /DSH1 5 0 R >> >> /Contents 4 0 R >>`,
+      dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth.toFixed(2)} ${pageHeight.toFixed(2)}] /Resources << /Font << /DSH1 5 0 R >> >> /Contents 4 0 R >>`,
       stream: null,
     },
     { id: 4, dict: `<< /Length ${content.length} >>`, stream: content },
@@ -1875,4 +1953,125 @@ export function readPdfPageCount(buffer) {
   const text = buffer.toString('latin1')
   const counts = [...text.matchAll(/\/Type\s*\/Page(?!s)\b/g)]
   return counts.length
+}
+
+/**
+ * Find the dictionary that contains `index`: walk backwards to the unmatched
+ * `<<` and parse it forward. Returns null when the enclosing dictionary starts
+ * before the scanned text (truncated tail) or cannot be balanced.
+ */
+function enclosingPdfDict(text, index) {
+  let depth = 0
+  let cursor = index - 1
+  while (cursor >= 1) {
+    if (text[cursor] === '>' && text[cursor - 1] === '>') {
+      depth += 1
+      cursor -= 2
+      continue
+    }
+    if (text[cursor] === '<' && text[cursor - 1] === '<') {
+      if (depth === 0) {
+        try {
+          const parsed = readDictionary(text, cursor - 1)
+          return parsed.end >= index ? parsed.dict : null
+        } catch {
+          return null
+        }
+      }
+      depth -= 1
+      cursor -= 2
+      continue
+    }
+    cursor -= 1
+  }
+  return null
+}
+
+/**
+ * Find a plausible page-tree `/Count` near a `/Type /Pages` dictionary in the
+ * tail of a PDF. Returns null when the tail carries none (or only absurd ones):
+ * a page tree node can be split, so the *largest* sane value is the root count
+ * and every child count is a subset of it. Values outside MAX_EXPANDED_PAGES are
+ * ignored so a corrupt `/Count 200000` cannot win over the real page count.
+ */
+function pageCountFromPdfTail(tailText) {
+  let best = null
+  for (const match of tailText.matchAll(/\/Type\s*\/Pages\b/g)) {
+    // Scope the `/Count` to the enclosing page-tree dictionary: a nearby object
+    // (e.g. `/Type /Outlines`) also has a `/Count` with an unrelated meaning.
+    const scope = enclosingPdfDict(tailText, match.index)
+      ?? tailText.slice(Math.max(0, match.index - 1024), Math.min(tailText.length, match.index + 2048))
+    const countMatch = /\/Count\s+(\d+)/.exec(scope)
+    if (!countMatch) continue
+    const count = Number(countMatch[1])
+    if (!Number.isSafeInteger(count) || count < 1 || count > MAX_EXPANDED_PAGES) continue
+    if (best === null || count > best) best = count
+  }
+  return best
+}
+
+/**
+ * Page count of a PDF on disk without loading the whole file. Tries the page-tree
+ * `/Count` in the last 512 KiB first, then streams the file in 1 MiB chunks
+ * (32-byte overlap) counting `/Type /Page` tokens. The scan never reads more than
+ * `maxBytes`; a larger file throws a Chinese error instead.
+ *
+ * @param {string} filePath PDF file path (any size the tail heuristic can handle)
+ * @param {{ maxBytes?: number }} options byte budget for the fallback full scan
+ * @returns {number} page count (matches `readPdfPageCount(buffer)` for the PDFs
+ *   this module writes when the tail `/Count` is trustworthy)
+ */
+export function readPdfPageCountFromFile(filePath, { maxBytes = DEFAULT_PDF_PAGE_COUNT_MAX_BYTES } = {}) {
+  if (typeof filePath !== 'string' || filePath.length === 0) {
+    throw new Error(`filePath 必须是非空字符串，收到 ${JSON.stringify(filePath)}`)
+  }
+  if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new Error(`maxBytes 必须是正数，收到 ${JSON.stringify(maxBytes)}`)
+  }
+  const budget = Math.floor(maxBytes)
+  let fd = null
+  try {
+    fd = openSync(filePath, 'r')
+    const size = fstatSync(fd).size
+    if (!Number.isFinite(size) || size < 0) throw new Error('无法读取 PDF 文件大小')
+    const tailLength = Math.min(size, PDF_PAGE_COUNT_TAIL_BYTES)
+    if (tailLength > 0) {
+      const tail = Buffer.allocUnsafe(tailLength)
+      const got = readSync(fd, tail, 0, tailLength, size - tailLength)
+      if (got !== tailLength) throw new Error('读取 PDF 文件尾部失败（文件可能已被截断）')
+      const tailCount = pageCountFromPdfTail(tail.toString('latin1'))
+      if (tailCount !== null) return tailCount
+    }
+    if (size > budget) {
+      throw new Error(
+        `PDF 文件过大（${size} 字节，超过页数扫描上限 ${budget} 字节），无法统计页数：`
+        + '请提高 maxBytes，或先拆分/压缩该 PDF 再操作',
+      )
+    }
+    let count = 0
+    let position = 0
+    while (position < size) {
+      const readLength = Math.min(PDF_PAGE_COUNT_SCAN_CHUNK + PDF_PAGE_COUNT_SCAN_OVERLAP, size - position)
+      const chunk = Buffer.allocUnsafe(readLength)
+      const got = readSync(fd, chunk, 0, readLength, position)
+      if (got <= 0) break
+      const text = chunk.toString('latin1', 0, got)
+      // Only count matches that *start* in this chunk; matches inside the
+      // 32-byte lookahead are counted by the next iteration (once, not twice).
+      for (const match of text.matchAll(/\/Type\s*\/Page(?!s)\b/g)) {
+        if (match.index >= PDF_PAGE_COUNT_SCAN_CHUNK) break
+        count += 1
+      }
+      position += PDF_PAGE_COUNT_SCAN_CHUNK
+    }
+    return count
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // The count/error result above is what matters; a closing failure is moot.
+      }
+    }
+  }
 }

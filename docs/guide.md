@@ -148,7 +148,7 @@ cad_query {what:"count", drawing:"01_输入轴.dwg"}
 - 发现顺序：`%ProgramFiles%\PowerShell\7\pwsh.exe` → `7-preview` → `%ProgramW6432%\PowerShell\7` → `PATH` 里的 `pwsh.exe` → 都没有才用 `System32\WindowsPowerShell\v1.0\powershell.exe`。
 - 强制指定：设置环境变量 `DSH_AUTO_CAD_SHELL`，值可以是 `pwsh`/`7`、`powershell`/`5.1`，或某个 PowerShell 执行文件的完整路径。改完在插件页重新加载即可生效。
 - **不支持 Git Bash / WSL**：`cad-worker.ps1` 是 PowerShell 脚本，Git Bash 不是 PowerShell 解释器。把 `DSH_AUTO_CAD_SHELL` 指到 `bash.exe` 会被忽略并在 `cad_status.environment.issues` 里给出 `shell-override` warning；直接 `bash cad-worker.ps1` 会报 `syntax error near unexpected token 'param('`，用插件参数 `bash -NoProfile … -File` 会报 `-N: invalid option`。如果非要从 Git Bash 启动，只能在 Git Bash 里再调用 `powershell.exe -File …`，最终仍然依赖 PowerShell。
-- **PS7 的关键差异**：`Marshal.GetActiveObject()` 在 .NET Core 里被移除，PS7 原生无法附着到已运行的 AutoCAD。worker 内置了一个 `oleaut32!GetActiveObject` 的 P/Invoke 垫片，编译一次后缓存为 `%TEMP%\dsh-cad-rot-v1-ps7.dll`（约 2.5 KB），之后每次启动直接加载。5.1 走系统自带 API，完全不走垫片。
+- **PS7 的关键差异**：`Marshal.GetActiveObject()` 在 .NET Core 里被移除，PS7 原生无法附着到已运行的 AutoCAD。worker 内置了一个 `oleaut32!GetActiveObject` 的 P/Invoke 垫片，编译一次后缓存到本用户私有目录 `%LOCALAPPDATA%\dsh-auto-cad\rot-helper\`（约 2.5 KB，旁边有 `.sha256` 校验文件；v0.36 起加载前校验内容，不匹配会删除重编译），之后每次启动直接加载。5.1 走系统自带 API，完全不走垫片。
 - 一次性成本：PS7 首次调用要编译垫片（约 0.25–0.5 秒），之后为 0。
 - 每次调用的启动开销：5.1 约 190–210 ms，PS7 约 260–280 ms（多约 70 ms）。
 - 反过来，PS7 的 COM 属性读取更快：`cad_status` 里 45 次属性读取，5.1 约 1.4 秒，PS7 约 0.6 秒——所以默认 PS7 整体更快。
@@ -207,12 +207,12 @@ AutoCAD 没运行或没安装时 `cad_status` **不报错**，而是返回 `conn
 ## 会话状态与恢复
 
 - `cad_command` 的 `timeoutSeconds`（默认 20，范围 5–90）现在真正生效：worker 内部按它等待，Host 看门狗在 `timeoutSeconds + 15` 秒兜底，报错会带上**最后发送的命令**。
-- 被看门狗中止时不会执行 `finally`，所以 `variables` 会在改动前写入 `%TEMP%\dsh-cad-pending-vars.json`，**下一次调用**自动恢复并给出 warning。
+- 被看门狗中止时不会执行 `finally`，所以 `variables` 会在改动前写入 `%TEMP%\dsh-cad-pending-vars-<会话tag>.json`，**下一次调用**自动恢复并给出 warning。
 - AutoCAD 停在命令提示符时会拒绝**所有** COM 调用（连 `SendCommand(ESC)` 也拒绝），只有真实键盘 Esc 能解；`cad_connect {recover:true}` 会用 `SetForegroundWindow`（含 `AttachThreadInput` 强制前台）+ `SendKeys {ESC}` 完成解卡。
 
 ## 稳定性与安全（v0.3）
 
-- **自动恢复**：Host 在 watchdog 中止或检测到调用“停在提示符”时写入 `%TEMP%\dsh-cad-recover-needed.json`；下一次绘图类调用会先按 Esc 并等待 `CMDACTIVE=0`，恢复后正常执行并给出 warning。恢复失败时标记会保留，需要手动 `cad_connect recover=true`。
+- **自动恢复**：Host 在 watchdog 中止或检测到调用“停在提示符”时写入 `%TEMP%\dsh-cad-recover-needed-<会话tag>.json`；下一次绘图类调用会先按 Esc 并等待 `CMDACTIVE=0`，恢复后正常执行并给出 warning。恢复失败时标记会保留，需要手动 `cad_connect recover=true`。
 - **交互命令预检**：`cad_command` 发送前拦截已知会卡住的命令——不带参数的 `_.ZOOM`、`_.PLINE`、会弹对话框的 `_.EXPORT`/`_.LAYER`、`_.-HATCH` 等——直接报错并建议 `cad_draw`/`cad_lisp` 或补全参数，不再干等 20 秒。
 - **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 等写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。v0.34.1 起备份失败是 fail-closed 的：读不到图纸路径或源文件不可达会直接中止写操作（`BACKUP_FAILED`），不再静默跳过。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
 - **`cad_selftest`**：在临时图纸里跑 新建 → 绘图 → 读取 → 编辑 → 撤销 → LISP → 预览 →（可选）另存，最后关闭临时图纸并切回原图，不碰你的图纸。本版 AutoCAD 新建临时图纸约需 30 秒，所以自检通常 30–40 秒。
@@ -648,3 +648,20 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 发版脚本：无令牌/仓库不可读会预检失败；被跳过的 Release 计入失败并非 0 退出；新增 `--keep-tarball`。
 
 > 完整行为限制见 [docs/limits.md](limits.md) 的 v0.35.0 段落。
+
+## v0.36 行为变化速查（P2 修复批次）
+
+- **参数契约**：37 个工具的 schema 带必填/枚举/范围/数组长度约束，未声明参数会被拒绝（`additionalProperties:false`）；参数不合法时直接返回 `INVALID_ARGUMENT` 与中文原因，不再下发到 AutoCAD 后静默忽略。
+- **空数组与坐标长度**：`cad_clean.steps`、`cad_text.types`、`cad_draw.entities`、`cad_command.commands`、`cad_layer.layers` 等传空数组会报错；`position`/`insertion`/`displacement`/`base`/`p1`/`p2` 必须恰好 2 项、`window`/`bounds` 必须恰好 4 项（不再静默补 0）。
+- `cad_edit`：`set` 必须传非空 `props`；`handles` 与 `filter` 只能二选一；`scale.factor`/`props.height` 必须 > 0。
+- `cad_layer`：`update` 遇到不存在的图层默认报错（`ok:false`），要自动新建请传 `createMissing:true`；`color` 1–255、`lineweight` 只接受合法枚举。
+- `cad_draw`：`entities` 上限 1000，整批带撤销标记（返回 `undoMarked`）；`arc` 可用 `angleUnit:"deg"`（默认弧度）；`polyline.points` 每点必须 2–3 个数字。
+- **属性与旧式多段线**：`cad_query what="text"` 能搜到块属性（ATTRIB）文字；`what="entities"/"count"` 不含属性行（新增 `attributeCount`）；`cad_inspect` 新增 `attributes`（最多 200 条）。旧式 `POLYLINE`（2D/3D）返回 `points`/`vertexCount`。
+- **面板**：面板接口需要会话 token（页面自动带，无需用户操作）；只有 `127.0.0.1`/`localhost`/`[::1]` 能访问面板接口；绝对路径输出到任务根外的文件不在面板预览（记录仍保留）；删除任务时若输出目录已不存在会明确提示"记录已移除，但输出文件未删除"。
+- `cad_connect.acadPath`：必须是 `acad.exe` 的完整路径，脚本/其它 exe 会被拒绝。
+- **多实例**：默认只允许一个 DSH 会话驱动 AutoCAD，第二个会话收到 `AUTOCAD_LOCKED`；确需并行设 `DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1`（风险自担）。面板历史用文件锁合并，两个会话的记录都会保留。
+- **事务与预算**：`cad_transaction` 回滚/提交失败会保留事务供重试；每次调用的总时长受工具超时预算约束，预算不足时会跳过 GB 模板安装或跳过 AUTOCAD_BUSY 的额外重试（给 warning）。
+- **请求数**：`cad_batch_plot` 模型模式一次最多 500 张、layouts 模式最多 200 页；`cad_package` 一次最多 500 张。
+- **临时文件**：加载时清理 `%TEMP%` 里超过 24 小时的 `dsh-cad-*`（`DSH_AUTO_CAD_NO_TEMP_CLEANUP=1` 可关闭）；PDF 预览缓存有数量/字节上限；`cad_package` 的 zip 有单文件/整包/条目数上限。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.36.0 段落。

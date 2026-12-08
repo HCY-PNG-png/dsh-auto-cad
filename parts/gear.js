@@ -105,6 +105,23 @@ export function buildGear(params = {}) {
   const hubFallback = Math.min(Math.max(bore * 1.8, pitchDiameter * 0.35), dedendumDiameter * 0.95)
   const hubDiameter = optionalPositive(params.hubDiameter, '轮毂直径 hubDiameter', hubFallback)
   const hubWidth = optionalPositive(params.hubWidth, '轮毂宽度 hubWidth', 8)
+  // 轮毂与轴孔/齿根圆的交叉校验（审计 #103）：轮毂比孔小或比齿根圆大会让端
+  // 视图出现几何矛盾的轮毂圆（静默不画或画出齿形区）。
+  if (!(hubDiameter > bore)) {
+    const explicitHub = params.hubDiameter !== undefined && params.hubDiameter !== null && params.hubDiameter !== ''
+    throw new Error(
+      `轮毂直径 hubDiameter（${round(hubDiameter)} mm）必须大于轴孔直径 bore（${bore} mm）`
+      + (explicitHub
+        ? ''
+        : `：当前轴孔过大，缺省轮毂直径受齿根圆限制；请减小 bore 或显式指定大于 ${round(bore)} mm 的 hubDiameter`),
+    )
+  }
+  if (hubDiameter > dedendumDiameter) {
+    throw new Error(
+      `轮毂直径 hubDiameter（${round(hubDiameter)} mm）必须不大于齿根圆直径 ${round(dedendumDiameter)} mm，`
+      + '否则轮毂圆会伸进齿形区',
+    )
+  }
 
   const withKeyway = params.keyway === undefined || params.keyway === null ? true : Boolean(params.keyway)
   // 键槽宽度夹在轴孔直径以内，保证两条槽边仍落在孔圆上
@@ -112,7 +129,12 @@ export function buildGear(params = {}) {
     optionalPositive(params.keywayWidth, '键槽宽度 keywayWidth', defaultKeywayWidth(bore)),
     bore * 0.7,
   )
-  const keywayDepth = optionalPositive(params.keywayDepth, '键槽深度 keywayDepth', keywayWidth * 0.6)
+  const requestedKeywayDepth = optionalPositive(params.keywayDepth, '键槽深度 keywayDepth', keywayWidth * 0.6)
+  // 键槽从孔圆沿径向向外切出，槽顶不能越过轮毂圆（审计 #103）：深度超过
+  // 轮毂半径与孔半径之差时收紧到可用空间，并在 meta 里标明夹取前后数值。
+  const keywayRoom = (hubDiameter - bore) / 2
+  const keywayDepth = Math.min(requestedKeywayDepth, keywayRoom)
+  const keywayDepthClamped = keywayDepth < requestedKeywayDepth - 1e-12
   const withLabel = Boolean(params.label)
 
   // --- 几何 ---
@@ -162,6 +184,8 @@ export function buildGear(params = {}) {
       hubWidth: round(hubWidth),
       keywayWidth: round(keywayWidth),
       keywayDepth: round(keywayDepth),
+      keywayRequestedDepth: round(requestedKeywayDepth),
+      keywayDepthClamped,
       teethDrawn,
       entityCount: entities.length,
     },

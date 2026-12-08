@@ -28,6 +28,13 @@ const overrun = (size) => Math.max(2, Number(size) * CENTER_OVERRUN)
 export function buildSpring(params = {}) {
   const wire = requirePositive(params.wire, 'wire（簧丝直径）', 2)
   const meanDiameter = requirePositive(params.meanDiameter, 'meanDiameter（中径）', 20)
+  // 物理可行性（审计 #104）：簧丝直径不小于中径时内径为负、簧丝穿过轴线。
+  if (!(wire < meanDiameter)) {
+    throw new Error(
+      `簧丝直径 wire（${wire} mm）必须小于中径 meanDiameter（${meanDiameter} mm）：`
+      + '否则弹簧内径为负、簧丝会穿过轴线',
+    )
+  }
   const turns = requirePositive(params.turns, 'turns（有效圈数）', 6)
   if (!Number.isInteger(turns) || turns < 2 || turns > 30) {
     throw new Error(`turns（有效圈数）必须是 2–30 的整数，收到 ${JSON.stringify(params.turns)}`)
@@ -36,6 +43,16 @@ export function buildSpring(params = {}) {
   const endTurns = optionalPositive(params.endTurns, 'endTurns（端部并紧圈数）', 1)
   if (endTurns > 3) throw new Error(`endTurns（端部并紧圈数）不能大于 3，收到 ${endTurns}`)
   const view = option(params.view, 'view', ['side'], 'side')
+
+  // 自由高度必须大于并紧高度（所有圈并紧时的长度），否则端部矩形之外的
+  // 有效圈长度会被挤成负值、图形自交（审计 #104）。
+  const solidLength = wire * (turns + 2 * endTurns)
+  if (!(freeLength > solidLength)) {
+    throw new Error(
+      `freeLength（自由高度 ${freeLength} mm）必须大于并紧高度 ${solidLength} mm`
+      + `（wire×(turns+2×endTurns) = ${wire}×(${turns}+2×${endTurns})）；请增大 freeLength 或减少圈数`,
+    )
+  }
 
   const endLength = endTurns * wire
   const activeLength = freeLength - 2 * endLength
@@ -86,7 +103,7 @@ export function buildSpring(params = {}) {
       turns,
       freeLength,
       endTurns,
-      solidLength: wire * (turns + 2 * endTurns),
+      solidLength,
       view,
       entityCount: entities.length,
     },

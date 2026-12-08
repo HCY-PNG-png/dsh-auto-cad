@@ -560,6 +560,73 @@ test('resolveHeaderRow rejects an out-of-range headerRow up front', () => {
   assert.deepEqual(rows.slice(99 - 1), [])
 })
 
+// ------------------------------ 10. H1: central directory / entry integrity
+
+test('H1: duplicate zip entry names are rejected instead of last-one-wins', () => {
+  const sheet = sheetXml(rowXml(1, [inlineCell('A1', 'first')]))
+  const buffer = buildZip([
+    { name: 'xl/workbook.xml', data: buildWorkbookXml(['S']) },
+    { name: 'xl/_rels/workbook.xml.rels', data: buildRelsXml(1) },
+    { name: 'xl/worksheets/sheet1.xml', data: sheet },
+    // Second entry with the same name: the old reader silently kept this one.
+    { name: 'xl/worksheets/sheet1.xml', data: sheet.replace('first', 'second') },
+  ])
+  assert.throws(
+    () => readXlsxSheet(buffer),
+    (error) => {
+      assert.match(error.message, /重复的压缩包条目/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+})
+
+/** Valid one-sheet xlsx buffer plus its EOCD / first central-directory offsets. */
+function validXlsxWithOffsets() {
+  const buffer = buildXlsxWithSheetEntry({})
+  const eocd = buffer.length - 22
+  assert.equal(buffer.readUInt32LE(eocd), 0x06054b50, 'EOCD signature')
+  const centralOffset = buffer.readUInt32LE(eocd + 16)
+  assert.equal(buffer.readUInt32LE(centralOffset), 0x02014b50, 'first central entry signature')
+  return { buffer, eocd, centralOffset }
+}
+
+test('H1: a central directory offset past the end of the file is rejected', () => {
+  const { buffer, eocd } = validXlsxWithOffsets()
+  const broken = Buffer.from(buffer)
+  broken.writeUInt32LE(broken.length + 1000, eocd + 16) // central directory offset
+  assert.throws(() => readXlsxSheet(broken), /中央目录越界/)
+})
+
+test('H1: a central offset after the EOCD record is rejected', () => {
+  const { buffer, eocd } = validXlsxWithOffsets()
+  const broken = Buffer.from(buffer)
+  broken.writeUInt32LE(0, eocd + 12) // central directory size
+  broken.writeUInt32LE(eocd + 2, eocd + 16) // inside the EOCD record
+  assert.throws(() => readXlsxSheet(broken), /偏移无效|中央目录/)
+})
+
+test('H1: a central entry whose name/extra/comment runs past the file is rejected', () => {
+  const { buffer, centralOffset } = validXlsxWithOffsets()
+  const broken = Buffer.from(buffer)
+  broken.writeUInt16LE(0xffff, centralOffset + 28) // name length
+  assert.throws(() => readXlsxSheet(broken), /中央目录条目越界|中央目录损坏/)
+})
+
+test('H1: a zip entry pointing past the end of the file is rejected', () => {
+  const { buffer, centralOffset } = validXlsxWithOffsets()
+  const broken = Buffer.from(buffer)
+  broken.writeUInt32LE(broken.length + 500, centralOffset + 42) // local header offset
+  assert.throws(
+    () => readXlsxSheet(broken),
+    (error) => {
+      assert.match(error.message, /条目偏移越界/)
+      assert.match(error.message, /[\u4e00-\u9fa5]/)
+      return true
+    },
+  )
+})
+
 // ------------------------------------------------------------------ report
 
 if (failures.length > 0) {
