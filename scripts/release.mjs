@@ -11,6 +11,7 @@
  *   node scripts/release.mjs patch --yes --no-push            # local commit + tag only
  *   node scripts/release.mjs patch --yes --no-release         # push, but no Releases
  *   node scripts/release.mjs --resume --yes                   # continue after a failed push
+ *   node scripts/release.mjs --current --yes                  # release the version already committed in package.json
  *   node scripts/release.mjs patch --verify-download          # also download each asset back and compare hashes
  *   node scripts/release.mjs patch --integration              # also run the AutoCAD test
  *
@@ -46,6 +47,7 @@ const FLAGS = {
   noPush: false,
   noRelease: false,
   resume: false,
+  current: false,
   allowMissingChangelog: false,
   verifyDownload: false,
   remote: '',
@@ -60,6 +62,7 @@ for (const arg of process.argv.slice(2)) {
   else if (arg === '--no-push') FLAGS.noPush = true
   else if (arg === '--no-release') FLAGS.noRelease = true
   else if (arg === '--resume') FLAGS.resume = true
+  else if (arg === '--current') FLAGS.current = true
   else if (arg === '--allow-missing-changelog') FLAGS.allowMissingChangelog = true
   else if (arg === '--verify-download') FLAGS.verifyDownload = true
   else if (arg.startsWith('--remote=')) FLAGS.remote = arg.slice('--remote='.length).trim()
@@ -439,7 +442,8 @@ async function collectState() {
   if (!current) fail(`package.json 里的 version 不是 X.Y.Z：${currentText}`)
 
   let target
-  if (FLAGS.resume) {
+  if (FLAGS.current && FLAGS.resume) fail('--current 与 --resume 不能同时使用')
+  if (FLAGS.resume || FLAGS.current) {
     target = current
   } else {
     const spec = positional[0] ?? 'patch'
@@ -497,12 +501,15 @@ function printPlan(state) {
   lines.push('')
   lines.push('dsh-auto-cad 发版计划')
   lines.push(`  当前版本 : ${state.currentText}`)
-  lines.push(`  目标版本 : ${state.targetText}${FLAGS.resume ? '（--resume：沿用已提交的版本）' : ''}`)
+  const targetHint = FLAGS.resume
+    ? '（--resume：沿用已提交的版本）'
+    : FLAGS.current ? '（--current：发布当前已提交的版本）' : ''
+  lines.push(`  目标版本 : ${state.targetText}${targetHint}`)
   lines.push(`  分支     : ${state.branch}`)
-  if (!FLAGS.resume) {
+  if (!FLAGS.resume && !FLAGS.current) {
     lines.push(`  提交     : chore: ${state.tagName}（只提交 package.json）`)
-    lines.push(`  标签     : ${state.tagName}`)
   }
+  lines.push(`  标签     : ${state.tagName}`)
   if (FLAGS.skipTests) lines.push('  测试     : 跳过（--skip-tests）')
   else lines.push(`  测试     : npm test${FLAGS.integration ? ' + npm run test:integration' : ''}`)
   if (state.changelog) lines.push(`  CHANGELOG: ${state.tagName} —— ${state.changelog.title || '(无标题)'}`)
@@ -556,6 +563,9 @@ function printIssues(state) {
     const previous = semver(previousTag.replace(/^v/, ''))
     if (previous && compareVersions(state.current, previous) !== 0) {
       warnings.push(`package.json 版本 ${state.currentText} 与最近标签 ${previousTag} 不一致（发版前应已同步）`)
+    }
+    if (FLAGS.current && previous && compareVersions(state.current, previous) <= 0) {
+      errors.push(`--current 要求 package.json 版本 ${state.currentText} 高于最近标签 ${previousTag}`)
     }
   }
 
@@ -749,39 +759,45 @@ async function main() {
   let commitCreated = false
   let anyPushFailed = false
 
-  // 1. version bump + tests (restore package.json when the tests fail)
-  if (!FLAGS.resume) {
+  // 1. version bump (skipped by --resume / --current) + tests
+  let versionBumped = false
+  if (!FLAGS.resume && !FLAGS.current) {
     log(`\n> 更新 package.json：${state.currentText} → ${state.targetText}`)
     const packageText = readFileSync(packagePath, 'utf8')
     const updated = packageText.replace(/("version"\s*:\s*")[^"]+(")/, `$1${state.targetText}$2`)
     if (updated === packageText) fail('package.json 里找不到 version 字段，无法更新')
     writeFileSync(packagePath, updated)
+    versionBumped = true
+  } else if (FLAGS.current) {
+    log(`\n> --current：发布已提交的版本 ${state.currentText}，跳过版本改动与提交`)
+  } else {
+    log(`\n> --resume：沿用 ${state.currentText}，跳过版本改动与提交`)
+  }
 
-    if (!FLAGS.skipTests) {
-      log('> npm test')
+  if (!FLAGS.skipTests) {
+    log('> npm test')
+    try {
+      npmRun(['test'], { stdio: 'inherit' })
+    } catch (error) {
+      if (versionBumped) git('checkout', '--', 'package.json')
+      fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
+    }
+    if (FLAGS.integration) {
+      log('> npm run test:integration（需要 AutoCAD）')
       try {
-        npmRun(['test'], { stdio: 'inherit' })
+        npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
       } catch (error) {
-        git('checkout', '--', 'package.json')
-        fail(`离线测试失败，已还原 package.json：${error.message}`)
-      }
-      if (FLAGS.integration) {
-        log('> npm run test:integration（需要 AutoCAD）')
-        try {
-          npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
-        } catch (error) {
-          git('checkout', '--', 'package.json')
-          fail(`集成测试失败，已还原 package.json：${error.message}`)
-        }
+        if (versionBumped) git('checkout', '--', 'package.json')
+        fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
       }
     }
+  }
 
+  if (versionBumped) {
     log(`> git commit -m "chore: ${tagName}"`)
     git('add', 'package.json')
     git('commit', '-m', `chore: ${tagName}`)
     commitCreated = true
-  } else {
-    log(`\n> --resume：沿用 ${state.currentText}，跳过版本改动与提交`)
   }
 
   // 2. tag

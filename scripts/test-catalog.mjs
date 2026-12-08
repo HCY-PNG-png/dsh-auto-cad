@@ -80,6 +80,7 @@ checkTrue('release helper verifies the uploaded asset digest', releaseScript.inc
 checkTrue('release helper publishes to GitHub and CNB', releaseScript.includes('cnbApi') && releaseScript.includes('uploadCnbReleaseAsset') && releaseScript.includes('cnb.cool'))
 checkTrue('release helper documents both token sources', releaseScript.includes('CNB_TOKEN') && releaseScript.includes('GITHUB_TOKEN'))
 checkTrue('release helper supports a download verification switch', releaseScript.includes('--verify-download') && releaseScript.includes('下载校验失败'))
+checkTrue('release helper can publish the current version', releaseScript.includes('--current') && releaseScript.includes('--current：发布已提交的版本'))
 checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
 
 // ------------------------------------------------------------ toolset switch

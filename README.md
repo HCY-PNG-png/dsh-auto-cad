@@ -124,7 +124,7 @@ node scripts/release.mjs patch --yes   # 执行：改版本 → npm test → 提
 
 - 自动识别远端：`github.com` 的remote 发到 GitHub Release，`cnb.cool` 的 remote 发到 CNB Release；只在一边时只发一边。用 `--remote=<name>` 可以只对某个远端发版。
 - 同一份 `npm pack` tarball 上传到所有远端（SHA256 相同），上传后自动比对两边返回的摘要；`--verify-download` 会再把附件下载回来逐个校验字节。
-- 版本参数：`patch` / `minor` / `major` / 明确的 `X.Y.Z`。常用开关：`--skip-tests`、`--integration`（额外跑需要 AutoCAD 的集成测试）、`--no-push`（只做本地提交 + tag）、`--no-release`（推送但不建 Release）、`--resume`（某个远端推送失败后接着完成）、`--allow-missing-changelog`（用 git log 兜底发布说明）。
+- 版本参数：`patch` / `minor` / `major` / 明确的 `X.Y.Z`。常用开关：`--current`（不升版本，直接发布 `package.json` 里已提交的当前版本——适合版本号已经提前改好的情况）、`--skip-tests`、`--integration`（额外跑需要 AutoCAD 的集成测试）、`--no-push`（只做本地提交 + tag）、`--no-release`（推送但不建 Release）、`--resume`（某个远端推送失败后接着完成）、`--verify-download`（把附件下载回来逐字节校验）、`--allow-missing-changelog`（用 git log 兜底发布说明）。
 - 令牌：GitHub 用 `GITHUB_TOKEN` / `GH_TOKEN`，CNB 用 `CNB_TOKEN`，都没有时复用 `git credential fill`（Git Credential Manager）；令牌不落盘、不写进 `.git/config`。
 - 失败不会留下半成品：测试失败会自动还原 `package.json`；某个远端推送/发版失败只影响它自己，其余远端继续，最后打印恢复命令，`--resume --yes` 可补完。
 - 脚本零依赖，Node 20+ 直接运行；远端地址支持 HTTPS/SSH。
