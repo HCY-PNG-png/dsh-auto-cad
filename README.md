@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.38.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.38.1</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.38.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.38.1-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -69,6 +69,7 @@ flowchart LR
 架构细节（分层拓扑 + 9 条关键链路）见 [docs/architecture.html](docs/architecture.html)：
 
 <p align="center"><img src="docs/architecture-light.png" width="760" alt="dsh-auto-cad 架构图"></p>
+<p align="center"><sub>图片为当前版本 HTML 的静态快照；架构细节与最新版本以 <a href="docs/architecture.html">docs/architecture.html</a> 为准。</sub></p>
 
 ## 快速开始
 
@@ -156,12 +157,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.38.0**（2026-12）
+- 当前版本：**v0.38.1**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.38.1**：`docs/architecture.html` 版本/工具数/路由数纳入自动校验、3 条测试强度强化（pwsh7 提示纯函数断言、发版行为断言、大小写改名双向/负路径断言）、`cad_diff` 缺失布局 `totalCount` 归一为 null、xref 按需 findfile、clean 重复键性能。
 - **v0.38.0**：审计剩余 25 条收尾（编辑去重/回滚、window 查询流式扫描、review 真实总数、clean 扫描后删除、LISP 编码按系统 ACP、BOM 分批与块名校验、xref 搜索路径、plot_style 落盘语义、CAD「运行但拒绝自动化」区分、PDF 间接图层与继承页面属性）。
 - **v0.37.0**：文档与代码逐条对齐（39 条）、低优先 94 条收尾（worker / 宿主 / 解析器 / 零件 / 模板）、审计状态「已修复 / 待修」视图、`test:all` 真正包含集成测试。
 - **v0.36.0**：工具参数契约（schema 必填/枚举/范围 + 未声明参数拒绝）、面板会话 token 与文件路由输出根限制、acadPath 白名单、多会话互斥与状态文件隔离、zip/PDF/PNG/xlsx 资源上限、旧式多段线与块属性读取、发版脚本与 CI 加固。

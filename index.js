@@ -171,6 +171,25 @@ function readNoticeState() {
 }
 
 /**
+ * Pure decision for the PowerShell 7 recommendation. `shouldShowPwsh7Notice`
+ * collects the machine state into this input object; tests feed pinned states so
+ * the "explicit 5.1 choice wins" rule is not short-circuited by the test machine
+ * already having pwsh7 (which suppresses the notice for its own reason).
+ */
+function pwsh7NoticeDecision(input) {
+  if (input.silenced === true) return false
+  if (input.platform !== 'win32') return false
+  if (input.engine !== 'windows-powershell' || input.forced === true || input.pwshAvailable) return false
+  if (!input.powershellExists || !input.scriptExists) return false
+  const state = input.state
+  if (!state) return true
+  if (state.state === 'never') return false
+  const shownAt = Date.parse(state.shownAt ?? '')
+  if (Number.isNaN(shownAt)) return true
+  return input.now - shownAt >= NOTICE_SNOOZE_MS
+}
+
+/**
  * True when the machine only has Windows PowerShell 5.1 and the user has not
  * permanently dismissed the recommendation.
  * `DSH_AUTO_CAD_NO_PWSH7_NOTICE=1` silences it, and so does an explicit
@@ -179,16 +198,17 @@ function readNoticeState() {
  * @returns whether the recommendation dialog should be shown.
  */
 function shouldShowPwsh7Notice() {
-  if (process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE === '1') return false
-  if (process.platform !== 'win32') return false
-  if (shell.engine !== 'windows-powershell' || shell.forced === true || shell.pwshAvailable) return false
-  if (!existsSync(powershellPath) || !existsSync(noticeScriptPath)) return false
-  const state = readNoticeState()
-  if (!state) return true
-  if (state.state === 'never') return false
-  const shownAt = Date.parse(state.shownAt ?? '')
-  if (Number.isNaN(shownAt)) return true
-  return Date.now() - shownAt >= NOTICE_SNOOZE_MS
+  return pwsh7NoticeDecision({
+    silenced: process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE === '1',
+    platform: process.platform,
+    engine: shell.engine,
+    forced: shell.forced === true,
+    pwshAvailable: shell.pwshAvailable,
+    powershellExists: existsSync(powershellPath),
+    scriptExists: existsSync(noticeScriptPath),
+    state: readNoticeState(),
+    now: Date.now(),
+  })
 }
 
 /**
@@ -12141,6 +12161,10 @@ export const __test = {
   }),
   shellOverrideWarning,
   shouldShowPwsh7Notice,
+  pwsh7NoticeDecision,
+  // Appendix-document consistency checks (test-catalog): the counts advertised on
+  // docs/architecture.html must match the live catalog / route table.
+  panelRoutes: () => Object.keys(PANEL_ROUTES),
   outputRootName,
   taskSlug,
   ensureTask,

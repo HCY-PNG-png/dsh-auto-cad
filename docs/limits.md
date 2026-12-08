@@ -152,3 +152,10 @@
 - **`cad_pdf merge/extract`**：保留间接 `/OCProperties`（图层定义与 OFF 状态，与 reorder 一致；单一图层来源时按引用保留，多来源合并时重建内联 `/OCProperties`，`/D` 中除 Order/OFF 外的配置项不保留）；merge/extract/reorder 重建扁平页树时把继承的 `/MediaBox`、`/CropBox`、`/Resources`、`/Rotate` 显式写入每页（间接值会解析成实际数值）。
 - **面板**：工具执行期间（含多步工具）面板缩略图刷新跳过、重跑返回 409「有工具正在执行」；`cad_bom writeback` 的 `failures`/`blockMismatched`/`rowsWritten` 与 dryRun 的 `blockColumn`/`blockValidation` 透出到宿主结果。
 - **重复检测口径**：`cad_inspect` 的重复项拆为 `duplicate-entity`（高置信）与 `duplicate-entity-uncertain`（低置信；ARC/TEXT 缺起止角/旋转/对齐；低置信项单独出现时仍以 warning 显示，与高置信项同时存在时降为 info，需 `verbose:true` 查看）；与 `cad_clean`（在 LISP 侧比较完整 DXF 组码）口径不同，删除前建议先 `cad_clean {dryRun:true}` 核对。
+
+## v0.38.1 新增/变化的行为限制（P4.1 收尾）
+
+- **`cad_diff` 的缺失布局**：只有一侧存在的布局，worker 返回的 `totalCount` 为 `null`（此前写死 0）；宿主 `cad_diff` 输出不展示该字段，单侧缺失仍由 `missingBefore`/`missingAfter` 标记、`reportedCount` 为 0。
+- **`cad_xref` 的解析顺序**：先做本地存在性检查，只有本地解析不到的参照才批量调用 findfile（支持文件搜索路径）；支持路径命中时优先采用图纸存储的原始拼写。行为与安全约束不变（UNC/网络路径不探测、不复制）。`repair` 的目标路径若只能靠「文件名」在支持路径里命中（该文件名不被任何本地已解析参照贡献），现在会报未解析——修复命令本身已执行，只是结果标记更保守。
+- **`cad_clean` 的重复键**：多段线的顶点、凸度、宽度描述改为收集后两两归并拼接（单条多段线内不再 O(n²) 复制），重复判定结果不变。
+- **附录文档**：`docs/architecture.html` 的版本与关键数字（工具数、core 子集、面板路由数、worker op 数）由 `test-catalog` 自动校验，数字或版本漂移会让离线测试失败。

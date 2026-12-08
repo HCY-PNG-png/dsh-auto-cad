@@ -8537,13 +8537,16 @@ function Op-Diff {
                 $review = $sideReviews[$key][[string]$layoutName]
                 if ($null -eq $review) {
                     # A layout that only one side has: report it as missing so the
-                    # host can tell an added layout from a deleted one.
+                    # host can tell an added layout from a deleted one. totalCount
+                    # stays null: a missing side contributes no real total, and a
+                    # literal 0 would make an unknown total look like "0 entities"
+                    # when the other side has no META either (P4.1).
                     $entry[$key] = [ordered]@{
                         path          = [string]$sources[$key]
                         missing       = $true
                         count         = 0
                         reportedCount = 0
-                        totalCount    = 0
+                        totalCount    = $null
                         truncated     = $false
                         entities      = @()
                         layers        = @()
@@ -9418,7 +9421,19 @@ function Get-CleanLispCode {
             (T (setq out (strcat out nx) i (+ i 2)))))
         (progn (setq out (strcat out c) i (1+ i)))))
     (dsh-c-trim out))
-  (defun dsh-c-key (e / d typ lay pts fl elev p1 p2)
+  (defun dsh-c-join (parts / out)
+    ;; Concatenate a list of strings pairwise (AutoLISP caps strcat at 255
+    ;; arguments) so a polyline key no longer copies the whole accumulated string
+    ;; per vertex (O(N^2)).
+    (while (cdr parts)
+      (setq out nil)
+      (while parts
+        (if (cdr parts)
+          (progn (setq out (cons (strcat (car parts) (cadr parts)) out)) (setq parts (cddr parts)))
+          (progn (setq out (cons (car parts) out)) (setq parts nil))))
+      (setq parts (reverse out)))
+    (if parts (car parts) ""))
+  (defun dsh-c-key (e / d typ lay pts fl elev p1 p2 parts)
     (setq d (entget e) typ (cdr (assoc 0 d)) lay (strcase (cdr (assoc 8 d))))
     (cond
       ((= typ "LINE")
@@ -9436,13 +9451,18 @@ function Get-CleanLispCode {
                 (dsh-c-ii (cdr (assoc 71 d))) "|" (dsh-c-ss (cdr (assoc 7 d)))))
       ((= typ "POINT") (strcat "P|" lay "|" (dsh-c-pt (cdr (assoc 10 d)))))
       ((= typ "LWPOLYLINE")
-        (setq pts "" fl (cdr (assoc 70 d)) elev (cdr (assoc 38 d)))
+        (setq fl (cdr (assoc 70 d)) elev (cdr (assoc 38 d)))
         (if (null fl) (setq fl 0))
+        ;; Collect the vertex/bulge/width fragments and join them pairwise: the
+        ;; old loop copied the whole accumulated string per vertex (O(N^2) on
+        ;; polyline-heavy drawings) (P4.1).
+        (setq parts nil)
         (foreach pr d
           (cond
-            ((= (car pr) 10) (setq pts (strcat pts (dsh-c-pt (cdr pr)) ";")))
-            ((= (car pr) 42) (setq pts (strcat pts "b" (dsh-c-num (cdr pr)) ";")))
-            ((or (= (car pr) 40) (= (car pr) 41)) (setq pts (strcat pts "w" (itoa (car pr)) "=" (dsh-c-num (cdr pr)) ";")))))
+            ((= (car pr) 10) (setq parts (cons (strcat (dsh-c-pt (cdr pr)) ";") parts)))
+            ((= (car pr) 42) (setq parts (cons (strcat "b" (dsh-c-num (cdr pr)) ";") parts)))
+            ((or (= (car pr) 40) (= (car pr) 41)) (setq parts (cons (strcat "w" (itoa (car pr)) "=" (dsh-c-num (cdr pr)) ";") parts)))))
+        (setq pts (dsh-c-join (reverse parts)))
         (strcat "W|" lay "|" pts "|" (itoa (if (= 1 (logand 1 fl)) 1 0)) "|" (dsh-c-nn elev)))
       (T nil)))
   (setq *dsh-c-doc* (vla-get-activedocument (vlax-get-acad-object)))
@@ -12572,17 +12592,16 @@ function Resolve-XrefPath {
     # one of AutoCAD's support file search paths (project paths, ACAD support
     # path). Use the file findfile() already resolved for this batch.
     if ($null -ne $SupportFiles) {
+        # Look the stored spelling up first: findfile() resolved exactly what the
+        # drawing stored, so a same-named file in another support path must not win
+        # over the one AutoCAD actually loaded (P4.1).
+        $original = $Path.Replace('/', '\').Trim()
         $fileName = ''
         try { $fileName = [System.IO.Path]::GetFileName($candidate) } catch { $fileName = '' }
         $supportHit = ''
-        foreach ($key in @($candidate, $fileName)) {
+        foreach ($key in @($original, $candidate, $fileName)) {
             if (-not $key) { continue }
             if ($SupportFiles.ContainsKey($key)) { $supportHit = [string]$SupportFiles[$key]; break }
-        }
-        if (-not $supportHit) {
-            # findfile may have resolved the ORIGINAL (relative / stored) spelling.
-            $original = $Path.Replace('/', '\').Trim()
-            if ($original -and $SupportFiles.ContainsKey($original)) { $supportHit = [string]$SupportFiles[$original] }
         }
         if ($supportHit) {
             # findfile() can resolve the reference to a UNC / mapped-network
@@ -12752,15 +12771,24 @@ function Op-Xref {
     # Resolve references that are not at their stored path / drawing folder
     # through AutoCAD's support-file search path in ONE LISP batch. A drawing
     # whose xrefs are loaded from a project support directory used to report
-    # every such reference as missing.
+    # every such reference as missing. The batch only runs when a cheap local
+    # check left a reference unresolved: a drawing whose xrefs are all local must
+    # not pay a LISP round-trip on every xref operation (P4.1).
     $supportFiles = @{}
-    $storedPaths = New-Object System.Collections.Generic.List[string]
+    $storedPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($xref in $xrefs) {
         $storedPath = ([string]$xref.path).Replace('/', '\').Trim()
-        if ($storedPath) { $storedPaths.Add($storedPath) }
+        if ($storedPath) { $null = $storedPaths.Add($storedPath) }
     }
     if ($storedPaths.Count -gt 0) {
-        $supportFiles = Find-XrefSupportFiles -Document $doc -Paths $storedPaths.ToArray()
+        $unresolved = New-Object System.Collections.Generic.List[string]
+        foreach ($storedPath in $storedPaths) {
+            $quick = Resolve-XrefPath -Document $doc -Path $storedPath -Detailed
+            if (-not [bool]$quick.verified -and -not [bool]$quick.remote) { $unresolved.Add($storedPath) }
+        }
+        if ($unresolved.Count -gt 0) {
+            $supportFiles = Find-XrefSupportFiles -Document $doc -Paths $unresolved.ToArray()
+        }
     }
 
     if ($action -eq 'list') {

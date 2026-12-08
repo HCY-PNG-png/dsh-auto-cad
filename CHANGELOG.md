@@ -2,6 +2,14 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.38.1 架构附录校验与测试强度（P4.1）
+
+本版是 v0.38.0 之后的收尾小批次（审计 P0–P4 已结案）：把 `docs/architecture.html` 纳入自动校验、强化发版相关测试强度，并统一三个小的行为口径（含一个性能项）。行为限制见 `docs/limits.md` 的 v0.38.1 段落。
+
+- **架构附录自动校验**：`docs/architecture.html` 的版本号、工具数 / core 子集 / 面板路由数 / worker op 数现在与 `package.json`、真实工具表、路由表和 worker dispatch 表逐项比对（纳入 `test-catalog` 离线套件）；页面引用的源码文件必须存在。发版脚本升版本时同步该页面的 4 处版本标记，失败回滚也会一并还原。
+- **测试强度（第二轮复审遗留 3 条）**：`shouldShowPwsh7Notice` 拆出纯函数 `pwsh7NoticeDecision`，在任意机器（含已装 pwsh7 的机器）上都能验证「显式选 5.1 不再提示」，不再被本机 `pwshAvailable` 短路；`test-catalog` 里 4 条发版源码字符串断言改为 `test-release` 的行为断言（仓库不可读/Release 阻塞/跳过 Release 计数/远端 tag 查询告警）；集成测试 3p 增加大小写改名的双向强断言（成功→层名只剩新拼写；被拒→旧名保留且有错误信息），并新增「改名撞已有图层」负路径（plan=`target-exists`、apply 报错、两个图层都不变）。
+- **小行为口径**：`cad_diff` 只有一侧存在的布局，worker 返回的 `totalCount` 从 `0` 改为 `null`（宿主 `cad_diff` 输出仍用 `missingBefore`/`missingAfter` 标记单侧缺失，`reportedCount` 保持 0）；`cad_xref` 先做本地存在性检查，只有本地解析不到才批量调用 findfile（全本地参照的图纸不再每次多跑一次 LISP），支持路径命中时优先采用图纸存储的原始拼写；`cad_clean` 的多段线重复键改为收集后两两归并拼接（去掉单条多段线内的 O(n²) 字符串复制，结果不变）。
+
 ## v0.38.0 审计剩余 25 条收尾（审计 P4）
 
 本版处理审计「修复状态」章列出的最后 25 条待修问题（24 中 + 1 低），至此审计确认问题全部修复。行为变化详见 `docs/limits.md` 的 v0.38.0 段落。

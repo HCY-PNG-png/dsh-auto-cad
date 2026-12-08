@@ -41,9 +41,21 @@ const packagePath = path.join(root, 'package.json')
 const changelogPath = path.join(root, 'CHANGELOG.md')
 
 const readmePath = path.join(root, 'README.md')
+const architecturePath = path.join(root, 'docs', 'architecture.html')
 
 /** Invalid CLI input/config; the CLI reports it verbatim, tests catch it. */
 class UsageError extends Error {}
+
+/**
+ * Failure line for a target whose publisher returned without creating a Release
+ * (for example the remote tag was missing). Empty when the target got a Release
+ * or has no note, so the --no-push / --no-release skips are not counted (H22).
+ * Pure so scripts/test-release.mjs can assert the counting rule directly.
+ */
+function skippedReleaseFailure(target) {
+  if (!target || target.release || !target.note) return ''
+  return `${target.label}：${target.note}`
+}
 
 const isDirectRun = Boolean(process.argv[1])
   && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
@@ -105,6 +117,41 @@ function syncReadmeVersion(targetText) {
     return false
   }
   writeFileSync(readmePath, after)
+  return true
+}
+
+/**
+ * Version markers on the architecture appendix page (docs/architecture.html).
+ * The page is a static HTML map, so its title, header, "关键数字" tag and footer
+ * carry the version by hand; a bump that only touches package.json/README would
+ * leave the appendix advertising the previous version. Pure so it can be tested
+ * without touching the file.
+ */
+function replaceArchitectureVersion(text, targetText) {
+  return text
+    .replace(/(软件架构 · v)[0-9A-Za-z.-]+/, (match, prefix) => prefix + targetText)
+    .replace(/(<p class="meta">\s*<span>v)[0-9A-Za-z.-]+/, (match, prefix) => prefix + targetText)
+    .replace(/(<span class="tag">v)[0-9A-Za-z.-]+/, (match, prefix) => prefix + targetText)
+    .replace(/(<code>dsh-auto-cad<\/code> v)[0-9A-Za-z.-]+/, (match, prefix) => prefix + targetText)
+}
+
+/**
+ * Keep docs/architecture.html in sync with the package version (bump path only;
+ * --current/--resume do not touch version numbers at all).
+ * @returns whether the file was modified.
+ */
+function syncArchitectureVersion(targetText) {
+  if (!existsSync(architecturePath)) {
+    log('  ⚠ 没有 docs/architecture.html，跳过架构文档版本同步')
+    return false
+  }
+  const before = readFileSync(architecturePath, 'utf8')
+  const after = replaceArchitectureVersion(before, targetText)
+  if (after === before) {
+    log('  ⚠ docs/architecture.html 里没有找到版本号标记，跳过同步')
+    return false
+  }
+  writeFileSync(architecturePath, after)
   return true
 }
 
@@ -315,13 +362,13 @@ function listRemotes() {
   return remotes
 }
 
-function remoteHasTag(remote, tagName) {
+function remoteHasTag(remote, tagName, runSh = sh) {
   // "The remote has no such tag" and "the ls-remote query failed" are different
   // results: the old code returned false for both, so a network/credential
   // failure inside the Release step looked like a missing tag and was skipped
   // silently. Only a successful empty listing means "no tag".
   try {
-    return sh('git', ['ls-remote', '--tags', remote, `refs/tags/${tagName}`]).length > 0
+    return runSh('git', ['ls-remote', '--tags', remote, `refs/tags/${tagName}`]).length > 0
   } catch (error) {
     throw new Error(`无法查询远端 ${remote} 的标签 ${tagName}：${error.message}`)
   }
@@ -680,7 +727,7 @@ function printPlan(state) {
   lines.push(`  目标版本 : ${state.targetText}${targetHint}`)
   lines.push(`  分支     : ${state.branch}`)
   if (!FLAGS.resume && !FLAGS.current) {
-    lines.push(`  提交     : chore: ${state.tagName}（提交 package.json + README.md 版本号）`)
+    lines.push(`  提交     : chore: ${state.tagName}（提交 package.json + README.md + docs/architecture.html 版本号）`)
     const marks = readmeVersionMarks()
     const marksText = marks.length > 0 ? [...new Set(marks)].map(mark => `v${mark}`).join(' / ') : '(未找到版本标记)'
     lines.push(`  README   : ${marksText} → v${state.targetText}`)
@@ -986,9 +1033,10 @@ async function publishCnbRelease(target, context) {
  * `runGit` is injectable so scripts/test-release.mjs can assert the rollback
  * sequence without a git repository or real commits.
  */
-function restoreVersionFiles(readmeChanged = false, runGit = git) {
+function restoreVersionFiles(readmeChanged = false, runGit = git, architectureChanged = false) {
   const files = ['package.json']
   if (readmeChanged) files.push('README.md')
+  if (architectureChanged) files.push('docs/architecture.html')
   for (const file of files) {
     try { runGit('reset', '-q', 'HEAD', '--', file) } catch { }
     try { runGit('checkout', '--', file) } catch { }
@@ -1019,6 +1067,7 @@ async function main() {
   // 1. version bump (skipped by --resume / --current) + tests
   let versionBumped = false
   let readmeUpdated = false
+  let architectureUpdated = false
   if (!FLAGS.resume && !FLAGS.current) {
     log(`\n> 更新 package.json：${state.currentText} → ${state.targetText}`)
     const packageText = readFileSync(packagePath, 'utf8')
@@ -1028,6 +1077,11 @@ async function main() {
     versionBumped = true
     log(`> 更新 README.md 版本号 → v${state.targetText}`)
     readmeUpdated = syncReadmeVersion(state.targetText)
+    log(`> 更新 docs/architecture.html 版本号 → v${state.targetText}`)
+    architectureUpdated = syncArchitectureVersion(state.targetText)
+    if (architectureUpdated) {
+      log('  ⚠ docs/architecture-*.png 是静态截图，版本号变化后需要重新渲染（以 docs/architecture.html 为准）')
+    }
   } else if (FLAGS.current) {
     log(`\n> --current：发布已提交的版本 ${state.currentText}，跳过版本改动与提交`)
   } else {
@@ -1039,16 +1093,16 @@ async function main() {
     try {
       npmRun(['test'], { stdio: 'inherit' })
     } catch (error) {
-      if (versionBumped) restoreVersionFiles(readmeUpdated)
-      fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
+      if (versionBumped) restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+      fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
     }
     if (FLAGS.integration) {
       log('> npm run test:integration（需要 AutoCAD）')
       try {
         npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
       } catch (error) {
-        if (versionBumped) restoreVersionFiles(readmeUpdated)
-        fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
+        if (versionBumped) restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+        fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
       }
     }
   }
@@ -1058,6 +1112,7 @@ async function main() {
     try {
       const staged = ['package.json']
       if (readmeUpdated) staged.push('README.md')
+      if (architectureUpdated) staged.push('docs/architecture.html')
       git('add', ...staged)
       git('commit', '-m', `chore: ${tagName}`)
       commitCreated = true
@@ -1066,8 +1121,8 @@ async function main() {
       // bumped package.json in the working tree and the index; restore both so
       // the next run is not blocked by a dirty tree with a version that was
       // never released.
-      restoreVersionFiles(readmeUpdated)
-      fail(`git commit 失败，已还原 package.json${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
+      restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+      fail(`git commit 失败，已还原 package.json${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
     }
   }
 
@@ -1173,8 +1228,9 @@ async function main() {
         // A publisher returns without creating a Release when the remote tag is
         // missing; that skip must be counted as a failure so the summary never
         // claims success without the Release/attachment.
-        if (!target.release && target.note) {
-          failures.push(`${target.label}：${target.note}`)
+        const skippedFailure = skippedReleaseFailure(target)
+        if (skippedFailure) {
+          failures.push(skippedFailure)
           log(`  ✖ ${target.note}`)
         }
       } catch (error) {
@@ -1253,5 +1309,9 @@ export const __test = {
   releaseBody,
   commitSubjects,
   restoreVersionFiles,
+  replaceArchitectureVersion,
+  syncArchitectureVersion,
+  skippedReleaseFailure,
+  remoteHasTag,
   printIssues,
 }

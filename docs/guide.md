@@ -699,4 +699,11 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 面板：工具执行期间缩略图刷新跳过、重跑返回 409。
 - 工具描述为 token 预算做了精简（`cad_file`/`cad_query`），参数信息仍在 schema 中，无行为变化。
 
-> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.0 段落。
+## v0.38.1 行为变化速查（P4.1 收尾）
+
+- `cad_diff`：只有一侧存在的布局，worker 返回的 `totalCount` 为 `null`；宿主输出仍用 `missingBefore`/`missingAfter` 标记单侧缺失。
+- `cad_xref`：先本地解析，只有解析不到才查支持文件搜索路径；命中时用图纸里的原始拼写。
+- `cad_clean`：多段线重复键构建改为两两归并拼接，去掉 O(n²)，结果不变。
+- 附录 `docs/architecture.html` 的版本与工具数/路由数由离线测试自动校验。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.1 段落。

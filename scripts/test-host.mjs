@@ -1544,6 +1544,40 @@ try {
     let noticeInfo = null
     try { noticeInfo = JSON.parse(noticeLine) } catch { noticeInfo = null }
     check('P3 #2: an explicit 5.1 choice suppresses the pwsh7 notice', noticeInfo?.forced === true && noticeInfo?.notice === false, true)
+
+    // The environment probe above is only meaningful on a 5.1-only machine; with
+    // pwsh7 installed `pwshAvailable` alone suppresses the notice, so the old
+    // check passed without proving the explicit choice did anything. Pin the shell
+    // state and assert the decision itself on every machine (P4.1).
+    const noticeBase = {
+      silenced: false,
+      platform: 'win32',
+      engine: 'windows-powershell',
+      forced: false,
+      pwshAvailable: false,
+      powershellExists: true,
+      scriptExists: true,
+      state: null,
+      now: Date.now(),
+    }
+    check('P4.1 notice: a 5.1-only machine is shown the recommendation', __test.pwsh7NoticeDecision(noticeBase), true)
+    check('P4.1 notice: installing pwsh7 suppresses it', __test.pwsh7NoticeDecision({ ...noticeBase, pwshAvailable: true }), false)
+    check('P4.1 notice: an explicit 5.1 choice suppresses it even without pwsh7', __test.pwsh7NoticeDecision({ ...noticeBase, forced: true }), false)
+    check('P4.1 notice: an explicit pwsh7 choice suppresses it', __test.pwsh7NoticeDecision({ ...noticeBase, engine: 'pwsh' }), false)
+    check('P4.1 notice: DSH_AUTO_CAD_NO_PWSH7_NOTICE=1 silences it', __test.pwsh7NoticeDecision({ ...noticeBase, silenced: true }), false)
+    check('P4.1 notice: non-Windows hosts never see it', __test.pwsh7NoticeDecision({ ...noticeBase, platform: 'darwin' }), false)
+    check('P4.1 notice: a missing notice script suppresses it', __test.pwsh7NoticeDecision({ ...noticeBase, scriptExists: false }), false)
+    check('P4.1 notice: a missing PowerShell binary suppresses it', __test.pwsh7NoticeDecision({ ...noticeBase, powershellExists: false }), false)
+    check('P4.1 notice: the "never" marker suppresses it', __test.pwsh7NoticeDecision({ ...noticeBase, state: { state: 'never' } }), false)
+    check('P4.1 notice: a recent reminder is snoozed', __test.pwsh7NoticeDecision({
+      ...noticeBase, state: { state: 'later', shownAt: new Date(noticeBase.now - 1000).toISOString() },
+    }), false)
+    check('P4.1 notice: an expired snooze shows it again', __test.pwsh7NoticeDecision({
+      ...noticeBase, state: { state: 'later', shownAt: new Date(noticeBase.now - 15 * 24 * 60 * 60 * 1000).toISOString() },
+    }), true)
+    check('P4.1 notice: an unreadable marker timestamp shows it', __test.pwsh7NoticeDecision({
+      ...noticeBase, state: { state: 'later', shownAt: 'nope' },
+    }), true)
   }
 
   // ================================================ P4 host items (H1–H8)

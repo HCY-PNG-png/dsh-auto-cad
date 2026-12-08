@@ -526,6 +526,10 @@ async function main() {
 
   console.log('3p. cad_rename plans case-only renames instead of silently skipping them (P3)')
   await request('layer', { action: 'create', layers: [{ name: 'P3CASE' }], dryRun: false })
+  const layerNames = async () => {
+    const list = await request('layer', { action: 'list' })
+    return (list.layers ?? []).map(layer => String(layer.name))
+  }
   const casePlan = await request('rename', { target: 'layers', mapping: { P3CASE: 'p3case' }, dryRun: true })
   const casePlanEntry = Array.isArray(casePlan.plans) ? casePlan.plans.find(plan => plan.from === 'P3CASE') : null
   assert(casePlanEntry && casePlanEntry.status === 'ok', `case-only rename was not planned: ${JSON.stringify(casePlan.plans)}`)
@@ -533,9 +537,33 @@ async function main() {
   const caseApplied = await request('rename', { target: 'layers', mapping: { P3CASE: 'p3case' }, dryRun: false })
   const caseAppliedEntry = Array.isArray(caseApplied.applied) ? caseApplied.applied.find(entry => entry.from === 'P3CASE') : null
   assert(caseAppliedEntry, `case-only rename reported no result: ${JSON.stringify(caseApplied)}`)
-  if (caseAppliedEntry.ok !== true) {
-    console.log(`   (note: AutoCAD refused the case-only layer rename on this build: ${caseAppliedEntry.error})`)
+  // Strong outcome: accepted → the layer exists only under the new spelling;
+  // refused → the old spelling is intact and the failure says why. A silent no-op
+  // is not acceptable in either direction.
+  const namesAfterCase = await layerNames()
+  if (caseAppliedEntry.ok === true) {
+    assert(namesAfterCase.includes('p3case') && !namesAfterCase.includes('P3CASE'),
+      `case-only rename reported ok but the layer set is ${JSON.stringify(namesAfterCase.filter(name => /^p3case$/i.test(name)))}`)
+  } else {
+    assert(String(caseAppliedEntry.error ?? '').length > 0, 'case-only rename was refused without an error message')
+    assert(namesAfterCase.includes('P3CASE') && !namesAfterCase.includes('p3case'),
+      `refused case-only rename changed the layer set: ${JSON.stringify(namesAfterCase.filter(name => /^p3case$/i.test(name)))}`)
+    console.log(`   (note: AutoCAD refused the case-only layer rename on this build: ${caseAppliedEntry.error}; old name kept)`)
   }
+  // Negative path: renaming onto an existing different layer must be rejected in
+  // both the plan and the apply, leaving both layers untouched.
+  await request('layer', { action: 'create', layers: [{ name: 'P3CLASH-A' }, { name: 'P3CLASH-B' }], dryRun: false })
+  const clashPlan = await request('rename', { target: 'layers', mapping: { 'P3CLASH-A': 'P3CLASH-B' }, dryRun: true })
+  const clashPlanEntry = (clashPlan.plans ?? []).find(entry => entry.from === 'P3CLASH-A')
+  assert(clashPlanEntry && clashPlanEntry.status === 'target-exists', `renaming onto an existing layer was planned as ${JSON.stringify(clashPlanEntry)}`)
+  let clashApplyError = ''
+  try {
+    await request('rename', { target: 'layers', mapping: { 'P3CLASH-A': 'P3CLASH-B' }, dryRun: false })
+  } catch (error) { clashApplyError = String(error?.message ?? error) }
+  assert(/problem|target-exists|rename plan/i.test(clashApplyError), `renaming onto an existing layer was not rejected: "${clashApplyError}"`)
+  const namesAfterClash = await layerNames()
+  assert(namesAfterClash.includes('P3CLASH-A') && namesAfterClash.includes('P3CLASH-B'),
+    `the rejected clash rename changed the layer set: ${JSON.stringify(namesAfterClash.filter(name => name.startsWith('P3CLASH')))}`)
 
   console.log('3q. cad_hatch point mode always hatches model space and restores the paper layout (P3)')
   const hatchRect = await request('draw', {

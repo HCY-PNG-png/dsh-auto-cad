@@ -82,12 +82,10 @@ checkTrue('release helper documents both token sources', releaseScript.includes(
 checkTrue('release helper supports a download verification switch', releaseScript.includes('--verify-download') && releaseScript.includes('下载校验失败'))
 checkTrue('release helper can publish the current version', releaseScript.includes('--current') && releaseScript.includes('--current：发布已提交的版本'))
 checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
-// H22: a repository the token cannot read must fail the run, not look like a
-// missing remote tag; skipped Releases must not end in "✅ 发版完成".
-checkTrue('release helper separates repository access from the tag 404', releaseScript.includes('仓库不可读') && releaseScript.includes('远程没有 tag'))
-checkTrue('release helper blocks a run whose Release cannot be created', releaseScript.includes('target.apiError') && releaseScript.includes('无法创建 Release'))
-checkTrue('release helper counts skipped Releases as failures', releaseScript.includes('Release 未创建：没有找到令牌') && releaseScript.includes('failures.push'))
-checkTrue('release helper tells a failed ls-remote apart from a missing tag', releaseScript.includes('remoteTagError') && releaseScript.includes('无法查询远端'))
+// The H22 release-failure rules (repo 404 vs missing tag, blocked Release,
+// counted skips, ls-remote errors) are covered behaviorally in
+// scripts/test-release.mjs against the pure helpers, instead of matching source
+// text here — a refactor would otherwise turn those gates into false alarms.
 // Input validation, rollback and temp-file hygiene.
 checkTrue('release helper rejects an empty --remote=', releaseScript.includes('remoteGiven') && releaseScript.includes('--remote 需要一个远端名'))
 checkTrue('release helper restores package.json when git commit fails', releaseScript.includes('restoreVersionFiles') && releaseScript.includes('git commit 失败'))
@@ -249,6 +247,67 @@ checkTrue('package files list includes dump.lsp', (packageJson.files ?? []).incl
 checkTrue('README mentions dump.lsp', readme.includes('dump.lsp'))
 check('cad-worker.ps1 is ASCII-only', workerBytes.every(byte => byte < 128), true)
 checkTrue('COM describe helpers stay removed from the worker', !workerText.includes('function Describe-Entity'))
+
+// ----------------------------------------- architecture appendix consistency
+// docs/architecture.html is a static architecture map: its version, tool/core/
+// route/op counts and the source files it names drift silently unless something
+// checks them. These gates keep the appendix honest (P4.1).
+const architecturePath = path.join(root, 'docs/architecture.html')
+checkTrue('architecture appendix exists', existsSync(architecturePath))
+const architecture = existsSync(architecturePath) ? readFileSync(architecturePath, 'utf8') : ''
+const collectArchNumbers = patterns => patterns
+  .flatMap(pattern => [...architecture.matchAll(pattern)].map(match => Number(match[1])))
+const toolClaims = collectArchNumbers([
+  /<b>(\d+)<\/b>\s*个\s*<code>cad_\*<\/code>/g,
+  /(?<![\d>])(\d+)\s*个\s*<code>cad_\*<\/code>/g,
+  /<b>(\d+)<\/b><span>个 cad_\* 工具/g,
+  /默认注册\s*<b>(\d+)<\/b>\s*个/g,
+])
+const coreClaims = collectArchNumbers([/core (\d+)/g, /core 子集 (\d+)/g])
+const routeClaims = collectArchNumbers([
+  /<b>(\d+)<\/b>\s*条面板路由/g,
+  /<b>(\d+)<\/b><span>条面板/g,
+  /路由 ×(\d+)/g,
+  /(?<![\d>])(\d+)\s*条路由/g,
+])
+const opClaims = collectArchNumbers([
+  /<b>(\d+)<\/b>\s*个 worker op/g,
+  /<b>(\d+)<\/b><span>个 worker op/g,
+  /(?<![\d>])(\d+)\s*个 op 路由/g,
+])
+// All version markers on the page must equal the package version (the release
+// bump replaces the four known spots; this judges whatever remains).
+const archVersions = [...architecture.matchAll(/v(\d+\.\d+\.\d+)/g)].map(match => match[1])
+check('architecture version markers all exist', archVersions.length >= 4, true)
+check('every architecture version marker matches package.json', archVersions.every(version => version === packageJson.version), true)
+check('every architecture tool count matches the catalog', toolClaims.length >= 3 && toolClaims.every(value => value === tools.length), true)
+check('every architecture core count matches the core toolset', coreClaims.length >= 2 && coreClaims.every(value => value === coreNames.length), true)
+check('every architecture panel route count matches the route table', routeClaims.length >= 3 && routeClaims.every(value => value === __test.panelRoutes().length), true)
+// Worker ops come from the dispatch switch itself (each case is
+// `'op' { $data = Op-Handler`); the looser regex tolerates reformatting and the
+// handler cross-check catches a case that was miscounted (P4.1 review M4).
+const dispatchBody = /function Invoke-CadRequest[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+const dispatchCases = [...dispatchBody.matchAll(/^\s+'([a-z_]+)'\s*\{\s*\$data\s*=\s*(Op-[A-Za-z]+)/gm)]
+const workerOpNames = dispatchCases.map(match => match[1])
+const workerOpHandlers = dispatchCases.map(match => match[2])
+check('the worker dispatch table is discoverable', workerOpNames.length >= 25, true)
+check('the worker dispatch table has unique ops', new Set(workerOpNames).size, workerOpNames.length)
+const missingHandlers = workerOpHandlers.filter(handler => !workerText.includes(`function ${handler}`))
+check('every dispatched worker op has a handler function', missingHandlers.join(','), '')
+check('every architecture worker op count matches the dispatch table', opClaims.length >= 2 && opClaims.every(value => value === workerOpNames.length), true)
+// Every source file the page names must still exist: a renamed or removed file
+// in the map is exactly the "appendix drifted" failure this gate targets.
+const archFileRefs = [...new Set([...architecture.matchAll(/<code>([A-Za-z0-9_./-]+\.(?:js|mjs|ps1|lsp))<\/code>/g)].map(match => match[1]))]
+checkTrue('architecture names the main entry points', architecture.includes('index.js') && architecture.includes('cad-worker.ps1'))
+check('architecture lists several source files', archFileRefs.length >= 3, true)
+const missingArchFiles = archFileRefs.filter(ref => !existsSync(path.join(root, ref)))
+check('architecture only names files that exist', missingArchFiles.join(','), '')
+// Wiring guards for the release helper: syncing a version file without staging
+// it would leave the change behind after a successful release.
+checkTrue('release helper syncs the architecture appendix', releaseScript.includes('syncArchitectureVersion') && releaseScript.includes('architectureUpdated'))
+checkTrue('release helper stages the architecture appendix when synced', releaseScript.includes("if (architectureUpdated) staged.push('docs/architecture.html')"))
+checkTrue('release helper rolls the architecture appendix back on failure', releaseScript.includes('restoreVersionFiles(readmeUpdated, git, architectureUpdated)'))
+checkTrue('the release loop counts skipped Releases through the helper', releaseScript.includes('skippedReleaseFailure(target)'))
 
 // ------------------------------------------------- export_pdf plot engine
 // export_pdf must plot through the -PLOT command: the COM Plot.PlotToFile path

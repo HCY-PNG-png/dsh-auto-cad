@@ -233,6 +233,52 @@ try {
 }
 checkTrue('rollback is best effort when git itself fails', rollbackQuiet)
 
+// A release that also synced docs/architecture.html must roll that file back too
+// (P4.1: the appendix page carries version markers like README).
+const restoreArchCalls = []
+__test.restoreVersionFiles(true, (...args) => { restoreArchCalls.push(args.join(' ')) }, true)
+check(
+  'rollback also restores the architecture appendix when it was synced',
+  restoreArchCalls.join('|'),
+  'reset -q HEAD -- package.json|checkout -- package.json|reset -q HEAD -- README.md|checkout -- README.md|reset -q HEAD -- docs/architecture.html|checkout -- docs/architecture.html',
+)
+
+// ---------------------------------- architecture appendix version sync (P4.1)
+// The appendix page is static HTML; its four version markers must follow a bump.
+const archBefore = '<title>dsh-auto-cad 软件架构 · v0.29.0</title>\n'
+  + '<p class="meta">\n        <span>v0.29.0</span><span>DSH 0.2.2 · Windows</span>\n'
+  + '<div class="card-head"><span class="tag">v0.29.0</span></div>\n'
+  + '<span>数据来源：仓库 <code>dsh-auto-cad</code> v0.29.0（版本与 package.json 同步）源码与文档</span>'
+const archAfter = __test.replaceArchitectureVersion(archBefore, '1.2.3')
+check('architecture sync replaces every version marker', (archAfter.match(/v1\.2\.3/g) ?? []).length, 4)
+check('architecture sync leaves unrelated text alone', archAfter.includes('DSH 0.2.2 · Windows'), true)
+check('architecture sync leaves an already-current page verbatim', __test.replaceArchitectureVersion(archAfter, '1.2.3'), archAfter)
+
+// H22: a skipped Release (publisher returned without creating one) must be counted
+// as a failure; --no-push / --no-release skips must not (behavioral replacement
+// for the source-string assertions that used to live in test-catalog).
+const skipped = __test.skippedReleaseFailure({ label: 'GitHub example/dsh-auto-cad', note: 'Release 未创建：远程没有 tag v1.0.0' })
+check('a skipped Release becomes a failure line', skipped, 'GitHub example/dsh-auto-cad：Release 未创建：远程没有 tag v1.0.0')
+check('a target with a Release is not a failure', __test.skippedReleaseFailure({
+  label: 'GitHub example/dsh-auto-cad', note: 'Release 未创建：x', release: { html_url: 'https://example' },
+}), '')
+check('a target without a note is not a failure', __test.skippedReleaseFailure({ label: 'GitHub example/dsh-auto-cad' }), '')
+check('a target with a Release is not a failure', __test.skippedReleaseFailure({
+  label: 'GitHub example/dsh-auto-cad', note: 'Release 未创建：x', release: { html_url: 'https://example' },
+}), '')
+check('a target without a note is not a failure', __test.skippedReleaseFailure({ label: 'GitHub example/dsh-auto-cad' }), '')
+
+// H22: only a SUCCESSFUL empty `git ls-remote` listing means "the remote has no
+// tag"; a failed query must throw instead of looking like a missing tag.
+check('ls-remote listing a tag means it exists', __test.remoteHasTag('origin', 'v1.0.0', () => '\tabc\trefs/tags/v1.0.0\n'), true)
+check('an empty ls-remote listing means the tag is missing', __test.remoteHasTag('origin', 'v1.0.0', () => ''), false)
+let lsRemoteError = ''
+try {
+  __test.remoteHasTag('origin', 'v1.0.0', () => { throw new Error('network down') })
+} catch (error) { lsRemoteError = String(error?.message ?? error) }
+checkTrue('a failed ls-remote throws with the remote and tag names',
+  /无法查询远端 origin 的标签 v1\.0\.0/.test(lsRemoteError) && /network down/.test(lsRemoteError))
+
 // H22: a repository the token cannot read must stay a blocking, actionable
 // error instead of looking like "the remote has no tag".
 const notFound = __test.repoAccessError({ status: 404, message: 'Not Found' }, 'GitHub example/dsh-auto-cad')
@@ -269,6 +315,16 @@ check('a CHANGELOG section passes the preflight', __test.printIssues(withChangel
 const blockedTarget = { ...withChangelog, targets: [{ kind: 'github', remote: 'origin', label: 'GitHub example/dsh-auto-cad', remoteTag: false, apiError: 'HTTP 404：Not Found' }] }
 check('an unreadable Release target blocks the run', __test.printIssues(blockedTarget, { ...__test.DEFAULT_FLAGS }, silent), false)
 check('--no-release lets a push-only run continue', __test.printIssues(blockedTarget, { ...__test.DEFAULT_FLAGS, noRelease: true }, silent), true)
+
+// A failed `git ls-remote` query is a warning, not a blocker: the run continues
+// (the tag may still exist) instead of reporting "the remote has no tag".
+const remoteTagLines = []
+const remoteTagOk = __test.printIssues({
+  ...withChangelog,
+  targets: [{ kind: 'github', remote: 'origin', label: 'GitHub example/dsh-auto-cad', remoteTag: false, remoteTagError: 'git ls-remote failed' }],
+}, { ...__test.DEFAULT_FLAGS }, line => remoteTagLines.push(line))
+check('a failed remote tag lookup does not block a normal release', remoteTagOk, true)
+checkTrue('a failed remote tag lookup is reported as a warning', remoteTagLines.join('\n').includes('远端标签查询失败'))
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
