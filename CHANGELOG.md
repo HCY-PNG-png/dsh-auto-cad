@@ -2,6 +2,14 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.31 工程化：CI、许可证、出图环境限制记录
+
+- **CI**：新增 `.github/workflows/ci.yml`，在 `windows-latest` 上跑 Node 20/22 的离线测试、`node --check` 与 `cad-worker.ps1` 的 PowerShell AST 解析，避免语法/ASCII/文档预算问题回归。
+- **许可证**：新增 MIT `LICENSE` 文件（`package.json` 原本已声明 `license: MIT`）。
+- **export_pdf 继续延后**：本轮尝试了“已保存图纸在临时副本上出图”和“改用命令行 `-PLOT`（与 cad_batch_plot/cad_preview 同一引擎）”两种方案，但当前 AutoCAD 2026 的 DWG To PDF 打印会卡在「打印作业进度」对话框：PDF 已生成、命令却不返回，后续调用报 `执行环境无效`/`AUTOCAD_BUSY`。为避免把无法验证的代码发出去，保留 v0.30 的 COM 实现，并把该环境现象与处理方式写入 [docs/limits.md](docs/limits.md)。
+- **文档**：已知限制补充「DWG To PDF 卡在打印作业进度时，先关闭该对话框并重启 AutoCAD，再重试；需要完全不动原图时用 cad_batch_plot/cad_package」。
+- **测试**：`scripts/test-catalog.mjs` 增加 LICENSE、CI workflow、MIT 许可证字段的存在性检查。
+
 ## v0.30 可靠性：备份 fail-closed、SECURELOAD 中断恢复
 
 - **备份 fail-closed**：20 处写操作（draw/edit/command/file save/clear/rename/clean/fonts/batch_attr/text/hatch/standard/bom 回写/xref/plot_style/frame/transaction 等）在备份失败时不再 `Warn` 后继续，而是抛出 `backup failed, write aborted`；`New-FileSnapshot` 对非法备份目录、创建目录失败改为抛错（去重/从未保存的图纸仍按“没有可备份的磁盘版本”返回 null）。Host 新增 `BACKUP_FAILED` 错误码。

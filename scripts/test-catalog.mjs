@@ -59,6 +59,9 @@ check('README links the changelog', readme.includes('CHANGELOG.md'), true)
 for (const relative of ['docs/guide.md', 'docs/limits.md', 'CHANGELOG.md']) {
   checkTrue(`docs exist: ${relative}`, existsSync(path.join(root, relative)))
 }
+checkTrue('LICENSE exists', existsSync(path.join(root, 'LICENSE')))
+checkTrue('CI workflow exists', existsSync(path.join(root, '.github/workflows/ci.yml')))
+check('package declares the MIT license', packageJson.license, 'MIT')
 checkTrue('guide documents the query dump cache', readFileSync(path.join(root, 'docs/guide.md'), 'utf8').includes('dump'))
 checkTrue('package files list includes docs', (packageJson.files ?? []).includes('docs'))
 checkTrue('package files list includes CHANGELOG', (packageJson.files ?? []).includes('CHANGELOG.md'))
