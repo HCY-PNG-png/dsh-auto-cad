@@ -1226,24 +1226,51 @@ function stopDialogWatchdog() {
 }
 // An open transaction is one AutoCAD undo mark. Every tool is wrapped at
 // registration so a failed tool rolls back to that mark automatically.
-const TRANSACTION_STATE_PATH = path.join(tmpdir(), `dsh-cad-transaction-${sessionTag}.json`)
+const TRANSACTION_STATE_PREFIX = 'dsh-cad-transaction-'
+const TRANSACTION_STATE_PATH = path.join(tmpdir(), `${TRANSACTION_STATE_PREFIX}${sessionTag}.json`)
 let activeTransaction = null
+/** File the active transaction marker lives in (may belong to another session tag). */
+let activeTransactionPath = TRANSACTION_STATE_PATH
+
+/** Marker payload: the transaction plus who wrote it, so a later Host can tell
+ * whether the owner is still alive after a crash/restart. */
+function transactionStatePayload(tx) {
+  return {
+    ...tx,
+    hostPid: process.pid,
+    sessionTag,
+    at: new Date().toISOString(),
+  }
+}
 
 /** Persist (or clear) the open-transaction marker; returns true on success. */
 function persistTransaction(tx) {
   try {
     if (!tx) {
-      rmSync(TRANSACTION_STATE_PATH, { force: true })
-      return !existsSync(TRANSACTION_STATE_PATH)
+      rmSync(activeTransactionPath, { force: true })
+      return !existsSync(activeTransactionPath)
     }
     // Atomic write: a crash mid-write must not leave a half-parsed JSON marker
     // that the next load would treat as "no orphan" and silently drop.
-    const temporary = `${TRANSACTION_STATE_PATH}.${process.pid}.tmp`
-    writeFileSync(temporary, `${JSON.stringify(tx, null, 2)}\n`, 'utf8')
-    renameSync(temporary, TRANSACTION_STATE_PATH)
+    const temporary = `${activeTransactionPath}.${process.pid}.tmp`
+    writeFileSync(temporary, `${JSON.stringify(transactionStatePayload(tx), null, 2)}\n`, 'utf8')
+    renameSync(temporary, activeTransactionPath)
     return true
   } catch {
     return false
+  }
+}
+
+/** Read one transaction marker file; null when missing or corrupt/not an object. */
+function readTransactionStateFile(filePath) {
+  let text = ''
+  try { text = readFileSync(filePath, 'utf8') } catch { return null }
+  try {
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    return parsed
+  } catch {
+    return null
   }
 }
 
@@ -1254,15 +1281,27 @@ function persistTransaction(tx) {
  */
 function readOrphanTransactionState() {
   if (activeTransaction) return null
-  let text = ''
-  try { text = readFileSync(TRANSACTION_STATE_PATH, 'utf8') } catch { return null }
-  try {
-    const parsed = JSON.parse(text)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-    return parsed
-  } catch {
-    return null
-  }
+  return readTransactionStateFile(TRANSACTION_STATE_PATH)
+}
+
+/** Every `dsh-cad-transaction-<tag>.json` marker in %TEMP% (root injectable for tests). */
+function listTransactionStateFiles(root = tmpdir()) {
+  let names = []
+  try { names = readdirSync(root) } catch { return [] }
+  return names
+    .filter(name => name.startsWith(TRANSACTION_STATE_PREFIX) && name.endsWith('.json'))
+    .map(name => ({
+      name,
+      path: path.join(root, name),
+      tag: name.slice(TRANSACTION_STATE_PREFIX.length, -'.json'.length),
+    }))
+}
+
+function transactionDrawingLabel(tx) {
+  const document = typeof tx?.document === 'string' && tx.document ? tx.document : ''
+  if (document) return document
+  const txPath = typeof tx?.path === 'string' && tx.path ? tx.path : ''
+  return txPath || '(未知图纸)'
 }
 
 /** AutoCAD pid recorded in the cross-session lock file, or null when unknown. */
@@ -1296,6 +1335,17 @@ function orphanTransactionWarning(tx) {
     + '如果图纸状态不符合预期，请检查后手动处理（cad_transaction rollback 或 cad_undo）。'
 }
 
+/** Warning for a dead *other* session's transaction: loaded, never auto-rolled back. */
+function foreignOrphanTransactionWarning(tx) {
+  return `发现上一次会话未提交的事务（图纸 ${transactionDrawingLabel(tx)}），可执行 cad_transaction rollback 或 commit 清理。`
+}
+
+/** Warning for a transaction whose owning DSH process is still alive. */
+function foreignLiveTransactionWarning(tx, hostPid) {
+  return `另一个 DSH 会话（pid ${hostPid}）有未提交事务（图纸 ${transactionDrawingLabel(tx)}），`
+    + '请在该会话中执行 cad_transaction rollback 或 commit。'
+}
+
 /**
  * Roll back the open transaction. On failure the transaction marker is KEPT
  * (in memory and on disk) and the error carries `retryable: true`, so a transient
@@ -1311,6 +1361,7 @@ async function rollbackActiveTransaction(exec) {
     }, exec, 60000)
     activeTransaction = null
     persistTransaction(null)
+    activeTransactionPath = TRANSACTION_STATE_PATH
     return { rolledBack: true, result }
   } catch (error) {
     activeTransaction = tx
@@ -1341,6 +1392,7 @@ async function recoverOrphanedTransaction(exec) {
     return { found: true, recovered: false, reason: 'acad-not-confirmed', transaction: orphan }
   }
   activeTransaction = orphan
+  activeTransactionPath = TRANSACTION_STATE_PATH
   const rollback = await rollbackActiveTransaction(exec)
   if (rollback.rolledBack) {
     console.warn(`[dsh-auto-cad] 已自动回滚上次遗留的事务 ${orphan.id ?? ''}。`)
@@ -1350,6 +1402,72 @@ async function recoverOrphanedTransaction(exec) {
   return { found: true, recovered: false, reason: 'rollback-failed', error: rollback.error, transaction: orphan }
 }
 
+/**
+ * Startup scan of every transaction marker in %TEMP% (audit #56 cross-restart).
+ * - this session's tag: existing policy (auto rollback only when AutoCAD is
+ *   confirmed running);
+ * - another tag whose `hostPid` is gone: load its marker as the active
+ *   transaction so `cad_transaction rollback/commit` can clean it up — never
+ *   auto-rollback, never touch AutoCAD from the scan itself;
+ * - another tag whose `hostPid` is alive: only warn, the owning session must
+ *   handle it (a not-yet-upgraded/live session may not write `hostPid`; such a
+ *   legacy marker is treated as dead so it stays recoverable).
+ * @returns {{own:object, loaded:object|null, warnings:string[]}}
+ */
+async function recoverOrphanedTransactions(exec, options = {}) {
+  const root = typeof options.root === 'string' && options.root ? options.root : tmpdir()
+  const warnings = []
+  const recordWarning = (message) => {
+    warnings.push(message)
+    console.warn(`[dsh-auto-cad] ${message}`)
+  }
+  let own = { found: false, recovered: false }
+  try {
+    own = await recoverOrphanedTransaction(exec)
+  } catch (error) {
+    recordWarning(`上次会话遗留事务恢复失败：${error?.message ?? error}`)
+  }
+  const foreign = []
+  for (const file of listTransactionStateFiles(root)) {
+    if (file.tag === sessionTag) continue
+    const state = readTransactionStateFile(file.path)
+    if (!state) continue
+    const hostPid = Number(state.hostPid)
+    const hasHostPid = Number.isSafeInteger(hostPid) && hostPid > 0
+    // The same Host pid with a different tag means the module was reloaded in
+    // this process: that marker IS ours and is safe to load (the live-owner
+    // warning is about a genuinely different DSH session).
+    const sameProcess = hasHostPid && hostPid === process.pid
+    if (hasHostPid && !sameProcess && isProcessAlive(hostPid)) {
+      recordWarning(foreignLiveTransactionWarning(state, hostPid))
+      continue
+    }
+    const parsedAt = Date.parse(String(state.at ?? ''))
+    foreign.push({ file, state, sameProcess, sortAt: Number.isFinite(parsedAt) ? parsedAt : 0 })
+  }
+  // Most recent orphan first, so cad_transaction works on the drawing the user
+  // touched last when several crashed sessions left markers behind.
+  foreign.sort((a, b) => b.sortAt - a.sortAt)
+  let loaded = null
+  for (const candidate of foreign) {
+    if (activeTransactionPath === candidate.file.path) continue // already loaded by an earlier apply()
+    if (!activeTransaction) {
+      // `foreignOrphan` is in-memory only for the current run: it marks a marker
+      // loaded from ANOTHER session so a later unrelated tool failure never
+      // auto-rollbacks it (only an explicit cad_transaction rollback/commit may).
+      activeTransaction = { ...candidate.state, foreignOrphan: true }
+      activeTransactionPath = candidate.file.path
+      loaded = { path: candidate.file.path, transaction: activeTransaction }
+      recordWarning(candidate.sameProcess
+        ? `发现上一次插件加载未提交的事务（图纸 ${transactionDrawingLabel(candidate.state)}），可执行 cad_transaction rollback 或 commit 清理。`
+        : foreignOrphanTransactionWarning(candidate.state))
+    } else {
+      recordWarning(`发现另一个未提交的事务（图纸 ${transactionDrawingLabel(candidate.state)}，文件 ${candidate.file.name}），已有活动事务，未加载。`)
+    }
+  }
+  return { own, loaded, warnings }
+}
+
 async function withTransactionGuard(tool, args, exec) {
   const workerCallsBefore = workerCallSeq
   try {
@@ -1357,7 +1475,11 @@ async function withTransactionGuard(tool, args, exec) {
     return await tool.execute(args, exec)
   } catch (raw) {
     const error = classifyCadError(raw)
-    if (activeTransaction && tool.name !== 'cad_transaction') {
+    // A transaction loaded from ANOTHER session's marker is never auto-rolled
+    // back by a later unrelated tool failure: only an explicit
+    // cad_transaction rollback/commit may clean it up.
+    const foreignOrphan = activeTransaction?.foreignOrphan === true
+    if (activeTransaction && tool.name !== 'cad_transaction' && !foreignOrphan) {
       const workerTouched = workerCallSeq !== workerCallsBefore
       // A failed READ-ONLY call, or a write tool that failed its host-side
       // argument checks before any worker call, did not touch the drawing:
@@ -2152,10 +2274,28 @@ function panelRecordKey(record) {
   try { return `raw:${JSON.stringify(record)}` } catch { return `raw:${Math.random()}` }
 }
 
-/** Local records first, then the other process's records that are not present yet. */
+/** Parsed `at` timestamp for a panel record, or null when missing/unparseable. */
+function panelRecordTime(record) {
+  const at = record?.at
+  if (typeof at !== 'string' || !at) return null
+  const value = Date.parse(at)
+  return Number.isFinite(value) ? value : null
+}
+
+/**
+ * Merge two panel record lists: dedupe by record key (the local copy wins),
+ * order newest-first by `at`, then apply the storage limit.
+ *
+ * Newest-first ordering (instead of "all local records first") is what keeps a
+ * record another session just wrote when the local list is already at the limit:
+ * truncating a local-first concatenation dropped 5/5 of the other session's
+ * newest records in review. Records without a usable `at` cannot be placed by
+ * time and keep their original order at the tail.
+ */
 function mergePanelRecords(localRecords, remoteRecords, limit) {
-  const out = []
   const seen = new Set()
+  const timed = []
+  const untimed = []
   const all = [
     ...(Array.isArray(localRecords) ? localRecords : []),
     ...(Array.isArray(remoteRecords) ? remoteRecords : []),
@@ -2165,28 +2305,41 @@ function mergePanelRecords(localRecords, remoteRecords, limit) {
     const key = panelRecordKey(record)
     if (seen.has(key)) continue
     seen.add(key)
-    out.push(record)
-    if (out.length >= limit) break
+    const time = panelRecordTime(record)
+    if (time === null) untimed.push(record)
+    else timed.push({ record, time })
   }
-  return out
+  if (timed.length === 0) return untimed.slice(0, limit)
+  // Array#sort is stable, so equal timestamps keep the original (local-first) order.
+  timed.sort((a, b) => b.time - a.time)
+  return [...timed.map(entry => entry.record), ...untimed].slice(0, limit)
 }
 
 function mergePanelState(local, remote) {
   const base = local && typeof local === 'object' ? local : emptyPanelState()
   const other = remote && typeof remote === 'object' ? remote : emptyPanelState()
-  // operations/plots merge by id, but the scalar "current task" is owned by THIS
-  // process: taking a non-null value back from disk would resurrect a task the
-  // user just cleared (cad_workspace forget / panel task delete).
-  const localTask = typeof base.currentTask === 'string' && base.currentTask ? base.currentTask : null
-  const localWorkspace = typeof base.currentWorkspace === 'string' && path.isAbsolute(base.currentWorkspace)
-    ? path.normalize(base.currentWorkspace)
-    : null
+  const normalizeTask = value => (typeof value === 'string' && value ? value : null)
+  const normalizeWorkspace = value => (typeof value === 'string' && path.isAbsolute(value) ? path.normalize(value) : null)
+  const localTask = normalizeTask(base.currentTask)
+  const otherTask = normalizeTask(other.currentTask)
+  // The scalar "current task" is not merged by id: when THIS process has no task
+  // it keeps the value recorded on disk (an empty local value must not erase it).
+  // Once local owns a task, keep local (possibly cleared) values so a
+  // cad_workspace forget is not resurrected by the stale disk copy.
+  const currentTask = localTask ?? otherTask
+  let currentWorkspace = null
+  if (localTask) {
+    currentWorkspace = normalizeWorkspace(base.currentWorkspace)
+      ?? (otherTask === localTask ? normalizeWorkspace(other.currentWorkspace) : null)
+  } else if (otherTask) {
+    currentWorkspace = normalizeWorkspace(other.currentWorkspace)
+  }
   return {
     version: PANEL_STATE_VERSION,
     operations: mergePanelRecords(base.operations, other.operations, PANEL_OPERATION_LIMIT),
     plots: mergePanelRecords(base.plots, other.plots, PANEL_PLOT_LIMIT),
-    currentTask: localTask,
-    currentWorkspace: localTask ? localWorkspace : null,
+    currentTask,
+    currentWorkspace,
   }
 }
 
@@ -2547,10 +2700,24 @@ function panelTaskWorkspace(task, state = panelState) {
 function setPanelCurrentTask(name, workspaceDir = null) {
   try {
     const task = typeof name === 'string' && name.trim() ? name.trim() : null
+    if (!task) {
+      // Clearing has to be forced inside the lock: mergePanelState keeps the
+      // disk value when the local value is empty, so a plain save would
+      // resurrect the task the user just forgot.
+      if (panelState.currentTask === null && panelState.currentWorkspace === null) return
+      panelState.currentTask = null
+      panelState.currentWorkspace = null
+      withPanelStateLock((state) => {
+        state.currentTask = null
+        state.currentWorkspace = null
+        return state
+      })
+      return
+    }
     const workspace = task && typeof workspaceDir === 'string' && path.isAbsolute(workspaceDir)
       ? path.normalize(workspaceDir)
       : null
-    const nextWorkspace = task ? (workspace ?? panelState.currentWorkspace ?? null) : null
+    const nextWorkspace = workspace ?? panelState.currentWorkspace ?? null
     if (panelState.currentTask === task && panelState.currentWorkspace === nextWorkspace) return
     panelState.currentTask = task
     panelState.currentWorkspace = nextWorkspace
@@ -7642,7 +7809,8 @@ const tools = [
       limit: {
         type: 'integer',
         minimum: 1,
-        maximum: 20000,
+        maximum: 1000,
+        description: '最多 1000 条；超出截断（truncated），默认 100。',
       },
       offset: {
         type: 'integer',
@@ -7745,7 +7913,7 @@ const tools = [
         type: 'integer',
         minimum: 5,
         maximum: 90,
-        description: '单条命令的等待上限，默认 20 秒，范围 5-90 秒；整次调用的硬上限是本值再加 15 秒。超过后脚本会发 Esc 取消该命令并报错。',
+        description: '等待上限，默认 20 秒（5-90）；整次硬上限为本值+15 秒，超时 Esc 取消并报错。',
       },      drawing: {
         type: 'string',
         description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
@@ -8329,6 +8497,7 @@ const tools = [
           backup: raw.backup ?? null,
           startedAt: new Date().toISOString(),
         }
+        activeTransactionPath = TRANSACTION_STATE_PATH
         persistTransaction(activeTransaction)
         return {
           ...raw,
@@ -8344,6 +8513,7 @@ const tools = [
       }, exec)
       activeTransaction = null
       persistTransaction(null)
+      activeTransactionPath = TRANSACTION_STATE_PATH
       return {
         ...raw,
         transaction: tx.id,
@@ -9424,7 +9594,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: SYMBOL_TYPES,
-        description: '符号类型，见 enum：roughness/datum/viewArrow/sectionArrow/centerMark/tolerance/centerHole。',
+        description: '符号类型；取值见 enum。',
       },
       position: {
         type: 'array',
@@ -9448,7 +9618,7 @@ const tools = [
       },
       value: {
         type: 'string',
-        description: 'roughness 默认 "Ra 6.3"；tolerance 必填；centerHole 默认 GB/T 4459.5 说明；其它类型只画符号。',
+        description: 'roughness 默认 Ra 6.3；tolerance 必填；centerHole 默认国标；其它只画符号。',
       },
       symbol: {
         type: 'string',
@@ -10907,6 +11077,10 @@ function selectedTools() {
 const TEMP_CLEANUP_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const TEMP_STATE_PREFIX = 'dsh-cad-'
 const TEMP_STATE_EXEMPT = new Set(['dsh-cad-acad.lock'])
+// Transaction markers are NOT swept by age: the startup scan owns them (a crash
+// marker is loaded/warned so the user can rollback or commit it). Deleting one
+// silently at 24h would discard the only recovery pointer.
+const TEMP_STATE_EXEMPT_PREFIXES = [TRANSACTION_STATE_PREFIX]
 
 /**
  * @param {{root?:string, now?:number, maxAgeMs?:number, prefix?:string}} [options]
@@ -10928,6 +11102,7 @@ function cleanupStaleTempState(options = {}) {
   for (const name of names) {
     if (!name.startsWith(prefix)) continue
     if (TEMP_STATE_EXEMPT.has(name.toLowerCase())) continue
+    if (TEMP_STATE_EXEMPT_PREFIXES.some(exemptPrefix => name.startsWith(exemptPrefix))) continue
     const full = path.join(root, name)
     let stat = null
     try { stat = statSync(full) } catch { continue }
@@ -11006,8 +11181,10 @@ export function apply(ctx) {
   // Audit #56: a transaction marker from a previous plugin lifetime means the
   // last session ended with an open undo mark. Warn always; only touch AutoCAD
   // when it is confirmed running (recoverOrphanedTransaction checks the K1 lock).
+  // Cross-restart markers from another session tag are loaded for
+  // cad_transaction only — never auto-rolled back.
   try {
-    const recovery = recoverOrphanedTransaction(null)
+    const recovery = recoverOrphanedTransactions(null)
     if (recovery && typeof recovery.catch === 'function') recovery.catch(() => { /* recovery is best-effort */ })
   } catch { /* best effort */ }
   const environment = probeHostEnvironment()
@@ -11170,7 +11347,9 @@ export const __test = {
   readPanelStateFile,
   mergePanelState,
   mergePanelRecords,
+  panelRecordTime,
   pruneMissingPanelPlots,
+  setPanelCurrentTask,
   acquirePanelStateLock,
   releasePanelStateLock,
   sleepSync,
@@ -11183,11 +11362,25 @@ export const __test = {
   ensureGbTemplatesWithinBudget,
   persistTransaction,
   readOrphanTransactionState,
+  readTransactionStateFile,
+  listTransactionStateFiles,
+  transactionDrawingLabel,
   orphanTransactionWarning,
+  foreignOrphanTransactionWarning,
+  foreignLiveTransactionWarning,
   recoverOrphanedTransaction,
+  recoverOrphanedTransactions,
   rollbackActiveTransaction,
-  transactionStateForTest: () => ({ active: activeTransaction, path: TRANSACTION_STATE_PATH }),
-  setActiveTransactionForTest: (tx) => { activeTransaction = tx ?? null; return activeTransaction },
+  transactionStateForTest: () => ({
+    active: activeTransaction,
+    path: TRANSACTION_STATE_PATH,
+    activePath: activeTransactionPath,
+  }),
+  setActiveTransactionForTest: (tx) => {
+    activeTransaction = tx ?? null
+    activeTransactionPath = TRANSACTION_STATE_PATH
+    return activeTransaction
+  },
   installLifecycleHooks,
   runDispose,
   beginApplyLifecycle,

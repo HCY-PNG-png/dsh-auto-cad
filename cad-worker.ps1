@@ -66,6 +66,34 @@ function Get-SessionStatePath([string]$BaseName) {
     return (Join-Path $env:TEMP ($BaseName + '-' + $script:SessionTag + '.json'))
 }
 
+function Resolve-StateReadPath([string]$OwnPath, [string]$BaseName) {
+    # This session's own state file is preferred. When it does not exist (the host
+    # restarted and got a new sessionTag, or an older plugin version wrote the
+    # file) fall back to the newest file of that base name across sessions, so an
+    # interrupted SECURELOAD/FILEDIA/variable journal is still restored instead of
+    # being silently orphaned in %TEMP%.
+    if (Test-Path -LiteralPath $OwnPath) { return $OwnPath }
+    # Versions before the session tag wrote one fixed file per journal
+    # (dsh-cad-secureload.json, dsh-cad-pending-vars.json, ...): an upgrade must
+    # still restore the value that interrupted call left behind.
+    $legacyPath = Join-Path $env:TEMP ($BaseName + '.json')
+    if (Test-Path -LiteralPath $legacyPath) { return $legacyPath }
+    $candidates = @()
+    try {
+        $candidates = @(Get-ChildItem -LiteralPath $env:TEMP -Filter ($BaseName + '-*.json') -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending)
+    } catch { $candidates = @() }
+    if ($candidates.Count -gt 0) { return $candidates[0].FullName }
+    return ''
+}
+
+function Remove-StateFile([string]$Path) {
+    if (-not $Path) { return }
+    try {
+        if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+    } catch { }
+}
+
 function Set-CadSessionState($Request) {
     $tag = ''
     if ($null -ne $Request) { try { $tag = [string]$Request.sessionTag } catch { $tag = '' } }
@@ -181,6 +209,29 @@ function Enter-AcadLock {
         $script:CadLockOwned = $false
         Warn ('the cross-session AutoCAD lock could not be used: ' + $message)
     }
+}
+
+function Exit-AcadLock {
+    # Release the lock when the request ends, so an idle daemon does not stay
+    # "holder" until its heartbeat expires (which used to make a second session
+    # take the lock over and then reject the original session's next request).
+    if ($script:AllowMultiInstance) { return }
+    if (-not $script:CadLockOwned) { return }
+    try {
+        $existing = Read-CadLockRecord
+        if ($null -ne $existing) {
+            $holderTag = ''
+            try { $holderTag = [string]$existing.sessionTag } catch { $holderTag = '' }
+            $holderPid = 0
+            try { $holderPid = [int]$existing.pid } catch { $holderPid = 0 }
+            # Only delete the file this request owns; another session may have
+            # taken a stale lock over while this request was running.
+            if ($holderTag -eq $script:SessionTag -and $holderPid -eq $PID) {
+                Remove-StateFile $script:CadLockPath
+            }
+        }
+    } catch { }
+    $script:CadLockOwned = $false
 }
 
 function Update-CadLockHeartbeat {
@@ -780,11 +831,24 @@ function Op-Recover {
 # variables set by cad_command are journaled first and restored by the next call.
 
 $script:JournalPath = Join-Path $env:TEMP 'dsh-cad-pending-vars-default.json'
+# The file actually read by Read-Journal: it may be another session's leftover
+# after a host restart, and Clear-Journal must remove exactly that file.
+$script:JournalLoadedPath = ''
 $script:Gbk = [System.Text.Encoding]::GetEncoding(936)
 
 function Read-Journal {
-    if (-not (Test-Path -LiteralPath $script:JournalPath)) { return $null }
-    try { return (Get-Content -LiteralPath $script:JournalPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    $readPath = Resolve-StateReadPath -OwnPath $script:JournalPath -BaseName 'dsh-cad-pending-vars'
+    $script:JournalLoadedPath = ''
+    if (-not $readPath) { return $null }
+    try {
+        $journal = Get-Content -LiteralPath $readPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $script:JournalLoadedPath = $readPath
+        return $journal
+    } catch {
+        Warn ('the pending system-variable journal is unreadable; it was removed: ' + $readPath)
+        Remove-StateFile $readPath
+        return $null
+    }
 }
 
 function Write-Journal {
@@ -803,7 +867,11 @@ function Write-Journal {
 }
 
 function Clear-Journal {
-    if (Test-Path -LiteralPath $script:JournalPath) { Remove-Item -LiteralPath $script:JournalPath -Force -ErrorAction SilentlyContinue }
+    $paths = @()
+    if ($script:JournalLoadedPath) { $paths += $script:JournalLoadedPath }
+    if ($script:JournalPath -ne $script:JournalLoadedPath) { $paths += $script:JournalPath }
+    foreach ($path in $paths) { Remove-StateFile $path }
+    $script:JournalLoadedPath = ''
 }
 
 function Restore-Journal {
@@ -859,6 +927,8 @@ function Restore-Journal {
 # these values are application-wide, not per drawing).
 
 $script:PlotVarJournalPath = Join-Path $env:TEMP 'dsh-cad-plot-vars-default.json'
+# The file actually read by Read-PlotVarJournal (may be a previous session's).
+$script:PlotVarJournalLoadedPath = ''
 $script:PlotVarNames = @('FILEDIA', 'BACKGROUNDPLOT')
 
 function Read-PlotVars {
@@ -873,8 +943,18 @@ function Read-PlotVars {
 }
 
 function Read-PlotVarJournal {
-    if (-not (Test-Path -LiteralPath $script:PlotVarJournalPath)) { return $null }
-    try { return (Get-Content -LiteralPath $script:PlotVarJournalPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    $readPath = Resolve-StateReadPath -OwnPath $script:PlotVarJournalPath -BaseName 'dsh-cad-plot-vars'
+    $script:PlotVarJournalLoadedPath = ''
+    if (-not $readPath) { return $null }
+    try {
+        $journal = Get-Content -LiteralPath $readPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $script:PlotVarJournalLoadedPath = $readPath
+        return $journal
+    } catch {
+        Warn 'the pending plot-settings journal is unreadable; it was removed'
+        Remove-StateFile $readPath
+        return $null
+    }
 }
 
 function Write-PlotVarJournal {
@@ -889,7 +969,11 @@ function Write-PlotVarJournal {
 }
 
 function Clear-PlotVarJournal {
-    if (Test-Path -LiteralPath $script:PlotVarJournalPath) { Remove-Item -LiteralPath $script:PlotVarJournalPath -Force -ErrorAction SilentlyContinue }
+    $paths = @()
+    if ($script:PlotVarJournalLoadedPath) { $paths += $script:PlotVarJournalLoadedPath }
+    if ($script:PlotVarJournalPath -ne $script:PlotVarJournalLoadedPath) { $paths += $script:PlotVarJournalPath }
+    foreach ($path in $paths) { Remove-StateFile $path }
+    $script:PlotVarJournalLoadedPath = ''
 }
 
 function Restore-PlotVarJournal {
@@ -963,14 +1047,26 @@ function Complete-PlotVarJournal {
 # prompt). The next drawing operation checks it, presses Esc once and retries.
 $script:RecoverMarkerPath = Join-Path $env:TEMP 'dsh-cad-recover-needed-default.json'
 
+function Get-RecoverMarkerFiles {
+    $files = @()
+    try {
+        # The pattern also matches the legacy untagged name of older host versions.
+        $files = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-recover-needed*.json' -File -ErrorAction SilentlyContinue)
+    } catch { $files = @() }
+    return $files
+}
+
 function Test-RecoverMarker {
+    # Any marker means an earlier call was aborted while AutoCAD was busy. After a
+    # host restart the marker carries the previous session's tag, so checking only
+    # this session's file would silently skip the recovery.
+    if (@(Get-RecoverMarkerFiles).Count -gt 0) { return $true }
     return (Test-Path -LiteralPath $script:RecoverMarkerPath)
 }
 
 function Clear-RecoverMarker {
-    if (Test-Path -LiteralPath $script:RecoverMarkerPath) {
-        Remove-Item -LiteralPath $script:RecoverMarkerPath -Force -ErrorAction SilentlyContinue
-    }
+    foreach ($file in @(Get-RecoverMarkerFiles)) { Remove-StateFile $file.FullName }
+    Remove-StateFile $script:RecoverMarkerPath
 }
 
 function Invoke-AutoRecovery {
@@ -1333,8 +1429,11 @@ function Test-DxfComplete {
 
 function Restore-SecureLoadJournal {
     param($App)
-    $journal = $script:SecureLoadJournalPath
-    if (-not (Test-Path -LiteralPath $journal)) { return }
+    $ownPath = $script:SecureLoadJournalPath
+    # Prefer this session's file; fall back to a journal left by an earlier DSH
+    # session (host restart gives every session a new sessionTag).
+    $journal = Resolve-StateReadPath -OwnPath $ownPath -BaseName 'dsh-cad-secureload'
+    if (-not $journal) { return }
     try {
         $record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
         $value = [int]$record.value
@@ -1352,8 +1451,12 @@ function Restore-SecureLoadJournal {
             } catch { }
         }
         if ($restored) {
-            Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
-            Warn ('restored SECURELOAD=' + $value + ' after an interrupted LISP call')
+            Remove-StateFile $journal
+            if ($journal -ne $ownPath) {
+                Warn ('restored SECURELOAD=' + $value + ' from a journal left by an earlier session')
+            } else {
+                Warn ('restored SECURELOAD=' + $value + ' after an interrupted LISP call')
+            }
         } else {
             Warn ('could not confirm the SECURELOAD restore; run (setvar "SECURELOAD" ' + $value + ') in AutoCAD')
         }
@@ -1964,6 +2067,24 @@ function Get-EntityDumpFingerprint {
     return ($parts -join '|')
 }
 
+# AutoLISP source is written to a %TEMP% .lsp file as GBK (the AutoCAD ANSI code
+# page). A drawing path containing characters CP936 cannot encode (emoji, Korean,
+# ...) would reach dump.lsp/review.lsp as '?', the document lookup would fail, and
+# every dump-based tool (query/edit filter/layer move/dim list/bench) would stop
+# working on that drawing. Fall back to the active drawing in that case by passing
+# an empty dsh-docname.
+function Get-LispDocName([string]$FullName) {
+    $docName = [string]$FullName
+    if (-not $docName) { return '' }
+    $stable = ''
+    try { $stable = $script:Gbk.GetString($script:Gbk.GetBytes($docName)) } catch { return '' }
+    if ($stable -ne $docName) {
+        Warn ('the drawing path contains characters the AutoCAD ANSI code page (GBK) cannot represent, so the entity dump uses the active drawing instead: ' + $docName)
+        return ''
+    }
+    return $docName
+}
+
 function Invoke-EntityDump {
     param($Document, [string]$Layout)
     $scriptPath = Join-Path $PSScriptRoot 'dump.lsp'
@@ -1982,6 +2103,7 @@ function Invoke-EntityDump {
         # drawing) falls back to ActiveDocument inside dump.lsp.
         $docName = ''
         try { $docName = [string](Com -TimeoutMs 5000 -Block { $Document.FullName }).Value } catch { $docName = '' }
+        $docName = Get-LispDocName $docName
         $safeDocName = $docName.Replace('\', '/').Replace('"', '\"')
         $prelude = '(setq dsh-layout "' + $safeLayout + '" dsh-out "' + $safeOut + '" dsh-docname "' + $safeDocName + '")' + [string][char]10
         $invoke = Invoke-LispCode -Document $Document -Code ($prelude + $body) -TimeoutMs 60000
@@ -4648,6 +4770,11 @@ function Op-Layer {
                 $text = ([string]$handle).Trim()
                 if ($text) { $null = $handles.Add($text) }
             }
+            # An explicitly empty handles array must not silently mean "all
+            # entities on the source layer" (K5: an empty array never falls back).
+            if ($handles.Count -eq 0) {
+                throw 'handles was empty; pass at least one handle, or omit handles to move every entity on the source layer'
+            }
         }
         $layoutName = 'Model'
         if ($a.layout -and ([string]$a.layout).Trim()) { $layoutName = ([string]$a.layout).Trim() }
@@ -4731,8 +4858,10 @@ function Op-Layer {
                 # to pass createMissing=true (K/B-1), because a typo used to add a
                 # new layer instead of reporting the mistake.
                 if ($dryRun) {
-                    $record.wouldCreate = [bool]$createMissing
-                    if (-not $createMissing -and $action -eq 'update') { $errors.Add('layer does not exist (pass createMissing=true to create it)') }
+                    # A dry run must predict what the real run does: create always
+                    # creates, update only with createMissing=true.
+                    $record.wouldCreate = (($action -eq 'create') -or $createMissing)
+                    if (-not $record.wouldCreate -and $action -eq 'update') { $errors.Add('layer does not exist (pass createMissing=true to create it)') }
                 } elseif ($action -eq 'update' -and -not $createMissing) {
                     $errors.Add('layer does not exist (pass createMissing=true to create it)')
                 } else {
@@ -5064,6 +5193,7 @@ function Op-Review {
         # drawing) falls back to ActiveDocument inside review.lsp.
         $docName = ''
         try { $docName = [string](Com -TimeoutMs 5000 -Block { $doc.FullName }).Value } catch { $docName = '' }
+        $docName = Get-LispDocName $docName
         $safeDocName = $docName.Replace('\', '/').Replace('"', '\"')
         $prelude = '(setq dsh-layout "' + $safeLayout + '" dsh-out "' + $safeOut + '" dsh-docname "' + $safeDocName + '")' + [string][char]10
         $code = $prelude + $body
@@ -9815,6 +9945,36 @@ function Get-TextScanCode {
           (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") "\t"
           (dsh-t-esc *dsh-t-val*) "\n"))))
     (setq *dsh-t-i* (1+ *dsh-t-i*)))
+  ;; Attribute values are sub-entities of an INSERT and are never returned by
+  ;; ssget, so walk each INSERT's entnext chain and append them with the same six
+  ;; columns as TEXT/MTEXT rows (handle type layer height style text). The first
+  ;; loop cannot see sub-entities, so no row is emitted twice.
+  (setq *dsh-t-i* 0)
+  (while (< *dsh-t-i* *dsh-t-n*)
+    (setq *dsh-t-e* (ssname *dsh-t-ss* *dsh-t-i*))
+    (setq *dsh-t-ed* (entget *dsh-t-e*))
+    (if (and *dsh-t-ed*
+             (= (cdr (assoc 0 *dsh-t-ed*)) "INSERT")
+             (assoc 66 *dsh-t-ed*)
+             (= 1 (cdr (assoc 66 *dsh-t-ed*))))
+      (progn
+        (setq *dsh-t-at* (entnext *dsh-t-e*))
+        (while (and *dsh-t-at*
+                    (setq *dsh-t-aed* (entget *dsh-t-at*))
+                    (/= (cdr (assoc 0 *dsh-t-aed*)) "SEQEND"))
+          (if (= (cdr (assoc 0 *dsh-t-aed*)) "ATTRIB")
+            (progn
+              (setq *dsh-t-val* (cdr (assoc 1 *dsh-t-aed*)))
+              (if (null *dsh-t-val*) (setq *dsh-t-val* ""))
+              (setq *dsh-t-h* (cdr (assoc 40 *dsh-t-aed*)))
+              (setq *dsh-t-sty* (cdr (assoc 7 *dsh-t-aed*)))
+              (setq *dsh-t-out* (strcat *dsh-t-out*
+                (cdr (assoc 5 *dsh-t-aed*)) "\t" "ATTRIB" "\t" (cdr (assoc 8 *dsh-t-aed*)) "\t"
+                (if *dsh-t-h* (rtos *dsh-t-h* 2 4) "") "\t"
+                (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") "\t"
+                (dsh-t-esc *dsh-t-val*) "\n"))))
+          (setq *dsh-t-at* (entnext *dsh-t-at*)))))
+    (setq *dsh-t-i* (1+ *dsh-t-i*)))
   *dsh-t-out*)
 '@
 }
@@ -11765,6 +11925,10 @@ function Invoke-CadRequest {
             statement = ("$($_.InvocationInfo.Line)").Trim()
             warnings = $script:Warnings.ToArray()
         }
+    } finally {
+        # Release the cross-session lock for every request (success, error or
+        # exception); the bypass mode leaves the lock file untouched.
+        Exit-AcadLock
     }
 }
 

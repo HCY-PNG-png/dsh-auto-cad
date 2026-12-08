@@ -14,7 +14,7 @@
  *
  * The fake worker logs every request it receives; assertions inspect that log.
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -201,6 +201,8 @@ try {
 }
 
 const exec = { signal: undefined }
+// Long-lived helper processes started by tests (e.g. a "live other session" pid).
+const liveProbes = []
 async function runTool(name, args) {
   return internals.runTool(internals.findTool(name), args, exec)
 }
@@ -523,6 +525,39 @@ try {
   check('A2: takeover removes the stale lock', existsSync(panelPaths.lock), false)
   const takeoverDisk = JSON.parse(readFileSync(panelPaths.state, 'utf8'))
   checkTrue('A2: takeover keeps both sessions records', ['takeover-op', 'remote-op'].every(id => takeoverDisk.operations.some(record => record.id === id)))
+  // Review fix 1: a full local history must not squeeze out the other session's
+  // newest records when the state file is merged and rewritten.
+  const capAtBase = Date.parse('2026-02-01T00:00:00.000Z')
+  const capLocalOps = Array.from({ length: 100 }, (_, index) => ({
+    id: `cap-local-${index}`,
+    at: new Date(capAtBase + index * 1000).toISOString(),
+    tool: 'cad_query',
+  }))
+  const capRemoteOps = Array.from({ length: 5 }, (_, index) => ({
+    id: `cap-remote-${index}`,
+    at: new Date(capAtBase + 200000 + index * 1000).toISOString(),
+    tool: 'cad_query',
+  }))
+  writeFileSync(panelPaths.state, JSON.stringify({
+    version: 1,
+    operations: [...capLocalOps.slice(0, 95), ...capRemoteOps],
+    plots: [],
+    currentTask: null,
+    currentWorkspace: null,
+  }), 'utf8')
+  const capPanel = internals.panelStateForTest()
+  capPanel.operations = capLocalOps.slice()
+  capPanel.plots = []
+  check('A2(1): a full-history save succeeds', internals.savePanelState(), true)
+  const capDisk = JSON.parse(readFileSync(panelPaths.state, 'utf8'))
+  check('A2(1): merged save keeps the 100-record cap', capDisk.operations.length, 100)
+  check('A2(1): merged save keeps all 5 newest foreign records', capRemoteOps.every(record => capDisk.operations.some(item => item.id === record.id)), true)
+  check('A2(1): newest record is written first', capDisk.operations[0].id, 'cap-remote-4')
+  // Forgetting the current task must still clear it despite the disk fallback.
+  internals.setPanelCurrentTask('要忘记的任务', tempDir)
+  internals.setPanelCurrentTask(null)
+  const forgotDisk = JSON.parse(readFileSync(panelPaths.state, 'utf8'))
+  check('A2(1): forgetting the current task persists null', forgotDisk.currentTask, null)
   // pruneMissingPanelPlots only drops plots whose file is really gone.
   const prunedFile = path.join(tempDir, 'plot-prune-exists.png')
   writeFileSync(prunedFile, 'png', 'ascii')
@@ -632,12 +667,112 @@ try {
   } finally {
     delete process.env.DSH_AUTO_CAD_NO_BACKUP
   }
+
+  // ------------------- cross-restart transaction orphan scan (audit #56 host)
+  const ownProbe = { id: 'tx-own-probe', document: 'probe.dwg' }
+  internals.setActiveTransactionForTest(ownProbe)
+  internals.persistTransaction(ownProbe)
+  const persistedOwn = JSON.parse(readFileSync(txPath, 'utf8'))
+  check('A2(2): persisted marker records the host pid', persistedOwn.hostPid, process.pid)
+  check('A2(2): persisted marker records the session tag', persistedOwn.sessionTag, internals.sessionTag())
+  checkTrue('A2(2): persisted marker records a timestamp', Number.isFinite(Date.parse(String(persistedOwn.at ?? ''))))
+  internals.setActiveTransactionForTest(null)
+  internals.persistTransaction(null)
+  // A dead owner's marker is loaded for cad_transaction; a live owner's marker is
+  // only reported (never auto-rolled back).
+  const orphanRoot = path.join(tempDir, 'transaction-orphans')
+  mkdirSync(orphanRoot, { recursive: true })
+  const deadPid = spawnSync(process.execPath, ['-e', ''], {}).pid
+  check('A2(2): the probe pid is really gone', internals.isProcessAlive(deadPid), false)
+  const deadMarker = path.join(orphanRoot, 'dsh-cad-transaction-dead00dead00.json')
+  writeFileSync(deadMarker, JSON.stringify({
+    id: 'tx-dead',
+    document: '上次崩溃.dwg',
+    hostPid: deadPid,
+    sessionTag: 'dead00dead00',
+    at: '2026-01-02T00:00:00.000Z',
+  }), 'utf8')
+  const liveMarker = path.join(orphanRoot, 'dsh-cad-transaction-1ive0011ve00.json')
+  // A genuinely different, still-running process plays "another DSH session".
+  const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' })
+  liveProbes.push(liveChild)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  check('A2(2): the live probe process is alive', internals.isProcessAlive(liveChild.pid), true)
+  writeFileSync(liveMarker, JSON.stringify({
+    id: 'tx-live',
+    document: '另一会话.dwg',
+    hostPid: liveChild.pid,
+    sessionTag: '1ive0011ve00',
+    at: '2026-01-03T00:00:00.000Z',
+  }), 'utf8')
+  const warnBeforeScan = console.warn
+  let scanWarnings = ''
+  console.warn = (...args) => { scanWarnings += `${args.join(' ')}\n` }
+  let foreignScan = null
+  try {
+    foreignScan = await internals.recoverOrphanedTransactions(exec, { root: orphanRoot })
+  } finally {
+    console.warn = warnBeforeScan
+  }
+  check('A2(2): dead-session transaction is loaded', foreignScan.loaded?.transaction?.id, 'tx-dead')
+  check('A2(2): loaded transaction becomes the active transaction', internals.transactionStateForTest().active?.id, 'tx-dead')
+  checkTrue('A2(2): dead-owner warning is Chinese and actionable', /发现上一次会话未提交的事务（图纸 上次崩溃\.dwg）/.test(scanWarnings) && /cad_transaction rollback 或 commit/.test(scanWarnings))
+  checkTrue('A2(2): live-owner transaction is only warned about', new RegExp(`另一个 DSH 会话（pid ${liveChild.pid}）有未提交事务`).test(scanWarnings))
+  check('A2(2): live-owner transaction is not loaded', internals.transactionStateForTest().active?.id !== 'tx-live', true)
+  const cleanedOrphan = await runTool('cad_transaction', { action: 'commit' })
+  check('A2(2): cad_transaction commits the loaded orphan', cleanedOrphan.transaction, 'tx-dead')
+  check('A2(2): cleaning the orphan deletes its marker file', existsSync(deadMarker), false)
+  check('A2(2): active transaction is cleared after cleanup', internals.transactionStateForTest().active, null)
+  checkTrue('A2(2): live-owner marker is left for its own session', existsSync(liveMarker))
+  rmSync(orphanRoot, { recursive: true, force: true })
+  // Same Host pid but a different tag = a module reload inside this process; that
+  // marker is ours and is loaded instead of being reported as another session.
+  const reloadRoot = path.join(tempDir, 'transaction-reload')
+  mkdirSync(reloadRoot, { recursive: true })
+  const reloadMarker = path.join(reloadRoot, 'dsh-cad-transaction-0ld0reload0.json')
+  writeFileSync(reloadMarker, JSON.stringify({
+    id: 'tx-reload',
+    document: 'reload.dwg',
+    hostPid: process.pid,
+    sessionTag: '0ld0reload0',
+    at: '2026-01-04T00:00:00.000Z',
+  }), 'utf8')
+  let reloadWarnings = ''
+  console.warn = (...args) => { reloadWarnings += `${args.join(' ')}\n` }
+  let reloadScan = null
+  try {
+    reloadScan = await internals.recoverOrphanedTransactions(exec, { root: reloadRoot })
+  } finally {
+    console.warn = warnBeforeScan
+  }
+  check('A2(2): same-process reload marker is loaded', reloadScan.loaded?.transaction?.id, 'tx-reload')
+  checkTrue('A2(2): reload warning names the previous plugin load', /上一次插件加载未提交的事务/.test(reloadWarnings))
+  // A loaded foreign transaction must not be auto-rolled-back by an unrelated
+  // failing write tool; only an explicit cad_transaction may clean it up.
+  clearLog()
+  const foreignFailDwg = makeDwg('FAIL_OPEN-FOREIGN.dwg')
+  let foreignFailure = ''
+  try {
+    await runTool('cad_file', { action: 'open', path: foreignFailDwg })
+  } catch (error) {
+    foreignFailure = String(error?.message ?? error)
+  }
+  checkTrue('A2(2): failing write tool still reports its own error', /simulated open failure/.test(foreignFailure))
+  check('A2(2): foreign transaction is not auto-rolled back', requestsOf(readLog(), 'transaction').length, 0)
+  check('A2(2): error does not claim an automatic rollback', /事务已自动回滚/.test(foreignFailure), false)
+  internals.setActiveTransactionForTest(null)
+  internals.persistTransaction(null)
+  rmSync(reloadRoot, { recursive: true, force: true })
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)
 } finally {
   process.chdir(originalCwd)
+  for (const child of liveProbes) { try { child.kill() } catch { /* best effort */ } }
   try { internals?.stopDaemon() } catch { /* best effort */ }
+  // Never leave a transaction marker behind for the next test run / session.
+  try { internals?.setActiveTransactionForTest(null) } catch { /* best effort */ }
+  try { internals?.persistTransaction(null) } catch { /* best effort */ }
   await new Promise(resolve => setTimeout(resolve, 400))
   delete process.env.DSH_AUTO_CAD_WORKER
   delete process.env.DSH_FAKE_LOG

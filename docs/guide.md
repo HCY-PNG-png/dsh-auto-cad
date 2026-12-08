@@ -659,7 +659,7 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - **属性与旧式多段线**：`cad_query what="text"` 能搜到块属性（ATTRIB）文字；`what="entities"/"count"` 不含属性行（新增 `attributeCount`）；`cad_inspect` 新增 `attributes`（最多 200 条）。旧式 `POLYLINE`（2D/3D）返回 `points`/`vertexCount`。
 - **面板**：面板接口需要会话 token（页面自动带，无需用户操作）；只有 `127.0.0.1`/`localhost`/`[::1]` 能访问面板接口；绝对路径输出到任务根外的文件不在面板预览（记录仍保留）；删除任务时若输出目录已不存在会明确提示"记录已移除，但输出文件未删除"。
 - `cad_connect.acadPath`：必须是 `acad.exe` 的完整路径，脚本/其它 exe 会被拒绝。
-- **多实例**：默认只允许一个 DSH 会话驱动 AutoCAD，第二个会话收到 `AUTOCAD_LOCKED`；确需并行设 `DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1`（风险自担）。面板历史用文件锁合并，两个会话的记录都会保留。
+- **多实例**：默认只允许一个 DSH 会话在同一时刻驱动 AutoCAD（锁只在单次调用期间持有，空闲时会话之间可以正常接管）；调用进行中时另一个会话会收到 `AUTOCAD_LOCKED`，等它结束再重试即可。确需并行设 `DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1`（风险自担）。面板历史用文件锁按时间合并，两个会话的记录都会保留；Host 重启后 `%TEMP%` 里中断留下的状态文件（SECURELOAD/FILEDIA/变量/事务）会自动恢复或提示。
 - **事务与预算**：`cad_transaction` 回滚/提交失败会保留事务供重试；每次调用的总时长受工具超时预算约束，预算不足时会跳过 GB 模板安装或跳过 AUTOCAD_BUSY 的额外重试（给 warning）。
 - **请求数**：`cad_batch_plot` 模型模式一次最多 500 张、layouts 模式最多 200 页；`cad_package` 一次最多 500 张。
 - **临时文件**：加载时清理 `%TEMP%` 里超过 24 小时的 `dsh-cad-*`（`DSH_AUTO_CAD_NO_TEMP_CLEANUP=1` 可关闭）；PDF 预览缓存有数量/字节上限；`cad_package` 的 zip 有单文件/整包/条目数上限。

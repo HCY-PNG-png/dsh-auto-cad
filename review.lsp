@@ -345,6 +345,28 @@
 (if (not (= (type dsh-layout) 'STR))
   (error "layout name must be a string")
 )
+
+;; The worker passes the drawing FullName it resolved through COM
+;; (`dsh-docname`, forward slashes). ssget can only see the active document, so
+;; verify it still matches before analysing: a user switching drawings mid-call
+;; would otherwise make cad_inspect/cad_diff silently analyse the wrong drawing
+;; (dump.lsp resolves the document explicitly; review cannot). An empty value
+;; (unsaved drawing / old worker) skips the check.
+(defun dsh-active-fullname (/ doc value)
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
+  (setq value (vl-catch-all-apply 'vla-get-FullName (list doc)))
+  (if (or (vl-catch-all-error-p value) (null value)) "" value)
+)
+(if (and dsh-docname (/= dsh-docname ""))
+  (progn
+    (setq *dsh-wanted* (strcase dsh-docname))
+    (setq *dsh-active* (strcase (vl-string-translate "\\" "/" (dsh-active-fullname))))
+    (if (/= *dsh-wanted* *dsh-active*)
+      (error (strcat "review document changed: the active drawing is " (dsh-active-fullname) ", not " dsh-docname "; switch back to it and retry"))
+    )
+  )
+)
+
 (setq *dsh-canonical-layout* (dsh-layout-name dsh-layout))
 (if (null *dsh-canonical-layout*)
   (error (strcat "layout not found: " dsh-layout))

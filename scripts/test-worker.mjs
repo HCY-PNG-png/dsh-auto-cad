@@ -103,16 +103,29 @@ function assert(condition, message) {
 async function main() {
   console.log('1. connect/start AutoCAD')
   await request('connect', { start: true, visible: true }, 240000)
-  // K1: the cross-session lock file is written for this test session (unless the
-  // multi-instance bypass is active, in which case the worker only warns).
-  if (process.env.DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE !== '1') {
-    const lockPath = path.join(os.tmpdir(), 'dsh-cad-acad.lock')
-    assert(existsSync(lockPath), 'worker did not write the cross-session lock file')
-    const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-    assert(lock.sessionTag === SESSION_TAG, `lock sessionTag is ${lock.sessionTag}`)
-    assert(Number(lock.pid) > 0, 'lock has no owner pid')
-  } else {
+  // K1: the cross-session lock is released when a request finishes, so an idle
+  // worker must not keep the lock file. If a concurrent session grabbed it in
+  // this window, it must belong to a live process (otherwise it is a stale file
+  // the worker would take over); the next request below would then report
+  // AUTOCAD_LOCKED, which means another DSH session is driving AutoCAD during the
+  // integration test (a test-environment precondition failure).
+  if (process.env.DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE === '1') {
     console.log('   (note: DSH_AUTO_CAD_ALLOW_MULTI_INSTANCE=1, lock check skipped)')
+  } else {
+    const lockPath = path.join(os.tmpdir(), 'dsh-cad-acad.lock')
+    if (existsSync(lockPath)) {
+      let lock = null
+      try { lock = JSON.parse(readFileSync(lockPath, 'utf8')) } catch { lock = null }
+      assert(lock && typeof lock === 'object', 'leftover lock file is unreadable')
+      const ownerAlive = lock.sessionTag === SESSION_TAG || (() => {
+        try { process.kill(Number(lock.pid), 0); return true } catch { return false }
+      })()
+      assert(ownerAlive, `leftover lock belongs to a dead process: ${JSON.stringify(lock)}`)
+      console.log(`   (note: lock file still present after connect (sessionTag ${lock.sessionTag}); it must not block the next request)`)
+    }
+    let lockBlocked = ''
+    try { await request('status', {}) } catch (error) { lockBlocked = String(error?.message ?? error) }
+    assert(!/AUTOCAD_LOCKED_BY_OTHER_SESSION/.test(lockBlocked), `the lock left by this session blocks the next request: ${lockBlocked}`)
   }
 
   console.log('2. create a temporary drawing and draw entities')

@@ -637,7 +637,7 @@ try {
   check('A1: cad_draw entities maxItems 1000', toolSchemas.cad_draw.properties.entities.maxItems, 1000)
   check('A1: cad_draw entities minItems 1', toolSchemas.cad_draw.properties.entities.minItems, 1)
   check('A1: cad_query handles maxItems 500', toolSchemas.cad_query.properties.handles.maxItems, 500)
-  check('A1: cad_query limit range', `${toolSchemas.cad_query.properties.limit.minimum}/${toolSchemas.cad_query.properties.limit.maximum}`, '1/20000')
+  check('A1: cad_query limit range', `${toolSchemas.cad_query.properties.limit.minimum}/${toolSchemas.cad_query.properties.limit.maximum}`, '1/1000')
   check('A1: cad_query offset minimum 0', toolSchemas.cad_query.properties.offset.minimum, 0)
   check('A1: cad_edit handles maxItems 500', toolSchemas.cad_edit.properties.handles.maxItems, 500)
   check('A1: cad_diff tolerance range', `${toolSchemas.cad_diff.properties.tolerance.minimum}/${toolSchemas.cad_diff.properties.tolerance.maximum}`, '0/1000')
@@ -1144,11 +1144,15 @@ try {
   seedTempEntry('dsh-cad-old-file.json', oldStamp)
   seedTempEntry('dsh-cad-fresh.txt', freshStamp)
   seedTempEntry('dsh-cad-acad.lock', oldStamp)
+  // Transaction markers are owned by the startup scan, not the age sweep: a
+  // crash marker is the only recovery pointer and must never be deleted by age.
+  seedTempEntry('dsh-cad-transaction-abc123abc123.json', oldStamp)
   seedTempEntry('unrelated-old.txt', oldStamp)
   const sweep = __test.cleanupStaleTempState({ root: sweepRoot })
   check('A2: startup cleanup removes only stale dsh-cad entries', sweep.removed.sort().join(','), 'dsh-cad-old-dir,dsh-cad-old-file.json')
   check('A2: startup cleanup keeps fresh files', existsSync(path.join(sweepRoot, 'dsh-cad-fresh.txt')), true)
   check('A2: startup cleanup never touches the AutoCAD lock', existsSync(path.join(sweepRoot, 'dsh-cad-acad.lock')), true)
+  check('A2: startup cleanup never deletes transaction markers', existsSync(path.join(sweepRoot, 'dsh-cad-transaction-abc123abc123.json')), true)
   check('A2: startup cleanup ignores unrelated temp files', existsSync(path.join(sweepRoot, 'unrelated-old.txt')), true)
   const disabledFile = seedTempEntry('dsh-cad-old-disabled.txt', oldStamp)
   process.env.DSH_AUTO_CAD_NO_TEMP_CLEANUP = '1'
@@ -1252,36 +1256,66 @@ try {
   // ------------------------------------- panel-state merge (pure, multi-process)
   {
     const remoteWorkspace = path.join(zipWs, 'remote-ws')
+    // Review fix 1: records are ordered by `at`; records without `at` exercise
+    // the "unknown time → original order" fallback.
     const localState = {
       version: 1,
-      operations: [{ id: 'l1', at: 'local-1' }, { id: 'l2', at: 'local-2' }],
+      operations: [{ id: 'l1' }, { id: 'l2' }],
       plots: [{ id: 'lp1', path: 'local.png' }],
       currentTask: '本地任务',
       currentWorkspace: null,
     }
     const remoteState = {
       version: 1,
-      operations: [{ id: 'r1', at: 'remote-1' }, { id: 'l1', at: 'local-1' }],
+      operations: [{ id: 'r1' }, { id: 'l1' }],
       plots: [{ id: 'rp1', path: 'remote.png' }, { id: 'lp1', path: 'local.png' }],
       currentTask: '远端任务',
       currentWorkspace: remoteWorkspace,
     }
     const merged = __test.mergePanelState(localState, remoteState)
-    check('A2: merge keeps local records first', merged.operations.map(record => record.id).join(','), 'l1,l2,r1')
+    check('A2: merge keeps the original order when times are unknown', merged.operations.map(record => record.id).join(','), 'l1,l2,r1')
     check('A2: merge keeps remote-unique plot records', merged.plots.map(record => record.id).join(','), 'lp1,rp1')
     check('A2: merge dedupes records by id', merged.operations.length, 3)
     check('A2: merge prefers the local current task', merged.currentTask, '本地任务')
     check('A2: merge does not invent a workspace for the local task', merged.currentWorkspace, null)
-    const clearedMerge = __test.mergePanelState({
-      version: 1,
-      operations: [],
-      plots: [],
-      currentTask: null,
-      currentWorkspace: null,
-    }, remoteState)
-    check('A2: merge does not resurrect a cleared current task', clearedMerge.currentTask, null)
-    check('A2: cleared task state also clears the workspace', clearedMerge.currentWorkspace, null)
+    // Review fix 1: another session's newest records must survive the storage
+    // limit even when the local list is already full (5/5 used to be dropped).
+    const atBase = Date.parse('2026-01-01T00:00:00.000Z')
+    const localFull = Array.from({ length: 100 }, (_, index) => ({ id: `local-${index}`, at: new Date(atBase + index * 1000).toISOString() }))
+    const remoteFresh = Array.from({ length: 5 }, (_, index) => ({ id: `remote-${index}`, at: new Date(atBase + 200000 + index * 1000).toISOString() }))
+    const cappedMerge = __test.mergePanelState(
+      { version: 1, operations: localFull, plots: [], currentTask: null, currentWorkspace: null },
+      { version: 1, operations: remoteFresh, plots: [], currentTask: null, currentWorkspace: null },
+    )
+    check('A2(1): capped merge keeps 100 records', cappedMerge.operations.length, 100)
+    check('A2(1): capped merge keeps all 5 newest foreign records', remoteFresh.every(record => cappedMerge.operations.some(item => item.id === record.id)), true)
+    check('A2(1): capped merge orders newest first', cappedMerge.operations[0].id, 'remote-4')
+    check('A2(1): capped merge drops the oldest local records', cappedMerge.operations.some(record => record.id === 'local-0'), false)
+    // Dedupe keeps the local copy; records without `at` fall back to their order.
+    const dedupedMerge = __test.mergePanelRecords(
+      [{ id: 'same', at: '2026-01-01T00:00:10.000Z', source: 'local' }],
+      [{ id: 'same', at: '2026-01-02T00:00:00.000Z', source: 'remote' }],
+      10,
+    )
+    check('A2(1): merge dedupes by id keeping the local copy', dedupedMerge.length === 1 && dedupedMerge[0].source === 'local', true)
+    check('A2(1): records without at keep their original order', __test.mergePanelRecords([{ id: 'a' }, { id: 'b' }], [{ id: 'c' }], 10).map(record => record.id).join(','), 'a,b,c')
+    // The scalar current task falls back to the disk value when local is empty.
+    const diskTaskMerge = __test.mergePanelState(
+      { version: 1, operations: [], plots: [], currentTask: null, currentWorkspace: null },
+      { version: 1, operations: [], plots: [], currentTask: '磁盘任务', currentWorkspace: remoteWorkspace },
+    )
+    check('A2(1): merge keeps the disk current task when local is empty', diskTaskMerge.currentTask, '磁盘任务')
+    check('A2(1): merge keeps the disk workspace with it', diskTaskMerge.currentWorkspace, remoteWorkspace)
     check('A2: prune is a no-op for existing plot files', __test.pruneMissingPanelPlots(), false)
+  }
+
+  // ------------------------------- cad_query.limit schema matches the worker
+  {
+    const querySchema = __test.toolSchemas().cad_query
+    const limitSchema = querySchema?.properties?.limit ?? {}
+    check('A2(3): cad_query.limit maximum matches the worker clamp', limitSchema.maximum, 1000)
+    check('A2(3): cad_query.limit minimum stays 1', limitSchema.minimum, 1)
+    checkTrue('A2(3): cad_query.limit description documents the 1000-row cap', /1000/.test(String(limitSchema.description ?? '')) && /截断|truncated/.test(String(limitSchema.description ?? '')))
   }
 } finally {
   for (const dir of tempWorkspaces) {
