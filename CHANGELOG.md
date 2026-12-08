@@ -2,6 +2,13 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.30 可靠性：备份 fail-closed、SECURELOAD 中断恢复
+
+- **备份 fail-closed**：20 处写操作（draw/edit/command/file save/clear/rename/clean/fonts/batch_attr/text/hatch/standard/bom 回写/xref/plot_style/frame/transaction 等）在备份失败时不再 `Warn` 后继续，而是抛出 `backup failed, write aborted`；`New-FileSnapshot` 对非法备份目录、创建目录失败改为抛错（去重/从未保存的图纸仍按“没有可备份的磁盘版本”返回 null）。Host 新增 `BACKUP_FAILED` 错误码。
+- **LISP SECURELOAD 中断恢复**：`cad_lisp` 在把 `SECURELOAD` 降为 0 前先把原值写入 `%TEMP%\dsh-cad-secureload.json`，成功读完结果后删除；超时分支先发 Esc 再报错，journal 留给下一次 `cad_*` 调用自动恢复（并给出 warning）；用户取消长调用也会写恢复标记，下一次调用尝试 Esc。
+- **集成测试**：坏备份目录时 `draw` 必须失败且图元数不变；正常 `lisp` 调用不能遗留 SECURELOAD journal。
+- **export_pdf 页面设置恢复暂缓**：本轮尝试恢复 media/比例/旋转/plotArea，但实测部分 AutoCAD 构建在恢复 `CanonicalMediaName`/`StandardScale` 时会挂起（出现打印作业进度对话框、后续调用报 `执行环境无效`）。为避免回归，回退到 v0.29 的恢复范围（打印设备 + BACKGROUNDPLOT），并把“export_pdf 会改当前布局打印设置、可能把图纸标记为已修改”记入已知限制；需要完全不动原图的出图请继续用 `cad_batch_plot`/`cad_package`（临时副本）。
+
 ## v0.29 工程优化：工具面瘦身、docs 拆分、面板诊断
 
 这一版不加新工具，目标是降低上下文成本、补可观测性、把 98KB 的 README 拆开：

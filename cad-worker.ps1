@@ -25,6 +25,10 @@ $script:ProgressOut = $null
 $script:EntityDumpCache = New-Object System.Collections.Specialized.OrderedDictionary
 $script:EntityDumpCacheLimit = 4
 $script:EntityDumpCacheTtlMs = 600000
+# Journal of the SECURELOAD value that Invoke-LispCode lowered to 0. It is
+# removed on success and used by the next request to restore the variable when
+# an Esc/timeout interrupted the LISP before its own restore ran.
+$script:SecureLoadJournalPath = Join-Path $env:TEMP 'dsh-cad-secureload.json'
 # Ops that never modify a drawing. Any other op drops the dump cache once it is
 # about to run: DBMOD is only a modified/not-modified flag (it does not count
 # edits), so a second edit while the flag is already set would otherwise leave a
@@ -548,11 +552,13 @@ function Test-SnapshotExists {
 }
 
 function New-FileSnapshot {
+    # Fail-closed: "nothing to back up" (unsaved drawing, dedup) returns $null,
+    # but an unusable backup dir or a failed copy throws so the write op aborts.
     param([string]$Source, [string]$BackupDir, [string]$Label, [bool]$Dirty, [switch]$Force)
     if (-not $BackupDir) { return $null }
     if (-not $Source) { return $null }
     $full = ''
-    try { $full = [System.IO.Path]::GetFullPath($Source) } catch { return $null }
+    try { $full = [System.IO.Path]::GetFullPath($Source) } catch { throw ('backup failed: invalid source path: ' + $_.Exception.Message) }
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
     $item = Get-Item -LiteralPath $full -ErrorAction SilentlyContinue
     if ($null -eq $item) { return $null }
@@ -567,15 +573,11 @@ function New-FileSnapshot {
     }
     if (Test-Path -LiteralPath $BackupDir) {
         if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) {
-            Warn ('the backup path is not a folder: ' + $BackupDir)
-            return $null
+            throw ('backup failed: the backup path is not a folder: ' + $BackupDir)
         }
     } else {
         try { New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null }
-        catch {
-            Warn ('could not create the backup folder ' + $BackupDir + ': ' + $_.Exception.Message)
-            return $null
-        }
+        catch { throw ('backup failed: could not create the backup folder ' + $BackupDir + ': ' + $_.Exception.Message) }
     }
     $base = [System.IO.Path]::GetFileNameWithoutExtension($full)
     if (-not $base) { $base = 'drawing' }
@@ -634,6 +636,10 @@ function New-BackupSnapshot {
     return $info
 }
 
+# Backups are fail-closed: every write op aborts when its backup cannot be
+# created, so a full disk or a bad backup dir can never leave a modified drawing
+# without a restore point. DSH_AUTO_CAD_NO_BACKUP=1 (host side) is the explicit
+# opt-out: the host then passes no backupDir at all.
 function Backup-Document {
     param($Document, [string]$BackupDir, [string]$Label = $script:CurrentOp, [switch]$Force)
     $info = New-BackupSnapshot -Document $Document -BackupDir $BackupDir -Label $Label -Force:$Force
@@ -741,7 +747,40 @@ function Test-DxfComplete {
 
 # AutoCAD's own `load` is gated by SECURELOAD, and Document.SetVariable cannot
 # change that variable. LISP `setvar` can, so the loader lowers SECURELOAD for
-# exactly one load, restores it, and records the outcome in a side file.
+# exactly one load and restores it inside the same expression. If Esc or a
+# timeout interrupts that expression the restore never runs, so the original
+# value is journaled first and re-applied at the start of the next request.
+
+function Restore-SecureLoadJournal {
+    param($App)
+    $journal = $script:SecureLoadJournalPath
+    if (-not (Test-Path -LiteralPath $journal)) { return }
+    try {
+        $record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+        $value = [int]$record.value
+        $doc = $null
+        try { $doc = $App.ActiveDocument } catch { $doc = $null }
+        if ($null -eq $doc) { return }
+        $null = $doc.SendCommand('(setvar "SECURELOAD" ' + $value + ')' + [string][char]13)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $restored = $false
+        while ($sw.ElapsedMilliseconds -lt 3000) {
+            Start-Sleep -Milliseconds 50
+            try {
+                $now = [int](Com -TimeoutMs 2000 -Block { $doc.GetVariable('SECURELOAD') }).Value
+                if ($now -eq $value) { $restored = $true; break }
+            } catch { }
+        }
+        if ($restored) {
+            Remove-Item -LiteralPath $journal -Force -ErrorAction SilentlyContinue
+            Warn ('restored SECURELOAD=' + $value + ' after an interrupted LISP call')
+        } else {
+            Warn ('could not confirm the SECURELOAD restore; run (setvar "SECURELOAD" ' + $value + ') in AutoCAD')
+        }
+    } catch {
+        Warn ('SECURELOAD restore failed: ' + $_.Exception.Message)
+    }
+}
 
 function Invoke-LispCode {
     param($Document, [string]$Code, [int]$TimeoutMs = 30000)
@@ -768,6 +807,14 @@ function Invoke-LispCode {
     $expression += '(write-line (if (vl-catch-all-error-p *dsh-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-r*)) (strcat "OK " (vl-princ-to-string *dsh-r*))) *dsh-f*) '
     $expression += '(close *dsh-f*) (princ))'
 
+    # Journal the original SECURELOAD before lowering it; if this call is
+    # interrupted (Esc/timeout/kill) the next request restores it.
+    try {
+        $currentSecureLoad = [int](Com -TimeoutMs 3000 -Block { $Document.GetVariable('SECURELOAD') }).Value
+        $journalRecord = [ordered]@{ value = $currentSecureLoad; at = (Get-Date).ToUniversalTime().ToString('o') }
+        [System.IO.File]::WriteAllText($script:SecureLoadJournalPath, (ConvertTo-Json $journalRecord -Compress), $script:Utf8)
+    } catch { }
+
     try {
         $null = Com -TimeoutMs 5000 -Block { $Document.SendCommand($expression + [string][char]13) }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -780,6 +827,9 @@ function Invoke-LispCode {
             if ($pollDelay -lt 150) { $pollDelay += 10 }
         }
         if (-not (Test-Path -LiteralPath $outPath)) {
+            # Break the stuck command before failing; the SECURELOAD journal is
+            # intentionally kept for the next request to re-apply.
+            try { $null = Com -TimeoutMs 3000 -Block { $Document.SendCommand([string][char]27 + [string][char]13) } } catch { }
             throw ("the LISP did not finish within {0} ms; AutoCAD is probably waiting at a prompt (call cad_connect with recover=true)" -f $TimeoutMs)
         }
         $allText = ([System.IO.File]::ReadAllText($outPath, $script:Gbk)).Trim()
@@ -796,6 +846,9 @@ function Invoke-LispCode {
             }
         }
         $overheadMs = [int]$sw.ElapsedMilliseconds
+        # The LISP expression restored SECURELOAD itself; the journal is no
+        # longer needed once its result file has been read.
+        Remove-Item -LiteralPath $script:SecureLoadJournalPath -Force -ErrorAction SilentlyContinue
         if ($raw.StartsWith('ERR ')) {
             $timingText = ''
             if ($null -ne $acadMs) { $timingText = ' after ' + $acadMs + ' ms' }
@@ -2164,7 +2217,7 @@ function Op-Draw($app, $a) {
         $backup = $null
         if ($a.backupDir) {
             try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-            catch { Warn ('backup before draw: ' + $_.Exception.Message) }
+            catch { throw ('backup failed, write aborted: backup before draw: ' + $_.Exception.Message) }
         }
         $created = @()
         $failed = @()
@@ -2226,7 +2279,7 @@ function Op-Command($app, $a) {
             throw ("AutoCAD is busy with an active command (CMDACTIVE={0}). Call cad_connect with recover=true to press Esc, then retry." -f [int]$pre)
         }
         if ($a.backupDir) {
-            try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+            try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
         }
 
         if ($a.variables) {
@@ -2619,7 +2672,7 @@ function Op-File($app, $a) {
                 param($Document, [string]$Name)
                 $backup = $null
                 if ($discard -and $a.backupDir) {
-                    try { $backup = Backup-Document -Document $Document -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+                    try { $backup = Backup-Document -Document $Document -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
                 }
                 $saved = [bool](Com { $Document.Saved }).Value
                 if (-not $saved -and -not $discard) {
@@ -2704,7 +2757,7 @@ function Op-File($app, $a) {
                 if ($null -eq $space) { throw ('could not open the ' + $layoutName + ' space') }
                 if ($a.backupDir) {
                     try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-                    catch { Warn ('backup before clear: ' + $_.Exception.Message) }
+                    catch { throw ('backup failed, write aborted: backup before clear: ' + $_.Exception.Message) }
                 }
                 $erased = 0
                 $failed = 0
@@ -3138,7 +3191,7 @@ function Op-Edit {
 
     $backup = $null
     if ($a.backupDir) {
-        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
     }
 
     $origin = [double[]]@(0.0, 0.0, 0.0)
@@ -3261,7 +3314,7 @@ function Op-Layer {
     }
     $backup = $null
     if ($action -ne 'list' -and -not [bool]$a.dryRun -and $a.backupDir) {
-        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
     }
     $data = [ordered]@{ action = $action; backup = $backup }
 
@@ -3462,7 +3515,7 @@ function Op-Dim {
     if ($a.arrow2 -ne $null) { $arrow2 = [int]$a.arrow2 }
 
     if ($a.backupDir) {
-        try { $null = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+        try { $null = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
     }
 
     $results = New-Object System.Collections.Generic.List[object]
@@ -3535,7 +3588,7 @@ function Op-Transaction {
     }
     $backup = $null
     if ($action -eq 'begin' -and $a.backupDir) {
-        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
     }
     if ($action -eq 'begin') {
         $code = '(progn (command "_.UNDO" "_Mark") "OK")'
@@ -4877,7 +4930,7 @@ function Op-PlotStyle {
             $backup = $null
             if ($action -eq 'apply' -and -not $dryRun -and $backupDir) {
                 try { $backup = Backup-Document -Document $doc -BackupDir $backupDir }
-                catch { Warn ('backup before the plot style update: ' + $_.Exception.Message) }
+                catch { throw ('backup failed, write aborted: backup before the plot style update: ' + $_.Exception.Message) }
             }
 
             # A color-dependent style cannot be assigned to a drawing that uses
@@ -5650,7 +5703,7 @@ function Op-Frame {
     $backup = $null
     if ($a.backupDir) {
         try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-        catch { Warn ('backup before frame: ' + $_.Exception.Message) }
+        catch { throw ('backup failed, write aborted: backup before frame: ' + $_.Exception.Message) }
     }
     $space = $doc.ModelSpace
     # A drawing created from one of the bundled GB templates already has this
@@ -6443,7 +6496,7 @@ function Op-Rename {
         }
         if ($validPairs.Count -gt 0) {
             if ($a.backupDir) {
-                try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup before rename: ' + $_.Exception.Message) }
+                try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup before rename: ' + $_.Exception.Message) }
             }
             $getter = 'vla-get-layers'
             if ($property -eq 'Blocks') { $getter = 'vla-get-blocks' }
@@ -6673,7 +6726,7 @@ function Op-Clean {
     $backup = $null
     if (-not $dryRun -and $a.backupDir) {
         try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-        catch { Warn ('backup before clean: ' + $_.Exception.Message) }
+        catch { throw ('backup failed, write aborted: backup before clean: ' + $_.Exception.Message) }
     }
 
     $removed = [ordered]@{ duplicates = 0; zeroLength = 0; emptyText = 0 }
@@ -6953,7 +7006,7 @@ function Op-Fonts {
     if ($fix -and $missingStyles.Count -gt 0) {
         if ($a.backupDir) {
             try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-            catch { Warn ('backup before font fix: ' + $_.Exception.Message) }
+            catch { throw ('backup failed, write aborted: backup before font fix: ' + $_.Exception.Message) }
         }
         $userMap = @{}
         if ($null -ne $a.mapping -and $a.mapping -is [pscustomobject]) {
@@ -7419,7 +7472,7 @@ function Op-BatchAttr {
                 }
                 if ($a.backupDir) {
                     try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-                    catch { Warn ('backup before attribute update: ' + $_.Exception.Message) }
+                    catch { throw ('backup failed, write aborted: backup before attribute update: ' + $_.Exception.Message) }
                 }
                 $applyCode = Get-BatchAttrApplyCode -BlockName $chosen -Pairs $filePairs -DryRun $false
                 $applyInvoke = Invoke-LispCode -Document $doc -Code $applyCode -TimeoutMs 60000
@@ -7554,7 +7607,7 @@ function Op-Hatch {
     $backup = $null
     if ($a.backupDir) {
         try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-        catch { Warn ('backup before hatch: ' + $_.Exception.Message) }
+        catch { throw ('backup failed, write aborted: backup before hatch: ' + $_.Exception.Message) }
     }
 
     Ensure-Layer -Document $doc -Name $layer -Color $null
@@ -7997,7 +8050,7 @@ function Op-Text {
             if (-not $dryRun -and $changes.Count -gt 0) {
                 if ($a.backupDir) {
                     try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-                    catch { Warn ('backup before text update: ' + $_.Exception.Message) }
+                    catch { throw ('backup failed, write aborted: backup before text update: ' + $_.Exception.Message) }
                 }
                 $ops = @()
                 foreach ($change in $changes) {
@@ -8390,7 +8443,7 @@ function Op-Standard {
     if ($action -eq 'apply') {
         if ($a.backupDir) {
             try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-            catch { Warn ('backup before standard apply: ' + $_.Exception.Message) }
+            catch { throw ('backup failed, write aborted: backup before standard apply: ' + $_.Exception.Message) }
         }
         foreach ($spec in $layerSpecs) {
             try {
@@ -8577,7 +8630,7 @@ function Op-BomTable {
     if ($null -ne $a.colWidth) { $defaultWidth = [double]$a.colWidth }
     $backup = $null
     if ($a.backupDir) {
-        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { Warn ('backup: ' + $_.Exception.Message) }
+        try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) } catch { throw ('backup failed, write aborted: backup: ' + $_.Exception.Message) }
     }
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $lines = New-Object System.Collections.Generic.List[string]
@@ -8764,7 +8817,7 @@ function Op-BomApply {
     if ($changedTotal -gt 0) {
         if ($a.backupDir) {
             try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-            catch { Warn ('backup before BOM write-back: ' + $_.Exception.Message) }
+            catch { throw ('backup failed, write aborted: backup before BOM write-back: ' + $_.Exception.Message) }
         }
         if ($save) {
             $fullName = ''
@@ -8968,7 +9021,7 @@ function Op-Xref {
     $backup = $null
     if ($a.backupDir) {
         try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
-        catch { Warn ('backup before xref ' + $action + ': ' + $_.Exception.Message) }
+        catch { throw ('backup failed, write aborted: backup before xref ' + $action + ': ' + $_.Exception.Message) }
     }
     $failures = New-Object System.Collections.Generic.List[object]
 
@@ -9330,6 +9383,7 @@ function Invoke-CadRequest {
 
     $progId = [string]$a.progId
     $app = Get-AcadApp -ProgIds (Get-ProgIdCandidates $progId) -TimeoutMs 2500
+    if ($null -ne $app) { Restore-SecureLoadJournal -App $app }
     if ($op -eq 'recover') {
         if ($null -eq $app) { throw 'AutoCAD is not running, so there is nothing to recover.' }
         $recovered = Op-Recover -App $app

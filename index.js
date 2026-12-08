@@ -822,6 +822,9 @@ function runDaemonRequest(op, args, signal, limitMs) {
     let settled = false
     const onAbort = () => {
       if (settled) return
+      // A user cancel can land while AutoCAD is mid-LISP/command; let the next
+      // call send Esc so the session is not left at a prompt.
+      markRecoverNeeded('user-abort')
       resetDaemon(new Error('已取消'))
     }
     const finish = (deliver) => (value) => {
@@ -870,7 +873,10 @@ function runWorkerOnce(op, args, signal, limitMs) {
       try { rmSync(workDir, { recursive: true, force: true }) } catch { /* temp only */ }
       deliver(value)
     }
-    const onAbort = () => { child.kill() }
+    const onAbort = () => {
+      markRecoverNeeded('user-abort')
+      child.kill()
+    }
     watchdog = setTimeout(() => {
       child.kill()
       markRecoverNeeded('watchdog')
@@ -982,6 +988,7 @@ async function callCadSilent(op, args, exec, hardTimeoutMs) {
 // Every public tool error gets a stable code prefix so an agent can choose a
 // recovery action without guessing from localized AutoCAD text.
 const CAD_ERROR_CODES = [
+  ['BACKUP_FAILED', /backup failed|backup before|备份失败/i],
   ['PDF_BUSY', /already\s+processing|print\/?publish|print\s+job|打印.*作业|发布.*作业|正在处理.*打印/i],
   ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],

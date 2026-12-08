@@ -10,7 +10,7 @@
  * `npm test` only runs the offline suites; use `npm run test:integration`.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -145,6 +145,24 @@ async function main() {
   const bom = await request('bom', {})
   assert(Array.isArray(bom.blocks), 'BOM blocks is not an array')
   assert(Array.isArray(bom.tables), 'BOM tables is not an array')
+
+  console.log('3b. backup fail-closed + LISP SECURELOAD journal')
+  const badBackupDir = path.join(tempDir, 'not-a-folder.txt')
+  writeFileSync(badBackupDir, 'x', 'ascii')
+  const countBeforeBadBackup = (await request('query', { what: 'count' })).total
+  let backupError = ''
+  try {
+    await request('draw', { entities: [{ type: 'line', start: [0, 60], end: [10, 60] }], backupDir: badBackupDir })
+  } catch (error) {
+    backupError = String(error?.message ?? error)
+  }
+  assert(backupError.includes('backup failed'), `draw with an unusable backup dir did not fail closed: "${backupError}"`)
+  const countAfterBadBackup = (await request('query', { what: 'count' })).total
+  assert(countAfterBadBackup === countBeforeBadBackup, `failed backup still modified the drawing (${countBeforeBadBackup} -> ${countAfterBadBackup})`)
+  const secureLoadJournal = path.join(os.tmpdir(), 'dsh-cad-secureload.json')
+  const secureLoadBefore = await request('lisp', { code: '(getvar "SECURELOAD")' })
+  assert(typeof secureLoadBefore.result === 'string', 'lisp SECURELOAD probe returned no result')
+  assert(!existsSync(secureLoadJournal), 'normal lisp call left a SECURELOAD journal behind')
 
   console.log('4. transaction begin/rollback/commit')
   const beforeTx = (await request('query', { what: 'count' })).total

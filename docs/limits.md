@@ -67,3 +67,7 @@
 - 缓存只在当前插件进程内，重载插件即清空；命中缓存仍要花约 0.1–0.3 秒读 fingerprint。`view="display"` 的预览不缓存；`query` 结果超过约 1.5 MB、`review` 原始 dump 超过 8 MB 时不缓存；预览缓存最多 8 张、单张不超过 8 MB；缓存命中不会产生新的面板出图记录。
 - 国标模板只包含 A1–A4（不含 A0/加长幅面），标题栏为通用 GB 格式；如果目标目录中已有同名 `GB-A*.dwt`，插件会跳过而不覆盖。卸载提示只在“插件目录已被删除”时触发；如果先停用插件、之后再移除 bundle，可能不会再弹提示（模板会保留，可在 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json` 查看插件安装记录并手动清理）。
 - 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
+
+- **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
+- **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload.json` 恢复原值并给出 warning。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
+- **`cad_file export_pdf` 会改当前布局的打印设置**（media/比例/旋转/plotArea），完成后恢复打印设备与 `BACKGROUNDPLOT`，但图纸可能被标记为已修改。需要完全不动原图时用 `cad_batch_plot`/`cad_package`（临时副本出图）。全量恢复页面设置在部分 AutoCAD 构建上会让 COM 打印挂起，因此暂未启用。
