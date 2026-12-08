@@ -75,6 +75,8 @@ checkTrue('release helper reuses the stored GitHub credential', releaseScript.in
 checkTrue('release helper defaults to a dry run', releaseScript.includes('--yes') && releaseScript.includes('!FLAGS.yes'))
 checkTrue('release helper has no hardcoded GitHub token', !/gh[pousr]_[A-Za-z0-9_]{20,}/.test(releaseScript) && !/github_pat_[A-Za-z0-9_]{20,}/.test(releaseScript))
 checkTrue('release helper attaches the npm pack tarball', releaseScript.includes('npm pack'))
+checkTrue('release helper uploads the raw tarball (no multipart wrapper)', releaseScript.includes('uploadReleaseAsset') && !releaseScript.includes('FormData'))
+checkTrue('release helper verifies the uploaded asset digest', releaseScript.includes('附件上传校验失败'))
 checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
 
 // ------------------------------------------------------------ toolset switch

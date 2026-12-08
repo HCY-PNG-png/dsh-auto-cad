@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(import.meta.dirname, '..')
 const packagePath = path.join(root, 'package.json')
@@ -211,6 +212,49 @@ async function githubApi(token, url, { method = 'GET', body } = {}) {
     throw new HttpError(response.status, payload?.message ?? text.slice(0, 300), payload)
   }
   return payload
+}
+
+/**
+ * Upload the tarball as a raw binary body.
+ *
+ * The asset endpoint stores exactly the request body, so wrapping the file in
+ * multipart/form-data publishes a broken asset (this happened once with a
+ * PowerShell multipart upload: the stored asset started with the multipart
+ * boundary and could not be unpacked). The uploaded digest is compared with the
+ * local SHA256 afterwards so a broken upload can never pass silently.
+ */
+async function uploadReleaseAsset(token, release, tarballPath, sha256) {
+  const name = path.basename(tarballPath)
+  const uploadUrl = `${String(release.upload_url).replace(/\{\?name,label\}$/, '')}?name=${encodeURIComponent(name)}`
+  const body = readFileSync(tarballPath)
+  const response = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `token ${token}`,
+      'User-Agent': 'dsh-auto-cad-release',
+      'Content-Type': 'application/gzip',
+    },
+    body,
+  })
+  const text = await response.text()
+  if (!response.ok) {
+    let detail = text.slice(0, 300)
+    try { detail = JSON.parse(text)?.message ?? detail } catch { }
+    throw new Error(`附件上传失败（HTTP ${response.status}）：${detail}`)
+  }
+  const asset = JSON.parse(text)
+  const expected = `sha256:${sha256.toLowerCase()}`
+  if (asset.digest && String(asset.digest).toLowerCase() !== expected) {
+    throw new Error(`附件上传校验失败：远程 digest ${asset.digest}，本地 ${expected}`)
+  }
+  if (!asset.digest) {
+    // Older GitHub Enterprise builds do not return a digest; fall back to size.
+    const info = await githubApi(token, String(asset.url))
+    if (Number(info.size) !== body.length) {
+      throw new Error(`附件上传校验失败：远程大小 ${info.size}，本地 ${body.length}`)
+    }
+  }
+  return asset
 }
 
 function formatVersion(version) {
@@ -555,27 +599,19 @@ async function main() {
       }
 
       const assets = await githubApi(state.token, `${apiBase}/releases/${release.id}/assets`)
-      const existing = (assets ?? []).find(item => item.name === tarballName)
+      const expectedDigest = `sha256:${sha256.toLowerCase()}`
+      let existing = (assets ?? []).find(item => item.name === tarballName)
+      if (existing && existing.digest && String(existing.digest).toLowerCase() !== expectedDigest) {
+        log(`  已有附件校验不一致（${existing.digest}），删除后重新上传`)
+        await githubApi(state.token, `${apiBase}/releases/assets/${existing.id}`, { method: 'DELETE' })
+        existing = null
+      }
       if (existing) {
         asset = existing
-        log(`  附件已存在，跳过上传：${existing.name}`)
+        log(`  附件已存在，跳过上传：${existing.name}（${existing.digest ?? '无 digest'}）`)
       } else {
-        const uploadUrl = `${String(release.upload_url).replace(/\{\?name,label\}$/, '')}?name=${encodeURIComponent(tarballName)}`
-        const form = new FormData()
-        form.append('file', new Blob([readFileSync(tarballPath)], { type: 'application/gzip' }), tarballName)
-        const response = await fetch(uploadUrl, {
-          method: 'POST',
-          headers: { Authorization: `token ${state.token}`, 'User-Agent': 'dsh-auto-cad-release' },
-          body: form,
-        })
-        const text = await response.text()
-        if (!response.ok) {
-          let detail = text.slice(0, 300)
-          try { detail = JSON.parse(text)?.message ?? detail } catch { }
-          fail(`附件上传失败（HTTP ${response.status}）：${detail}`)
-        }
-        asset = JSON.parse(text)
-        log(`  附件已上传：${asset.browser_download_url}`)
+        asset = await uploadReleaseAsset(state.token, release, tarballPath, sha256)
+        log(`  附件已上传并校验：${asset.browser_download_url}`)
       }
     }
   }
@@ -593,9 +629,16 @@ async function main() {
   log(summary.join('\n'))
 }
 
-try {
-  await main()
-} catch (error) {
-  console.error(`\n✖ 发版中止：${error.message}`)
-  process.exitCode = 1
+const isDirectRun = Boolean(process.argv[1])
+  && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+
+if (isDirectRun) {
+  try {
+    await main()
+  } catch (error) {
+    console.error(`\n✖ 发版中止：${error.message}`)
+    process.exitCode = 1
+  }
 }
+
+export { githubApi, uploadReleaseAsset }
