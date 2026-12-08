@@ -12,7 +12,7 @@
 4. 看图和体检：`cad_status` 看环境、`cad_inspect` 出图纸概览（图元/图层/图幅/问题）、`cad_query` 读几何与文字、`cad_preview` 出 PNG 看效果。
 5. 画图/改图：`cad_draw` 批量建图元、`cad_edit` 按句柄或筛选改图元、复杂多步逻辑用 `cad_lisp` 一次做完；`cad_transaction` 可把多步修改合成一个事务。
 6. 出图交付：`cad_file action=export_pdf`（单张）、`cad_batch_plot`（多张合并带书签）、`cad_package`（PDF + 低版本 DWG + DXF + 清单 + zip）。
-7. 面板：DSH 插件页的面板显示当前任务、最近出图（可内嵌预览 PDF）、进度/取消与常用命令重跑；失败行会显示结构化错误码，右上角「导出诊断」可下载环境/worker/面板路由/最近错误的 JSON。改插件文件后在插件页点「重载插件」即可生效（客户端界面改动需刷新页面）。
+7. 面板：DSH 插件页的面板显示当前任务、最近出图（可内嵌预览 PDF，标题行可搜索图名/任务）、进度/取消与常用命令重跑；失败行会显示结构化错误码，右上角「导出诊断」可下载环境/worker/面板路由/最近错误的 JSON。改插件文件后在插件页点「重载插件」即可生效（客户端界面改动需刷新页面）。
 
 完整参数、示例与注意事项见 [docs/guide.md](docs/guide.md)；所有限制见 [docs/limits.md](docs/limits.md)；版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 

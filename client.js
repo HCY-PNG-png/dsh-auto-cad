@@ -73,9 +73,27 @@ window.__ModuleLoader__.load({
 .cadp-banner-error{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
 .cadp-section{margin-top:22px}
 .cadp-section + .cadp-section{margin-top:26px}
-.cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;margin-bottom:10px}
 .cadp-h2{margin:0;font-size:14px;font-weight:650}
 .cadp-count{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+/* Section head: title + count on the left, the plots search field on the right.
+   The field keeps its own width and wraps under the title on a narrow panel. */
+.cadp-section-titles{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap}
+.cadp-search{position:relative;display:flex;align-items:center;flex:0 1 280px;min-width:150px;margin-left:auto}
+.cadp-search-input{appearance:none;-webkit-appearance:none;box-sizing:border-box;width:100%;padding:5px 28px 5px 29px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:12px;line-height:1.5;transition:border-color .15s ease,box-shadow .15s ease}
+.cadp-search-input::placeholder{color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-search-input:focus{outline:none;border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 55%,var(--dsw-alias-border-l2,#d1d5db));box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 16%,transparent)}
+.cadp-search-icon{position:absolute;left:9px;display:flex;pointer-events:none;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-search-clear{position:absolute;right:5px;appearance:none;-webkit-appearance:none;display:flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:12px;line-height:1;cursor:pointer}
+.cadp-search-clear:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-search-clear:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:1px}
+/* Search hits: a translucent label-colour wash reads on light and dark skins,
+   unlike the brand colour some skins define as near-white. */
+.cadp-mark{background:color-mix(in srgb,var(--dsw-alias-label-primary,#111827) 24%,transparent);color:inherit;border-radius:3px;padding:0 1px}
+.cadp-empty-actions{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.cadp-empty-actions button{appearance:none;padding:4px 10px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer}
+.cadp-empty-actions button:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-empty-actions button:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-current-task{font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
 .cadp-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:14px 0 8px}
 .cadp-group-head:first-child{margin-top:0}
@@ -268,6 +286,42 @@ window.__ModuleLoader__.load({
       if (plot.cover) meta.push(`含封面/目录（${plot.frontPages ?? 2} 页前置）`)
       if (plot.task) meta.push(`任务 ${plot.task}`)
       return meta
+    }
+
+    // The plots list is where a task (project) name is readable, and a dozen
+    // tasks make it long: the 最近出图 header carries a text filter. Terms are
+    // whitespace-separated and ANDed so "b4 test" finds task b4-test.
+    function searchTerms(value) {
+      return String(value ?? '').toLowerCase().split(/\s+/).filter(Boolean)
+    }
+
+    // One haystack per plot: a hit may come from the file name, the task, the
+    // layout or the kind label — the four things a user remembers about a plot.
+    function plotSearchText(plot) {
+      return [plot?.name, plot?.task, plot?.layout, KIND_LABEL[plot?.kind]]
+        .filter(value => typeof value === 'string' && value)
+        .join(' ')
+        .toLowerCase()
+    }
+
+    function matchesSearchTerms(haystack, terms) {
+      return terms.every(term => haystack.includes(term))
+    }
+
+    function escapeRegExp(value) {
+      return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+
+    // Marks the query hits inside a name so "found it" is visible at a glance.
+    // The terms are user text: escape them, and match the longest first.
+    function Highlight({ text, terms }) {
+      const source = typeof text === 'string' ? text : ''
+      if (!source || !Array.isArray(terms) || terms.length === 0) return source
+      const alternatives = terms.slice().sort((a, b) => b.length - a.length).map(escapeRegExp).join('|')
+      const parts = source.split(new RegExp(`(${alternatives})`, 'gi'))
+      return parts.map((part, index) => (index % 2 === 1
+        ? h('mark', { className: 'cadp-mark', key: `${index}:${part}` }, part)
+        : part))
     }
 
     function usePanelData() {
@@ -650,6 +704,25 @@ window.__ModuleLoader__.load({
       h('path', { d: 'M8.5 13h7M8.5 16.5h7' }))
     }
 
+    // Glyph for the 最近出图 search field; sits inside the input, so it is
+    // decorative and must not take pointer events.
+    function SearchIcon() {
+      return h('svg', {
+        width: 13,
+        height: 13,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': true,
+        className: 'cadp-search-icon',
+      },
+      h('circle', { cx: 11, cy: 11, r: 6.4 }),
+      h('path', { d: 'M16 16l4.6 4.6' }))
+    }
+
     // The card only exists while the host reports an `activeJob`, so every
     // caller may pass `undefined`; the component renders nothing in that case.
     // Elapsed time is computed during render: the panel re-renders on each fast
@@ -745,7 +818,7 @@ window.__ModuleLoader__.load({
             : null))
     }
 
-    function PlotCard({ plot, onOpen }) {
+    function PlotCard({ plot, onOpen, terms }) {
       const meta = plotMeta(plot)
       const image = isImagePlot(plot)
       const pdf = isPdfPlot(plot)
@@ -783,7 +856,7 @@ window.__ModuleLoader__.load({
             h(DocGlyph, null),
             h('span', null, imageBroken ? '文件已删除' : (KIND_LABEL[plot.kind] || 'PDF'))),
       h('div', { className: 'cadp-card-body' },
-        h('div', { className: 'cadp-card-name' }, plot.name),
+        h('div', { className: 'cadp-card-name' }, h(Highlight, { text: plot.name, terms })),
         h('div', { className: 'cadp-card-meta' },
           h('span', null, KIND_LABEL[plot.kind] || '出图'),
           h('span', null, formatTime(plot.at))),
@@ -979,14 +1052,22 @@ window.__ModuleLoader__.load({
             : h('span', { 'aria-hidden': 'true' }, '↻')) : null))
     }
 
-    function EmptyState({ text }) {
-      return h('div', { className: 'cadp-empty' }, text)
+    // `actions` is an optional row of buttons under the text; the plots search
+    // uses it to offer clearing the query or jumping to the other tasks.
+    function EmptyState({ text, actions }) {
+      const buttons = Array.isArray(actions) ? actions.filter(Boolean) : []
+      return h('div', { className: 'cadp-empty' },
+        text,
+        buttons.length > 0 ? h('div', { className: 'cadp-empty-actions' }, buttons) : null)
     }
 
     function CadPanel() {
       const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState('all')
+      // Text filter of the 最近出图 section (empty = no filter). It composes with
+      // the task filter: the list shows this task's plots that also match.
+      const [plotQuery, setPlotQuery] = React.useState('')
       // Task whose delete confirmation bar is open (null when closed).
       const [confirmDeleteTask, setConfirmDeleteTask] = React.useState(null)
       const closePreview = React.useCallback(() => setPreview(null), [])
@@ -1007,7 +1088,20 @@ window.__ModuleLoader__.load({
         if (taskFilter === 'all') return true
         return (item?.task ?? '') === taskFilter
       }, [taskFilter])
-      const visiblePlots = React.useMemo(() => plots.filter(matchesTask), [plots, matchesTask])
+      // Task filter first, text filter second: the header count can then read
+      // "匹配 3 / 11 条" without mixing in tasks the user filtered out.
+      const scopedPlots = React.useMemo(() => plots.filter(matchesTask), [plots, matchesTask])
+      const plotTerms = React.useMemo(() => searchTerms(plotQuery), [plotQuery])
+      const visiblePlots = React.useMemo(() => (plotTerms.length === 0
+        ? scopedPlots
+        : scopedPlots.filter(plot => matchesSearchTerms(plotSearchText(plot), plotTerms))), [scopedPlots, plotTerms])
+      // Hits that exist but live in another task: the empty state offers the jump
+      // instead of leaving the user guessing which project holds the drawing.
+      const plotHitsInOtherTasks = React.useMemo(() => {
+        if (plotTerms.length === 0 || taskFilter === 'all') return 0
+        return plots.filter(plot => (plot?.task ?? '') !== taskFilter && matchesSearchTerms(plotSearchText(plot), plotTerms)).length
+      }, [plots, plotTerms, taskFilter])
+      const plotSearchActive = plotTerms.length > 0
       const visibleOperations = React.useMemo(() => operations.filter(matchesTask), [operations, matchesTask])
       // Rerun is a host-advertised extra: both `rerunEndpoint` (the POST route)
       // and `taskCommands` (the per-task frequent commands) are new fields, and
@@ -1042,6 +1136,13 @@ window.__ModuleLoader__.load({
         return groups
       }, [visiblePlots])
       const showPlotGroups = plotGroups.length > 1 || plotGroups.some(group => group.task)
+      // Header count: the plain total when idle, matched·total while filtering.
+      const plotCountText = plotSearchActive
+        ? (visiblePlots.length === 0 ? '没有匹配' : `匹配 ${visiblePlots.length} / ${scopedPlots.length} 条`)
+        : (scopedPlots.length ? `最近 ${scopedPlots.length} 条` : '')
+      // The field appears once there is something to search; it stays up while a
+      // query is typed so a refresh that empties the list cannot strand it.
+      const showPlotSearch = plots.length > 0 || plotSearchActive
       const taskCounts = React.useMemo(() => {
         const counts = new Map()
         for (const operation of operations) {
@@ -1216,14 +1317,59 @@ window.__ModuleLoader__.load({
             })) : null,
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
-                h('h2', { className: 'cadp-h2' }, '最近出图'),
-                h('span', { className: 'cadp-count' }, visiblePlots.length ? `最近 ${visiblePlots.length} 条` : '')),
+                h('div', { className: 'cadp-section-titles' },
+                  h('h2', { className: 'cadp-h2' }, '最近出图'),
+                  h('span', { className: 'cadp-count', 'aria-live': 'polite' }, plotCountText)),
+                showPlotSearch
+                  ? h('div', { className: 'cadp-search', role: 'search', 'aria-label': '搜索出图记录' },
+                    h(SearchIcon, null),
+                    h('input', {
+                      className: 'cadp-search-input',
+                      type: 'text',
+                      value: plotQuery,
+                      placeholder: '搜索图名 / 任务…',
+                      'aria-label': '搜索出图记录：按图名、任务或布局过滤，多个关键字用空格分隔',
+                      autoComplete: 'off',
+                      spellCheck: false,
+                      onChange: event => setPlotQuery(event.target.value),
+                      onKeyDown: event => {
+                        if (event.key === 'Escape' && plotQuery) {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          setPlotQuery('')
+                        }
+                      },
+                    }),
+                    plotQuery
+                      ? h('button', {
+                        type: 'button',
+                        className: 'cadp-search-clear',
+                        onClick: () => setPlotQuery(''),
+                        title: '清除搜索（Esc）',
+                        'aria-label': '清除搜索',
+                      }, '✕')
+                      : null)
+                  : null),
               loading && visiblePlots.length === 0 ? h(EmptyState, { text: '正在读取面板数据…' })
                 : visiblePlots.length === 0 ? h(EmptyState, {
                   text: error ? '暂时读不到出图记录，点「刷新」重试。'
-                    : taskFilter === 'all'
-                      ? '还没有出图记录。调用 cad_preview、cad_batch_plot 或 cad_file export_pdf 后会出现在这里。'
-                      : `任务「${taskFilter}」下还没有出图记录。`,
+                    : plotSearchActive
+                      ? `没有匹配「${plotQuery.trim()}」的出图记录。`
+                      : taskFilter === 'all'
+                        ? '还没有出图记录。调用 cad_preview、cad_batch_plot 或 cad_file export_pdf 后会出现在这里。'
+                        : `任务「${taskFilter}」下还没有出图记录。`,
+                  actions: !error && plotSearchActive
+                    ? [
+                      h('button', { key: 'clear', type: 'button', onClick: () => setPlotQuery('') }, '清除搜索'),
+                      plotHitsInOtherTasks > 0
+                        ? h('button', {
+                          key: 'all',
+                          type: 'button',
+                          onClick: () => setTaskFilter('all'),
+                        }, `在全部任务中查找（${plotHitsInOtherTasks} 条）`)
+                        : null,
+                    ]
+                    : null,
                 })
                   : showPlotGroups
                     ? plotGroups.map(group => {
@@ -1232,11 +1378,14 @@ window.__ModuleLoader__.load({
                         h('div', { className: 'cadp-group-head' },
                           h('div', { className: 'cadp-group-left' },
                             thumb ? h('img', { className: 'cadp-group-thumb', src: fileUrl(thumb.id), alt: '', onError: event => { event.currentTarget.style.visibility = 'hidden' } }) : null,
-                            h('span', { className: 'cadp-group-name' }, group.task ? `任务：${group.task}` : '未分组')),
+                            h('span', { className: 'cadp-group-name' },
+                              group.task
+                                ? h(React.Fragment, null, '任务：', h(Highlight, { text: group.task, terms: plotTerms }))
+                                : '未分组')),
                           h('span', { className: 'cadp-group-count' }, `${group.plots.length} 条`)),
-                        h('div', { className: 'cadp-grid' }, group.plots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview }))))
+                        h('div', { className: 'cadp-grid' }, group.plots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview, terms: plotTerms }))))
                     })
-                    : h('div', { className: 'cadp-grid' }, visiblePlots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview })))),
+                    : h('div', { className: 'cadp-grid' }, visiblePlots.map(plot => h(PlotCard, { key: plot.id, plot, onOpen: setPreview, terms: plotTerms })))),
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
                 h('h2', { className: 'cadp-h2' }, '操作时间线'),

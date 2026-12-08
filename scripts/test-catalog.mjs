@@ -170,6 +170,18 @@ checkTrue('the single execute call is inside withTransactionGuard', /async funct
 checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
 checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, operation.args'))
 
+// ---------------------------------------------- panel plots search (client)
+// The 最近出图 search box is client-only, so these gates keep its wiring from
+// being dropped by accident; the filtering itself is exercised in the browser.
+const clientSource = readFileSync(path.join(root, 'client.js'), 'utf8')
+checkTrue('panel renders a plots search input', clientSource.includes('cadp-search-input') && clientSource.includes("'aria-label': '搜索出图记录"))
+checkTrue('plots search reports matched / total', clientSource.includes('匹配 ${visiblePlots.length} / ${scopedPlots.length} 条'))
+checkTrue('plots search matches name, task and layout', clientSource.includes('plot?.name, plot?.task, plot?.layout, KIND_LABEL'))
+checkTrue('plots search highlights the hits', clientSource.includes('function Highlight') && clientSource.includes('cadp-mark'))
+checkTrue('plots search offers the cross-task jump', clientSource.includes('在全部任务中查找'))
+checkTrue('plots search clears on Escape', clientSource.includes("event.key === 'Escape' && plotQuery"))
+checkTrue('guide documents the plots search', readFileSync(path.join(root, 'docs/guide.md'), 'utf8').includes('面板出图搜索'))
+
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')
 const workerPath = path.join(root, 'cad-worker.ps1')
