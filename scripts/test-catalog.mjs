@@ -66,6 +66,17 @@ checkTrue('guide documents the query dump cache', readFileSync(path.join(root, '
 checkTrue('package files list includes docs', (packageJson.files ?? []).includes('docs'))
 checkTrue('package files list includes CHANGELOG', (packageJson.files ?? []).includes('CHANGELOG.md'))
 
+// --------------------------------------------------------------- release tool
+const releaseScriptPath = path.join(root, 'scripts/release.mjs')
+const releaseScript = existsSync(releaseScriptPath) ? readFileSync(releaseScriptPath, 'utf8') : ''
+checkTrue('release helper exists', existsSync(releaseScriptPath))
+check('package exposes the release script', packageJson.scripts?.release, 'node scripts/release.mjs')
+checkTrue('release helper reuses the stored GitHub credential', releaseScript.includes('git credential fill') && releaseScript.includes('GITHUB_TOKEN'))
+checkTrue('release helper defaults to a dry run', releaseScript.includes('--yes') && releaseScript.includes('!FLAGS.yes'))
+checkTrue('release helper has no hardcoded GitHub token', !/gh[pousr]_[A-Za-z0-9_]{20,}/.test(releaseScript) && !/github_pat_[A-Za-z0-9_]{20,}/.test(releaseScript))
+checkTrue('release helper attaches the npm pack tarball', releaseScript.includes('npm pack'))
+checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
+
 // ------------------------------------------------------------ toolset switch
 const coreNames = __test.coreToolNames()
 checkTrue('core toolset is a subset of the catalog', coreNames.every(name => toolNames.includes(name)))

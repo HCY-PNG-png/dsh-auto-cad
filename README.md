@@ -114,6 +114,19 @@ npm run test:all              # 离线 + 集成
 - `DSH_AUTO_CAD_WORKER` 可指向别的 worker 脚本（测试/开发用）；`DSH_AUTO_CAD_NO_DAEMON=1` 退回一次性进程；`DSH_AUTO_CAD_SHELL` 可强制 pwsh/powershell。
 - 软件架构速览：[docs/architecture.html](docs/architecture.html)（分层拓扑 + 9 条关键链路，可切浅色/深色，悬停高亮）。
 
+### 发版（tag + GitHub Release 一键完成）
+
+```powershell
+# 1) 先在 CHANGELOG.md 写好 "## vX.Y.Z ..." 段落并提交（脚本要求工作区干净）
+node scripts/release.mjs patch         # 预演：只做检查（干净树/标签冲突/CHANGELOG/令牌）并打印计划
+node scripts/release.mjs patch --yes   # 真正执行：改版本 → npm test → 提交 → 打 tag → 推送 → npm pack → GitHub Release
+```
+
+- 版本参数：`patch` / `minor` / `major` / 明确的 `X.Y.Z`。常用开关：`--skip-tests`、`--integration`（额外跑需要 AutoCAD 的集成测试）、`--no-push`（只做本地提交 + tag）、`--no-release`（推送但不建 Release）、`--resume`（推送失败后接着完成）、`--allow-missing-changelog`（用 git log 兜底发布说明）。
+- Release 附件是 `npm pack` 的 tarball（同时打印 SHA256）；令牌优先 `GITHUB_TOKEN` / `GH_TOKEN`，否则复用 `git credential fill`（Git Credential Manager），令牌不落盘、不写进 `.git/config`。
+- 失败不会留下半成品：测试失败会自动还原 `package.json`；提交/标签已建但推送失败时会打印恢复命令，之后跑 `--resume --yes` 即可。
+- 仓库地址从 `git remote get-url origin` 解析（GitHub HTTPS/SSH 均可）；脚本零依赖，Node 20+ 直接运行。
+
 ## 许可证
 
 MIT
