@@ -111,6 +111,7 @@ npm run test:all              # 离线 + 集成
 - `dump.lsp`、`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录；移动插件时要一起带走。
 - 常驻 worker 会缓存已加载的脚本：改 `index.js`/`client.js` 后在插件页重载插件，改 `cad-worker.ps1`/`dump.lsp` 后还需等 worker 重启（重载插件会停止常驻 worker）。
 - `DSH_AUTO_CAD_WORKER` 可指向别的 worker 脚本（测试/开发用）；`DSH_AUTO_CAD_NO_DAEMON=1` 退回一次性进程；`DSH_AUTO_CAD_SHELL` 可强制 pwsh/powershell。
+- 软件架构速览：[docs/architecture.html](docs/architecture.html)（分层拓扑 + 9 条关键链路，可切浅色/深色，悬停高亮）。
 
 ## 许可证
 

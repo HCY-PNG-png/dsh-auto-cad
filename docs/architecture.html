@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dsh-auto-cad 软件架构 · v0.29.0</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg0: #060a12;
+    --bg1: #0a1220;
+    --card: rgba(16, 25, 40, 0.92);
+    --card-solid: #101928;
+    --card-border: #22314b;
+    --card-shadow: 0 18px 44px rgba(0, 0, 0, 0.35);
+    --lane: rgba(148, 163, 184, 0.035);
+    --lane-line: rgba(148, 163, 184, 0.14);
+    --rail-bg: rgba(251, 113, 133, 0.035);
+    --rail-line: rgba(251, 113, 133, 0.22);
+    --text: #e9eff8;
+    --muted: #9fb0c9;
+    --dim: #7286a1;
+    --chip: rgba(56, 189, 248, 0.07);
+    --chip-line: rgba(56, 189, 248, 0.20);
+    --chip-text: #9ad8f6;
+    --mini: rgba(148, 163, 184, 0.05);
+    --mini-line: rgba(148, 163, 184, 0.12);
+    --flow: #38bdf8;
+    --flow-soft: rgba(56, 189, 248, 0.55);
+    --dot-grid: rgba(148, 163, 184, 0.07);
+    --l1: #2dd4bf;
+    --l2: #a78bfa;
+    --l3: #fbbf24;
+    --l4: #34d399;
+    --rail: #fb7185;
+  }
+  [data-theme="light"] {
+    --bg0: #e9eef6;
+    --bg1: #f6f9fd;
+    --card: rgba(255, 255, 255, 0.94);
+    --card-solid: #ffffff;
+    --card-border: #d5dfec;
+    --card-shadow: 0 14px 34px rgba(30, 41, 59, 0.10);
+    --lane: rgba(15, 23, 42, 0.018);
+    --lane-line: rgba(15, 23, 42, 0.12);
+    --rail-bg: rgba(225, 29, 72, 0.03);
+    --rail-line: rgba(225, 29, 72, 0.20);
+    --text: #0f172a;
+    --muted: #46586f;
+    --dim: #64748b;
+    --chip: rgba(2, 132, 199, 0.10);
+    --chip-line: rgba(2, 132, 199, 0.28);
+    --chip-text: #075985;
+    --mini: rgba(15, 23, 42, 0.035);
+    --mini-line: rgba(15, 23, 42, 0.10);
+    --flow: #0284c7;
+    --flow-soft: rgba(2, 132, 199, 0.5);
+    --dot-grid: rgba(15, 23, 42, 0.055);
+    --l1: #0d9488;
+    --l2: #7c3aed;
+    --l3: #b45309;
+    --l4: #059669;
+    --rail: #e11d48;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg0); }
+  html, body { margin: 0; padding: 0; }
+  body {
+    position: relative;
+    min-height: 100vh;
+    color: var(--text);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+    background-color: var(--bg0);
+    background-image:
+      radial-gradient(1100px 520px at 12% 0, rgba(56, 189, 248, 0.10), transparent 62%),
+      radial-gradient(900px 520px at 92% 0, rgba(167, 139, 250, 0.10), transparent 60%),
+      linear-gradient(180deg, var(--bg1), var(--bg0) 70%);
+  }
+  body::before {
+    content: "";
+    position: absolute; inset: 0; pointer-events: none; z-index: 0;
+    background-image:
+      linear-gradient(var(--dot-grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--dot-grid) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(1300px 900px at 50% 0, black, transparent 92%);
+    -webkit-mask-image: radial-gradient(1300px 900px at 50% 0, black, transparent 92%);
+  }
+  .page { position: relative; z-index: 1; max-width: 1660px; margin: 0 auto; padding: 30px clamp(14px, 2.6vw, 40px) 44px; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .eyebrow {
+    font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+    font-size: 11px; letter-spacing: 0.28em; text-transform: uppercase; color: var(--flow);
+    margin: 0 0 10px; opacity: 0.9;
+  }
+  h1 { font-size: clamp(26px, 3.2vw, 40px); line-height: 1.12; margin: 0 0 10px; letter-spacing: 0.01em; }
+  h1 .accent { color: var(--flow); }
+  .meta {
+    margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.7;
+    display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center;
+  }
+  .meta b { color: var(--text); }
+  .meta code, code {
+    font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+    font-size: 0.94em; color: var(--chip-text);
+    background: var(--chip); border: 1px solid var(--chip-line);
+    border-radius: 5px; padding: 0.5px 5px;
+  }
+  .toolbar { display: flex; gap: 10px; align-items: center; padding-bottom: 4px; }
+  .theme-btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    font: inherit; font-size: 12px; color: var(--text);
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: 999px; padding: 8px 14px; cursor: pointer;
+    transition: border-color 0.18s ease, transform 0.18s ease;
+  }
+  .theme-btn:hover { border-color: var(--flow-soft); transform: translateY(-1px); }
+  .theme-btn .swatch { width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(135deg, var(--flow), var(--l2)); }
+
+  .figure { margin-top: 22px; }
+  svg.map { display: block; width: 100%; height: auto; }
+
+  /* ---------- lane chrome ---------- */
+  .lane-bg { fill: var(--lane); stroke: var(--lane-line); stroke-width: 1; }
+  .lane-label rect { fill: var(--card-solid); stroke: var(--lane-line); stroke-width: 1; }
+  .lane-label text {
+    font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase;
+    fill: var(--muted); font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+  .lane-label.l1 rect { stroke: color-mix(in srgb, var(--l1) 52%, transparent); }
+  .lane-label.l1 text { fill: var(--l1); }
+  .lane-label.l2 rect { stroke: color-mix(in srgb, var(--l2) 52%, transparent); }
+  .lane-label.l2 text { fill: var(--l2); }
+  .lane-label.l3 rect { stroke: color-mix(in srgb, var(--l3) 52%, transparent); }
+  .lane-label.l3 text { fill: var(--l3); }
+  .lane-label.l4 rect { stroke: color-mix(in srgb, var(--l4) 52%, transparent); }
+  .lane-label.l4 text { fill: var(--l4); }
+  .rail-bg { fill: var(--rail-bg); stroke: var(--rail-line); stroke-width: 1; stroke-dasharray: 5 6; }
+  .rail-label text {
+    font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase;
+    fill: var(--rail); font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+
+  /* ---------- cards ---------- */
+  .node { transition: opacity 0.22s ease; }
+  .card {
+    position: relative; height: 100%; width: 100%; overflow: hidden;
+    background: var(--card); border: 1px solid var(--card-border); border-radius: 14px;
+    box-shadow: var(--card-shadow);
+    padding: 12px 16px 12px 20px;
+    display: flex; flex-direction: column; gap: 7px;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+    backdrop-filter: blur(3px);
+  }
+  .card::before {
+    content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px;
+    border-radius: 0 3px 3px 0; background: var(--accent, var(--flow)); opacity: 0.95;
+  }
+  .card:hover { border-color: var(--accent, var(--flow)); transform: translateY(-1px); }
+  .card.k1 { --accent: var(--l1); }
+  .card.k2 { --accent: var(--l2); }
+  .card.k3 { --accent: var(--l3); }
+  .card.k4 { --accent: var(--l4); }
+  .card.kr { --accent: var(--rail); }
+  .card-head { display: flex; align-items: center; gap: 9px; min-height: 19px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); flex: none; }
+  .card-title { font-size: 15px; font-weight: 650; letter-spacing: 0.01em; white-space: nowrap; }
+  .tag {
+    margin-left: auto; flex: none; white-space: nowrap;
+    font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+    font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase;
+    color: var(--dim); border: 1px solid var(--mini-line); background: var(--mini);
+    border-radius: 999px; padding: 2px 8px;
+  }
+  .card-sub { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .card-sub b { color: var(--text); font-weight: 600; }
+  .card-body { font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+  .card-body b { color: var(--text); font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; }
+  .chips span {
+    font-size: 10px; line-height: 1.25; color: var(--chip-text);
+    background: var(--chip); border: 1px solid var(--chip-line);
+    border-radius: 6px; padding: 2.5px 7px; white-space: nowrap;
+  }
+  .chips.mono span { font-family: "Cascadia Code", Consolas, ui-monospace, monospace; font-size: 9.5px; }
+  .list { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .list b { color: var(--text); font-weight: 600; }
+  .kernel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .kbox {
+    background: var(--mini); border: 1px solid var(--mini-line); border-radius: 10px;
+    padding: 7px 10px; display: flex; flex-direction: column; gap: 3px; overflow: hidden;
+  }
+  .kbox h4 { margin: 0; font-size: 13px; font-weight: 650; letter-spacing: 0.01em; }
+  .kbox p { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.45; }
+  .note { font-size: 10.25px; color: var(--dim); line-height: 1.45; margin-top: auto; }
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; flex: 1; }
+  .stat {
+    background: var(--mini); border: 1px solid var(--mini-line); border-radius: 10px;
+    padding: 8px 10px; display: flex; flex-direction: column; justify-content: center; gap: 1px;
+  }
+  .stat b { font-size: 22px; line-height: 1.05; font-weight: 650; color: var(--accent, var(--rail)); letter-spacing: -0.01em; }
+  .stat span { font-size: 10.5px; color: var(--muted); line-height: 1.35; }
+  .path {
+    font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+    font-size: 11px; color: var(--chip-text); background: var(--chip);
+    border: 1px solid var(--chip-line); border-radius: 6px; padding: 4px 8px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .row { display: flex; gap: 7px; align-items: baseline; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+  .row i { font-style: normal; flex: none; font-family: "Cascadia Code", Consolas, ui-monospace, monospace; font-size: 10px; color: var(--text); }
+  .block { display: flex; flex-direction: column; gap: 1px; font-size: 11.5px; line-height: 1.5; color: var(--muted); }
+  .block b { font-size: 12px; color: var(--text); font-weight: 600; }
+  .blocks { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
+
+  /* ---------- edges & badges ---------- */
+  .edge { fill: none; stroke: var(--flow); stroke-width: 1.7; stroke-linecap: round; opacity: 0.85; transition: opacity 0.2s ease, stroke-width 0.2s ease; }
+  .edge.dash { stroke-dasharray: 5 6; opacity: 0.7; }
+  .badge circle { fill: var(--card-solid); stroke: var(--flow); stroke-width: 1.2; }
+  .badge text { fill: var(--flow); font-size: 11.5px; font-weight: 650; text-anchor: middle; dominant-baseline: central; font-family: "Cascadia Code", Consolas, ui-monospace, monospace; }
+  .badge { transition: opacity 0.2s ease; }
+
+  svg.map.has-focus .node, svg.map.has-focus .edge, svg.map.has-focus .badge { opacity: 0.22; }
+  svg.map.has-focus .node.hl, svg.map.has-focus .edge.hl, svg.map.has-focus .badge.hl { opacity: 1; }
+  svg.map.has-focus .edge.hl { stroke-width: 2.4; }
+  svg.map.has-focus .badge.hl circle { fill: var(--flow); }
+  svg.map.has-focus .badge.hl text { fill: var(--card-solid); }
+
+  /* ---------- legend ---------- */
+  .legend { margin-top: 24px; padding-top: 18px; border-top: 1px dashed var(--lane-line); }
+  .legend-head { display: flex; align-items: baseline; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 14px; }
+  .legend h2 {
+    margin: 0; font-size: 11px; letter-spacing: 0.22em; text-transform: uppercase;
+    color: var(--dim); font-family: "Cascadia Code", Consolas, ui-monospace, monospace;
+  }
+  .legend-key { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--dim); }
+  .legend-key .k-line { display: inline-block; width: 30px; height: 0; border-top: 2px solid var(--flow); opacity: 0.85; }
+  .legend-key .k-line.dash { border-top-style: dashed; opacity: 0.65; }
+  .legend-key .k-gap { width: 10px; }
+  .legend ol { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 26px; }
+  .legend li { display: grid; grid-template-columns: 26px 1fr; gap: 11px; padding: 7px 9px; border-radius: 10px; transition: background 0.15s ease; }
+  .legend li:hover { background: var(--lane); }
+  .legend .num {
+    width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--flow);
+    color: var(--flow); display: grid; place-items: center;
+    font-family: "Cascadia Code", Consolas, ui-monospace, monospace; font-size: 11.5px; font-weight: 650;
+    margin-top: 1px;
+  }
+  .legend strong { display: block; font-size: 13px; margin-bottom: 1px; letter-spacing: 0.01em; }
+  .legend p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .legend code { font-size: 11px; }
+
+  footer { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center; color: var(--dim); font-size: 11px; line-height: 1.6; }
+  footer .sep { width: 1px; height: 12px; background: var(--lane-line); }
+  @media (max-width: 900px) {
+    .legend ol { grid-template-columns: 1fr; }
+    .figure { overflow-x: auto; }
+    svg.map { min-width: 980px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div>
+      <p class="eyebrow">DSH plugin · architecture map</p>
+      <h1>dsh-auto-cad <span class="accent">软件架构</span></h1>
+      <p class="meta">
+        <span>v0.29.0</span><span>DSH 0.2.2 · Windows · AutoCAD 2026</span>
+        <span><b>37</b> 个 <code>cad_*</code> 工具（core 17）</span>
+        <span><b>10</b> 条面板路由</span>
+        <span><b>40</b> 个 worker op</span>
+      </p>
+    </div>
+    <div class="toolbar">
+      <button class="theme-btn" id="themeBtn" type="button"><span class="swatch"></span><span id="themeLabel">切换浅色</span></button>
+    </div>
+  </header>
+
+  <div class="figure">
+  <svg class="map" viewBox="0 0 1600 1112" role="img" aria-label="dsh-auto-cad 分层软件架构图">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="var(--flow)"></path>
+      </marker>
+      <marker id="arrow-soft" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="6.4" markerHeight="6.4" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="var(--flow)"></path>
+      </marker>
+    </defs>
+
+    <!-- ============ lanes ============ -->
+    <g class="lanes">
+      <rect class="lane-bg" x="24" y="16" width="1152" height="210" rx="18"></rect>
+      <g class="lane-label l1"><rect x="40" y="25" width="204" height="21" rx="10.5"></rect><text x="52" y="40">L1 · 交互层（浏览器 / 模型）</text></g>
+
+      <rect class="lane-bg" x="24" y="246" width="1152" height="380" rx="18"></rect>
+      <g class="lane-label l2"><rect x="40" y="255" width="252" height="21" rx="10.5"></rect><text x="52" y="270">L2 · DSH host（Node 进程内插件）</text></g>
+
+      <rect class="lane-bg" x="24" y="646" width="1152" height="200" rx="18"></rect>
+      <g class="lane-label l3"><rect x="40" y="655" width="244" height="21" rx="10.5"></rect><text x="52" y="670">L3 · 桥接层（宿主 ↔ worker）</text></g>
+
+      <rect class="lane-bg" x="24" y="880" width="1152" height="216" rx="18"></rect>
+      <g class="lane-label l4"><rect x="40" y="889" width="196" height="21" rx="10.5"></rect><text x="52" y="904">L4 · AutoCAD 自动化层</text></g>
+
+      <!-- cross-cutting rail -->
+      <rect class="rail-bg" x="1200" y="16" width="392" height="1080" rx="18"></rect>
+      <g class="rail-label"><text x="1396" y="40" text-anchor="middle">横切 · 文件与运行时</text></g>
+    </g>
+
+    <!-- ============ edges ============ -->
+    <g class="edges">
+      <!-- 1 agent -> host -->
+      <path class="edge" data-flow="f1" d="M344 196 V278" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 2 panel -> host -->
+      <path class="edge" data-flow="f2" d="M914 196 V278" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 3 host -> worker client -->
+      <path class="edge" data-flow="f3" d="M354 606 V682" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 4 worker client <-> worker -->
+      <path class="edge" data-flow="f4" d="M354 838 V912" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 5 worker <-> autocad -->
+      <path class="edge" data-flow="f5" d="M660 1002 H754" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 6 host -> workspace -->
+      <path class="edge dash" data-flow="f6" d="M1152 369 H1218" marker-end="url(#arrow)"></path>
+      <!-- 7 host -> local cache -->
+      <path class="edge dash" data-flow="f7" d="M1152 588 H1218" marker-end="url(#arrow)"></path>
+      <!-- 8 host -> helper scripts -->
+      <path class="edge" data-flow="f8" d="M956 606 V682" marker-start="url(#arrow-soft)" marker-end="url(#arrow)"></path>
+      <!-- 9 helper scripts -> runtime -->
+      <path class="edge dash" data-flow="f9" d="M1152 764 H1218" marker-end="url(#arrow)"></path>
+    </g>
+
+    <!-- ============ flow badges ============ -->
+    <g class="badges">
+      <g class="badge" data-flow="f1" transform="translate(344 232)"><circle r="11"></circle><text>1</text></g>
+      <g class="badge" data-flow="f2" transform="translate(914 232)"><circle r="11"></circle><text>2</text></g>
+      <g class="badge" data-flow="f3" transform="translate(354 648)"><circle r="11"></circle><text>3</text></g>
+      <g class="badge" data-flow="f4" transform="translate(354 878)"><circle r="11"></circle><text>4</text></g>
+      <g class="badge" data-flow="f5" transform="translate(710 982)"><circle r="11"></circle><text>5</text></g>
+      <g class="badge" data-flow="f6" transform="translate(1188 353)"><circle r="10"></circle><text>6</text></g>
+      <g class="badge" data-flow="f7" transform="translate(1188 572)"><circle r="10"></circle><text>7</text></g>
+      <g class="badge" data-flow="f8" transform="translate(956 648)"><circle r="11"></circle><text>8</text></g>
+      <g class="badge" data-flow="f9" transform="translate(1188 748)"><circle r="10"></circle><text>9</text></g>
+    </g>
+
+    <!-- ============ L1 cards ============ -->
+    <g class="node" data-flows="f1">
+      <foreignObject x="48" y="54" width="592" height="142">
+        <div class="card k1" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">Agent 会话</span><span class="tag">模型侧</span></div>
+          <div class="card-sub"><b><code>cad_*</code> 工具调用</b>与结果回填 · JSON Schema 校验参数 · 结果进对话上下文</div>
+          <div class="card-body">工具面可裁剪：默认注册 <b>37</b> 个，<code>DSH_AUTO_CAD_TOOLSET=core</code> 时只注册 <b>17</b> 个常用工具。</div>
+          <div class="chips"><span>串行排队</span><span>结构化错误码</span><span>工具结果</span></div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f2">
+      <foreignObject x="676" y="54" width="476" height="142">
+        <div class="card k1" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">DSH Web GUI · CAD 出图面板</span><span class="tag">浏览器</span></div>
+          <div class="card-sub"><code>client.js</code> · client bundle · slot <code>main</code> + <code>sidebar.panellist</code></div>
+          <div class="card-body">当前任务 / 最近出图（PNG、PDF 内嵌预览）/ 时间线 / 进度取消 / 重跑 / 导出诊断；空闲 5 s、长任务 1 s 轮询。</div>
+          <div class="chips"><span>同源 fetch</span><span>主题 token</span><span>中英 locale</span></div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <!-- ============ L2 host ============ -->
+    <g class="node" data-flows="f1 f2 f3 f6 f7 f8">
+      <foreignObject x="48" y="286" width="1104" height="320">
+        <div class="card k2" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head">
+            <span class="dot"></span><span class="card-title">dsh-auto-cad Host 插件</span>
+            <span class="tag">index.js · Node ESM · 无原生依赖</span>
+          </div>
+          <div class="card-sub">运行在 DSH Host 进程内，复用 <code>ctx.tools</code> / <code>ctx.webServer</code>；兼容 DSH 0.2.2。</div>
+          <div class="chips">
+            <span><code>ctx.tools</code> 工具注册表</span>
+            <span><code>webServer</code> 路由 ×10（<code>ctx.inject</code> 等待载体）</span>
+            <span><code>pluginManager</code> 重载</span>
+            <span><code>clientModules</code> 客户端包</span>
+          </div>
+          <div class="kernel">
+            <div class="kbox"><h4>工具面</h4><p>37 个 <code>cad_*</code>：参数 schema + execute；core 子集 17 个，链式工具不受影响</p></div>
+            <div class="kbox"><h4>编排与保护</h4><p>串行队列 · 每 op 硬超时（提前 10 s 兜底）· 取消/进度 · 事务回滚 · 错误码分类</p></div>
+            <div class="kbox"><h4>缓存</h4><p>图纸指纹 → worker 整图 dump（4 张 / 10 min）· review/preview 复用 · 缩略图 5 min</p></div>
+            <div class="kbox"><h4>面板与诊断</h4><p><code>/panel</code> 聚合 · 重跑白名单 · 任务删除 · <code>panel-routes.json</code> · <code>/diagnostics</code></p></div>
+            <div class="kbox"><h4>交付与快照</h4><p><code>交付/</code>、<code>中间/</code> 落盘 · 快照回滚 · 低版本 DWG/DXF · zip · xlsx</p></div>
+            <div class="kbox"><h4>门禁与模板</h4><p>DSH 版本检查（0.2.2）· GB-A1…A4 模板安装/卸载 · 环境自检</p></div>
+          </div>
+          <div class="chips mono">
+            <span>pdf-tools.js</span><span>png-tools.js</span><span>bom-tools.js</span><span>parts/</span><span>gb-templates.js</span><span>dsh-version.js</span>
+          </div>
+          <div class="note">链式调用（<code>cad_package</code> → 批量出图、面板重跑）在 core 模式下仍可访问完整工具表；路由只在这个进程里注册。</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <!-- ============ L3 cards ============ -->
+    <g class="node" data-flows="f3 f4">
+      <foreignObject x="48" y="690" width="612" height="148">
+        <div class="card k3" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">Worker 客户端</span><span class="tag">宿主内 · 进程管理</span></div>
+          <div class="card-sub">常驻 <code>cad-worker.ps1 -Server</code> 复用进程；<code>DSH_AUTO_CAD_NO_DAEMON=1</code> 退回一次性进程。</div>
+          <div class="chips"><span>JSON 行协议</span><span>请求 id 匹配</span><span>progress 帧</span><span>硬超时</span><span>Esc 自动恢复</span><span>空闲 10 min 回收</span><span>退出重启</span></div>
+          <div class="note" style="margin-top:0">调用串行执行；超时/退出会重置 worker，下一次调用自动重启。</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f8 f9">
+      <foreignObject x="760" y="690" width="392" height="148">
+        <div class="card k3" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">宿主辅助进程</span><span class="tag">PowerShell</span></div>
+          <div class="list">
+            <div><b>pdf-render.ps1</b> · <code>Windows.Data.Pdf</code> 逐页渲染（≤2 并发）</div>
+            <div><b>cad-watchdog.ps1</b> · UI Automation 关掉“正在处理打印作业”提示，不发 Esc</div>
+            <div><b>gb-uninstall-prompt.ps1</b> · 卸载时保留/删除 GB 模板</div>
+            <div><b>notify-pwsh7.ps1</b> · 仅 PowerShell 5.1 时的升级提示</div>
+          </div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <!-- ============ L4 cards ============ -->
+    <g class="node" data-flows="f4 f5">
+      <foreignObject x="48" y="920" width="612" height="164">
+        <div class="card k4" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">cad-worker.ps1 -Server</span><span class="tag">常驻 PowerShell</span></div>
+          <div class="card-sub">40 个 op 路由 · COM 封装（<code>RPC_E_CALL_REJECTED</code> 自动重试）· <code>dump.lsp</code> / <code>review.lsp</code> · <code>-PLOT</code> 出图</div>
+          <div class="chips"><span>整图 dump 缓存</span><span>COM / LISP</span><span>出图与预览</span><span>进度帧</span></div>
+          <div class="note" style="margin-top:0">与 <code>dump.lsp</code>、<code>review.lsp</code> 同目录；改脚本后需重载插件以重启 worker。</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f5">
+      <foreignObject x="760" y="920" width="392" height="164">
+        <div class="card k4" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">AutoCAD 2026</span><span class="tag">COM 自动化</span></div>
+          <div class="card-sub"><code>GetActiveObject("AutoCAD.Application")</code> · 文档 / 图元 / 图层 / 标注 / 布局 / 打印 / AutoLISP</div>
+          <div class="chips"><span>单实例</span><span>一次一个自动化调用</span></div>
+          <div class="note" style="margin-top:0">AutoCAD 忙时 COM 调用会被系统拒绝，worker 自动重试。</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <!-- ============ right rail ============ -->
+    <g class="node" data-flows="f6 f7 f9">
+      <foreignObject x="1224" y="54" width="344" height="196">
+        <div class="card kr" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">关键数字</span><span class="tag">v0.29.0</span></div>
+          <div class="stats">
+            <div class="stat"><b>37</b><span>个 cad_* 工具（core 17）</span></div>
+            <div class="stat"><b>10</b><span>条面板 HTTP 路由</span></div>
+            <div class="stat"><b>40</b><span>个 worker op</span></div>
+            <div class="stat"><b>4</b><span>张图 dump 缓存 · 10 min</span></div>
+          </div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f6">
+      <foreignObject x="1224" y="274" width="344" height="190">
+        <div class="card kr" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">工作区输出</span><span class="tag">按任务</span></div>
+          <div class="path">CAD输出/&lt;task&gt;/</div>
+          <div class="row"><i>交付/</i><span>PDF · DWG(2013/2018/2000) · DXF · XLSX · zip · 报告</span></div>
+          <div class="row"><i>中间/</i><span>版本快照 · 临时副本 · 预览缓存</span></div>
+          <div class="note"><code>cad_workspace begin</code> 建档；<code>cad_file</code> 相对路径自动落位</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f7">
+      <foreignObject x="1224" y="488" width="344" height="200">
+        <div class="card kr" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">本机缓存与诊断</span><span class="tag">LOCALAPPDATA</span></div>
+          <div class="path">%LOCALAPPDATA%\dsh-auto-cad\</div>
+          <div class="row"><i>panel-state.json</i><span>操作 / 出图 / 当前任务</span></div>
+          <div class="row"><i>panel-routes.json</i><span>路由注册结果（404 排查）</span></div>
+          <div class="row"><i>thumbs/ · backups/</i><span>图纸缩略图 · 快照元数据</span></div>
+          <div class="note"><code>gb-templates-installed.json</code> 记录模板安装清单</div>
+        </div>
+      </foreignObject>
+    </g>
+
+    <g class="node" data-flows="f9">
+      <foreignObject x="1224" y="712" width="344" height="360">
+        <div class="card kr" xmlns="http://www.w3.org/1999/xhtml">
+          <div class="card-head"><span class="dot"></span><span class="card-title">运行环境</span><span class="tag">Windows</span></div>
+          <div class="blocks">
+            <div class="block"><b>PowerShell 5.1 / 7</b><span>worker 与辅助脚本共用；脚本保持 ASCII 以兼容 5.1</span></div>
+            <div class="block"><b>打印驱动</b><span><code>DWG To PDF.pc3</code> 出图 · <code>PublishToWeb PNG.pc3</code> 预览</span></div>
+            <div class="block"><b>AutoCAD 模板目录</b><span><code>GB-A1…A4.dwt</code>，已存在的文件不覆盖</span></div>
+            <div class="block"><b>%TEMP%</b><span>请求 JSON · 批量出图临时副本 · 恢复标记</span></div>
+            <div class="block"><b>兼容性</b><span>DSH 0.2.2（rc 不限）· AutoCAD 2026 · 无原生模块</span></div>
+          </div>
+        </div>
+      </foreignObject>
+    </g>
+  </svg>
+  </div>
+
+  <section class="legend" aria-label="链路说明">
+    <div class="legend-head">
+      <h2>关键链路</h2>
+      <div class="legend-key">
+        <span class="k-line"></span><span>同步调用（请求 / 响应）</span>
+        <span class="k-gap"></span>
+        <span class="k-line dash"></span><span>落盘 / 依赖</span>
+      </div>
+    </div>
+    <ol>
+      <li data-flow="f1">
+        <span class="num">1</span>
+        <div><strong>工具调用</strong><p>Agent 调 <code>cad_*</code>；Host 用 JSON Schema 校验参数，串行执行后把结果或结构化错误码回填上下文。</p></div>
+      </li>
+      <li data-flow="f2">
+        <span class="num">2</span>
+        <div><strong>面板数据</strong><p>浏览器同源 <code>fetch</code> 10 条路由：JSON 数据、PNG 缩略图、PDF 页图片；「重载插件」走 <code>pluginManager</code>，导出诊断读路由状态与环境。</p></div>
+      </li>
+      <li data-flow="f3">
+        <span class="num">3</span>
+        <div><strong>桥接请求</strong><p>内核把 <code>op</code>/<code>args</code> 写成 JSON 行交给 worker 客户端排队；硬超时、取消标记、事务回滚都在这一层生效。</p></div>
+      </li>
+      <li data-flow="f4">
+        <span class="num">4</span>
+        <div><strong>行协议</strong><p>常驻 worker 从 stdin 读一行、stdout 回一行；长任务先发 <code>progress</code> 帧，宿主按请求 id 匹配并保持等待。</p></div>
+      </li>
+      <li data-flow="f5">
+        <span class="num">5</span>
+        <div><strong>COM / LISP</strong><p>worker 通过 COM 操作 AutoCAD；整图 dump 与体检走 <code>dump.lsp</code>/<code>review.lsp</code>；被系统拒绝的调用自动重试。</p></div>
+      </li>
+      <li data-flow="f6">
+        <span class="num">6</span>
+        <div><strong>交付落盘</strong><p>出图、交付包、快照、报告写入工作区 <code>交付/</code> 与 <code>中间/</code>，面板据此展示最近出图。</p></div>
+      </li>
+      <li data-flow="f7">
+        <span class="num">7</span>
+        <div><strong>本机缓存</strong><p>面板状态、路由诊断、缩略图、备份元数据、GB 模板清单落在 <code>%LOCALAPPDATA%\dsh-auto-cad</code>。</p></div>
+      </li>
+      <li data-flow="f8">
+        <span class="num">8</span>
+        <div><strong>辅助脚本</strong><p>宿主按需拉起 <code>pdf-render.ps1</code>（PDF 页预览）与 <code>cad-watchdog.ps1</code>（对话框看门狗），用完即停。</p></div>
+      </li>
+      <li data-flow="f9">
+        <span class="num">9</span>
+        <div><strong>运行环境</strong><p>辅助进程与 worker 共用 PowerShell；出图依赖 AutoCAD 打印驱动，模板装进 AutoCAD 模板目录。</p></div>
+      </li>
+    </ol>
+  </section>
+
+  <footer>
+    <span>数据来源：仓库 <code>dsh-auto-cad</code> v0.29.0（commit 39aff55）源码与文档</span>
+    <span class="sep"></span>
+    <span>悬停卡片或下方链路可高亮对应关系</span>
+    <span class="sep"></span>
+    <span>架构图为静态拓扑；时限、缓存大小等数字以当前代码常量为准</span>
+  </footer>
+</main>
+
+<script>
+  (() => {
+    const root = document.documentElement
+    const svg = document.querySelector('svg.map')
+    const btn = document.getElementById('themeBtn')
+    const label = document.getElementById('themeLabel')
+    const params = new URLSearchParams(location.search)
+    const forced = params.get('theme') || new URLSearchParams(location.hash.slice(1)).get('theme')
+    const saved = localStorage.getItem('cad-arch-theme')
+    const prefersLight = window.matchMedia('(prefers-color-scheme: light)').matches
+    root.dataset.theme = forced === 'light' || forced === 'dark'
+      ? forced
+      : (saved || (prefersLight ? 'light' : 'dark'))
+
+    function syncTheme() {
+      const dark = root.dataset.theme !== 'light'
+      label.textContent = dark ? '切换浅色' : '切换深色'
+    }
+    syncTheme()
+
+    btn.addEventListener('click', () => {
+      root.dataset.theme = root.dataset.theme === 'light' ? 'dark' : 'light'
+      localStorage.setItem('cad-arch-theme', root.dataset.theme)
+      syncTheme()
+    })
+
+    const nodes = Array.from(svg.querySelectorAll('.node'))
+    const edges = Array.from(svg.querySelectorAll('.edge'))
+    const badges = Array.from(svg.querySelectorAll('.badge'))
+    const items = Array.from(document.querySelectorAll('.legend li'))
+
+    function clearFocus() {
+      svg.classList.remove('has-focus')
+      svg.querySelectorAll('.hl').forEach(el => el.classList.remove('hl'))
+    }
+
+    function focusFlows(flows) {
+      if (!flows || flows.length === 0) { clearFocus(); return }
+      svg.classList.add('has-focus')
+      svg.querySelectorAll('.hl').forEach(el => el.classList.remove('hl'))
+      const wanted = new Set(flows)
+      nodes.forEach(node => {
+        const own = (node.dataset.flows || '').split(/\s+/).filter(Boolean)
+        if (own.some(flow => wanted.has(flow))) node.classList.add('hl')
+      })
+      edges.concat(badges).forEach(el => {
+        if (wanted.has(el.dataset.flow)) el.classList.add('hl')
+      })
+    }
+
+    items.forEach(item => {
+      item.addEventListener('mouseenter', () => focusFlows([item.dataset.flow]))
+      item.addEventListener('mouseleave', clearFocus)
+    })
+
+    nodes.forEach(node => {
+      const flows = (node.dataset.flows || '').split(/\s+/).filter(Boolean)
+      if (flows.length === 0) return
+      node.addEventListener('mouseenter', () => focusFlows(flows))
+      node.addEventListener('mouseleave', clearFocus)
+    })
+  })()
+</script>
+</body>
+</html>
