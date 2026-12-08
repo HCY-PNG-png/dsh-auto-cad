@@ -2,12 +2,22 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.37.1 双人交叉复审修正（测试安全与两处匹配/几何口径）
+
+第二位独立复审员对 v0.37.0 做了交叉复核（无 critical/high），本版修正其发现的 1 条 medium 与 3 条 low 中的运行时/数据安全问题：
+
+- **集成测试不再可能丢弃用户未保存图纸**（medium）：`scripts/test-worker.mjs` 的 7b 步骤此前对「当前活动图纸」执行 `file close discard:true`（最多 3 张）。在已打开真实图纸（含未保存修改）的机器上跑 `test:all`/集成套件会把它们无备份关掉。现在只关闭本测试 `tempDir` 下的副本；若仍有外来图纸，跳过无图纸断言并打印说明，绝不触碰用户图纸。
+- **`cad_query what:"text"` 的 `contains` 只对 MTEXT 剥离格式码**：此前对普通 TEXT 也做剥离，`C:\Program Files` 这类含 `\P`/`\A` 的文本会被误删导致假阴性；TEXT/ATTDEF/ATTRIB 现按原文匹配（MTEXT 仍匹配可见文本）。
+- **轴承钢球重叠校验改用弦长**：此前用弧长 `2πR/n` 估算球心间距会高估，极端径比下实际已重叠却放过；现按 `2R·sin(π/n)` 计算。
+- **文档修正**：去掉「`cad_ping` 工具」的说法（37 个工具中没有它，只是宿主内部 ping op），limits/guide/CHANGELOG 口径统一。
+- 延后（不影响运行时，留待后续版本强化测试）：pwsh7 机器上 shell 覆盖断言会短路、`test-catalog` 三条发版断言只是源码字符串匹配、大小写改名的负路径没有强断言。
+
 ## v0.37.0 文档对齐与低优先收尾（审计 P3）
 
 本版处理审计剩余的低优先条目（94 条）与「文档不符」（39 条），行为限制见 `docs/limits.md` 的 v0.37.0 段落。
 
 - **文档与代码逐条对齐**：39 条「文档不符」全部核对——28 条确认 P0–P2 已修且文档正确、9 条修正文档（缩略图实际渲染活动图纸、xlsx 回写默认自动挑工作表、`save` 系列不另做快照、预览可能标记图纸已修改、标题栏「块属性优先+文字启发式」、快照覆盖全部改图工具、缩略图固定 `hd` 档、齿轮 101–120 齿与压力角说明等）、3 条登记为待修并如实标注（`cad_standard` 标注样式只查存在性、`cad_duplicate` 判重不含角度/旋转/Z、PDF merge/extract 不处理间接 `/OCProperties`）。
-- **worker 与辅助脚本（35 条低优先）**：`cad_status`/`cad_ping` 无图纸时返回 `connected:true`+`document:null`；`cad_query text` 的 `contains` 匹配可见文本并新增 `containsMatchesVisibleText`/`textIsRaw`；`refresh:true` 同时刷 worker dump 缓存；`cad_command` 先写变量 journal 再改变量；`export_pdf` 清理 10 分钟前临时副本；`cad_connect` 的 `visible:false` 生效、`timeoutSeconds` 5–180s；`cad_file clear` 部分失败不落盘；journal 原子写与损坏告警；陈旧 recover marker 只清不按键；`cad_frame` 负边距/内框不足报错；`Op-Diff` 校验打开文档；`cad_rename` 仅大小写不再跳过；`cad_fonts` mapping 归一化；`cad_hatch` 点模式固定模型空间并按 WCS 解释；`cad_standard apply` 清理多余大字体；`xref repair` 成功判定改为绝对路径；`cad-watchdog` 匹配收紧为「打印文案且已在处理」；`pdf-render` 增加 24 MP 像素上限自动降宽。
+- **worker 与辅助脚本（35 条低优先）**：`cad_status`（及内部 ping）无图纸时返回 `connected:true`+`document:null`；`cad_query text` 的 `contains` 匹配可见文本并新增 `containsMatchesVisibleText`/`textIsRaw`；`refresh:true` 同时刷 worker dump 缓存；`cad_command` 先写变量 journal 再改变量；`export_pdf` 清理 10 分钟前临时副本；`cad_connect` 的 `visible:false` 生效、`timeoutSeconds` 5–180s；`cad_file clear` 部分失败不落盘；journal 原子写与损坏告警；陈旧 recover marker 只清不按键；`cad_frame` 负边距/内框不足报错；`Op-Diff` 校验打开文档；`cad_rename` 仅大小写不再跳过；`cad_fonts` mapping 归一化；`cad_hatch` 点模式固定模型空间并按 WCS 解释；`cad_standard apply` 清理多余大字体；`xref repair` 成功判定改为绝对路径；`cad-watchdog` 匹配收紧为「打印文案且已在处理」；`pdf-render` 增加 24 MP 像素上限自动降宽。
 - **宿主、面板与发版（43 条低优先）**：显式 `DSH_AUTO_CAD_SHELL` 不再弹 PowerShell 7 提示且非法值有诊断；任务名处理 Windows 保留名/slug 碰撞、`__proto__` 不再破坏历史；`DSH_AUTO_CAD_OUTPUT_DIR` 只接受单层相对目录名；工作区状态文件校验与原子写；布局批量出图只对 `paths` 传 `noCopy`；`cad_frame` 边距与标题栏内框校验；`cad_batch_attr` 属性值仅接受字符串/数字/布尔；`cad_snapshot` 只读 `list/prune` 不再创建任务目录；`cad_preview` rotation≠0 不返回 mapping；`cad_pdf split` 对空/非 PDF 报错；发版脚本 HTTP/凭据超时、`--remote` 别名、单远端 push 失败不再跳过其它 Release；面板取消状态按 job 绑定；`npm run test:all` 现在真正包含集成测试。
 - **解析器、零件与模板（13 条低优先）**：gb-templates 清单读 BOM、模板目录暂不可达时保留记录、AutoCAD 2025 目录映射修正；齿轮 101–120 齿/`pressureAngle`/`hubWidth` 返回 warning；轴承球数整数且不重叠校验；阶梯轴键槽与端部倒角校验；`requirePositive` 严格数字；`createTextPdfPage` 全量数字校验；`test-png-tools` 改用仓库内固定 fixture 不再静默跳过；`cad_part` 透传 parts 的 warnings。
 - **审计状态回填**：`审计/verified/*.json` 为每条确认问题补 `fixed/phase/commit`，`审计/gen-report.mjs` 生成「已修复/待修」视图（当前 **234 条确认问题：已修复 209 条**——严重 1、高 22、中 93、低 93；**待修 25 条**——中 24、低 1，均为主动延后的遗留项，清单见报告）。

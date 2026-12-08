@@ -110,15 +110,16 @@ export function buildBearing(params = {}) {
   }
 
   const ballDiameter = 2 * BALL_RADIUS_RATIO * (outer - bore)
-  // 端视钢球重叠校验（审计低优先）：相邻球心的弦长必须大于球径，否则钢球圆
-  // 互相穿插。节圆半径 (d+D)/4，弦长 ≈ 2π·节圆半径/球数。
+  // 端视钢球重叠校验（审计低优先）：相邻球心的**弦长**必须大于球径，否则钢球圆
+  // 互相穿插。节圆半径 (d+D)/4，弦长 = 2·R·sin(π/球数)（用弧长 2πR/n 会高估，
+  // 极端径比下实际已重叠却会放过）。
   if (view === 'front') {
     const pitchRadius = (bore + outer) / 4
-    const ballPitch = (2 * Math.PI * pitchRadius) / ballCount
+    const ballPitch = 2 * pitchRadius * Math.sin(Math.PI / ballCount)
     const requiredPitch = ballDiameter * 1.05
     if (ballPitch < requiredPitch) {
       throw new Error(
-        `balls（钢球数量 ${ballCount}）在节圆上会相互重叠：相邻球心间距约 ${ballPitch.toFixed(2)} mm，`
+        `balls（钢球数量 ${ballCount}）在节圆上会相互重叠：相邻球心弦长约 ${ballPitch.toFixed(2)} mm，`
         + `球径 ${ballDiameter.toFixed(2)} mm（需要大于 ${requiredPitch.toFixed(2)} mm）；`
         + '请减少 balls，或增大内径/外径差',
       )

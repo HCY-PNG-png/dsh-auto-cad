@@ -669,7 +669,7 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 ## v0.37 行为变化速查（P3 修复批次）
 
 - `cad_query`：`refresh:true` 连 worker 的 dump 缓存一起刷；`what:"text"` 的 `contains` 匹配可见文本（MTEXT 格式码剥离），结果带 `containsMatchesVisibleText`/`textIsRaw`。
-- `cad_status`/`cad_ping`：AutoCAD 已启动但没有打开图纸时返回 `connected:true` + `document:null`（status 带说明），不再误报未连接。
+- `cad_status`：AutoCAD 已启动但没有打开图纸时返回 `connected:true` + `document:null`（带说明），不再误报未连接；宿主内部 ping 同口径。
 - `cad_file clear`：`save:true` 且部分图元删不掉时不保存，返回 `partial`/`saveSkipped` 并 warning。
 - `cad_connect`：`timeoutSeconds` 5–180 秒（宿主看门狗同口径，默认 180s）；`visible:false` 对本次启动的实例生效；显式 `DSH_AUTO_CAD_SHELL` 不再弹 PowerShell 7 提示，非法值有诊断。
 - `cad_frame`：插入点必须 2 项、边距非负且不超图幅、标题栏内框宽 ≥180 mm，非法参数中文报错。

@@ -3080,9 +3080,11 @@ function Op-Query($app, $a) {
                 if ($type -ne 'TEXT' -and $type -ne 'MTEXT' -and $type -ne 'ATTDEF' -and $type -ne 'ATTRIB') { continue }
                 $text = [string]$row[15]
                 if ($needle) {
-                    # MTEXT formatting codes are stripped for the comparison only;
-                    # the returned row keeps the stored raw text.
-                    $matchText = Remove-MTextFormatCodes $text
+                    # Only MTEXT carries formatting codes; a plain TEXT value may
+                    # legitimately contain a backslash sequence such as
+                    # "C:\Program Files" and must be matched verbatim.
+                    $matchText = $text
+                    if ($type -eq 'MTEXT') { $matchText = Remove-MTextFormatCodes $text }
                     if (-not $matchText.ToLowerInvariant().Contains($needle)) { continue }
                 }
                 $matched += 1

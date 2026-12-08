@@ -117,7 +117,7 @@
 ## v0.37.0 新增/变化的行为限制（P3 修复批次）
 
 - **`cad_query` 的 `refresh` 与文字匹配**：`refresh:true` 现在同时绕过宿主缓存与 worker 内的整图 dump 缓存（工具描述「强制重新查询」成立）；`what:"text"` 的 `contains` 改为匹配**可见文本**（MTEXT 的格式码先剥离），返回 `containsMatchesVisibleText`/`textIsRaw` 说明口径。深翻页仍从头扫描匹配项。
-- **`cad_status` / `cad_ping` 的未打开图纸状态**：AutoCAD 已启动但一张图纸都没打开时返回 `connected:true`、`document:null`（status 带 `note` 与 warning），不再等约 15 秒后报「未连接」。
+- **`cad_status` 的未打开图纸状态**：AutoCAD 已启动但一张图纸都没打开时返回 `connected:true`、`document:null`（带 `note` 与 warning；宿主内部 ping 也返回 `document:null`，`ping` 不是对外工具），不再等约 15 秒后报「未连接」。
 - **`cad_file clear`**：`save:true` 且部分图元删不掉时**不保存**，结果带 `partial:true`/`saveSkipped` 并给 warning（避免把半清空的图纸写盘）。
 - **`cad_connect`**：`timeoutSeconds` 限制 5–180 秒，宿主看门狗按同一时限（默认 180s，不再固定 230s）；`visible:false` 对**本次启动**的实例真正生效（已有实例只在 `visible:true` 时强制显示）。显式的 `DSH_AUTO_CAD_SHELL` 选择不再弹 PowerShell 7 提示；指向不存在的路径/非 PowerShell 可执行文件会回退，并在 `cad_status` 的 issues 与 `host.powershell.forced` 里给出诊断。
 - **`cad_frame`**：`insertion` 必须恰好 2 项；边距必须有限且非负，左右/上下之和不得超图幅；`titleBlock:true` 时内框宽至少 180 mm（否则中文报错），不会再画出纸外或内框颠倒。

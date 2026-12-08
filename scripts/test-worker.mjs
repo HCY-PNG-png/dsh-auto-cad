@@ -665,20 +665,31 @@ async function main() {
   await request('file', { action: 'close', discard: true })
 
   console.log('7b. cad_status/cad_ping answer with no drawing open (P3)')
-  // Close whatever is still open so the no-document path is really exercised
-  // (AutoCAD may keep a drawing after the close above).
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const snapshot = await request('status', {})
-    if (!snapshot.document) break
-    try { await request('file', { action: 'close', discard: true }, 60000) } catch { break }
+  // Only close drawings this run created (their path is under tempDir). Never
+  // close the *active* document blindly: `file close` without a path targets
+  // ActiveDocument and discard=true would silently drop a user's unsaved work.
+  const isOwnCopy = doc => String(doc?.path ?? '').toLowerCase().startsWith(tempDir.toLowerCase())
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const snapshot = await request('file', { action: 'list' })
+    const own = (snapshot.documents ?? []).filter(isOwnCopy)
+    if (own.length === 0) break
+    try { await request('file', { action: 'close', path: own[0].path, discard: true }, 60000) } catch { break }
   }
-  const noDocStatus = await request('status', {})
-  assert(noDocStatus.connected === true, `status with no drawing open reported connected=${JSON.stringify(noDocStatus.connected)}`)
-  assert(noDocStatus.document === null, `status with no drawing open reported a document: ${JSON.stringify(noDocStatus.document)}`)
-  assert(/no drawing is open/i.test(String(noDocStatus.note ?? '')), `status note missing: ${JSON.stringify(noDocStatus.note)}`)
-  const noDocPing = await request('ping', {})
-  assert(noDocPing.connected === true, 'ping with no drawing open did not report connected')
-  assert(noDocPing.document === null, `ping with no drawing open reported a document: ${JSON.stringify(noDocPing.document)}`)
+  const finalList = await request('file', { action: 'list' })
+  const foreign = (finalList.documents ?? []).filter(doc => !isOwnCopy(doc))
+  if (foreign.length > 0) {
+    // Someone has a real drawing open (possibly with unsaved edits). Leave it
+    // alone and skip the no-document assertions instead of discarding their work.
+    console.log(`   (skipped: ${foreign.length} drawing(s) not created by this test are open; they were left untouched)`)
+  } else {
+    const noDocStatus = await request('status', {})
+    assert(noDocStatus.connected === true, `status with no drawing open reported connected=${JSON.stringify(noDocStatus.connected)}`)
+    assert(noDocStatus.document === null, `status with no drawing open reported a document: ${JSON.stringify(noDocStatus.document)}`)
+    assert(/no drawing is open/i.test(String(noDocStatus.note ?? '')), `status note missing: ${JSON.stringify(noDocStatus.note)}`)
+    const noDocPing = await request('ping', {})
+    assert(noDocPing.connected === true, 'ping with no drawing open did not report connected')
+    assert(noDocPing.document === null, `ping with no drawing open reported a document: ${JSON.stringify(noDocPing.document)}`)
+  }
 
   console.log('ALL WORKER INTEGRATION TESTS PASSED')
 }
