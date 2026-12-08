@@ -40,6 +40,51 @@ const root = path.resolve(import.meta.dirname, '..')
 const packagePath = path.join(root, 'package.json')
 const changelogPath = path.join(root, 'CHANGELOG.md')
 
+const readmePath = path.join(root, 'README.md')
+
+/** Collect the version numbers advertised in README.md (badge + tagline + section). */
+function readmeVersionMarks() {
+  if (!existsSync(readmePath)) return []
+  const text = readFileSync(readmePath, 'utf8')
+  const patterns = [
+    /·\s*<b>v([0-9A-Za-z.-]+)<\/b>/,
+    /badge\/version-v([0-9A-Za-z.-]+)-blue\.svg/,
+    /- 当前版本：\*\*v([0-9A-Za-z.-]+)\*\*（\d{4}-\d{2}）/,
+  ]
+  const marks = []
+  for (const pattern of patterns) {
+    const match = pattern.exec(text)
+    if (match) marks.push(match[1])
+  }
+  return marks
+}
+
+/**
+ * Keep the README version markers in sync with the package version. The static
+ * shields badge and the tagline cannot update themselves, so a release that
+ * bumps package.json but not README.md would advertise the previous version.
+ * @returns whether README.md was modified.
+ */
+function syncReadmeVersion(targetText) {
+  if (!existsSync(readmePath)) {
+    log('  ⚠ 没有 README.md，跳过版本号同步')
+    return false
+  }
+  const before = readFileSync(readmePath, 'utf8')
+  const now = new Date()
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  const after = before
+    .replace(/(·\s*<b>v)[0-9A-Za-z.-]+(<\/b>)/, (match, prefix, suffix) => prefix + targetText + suffix)
+    .replace(/(badge\/version-v)[0-9A-Za-z.-]+(-blue\.svg)/, (match, prefix, suffix) => prefix + targetText + suffix)
+    .replace(/(- 当前版本：\*\*v)[0-9A-Za-z.-]+(\*\*（)\d{4}-\d{2}(）)/, (match, prefix, middle, suffix) => prefix + targetText + middle + month + suffix)
+  if (after === before) {
+    log('  ⚠ README.md 里没有找到版本号标记（首屏 · <b>vX.Y.Z</b> / version 徽章 / 「版本与更新」），跳过同步')
+    return false
+  }
+  writeFileSync(readmePath, after)
+  return true
+}
+
 const FLAGS = {
   yes: false,
   dryRun: false,
@@ -531,7 +576,10 @@ function printPlan(state) {
   lines.push(`  目标版本 : ${state.targetText}${targetHint}`)
   lines.push(`  分支     : ${state.branch}`)
   if (!FLAGS.resume && !FLAGS.current) {
-    lines.push(`  提交     : chore: ${state.tagName}（只提交 package.json）`)
+    lines.push(`  提交     : chore: ${state.tagName}（提交 package.json + README.md 版本号）`)
+    const marks = readmeVersionMarks()
+    const marksText = marks.length > 0 ? [...new Set(marks)].map(mark => `v${mark}`).join(' / ') : '(未找到版本标记)'
+    lines.push(`  README   : ${marksText} → v${state.targetText}`)
   }
   lines.push(`  标签     : ${state.tagName}`)
   if (FLAGS.skipTests) lines.push('  测试     : 跳过（--skip-tests）')
@@ -599,6 +647,21 @@ function printIssues(state) {
     }
     if (FLAGS.current && previous && compareVersions(state.current, previous) <= 0) {
       errors.push(`--current 要求 package.json 版本 ${state.currentText} 高于最近标签 ${previousTag}`)
+    }
+  }
+
+  const readmeMarks = readmeVersionMarks()
+  if (readmeMarks.length === 0) {
+    warnings.push('README.md 里没有版本号标记，发版时不会自动同步版本号（检查首屏 · <b>vX.Y.Z</b> 与「版本与更新」段落）')
+  } else {
+    const mismatched = [...new Set(readmeMarks)].filter(mark => mark !== state.targetText)
+    if (mismatched.length > 0) {
+      const listed = mismatched.map(mark => `v${mark}`).join('、')
+      if (FLAGS.current || FLAGS.resume) {
+        errors.push(`README.md 版本标记（${listed}）与目标版本 v${state.targetText} 不一致；--current/--resume 不改 README，请先更新 README 并提交，或改用普通发版（会自动同步）`)
+      } else {
+        warnings.push(`README.md 版本标记（${[...new Set(readmeMarks)].map(mark => `v${mark}`).join('、')}）将在发版提交时自动同步为 v${state.targetText}`)
+      }
     }
   }
 
@@ -805,9 +868,13 @@ async function publishCnbRelease(target, context) {
  * index, and a failed `git commit` may already have staged the bump, so the
  * staged copy has to be reset before the working tree can be restored.
  */
-function restorePackageJson() {
-  try { git('reset', '-q', 'HEAD', '--', 'package.json') } catch { }
-  try { git('checkout', '--', 'package.json') } catch { }
+function restoreVersionFiles(readmeChanged = false) {
+  const files = ['package.json']
+  if (readmeChanged) files.push('README.md')
+  for (const file of files) {
+    try { git('reset', '-q', 'HEAD', '--', file) } catch { }
+    try { git('checkout', '--', file) } catch { }
+  }
 }
 
 async function main() {
@@ -833,6 +900,7 @@ async function main() {
 
   // 1. version bump (skipped by --resume / --current) + tests
   let versionBumped = false
+  let readmeUpdated = false
   if (!FLAGS.resume && !FLAGS.current) {
     log(`\n> 更新 package.json：${state.currentText} → ${state.targetText}`)
     const packageText = readFileSync(packagePath, 'utf8')
@@ -840,6 +908,8 @@ async function main() {
     if (updated === packageText) fail('package.json 里找不到 version 字段，无法更新')
     writeFileSync(packagePath, updated)
     versionBumped = true
+    log(`> 更新 README.md 版本号 → v${state.targetText}`)
+    readmeUpdated = syncReadmeVersion(state.targetText)
   } else if (FLAGS.current) {
     log(`\n> --current：发布已提交的版本 ${state.currentText}，跳过版本改动与提交`)
   } else {
@@ -851,16 +921,16 @@ async function main() {
     try {
       npmRun(['test'], { stdio: 'inherit' })
     } catch (error) {
-      if (versionBumped) restorePackageJson()
-      fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
+      if (versionBumped) restoreVersionFiles(readmeUpdated)
+      fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
     }
     if (FLAGS.integration) {
       log('> npm run test:integration（需要 AutoCAD）')
       try {
         npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
       } catch (error) {
-        if (versionBumped) restorePackageJson()
-        fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
+        if (versionBumped) restoreVersionFiles(readmeUpdated)
+        fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
       }
     }
   }
@@ -868,7 +938,9 @@ async function main() {
   if (versionBumped) {
     log(`> git commit -m "chore: ${tagName}"`)
     try {
-      git('add', 'package.json')
+      const staged = ['package.json']
+      if (readmeUpdated) staged.push('README.md')
+      git('add', ...staged)
       git('commit', '-m', `chore: ${tagName}`)
       commitCreated = true
     } catch (error) {
@@ -876,8 +948,8 @@ async function main() {
       // bumped package.json in the working tree and the index; restore both so
       // the next run is not blocked by a dirty tree with a version that was
       // never released.
-      restorePackageJson()
-      fail(`git commit 失败，已还原 package.json：${error.message}`)
+      restoreVersionFiles(readmeUpdated)
+      fail(`git commit 失败，已还原 package.json${readmeUpdated ? ' 与 README.md' : ''}：${error.message}`)
     }
   }
 

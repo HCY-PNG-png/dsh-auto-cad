@@ -90,8 +90,17 @@ checkTrue('release helper counts skipped Releases as failures', releaseScript.in
 checkTrue('release helper tells a failed ls-remote apart from a missing tag', releaseScript.includes('remoteTagError') && releaseScript.includes('无法查询远端'))
 // Input validation, rollback and temp-file hygiene.
 checkTrue('release helper rejects an empty --remote=', releaseScript.includes('remoteGiven') && releaseScript.includes('--remote 需要一个远端名'))
-checkTrue('release helper restores package.json when git commit fails', releaseScript.includes('restorePackageJson') && releaseScript.includes('git commit 失败'))
+checkTrue('release helper restores package.json when git commit fails', releaseScript.includes('restoreVersionFiles') && releaseScript.includes('git commit 失败'))
 checkTrue('release helper cleans up the npm pack temp directory', releaseScript.includes('rmSync') && releaseScript.includes('--keep-tarball'))
+
+// README 的静态 version 徽章与首屏版本号不会自己更新，所以发版脚本升版本时
+// 必须一起改；这里既验证同步实现存在，也保证仓库当前 README 与 package.json 一致。
+const readmeBadgeVersion = /badge\/version-v([0-9A-Za-z.-]+)-blue\.svg/.exec(readme)?.[1] ?? ''
+const readmeTaglineVersion = /·\s*<b>v([0-9A-Za-z.-]+)<\/b>/.exec(readme)?.[1] ?? ''
+check('README version badge matches package.json', readmeBadgeVersion, packageJson.version)
+check('README tagline version matches package.json', readmeTaglineVersion, packageJson.version)
+checkTrue('release helper syncs the README version when bumping', releaseScript.includes('syncReadmeVersion') && releaseScript.includes('README.md'))
+checkTrue('release helper restores README.md when a release fails', releaseScript.includes('restoreVersionFiles') && releaseScript.includes("staged.push('README.md')"))
 
 // ------------------------------------------------------------ toolset switch
 const coreNames = __test.coreToolNames()
