@@ -329,6 +329,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **重载插件**：第一次点会变成「确认重载？」，5 秒内再点一次才执行——它会短暂停用 `dsh-auto-cad`（正在执行的 CAD 调用会中断），随后停用再启用并自动刷新页面，用来让改过的 `client.js` 或脚本生效；如果页面没有自动刷新，按 `Ctrl+R` 手动刷新。
 - 面板颜色全部取自 DSH 主题 token（`--dsw-alias-*`），跟随皮肤与明暗主题；文字不再压在品牌色实心上，不会出现白底白字。
 - 数据存在 `%LOCALAPPDATA%\dsh-auto-cad\panel-state.json`，只保留最近 100 条操作和 40 条出图；HTTP 接口为 `/dsh-auto-cad/panel`、`/dsh-auto-cad/file?id=…`、`POST /dsh-auto-cad/reload`。
+- 这些 HTTP 路由挂在 Host 的 Web 载体服务（`webServer`）上。该服务是异步启动的 Cordis Service，所以面板路由必须等它就绪再注册（v0.28.1 起用 `ctx.inject(['webServer'])`，载体重建时会自动重挂）；路由注册结果写在 `%LOCALAPPDATA%\dsh-auto-cad\panel-routes.json`，面板报「HTTP 404」时先看这个文件。
 - 面板只在 Web GUI（浏览器页面）里可用；如果启用后侧边栏没出现 CAD，刷新一次页面即可。面板数据是本地缓存，删掉 JSON 不会影响图纸。
 
 ## 批量重命名（`cad_rename`）
@@ -715,6 +716,18 @@ cad_bench {sample:2000, drawing:"07_低速级大齿轮.dwg"}
 - `/panel` 新增 `drawingThumb`（当前活动图纸 PNG 缩略图）与 `reportEndpoint`；缩略图由后台 worker 用临时副本生成、缓存 5 分钟，`/dsh-auto-cad/thumb` 直接返回 PNG。
 - 面板顶部新增「当前图纸」卡片（缩略图 + 图纸名 + 生成时间）；标题栏新增「导出操作报告」按钮，POST `/dsh-auto-cad/report` 生成 Markdown 到当前任务 `交付/`。
 - 实测：面板首次打开无缩略图 → 后台生成后第二次轮询返回 `{name:"10_减速器装配图.dwg", at:...}`，`/thumb` 返回合法 PNG（45691 字节）；导出报告 96 条操作、9.7 KB。
+
+## v0.28.1 修复：面板 HTTP 404 / 405（路由注册竞态）
+
+现象：面板一打开就报「面板数据读取失败：HTTP 404」，点「重载插件」报「重载失败：HTTP 405」，CAD 工具本身正常。
+
+原因：面板的所有操作都是 Host Web 载体服务（`webServer`）上的 HTTP 路由。该服务是异步的 Cordis Service——`[Service.init]` 里要 `await listen` 才进入 active；而插件 `apply()` 里只用一次同步的 `ctx.get('webServer')` 取载体，严格查找会跳过尚未 active 的提供方，于是取到 `undefined` 后直接 `return`，9 条路由一条都没注册。之后 `/dsh-auto-cad/panel` 落到 SPA fallback 返回 404，`POST /dsh-auto-cad/reload` 落到 fallback 的 resource 规则返回 405——正好是截图里的两个错误。
+
+修复：`registerPanelRoutes()` 改为 `ctx.inject(['webServer'], …)`（与 DSH 自己的 `dsh-client-modules` 路由同一写法）：载体就绪才挂路由，载体替换时先摘再挂，插件重载时由 `ctx.effect` 摘除；没有 `ctx.inject` 的旧宿主保留一次性注册；headless/ACP 等没有 Web 层的宿主只是不挂路由，不影响 `cad_*` 工具。
+
+诊断：挂载结果写到 `%LOCALAPPDATA%\dsh-auto-cad\panel-routes.json`（`ok`、`routes`、`error`、`pid`、`at`），再遇到 404 可直接区分「路由没注册」和「注册了但请求没到」。
+
+验证：热重载后 `GET /dsh-auto-cad/panel` 返回 200（11 KB JSON、50 条操作），`POST /dsh-auto-cad/reload` 返回 200 并在重载后自动重挂；`/thumb`、`/report`、`/rerun`、`/cancel`、`/task-delete` 与方法守卫（`GET /reload` → 405）均按预期响应；重载后 `cad_status` 正常。`scripts/test-host.mjs` 增加面板路由单测（等载体注入、9 条路由、可释放、无 `ctx.inject` 回退、载体缺失不抛错）。
 
 ## v0.28 性能：LISP 整图 dump + worker 缓存
 

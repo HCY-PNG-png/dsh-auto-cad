@@ -2219,11 +2219,26 @@ async function panelReloadResponse() {
   }
 }
 
+/**
+ * Persist the latest panel-route attachment outcome next to the panel cache.
+ * Without it a 404 on `/dsh-auto-cad/panel` cannot be told apart from a route
+ * that was never registered; the file is advisory and never fails a CAD call.
+ */
+function reportPanelRoutes(status) {
+  if (process.env.DSH_AUTO_CAD_NO_DIAGNOSTICS === '1') return
+  try {
+    mkdirSync(panelDir, { recursive: true })
+    writeFileSync(path.join(panelDir, 'panel-routes.json'), JSON.stringify({
+      ...status,
+      pid: process.pid,
+      at: new Date().toISOString(),
+    }, null, 2), 'utf8')
+  } catch { /* diagnostics are best-effort */ }
+}
+
 function registerPanelRoutes(ctx) {
-  let webServer = null
-  try { webServer = ctx.get?.('webServer') ?? ctx.webServer } catch { }
-  if (!webServer?.register) return
-  const install = () => {
+  /** Register every panel route on one webServer instance; returns its disposer. */
+  const install = webServer => {
     const disposers = []
     try {
       disposers.push(webServer.register({
@@ -2440,8 +2455,40 @@ function registerPanelRoutes(ctx) {
       }
     }
   }
-  if (typeof ctx.effect === 'function') ctx.effect(install)
-  else install()
+  /** Attach once the carrier is live; re-run when it is replaced. */
+  const attach = webCtx => {
+    let webServer = null
+    try { webServer = webCtx.get?.('webServer') ?? webCtx.webServer } catch { }
+    if (!webServer?.register) {
+      reportPanelRoutes({ ok: false, stage: 'attach', error: 'webServer service is not available' })
+      console.warn('[dsh-auto-cad] 面板路由未注册：webServer 服务不可用')
+      return
+    }
+    try {
+      const dispose = install(webServer)
+      if (typeof webCtx.effect === 'function') webCtx.effect(() => dispose)
+      reportPanelRoutes({ ok: true, stage: 'attach', routes: Object.values(PANEL_ROUTES) })
+    } catch (error) {
+      reportPanelRoutes({ ok: false, stage: 'attach', error: String(error?.message ?? error) })
+      console.warn(`[dsh-auto-cad] 面板路由注册失败：${error?.message ?? error}`)
+    }
+  }
+  // The web carrier is an asynchronous Cordis Service: while it starts, its
+  // providing fiber is not ACTIVE yet and the strict ctx.get('webServer')
+  // lookup returns undefined. A one-shot check at apply time therefore misses
+  // the carrier on a slow boot and the panel answers 404 for the whole session.
+  // ctx.inject waits for the service and re-attaches whenever it is replaced,
+  // which is how the DSH web composition registers its own routes.
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['webServer'], attach)
+      return
+    } catch (error) {
+      console.warn(`[dsh-auto-cad] 面板路由注入 webServer 失败，退回一次性注册：${error?.message ?? error}`)
+      reportPanelRoutes({ ok: false, stage: 'inject', error: String(error?.message ?? error) })
+    }
+  }
+  attach(ctx)
 }
 
 
@@ -8867,6 +8914,8 @@ export const __test = {
   rerunPolicies: () => RERUN_POLICIES,
   readOnlyOps: () => Array.from(READ_ONLY_OPS),
   invalidateDrawingCaches,
+  registerPanelRoutes,
+  panelRoutePaths: () => Object.values(PANEL_ROUTES),
   toolList: () => tools.map(tool => ({
     name: tool.name,
     description: tool.description,

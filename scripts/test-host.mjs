@@ -106,6 +106,73 @@ for (const [tool, args] of denied) {
 }
 check('denied for unknown tools', __test.isRerunAllowed('cad_nope', {}), false)
 
+// ------------------------------------------------------ panel route wiring
+// Every panel action is an HTTP route on the Host web carrier. Registration must
+// wait for that asynchronous service: a one-shot ctx.get() at apply time misses
+// it on a boot where the carrier is still starting, and the panel then answers
+// 404 forever. These fakes mirror the Cordis context surface the plugin uses.
+// The route-status file belongs to the live Host, so these tests never write it.
+process.env.DSH_AUTO_CAD_NO_DIAGNOSTICS = '1'
+function fakeCarrier() {
+  const routes = []
+  return {
+    routes,
+    register(route) {
+      routes.push(route)
+      return () => {
+        const at = routes.indexOf(route)
+        if (at !== -1) routes.splice(at, 1)
+      }
+    },
+  }
+}
+
+const panelPaths = __test.panelRoutePaths()
+
+{
+  const carrier = fakeCarrier()
+  const effects = []
+  let injected = null
+  const ctx = {
+    inject(deps, callback) {
+      injected = deps
+      callback({ get: () => carrier, effect: effect => { effects.push(effect()) } })
+    },
+  }
+  __test.registerPanelRoutes(ctx)
+  check('panel routes wait for the web carrier', JSON.stringify(injected), JSON.stringify(['webServer']))
+  check('panel routes register every path', carrier.routes.length, panelPaths.length)
+  check('panel routes are exact and known', carrier.routes.every(route => route.kind === 'exact' && panelPaths.includes(route.path)), true)
+  check('panel data answers GET as a resource', typeof carrier.routes.find(route => route.path === panelPaths[0])?.resource, 'function')
+  check('panel reload owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/reload')?.handler, 'function')
+  check('panel routes are disposed with the injection', effects.length, 1)
+  effects[0]()
+  check('disposing the injection removes every route', carrier.routes.length, 0)
+}
+
+{
+  const carrier = fakeCarrier()
+  let dispose = null
+  const ctx = {
+    get: () => carrier,
+    effect: effect => { dispose = effect() },
+  }
+  __test.registerPanelRoutes(ctx)
+  check('a host without ctx.inject still registers once', carrier.routes.length, panelPaths.length)
+  dispose()
+  check('the one-shot registration is disposable', carrier.routes.length, 0)
+}
+
+{
+  let threw = false
+  try {
+    __test.registerPanelRoutes({ inject: (deps, callback) => callback({ get: () => undefined, effect: () => {} }) })
+  } catch {
+    threw = true
+  }
+  check('an unavailable carrier never throws', threw, false)
+}
+
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
   process.exit(1)
