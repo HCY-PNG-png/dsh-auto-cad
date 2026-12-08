@@ -1,7 +1,7 @@
 // Regression tests for the page operations in pdf-tools.js: rotatePdf / reorderPdf.
 // Run with: node scripts/test-pdf-ops.mjs
 import assert from 'node:assert/strict'
-import { inflateSync } from 'node:zlib'
+import { deflateSync, inflateSync } from 'node:zlib'
 import {
   createTextPdfPage,
   cropPdf,
@@ -281,6 +281,372 @@ test('regression: page operations chain on stamped output', () => {
   assert.equal(readPdfPageCount(reordered), 2)
   assert.equal(pageText(reordered, 0), 'TWO2 / 3')
   assert.equal(pageText(reordered, 1), 'THREE3 / 3')
+})
+
+// ------------------------------------------------- hand-built classic PDFs
+// pdf-tools targets classic-xref PDFs, so the fixtures are written by hand:
+// object bodies are appended verbatim and the xref offsets are computed here.
+// This is also what makes an incremental-update fixture (two xref sections) and
+// a forged /Encrypt trailer possible.
+
+function streamBody(dict, text) {
+  const length = Buffer.byteLength(text, 'latin1')
+  return `${dict.trim().replace(/>>$/, `/Length ${length} >>`)}\nstream\n${text}\nendstream`
+}
+
+function buildClassicPdf(objects, { rootId = 1, infoId = null, trailerExtra = '' } = {}) {
+  let out = '%PDF-1.4\n'
+  const offsets = new Map()
+  for (const object of objects) {
+    offsets.set(object.id, out.length)
+    out += `${object.id} ${object.gen ?? 0} obj\n${object.body}\nendobj\n`
+  }
+  const xrefStart = out.length
+  const maxId = Math.max(...objects.map((object) => object.id))
+  out += `xref\n0 ${maxId + 1}\n0000000000 65535 f \n`
+  for (let id = 1; id <= maxId; id += 1) {
+    const object = objects.find((entry) => entry.id === id)
+    if (!object) out += '0000000000 00000 f \n'
+    else out += `${String(offsets.get(id)).padStart(10, '0')} ${String(object.gen ?? 0).padStart(5, '0')} n \n`
+  }
+  out += `trailer\n<< /Size ${maxId + 1} /Root ${rootId} 0 R`
+    + `${infoId === null ? '' : ` /Info ${infoId} 0 R`}${trailerExtra} >>\n`
+    + `startxref\n${xrefStart}\n%%EOF\n`
+  return Buffer.from(out, 'latin1')
+}
+
+/** Append one incremental-update section; `body` omitted means a free entry. */
+function appendIncrementalUpdate(base, entries, { rootId = 1, infoId = null } = {}) {
+  const baseText = base.toString('latin1')
+  const startIndex = baseText.lastIndexOf('startxref')
+  const previousXref = Number(/startxref\s+(\d+)/.exec(baseText.slice(startIndex))[1])
+  let out = baseText
+  const offsets = new Map()
+  for (const entry of entries) {
+    if (entry.body === undefined) continue
+    offsets.set(entry.id, out.length)
+    out += `${entry.id} ${entry.gen ?? 0} obj\n${entry.body}\nendobj\n`
+  }
+  const xrefStart = out.length
+  const maxId = Math.max(...entries.map((entry) => entry.id))
+  out += 'xref\n'
+  for (const entry of entries) {
+    const generation = entry.gen ?? 0
+    if (entry.body === undefined) {
+      out += `${entry.id} 1\n0000000000 ${String(generation + 1).padStart(5, '0')} f \n`
+    } else {
+      out += `${entry.id} 1\n${String(offsets.get(entry.id)).padStart(10, '0')} ${String(generation).padStart(5, '0')} n \n`
+    }
+  }
+  out += `trailer\n<< /Size ${maxId + 1} /Root ${rootId} 0 R`
+    + `${infoId === null ? '' : ` /Info ${infoId} 0 R`} /Prev ${previousXref} >>\n`
+    + `startxref\n${xrefStart}\n%%EOF\n`
+  return Buffer.from(out, 'latin1')
+}
+
+function buildSamplePdf({ content = 'OLDSTREAM', trailerExtra = '' } = {}) {
+  return buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>' },
+    { id: 4, body: streamBody('<< >>', content) },
+    { id: 5, body: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+  ], { rootId: 1, trailerExtra })
+}
+
+// --------------------------------------------------- H20: incremental xref
+
+test('H20 incremental xref: the newest section wins over /Prev for the same object', () => {
+  const base = buildSamplePdf({ content: 'OLDSTREAM' })
+  const updated = appendIncrementalUpdate(base, [
+    { id: 4, body: streamBody('<< >>', 'NEWSTREAM') },
+  ], { rootId: 1 })
+  assert.equal(parsePdf(updated).objects.get(4).stream.toString('latin1'), 'NEWSTREAM')
+
+  const rotated = rotatePdf(updated, { degrees: 90 })
+  assertValidPdf(rotated)
+  const text = rotated.toString('latin1')
+  assert.match(text, /NEWSTREAM/, 'the updated version is what gets re-serialised')
+  assert.doesNotMatch(text, /OLDSTREAM/, 'the superseded version must not win')
+  // The old object bytes sit between live objects; they must not be mistaken for
+  // the page's stream (the page object is rotated, not the content stream).
+  const rotatedParsed = parsePdf(rotated)
+  assert.match(rotatedParsed.objects.get(rotatedParsed.pageOrder[0]).dict, /\/Rotate 90/)
+  assert.equal(rotatedParsed.objects.get(4).stream.toString('latin1'), 'NEWSTREAM')
+
+  const merged = mergePdfs([updated], { titles: ['X'] })
+  assert.match(pageContent(merged, 0), /NEWSTREAM/)
+  assert.doesNotMatch(merged.toString('latin1'), /OLDSTREAM/)
+})
+
+test('H20 incremental xref: a newest-section free entry does not resurrect an old object', () => {
+  const base = buildSamplePdf()
+  assert.ok(parsePdf(base).objects.has(5), 'fixture starts with object 5')
+  const updated = appendIncrementalUpdate(base, [{ id: 5 }], { rootId: 1 })
+  assert.equal(parsePdf(updated).objects.has(5), false, 'the freed object is not parsed')
+
+  const rotated = rotatePdf(updated, { degrees: 90 })
+  assertValidPdf(rotated)
+  assert.doesNotMatch(rotated.toString('latin1'), /Helvetica/, 'a freed object must not be re-serialised')
+})
+
+test('H20 generation is preserved by rotate/crop instead of being rewritten to 0', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 1 R >>' },
+    { id: 4, gen: 1, body: streamBody('<< >>', 'GENONESTREAM') },
+  ], { rootId: 1 })
+  assert.equal(parsePdf(pdf).objects.get(4).generation, 1)
+
+  const rotated = rotatePdf(pdf, { degrees: 90 })
+  const text = rotated.toString('latin1')
+  assert.match(text, /4 1 obj/, 'object header keeps its generation')
+  assert.match(text, /4 1 R/, 'the generation-1 reference is not turned into 4 0 R')
+  assert.match(text, /00001 n/, 'the xref entry keeps its generation')
+  assert.equal(parsePdf(rotated).objects.get(4).generation, 1)
+  assert.match(text, /GENONESTREAM/)
+
+  const cropped = cropPdf(pdf, { widthMm: 190, heightMm: 277 })
+  assert.match(cropped.buffer.toString('latin1'), /4 1 obj/)
+  assert.equal(parsePdf(cropped.buffer).objects.get(4).generation, 1)
+})
+
+test('H20 a non-zero-generation reference that cannot be kept valid is rejected', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Broken 9 1 R >>' },
+    { id: 4, body: streamBody('<< >>', 'BODY') },
+  ], { rootId: 1 })
+  assert.throws(() => rotatePdf(pdf, { degrees: 90 }), /不支持重写此 PDF/)
+})
+
+// ------------------------------------------------------ /Encrypt rejection
+
+test('/Encrypt PDFs are rejected with a clear error instead of a broken output file', () => {
+  const encrypted = buildSamplePdf({ trailerExtra: ' /Encrypt 5 0 R' })
+  assert.throws(() => parsePdf(encrypted), /加密 PDF 不支持/)
+  assert.throws(() => mergePdfs([encrypted]), /加密 PDF 不支持/)
+  assert.throws(() => readPdfPageBox(encrypted), /加密 PDF 不支持/)
+})
+
+// ------------------------------------- MediaBox: inheritance / indirect / crop
+
+test('readPdfPageBox resolves an inherited /MediaBox on the /Pages node', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 842 1191] >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INHERITED') },
+  ], { rootId: 1 })
+  const box = readPdfPageBox(pdf)
+  assert.ok(Math.abs(box.widthMm - (842 * 25.4 / 72)) < 0.1, 'width from the inherited A3 box')
+  assert.ok(Math.abs(box.heightMm - (1191 * 25.4 / 72)) < 0.1)
+
+  // cropPdf must write the new box explicitly on the page, not leave it inheriting.
+  const cropped = cropPdf(pdf, { widthMm: 190, heightMm: 277 })
+  assert.ok(cropped.cropped)
+  const parsed = parsePdf(cropped.buffer)
+  assert.match(parsed.objects.get(parsed.pageOrder[0]).dict, /\/MediaBox\s*\[/)
+  const croppedBox = readPdfPageBox(cropped.buffer)
+  assert.ok(Math.abs(croppedBox.widthMm - 190) < 0.1)
+  assert.ok(Math.abs(croppedBox.heightMm - 277) < 0.1)
+})
+
+test('readPdfPageBox / cropPdf resolve an indirect /MediaBox', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox 6 0 R /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INDIRECTBOX') },
+    { id: 6, body: '[0 0 595 842]' },
+  ], { rootId: 1 })
+  const box = readPdfPageBox(pdf)
+  assert.ok(Math.abs(box.widthMm - 210) < 0.5, `A4 width from indirect box, got ${box.widthMm}`)
+  const cropped = cropPdf(pdf, { widthMm: 190, heightMm: 277 })
+  assert.ok(cropped.cropped)
+  const croppedBox = readPdfPageBox(cropped.buffer)
+  assert.ok(Math.abs(croppedBox.widthMm - 190) < 0.1)
+})
+
+test('readPdfPageBox uses the first page of the current order, not the first literal', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R >>' },
+    { id: 4, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 1191] /Contents 5 0 R >>' },
+    { id: 5, body: streamBody('<< >>', 'SHARED') },
+  ], { rootId: 1 })
+  const reordered = reorderPdf(pdf, { order: [2, 1] })
+  const box = readPdfPageBox(reordered)
+  assert.ok(box.widthMm > 250, `first page is now A3, got ${box.widthMm}mm`)
+})
+
+test('cropPdf crops every page around its own MediaBox', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R >>' },
+    { id: 4, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 1191] /Contents 5 0 R >>' },
+    { id: 5, body: streamBody('<< >>', 'SHARED') },
+  ], { rootId: 1 })
+  const cropped = cropPdf(pdf, { widthMm: 190, heightMm: 277 })
+  const parsed = parsePdf(cropped.buffer)
+  const boxes = parsed.pageOrder.map((id) => {
+    const match = /\/MediaBox\s*\[([^\]]*)\]/.exec(parsed.objects.get(id).dict)
+    return match[1].trim().split(/\s+/).map(Number)
+  })
+  const targetWidth = 190 * 72 / 25.4
+  assert.ok(Math.abs((boxes[0][2] - boxes[0][0]) - targetWidth) < 0.5, 'A4 page cropped to 190mm')
+  assert.ok(Math.abs((boxes[1][2] - boxes[1][0]) - targetWidth) < 0.5, 'A3 page cropped to 190mm')
+  assert.ok(Math.abs((boxes[0][1] + boxes[0][3]) / 2 - 421) < 0.5, 'A4 crop stays centred on A4')
+  assert.ok(Math.abs((boxes[1][1] + boxes[1][3]) / 2 - 595.5) < 0.5, 'A3 crop stays centred on A3')
+})
+
+// ------------------------------------------------------ H21: page selection
+
+test('H21 huge page ranges are rejected before they are expanded', () => {
+  const started = Date.now()
+  assert.throws(() => rotatePdf(fixture, { pages: '1-999999999999999999999' }), /valid page range/)
+  assert.throws(() => reorderPdf(fixture, { order: '1-999999999999999999999' }), /valid page range/)
+  assert.throws(() => rotatePdf(fixture, { pages: '1-20000000' }), /outside 1-3/)
+  assert.throws(() => reorderPdf(fixture, { order: '1-20000000' }), /outside 1-3/)
+  assert.throws(() => rotatePdf(fixture, { pages: '9'.repeat(70 * 1024) }), /longer than/)
+  assert.throws(() => rotatePdf(fixture, { pages: Array.from({ length: 100001 }, () => 1) }), /more than/)
+  assert.ok(Date.now() - started < 3000, 'rejection is immediate, no expansion loop')
+})
+
+// -------------------------------------------- stamp: rotation / CropBox / fonts
+
+test('stampPdf compensates /Rotate so the stamp is upright in the displayed page', () => {
+  const rotated = rotatePdf(fixture, { degrees: 90 })
+  const stamped = stampPdf(rotated, { watermark: 'DRAFT', pageNumbers: true })
+  assertValidPdf(stamped)
+  const content = pageContent(stamped, 0)
+  // A4 595.28x841.89 with /Rotate 90: inverse matrix anchors at (x1, y0).
+  assert.match(content, /0 1 -1 0 595\.28 0 cm/)
+  const text = pageText(stamped, 0)
+  assert.ok(text.includes('DRAFT'))
+  assert.ok(text.includes('1 / 3'))
+})
+
+test('stampPdf positions on the visible CropBox (combined with /Rotate)', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /CropBox [50 60 545 782] /Rotate 90 /Resources << >> /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'CROPPED') },
+  ], { rootId: 1 })
+  const stamped = stampPdf(pdf, { watermark: 'X', pageNumbers: true })
+  assertValidPdf(stamped)
+  const content = pageContent(stamped, 0)
+  assert.match(content, /0 1 -1 0 545 60 cm/, 'rotation anchor comes from the CropBox, not the MediaBox')
+  assert.ok(pageText(stamped, 0).includes('X'))
+})
+
+test('stampPdf merges the font into inherited /Resources instead of shadowing them', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 5 0 R >> >> >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INHERITED') },
+    { id: 5, body: '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>' },
+  ], { rootId: 1 })
+  const stamped = stampPdf(pdf, { watermark: 'WM', pageNumbers: true })
+  assertValidPdf(stamped)
+  const parsed = parsePdf(stamped)
+  const pageDict = parsed.objects.get(parsed.pageOrder[0]).dict
+  assert.doesNotMatch(pageDict, /\/Resources/, 'page keeps inheriting the parent resources')
+  const pagesRoot = [...parsed.objects.values()].find((object) => /\/Type\s*\/Pages\b/.test(object.dict))
+  assert.ok(pagesRoot, 'pages root exists')
+  assert.match(pagesRoot.dict, /\/F1 5 0 R/, 'original font stays reachable')
+  assert.match(pagesRoot.dict, /\/DSHStamp/)
+  assert.ok(pageText(stamped, 0).includes('WM'))
+})
+
+test('stampPdf resolves an indirect /Font and never writes a duplicate /Font key', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font 6 0 R >> /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< >>', 'INDIRECTFONT') },
+    { id: 5, body: '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>' },
+    { id: 6, body: '<< /F1 5 0 R >>' },
+  ], { rootId: 1 })
+  const stamped = stampPdf(pdf, { watermark: 'WM', pageNumbers: true })
+  assertValidPdf(stamped)
+  const parsed = parsePdf(stamped)
+  const pageDict = parsed.objects.get(parsed.pageOrder[0]).dict
+  assert.equal((pageDict.match(/\/Font\b/g) ?? []).length, 1, 'exactly one /Font key on the page')
+  const fontMap = [...parsed.objects.values()].find((object) => /\/F1 5 0 R/.test(object.dict) && object.id !== 3)
+  assert.ok(fontMap, 'the font mapping object survives')
+  assert.match(fontMap.dict, /\/DSHStamp/)
+  assert.ok(pageText(stamped, 0).includes('WM'))
+})
+
+test('stampPdf caps content-stream inflate output (zip-bomb style stream)', () => {
+  // ~66MB of zeros compresses to a few KB; without maxOutputLength the inflate
+  // for the q/Q balance scan would balloon in host memory.
+  const bomb = deflateSync(Buffer.alloc(66 * 1024 * 1024))
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< /Filter /FlateDecode >>', bomb.toString('latin1')) },
+  ], { rootId: 1 })
+  const started = Date.now()
+  const stamped = stampPdf(pdf, { watermark: 'BOMB' })
+  assertValidPdf(stamped)
+  assert.match(stamped.toString('latin1'), /\(BOMB\) Tj/)
+  assert.ok(Date.now() - started < 10000, 'oversized stream is skipped quickly')
+})
+
+// ------------------------------------------- bookmarks: named destinations
+
+test('readPdfOutlines resolves named destinations (name tree and action /D)', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names 10 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 4, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Type /Outlines /Count 2 /First 7 0 R /Last 8 0 R >>' },
+    { id: 7, body: '<< /Title (Chapter One) /Parent 6 0 R /Dest (chap1) /Next 8 0 R >>' },
+    { id: 8, body: '<< /Title (Chapter Two) /Parent 6 0 R /A << /S /GoTo /D (chap2) >> >>' },
+    { id: 10, body: '<< /Dests 11 0 R >>' },
+    { id: 11, body: '<< /Names [(chap1) [3 0 R /Fit] (chap2) [4 0 R /Fit]] >>' },
+  ], { rootId: 1 })
+  const outlines = readPdfOutlines(pdf)
+  assert.deepEqual(outlines.map((entry) => entry.title), ['Chapter One', 'Chapter Two'])
+  assert.deepEqual(outlines.map((entry) => entry.pageIndex), [0, 1], 'named destinations resolve to pages')
+
+  // reorderPdf reuses those titles for the rebuilt bookmarks instead of "Page N".
+  const reordered = reorderPdf(pdf, { order: [2, 1] })
+  const reorderedOutlines = readPdfOutlines(reordered)
+  assert.deepEqual(reorderedOutlines.map((entry) => entry.title), ['Chapter Two', 'Chapter One'])
+  assert.deepEqual(reorderedOutlines.map((entry) => entry.pageIndex), [0, 1])
+})
+
+test('readPdfOutlines resolves old-style catalog /Dests entries', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /intro [3 0 R /Fit] >> >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Type /Outlines /Count 1 /First 7 0 R /Last 7 0 R >>' },
+    { id: 7, body: '<< /Title (Intro) /Parent 6 0 R /Dest /intro >>' },
+  ], { rootId: 1 })
+  assert.deepEqual(readPdfOutlines(pdf), [{ title: 'Intro', pageIndex: 0 }])
+})
+
+test('an unresolvable bookmark keeps its title with pageIndex null instead of throwing', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] >>' },
+    { id: 6, body: '<< /Type /Outlines /Count 1 /First 7 0 R /Last 7 0 R >>' },
+    { id: 7, body: '<< /Title (Ghost) /Parent 6 0 R /Dest (missing-dest) >>' },
+  ], { rootId: 1 })
+  assert.deepEqual(readPdfOutlines(pdf), [{ title: 'Ghost', pageIndex: null }])
 })
 
 // ------------------------------------------------------------------ report

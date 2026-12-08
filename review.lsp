@@ -5,9 +5,54 @@
 ;; Every output line is tab separated and parsed by cad-worker.ps1; the review
 ;; rules themselves live in index.js. ASCII only, because AutoCAD reads LISP
 ;; source as ANSI and the worker keeps embedded code ASCII-only.
+;; Column order (0-based), a contract with cad-worker.ps1 (Op-Review):
+;;   0 type 1 handle 2 layer 3 color 4 linetype 5 lineweight 6 x1 7 y1 8 x2
+;;   9 y2 10 radius 11 text 12 height 13 closed 14 points 15 block
+;;   16 attrsEmpty 17 attrsTotal 18 measurement
+;; Do not add, remove or reorder columns: the worker maps them by position.
+;; Real-valued columns are written with rtos in decimal format (no scientific
+;; notation, precision comparable to dump.lsp); vl-princ-to-string printed only
+;; six significant digits and switched to scientific notation for large
+;; coordinates, which silently quantized review/diff results.
 
 (defun dsh-num (v)
+  ;; Integer-valued columns (color 62, lineweight 370, layer flags 70) stay in
+  ;; vl-princ-to-string form so Convert-ToIntOrNull keeps parsing them.
   (if (numberp v) (vl-princ-to-string v) "")
+)
+
+(defun dsh-rnum (v / s)
+  ;; Real-valued columns (coordinates, radius, height, measurement, points).
+  ;; rtos mode 2 always uses a period and never scientific notation. The comma
+  ;; translation is a no-op in AutoCAD but keeps the worker's
+  ;; InvariantCulture [double] parse safe if a build ever localizes the
+  ;; decimal separator.
+  ;; rtos honors DIMZIN (a per-drawing system variable), so the same value can
+  ;; print as "12.5", "12.500000000" or ".5" in different drawings. Normalize
+  ;; to one canonical decimal form so cad_diff never reports a false change
+  ;; because two revisions saved a different DIMZIN.
+  (if (numberp v)
+    (progn
+      (setq s (vl-string-translate "," "." (rtos v 2 9)))
+      (if (vl-string-search "." s)
+        (progn
+          (setq s (vl-string-right-trim "0" s))
+          (if (= (substr s (strlen s) 1) ".")
+            (setq s (substr s 1 (1- (strlen s))))
+          )
+        )
+      )
+      (cond
+        ((= s "") (setq s "0"))
+        ((= s "-") (setq s "0"))
+        ((= s "-0") (setq s "0"))
+        ((= (substr s 1 1) ".") (setq s (strcat "0" s)))
+        ((and (> (strlen s) 1) (= (substr s 1 2) "-.")) (setq s (strcat "-0" (substr s 2))))
+      )
+      s
+    )
+    ""
+  )
 )
 
 (defun dsh-text (s)
@@ -22,10 +67,74 @@
   )
 )
 
+(defun dsh-mtext (ed / s p)
+  ;; A long MTEXT is stored as several group code 3 chunks (250 characters each)
+  ;; followed by the final group code 1 chunk. Concatenate every group code 3
+  ;; chunk in order and append group code 1; reading only (assoc 1) loses the
+  ;; head of any text longer than 250 characters.
+  (setq s "")
+  (foreach p ed
+    (if (= (car p) 3)
+      (setq s (strcat s (dsh-text (cdr p))))
+    )
+  )
+  (setq p (assoc 1 ed))
+  (if p
+    (setq s (strcat s (dsh-text (cdr p))))
+  )
+  s
+)
+
 (defun dsh-point (pt)
   (if (listp pt)
-    (list (dsh-num (car pt)) (dsh-num (cadr pt)))
+    (list (dsh-rnum (car pt)) (dsh-rnum (cadr pt)))
     (list "" ""))
+)
+
+;; ssget filter strings are wild-card patterns, so a layout called "A3.1",
+;; "FIG#1", "[1]" or "~scratch" would match other layouts (or none) instead of
+;; itself. Escape every wild-card character with the reverse quote
+;; (Autodesk "About Wild-Card Patterns in Selection Set Filter Lists"); the
+;; set also covers -, , and the escape character itself.
+(defun dsh-wcm-escape (s)
+  (vl-list->string
+    (apply 'append
+      (mapcar
+        '(lambda (c)
+           (if (member c '(35 64 46 42 63 126 91 93 45 44 96))
+             (list 96 c)
+             (list c)
+           )
+         )
+        (vl-string->list s)
+      )
+    )
+  )
+)
+
+;; layoutlist returns only paper space layouts, so "Model" is resolved here.
+;; A name that is not present must fail instead of silently reviewing an empty
+;; layout (the worker reports it as "layout not found: <name>").
+(defun dsh-layout-name (name / names layout found)
+  (if (= (strcase name) "MODEL")
+    "Model"
+    (progn
+      (setq names (layoutlist) found nil)
+      (foreach layout names
+        (if (and (null found) (= layout name))
+          (setq found layout)
+        )
+      )
+      (if (null found)
+        (foreach layout names
+          (if (and (null found) (= (strcase layout) (strcase name)))
+            (setq found layout)
+          )
+        )
+      )
+      found
+    )
+  )
 )
 
 (defun dsh-block-attrs (en)
@@ -49,101 +158,134 @@
   (list *dsh-total* *dsh-empty*)
 )
 
-(setq *dsh-f* (open dsh-out "w"))
-(setq *dsh-ss* (ssget "X" (list (cons 410 dsh-layout))))
-(setq *dsh-count* (if *dsh-ss* (sslength *dsh-ss*) 0))
-(write-line (strcat "META" (chr 9) dsh-layout (chr 9) (itoa *dsh-count*)) *dsh-f*)
-(setq *dsh-i* 0)
-(while (< *dsh-i* *dsh-count*)
-  (setq *dsh-en* (ssname *dsh-ss* *dsh-i*))
-  (setq *dsh-ed* (entget *dsh-en*))
-  (setq *dsh-typ* (cdr (assoc 0 *dsh-ed*)))
-  (setq *dsh-hnd* (dsh-text (cdr (assoc 5 *dsh-ed*))))
-  (setq *dsh-lyr* (dsh-text (cdr (assoc 8 *dsh-ed*))))
-  (setq *dsh-col* (dsh-num (cdr (assoc 62 *dsh-ed*))))
-  (setq *dsh-lty* (dsh-text (cdr (assoc 6 *dsh-ed*))))
-  (setq *dsh-lwt* (dsh-num (cdr (assoc 370 *dsh-ed*))))
-  (setq *dsh-x1* "" *dsh-y1* "" *dsh-x2* "" *dsh-y2* "" *dsh-rad* "")
-  (setq *dsh-txt* "" *dsh-hgt* "" *dsh-cls* "" *dsh-pts* "")
-  (setq *dsh-blk* "" *dsh-aem* "" *dsh-att* "" *dsh-mes* "")
-  (cond
-    ((= *dsh-typ* "LINE")
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
-     (setq *dsh-p* (dsh-point (cdr (assoc 11 *dsh-ed*))))
-     (setq *dsh-x2* (car *dsh-p*) *dsh-y2* (cadr *dsh-p*)))
-    ((= *dsh-typ* "CIRCLE")
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
-     (setq *dsh-rad* (dsh-num (cdr (assoc 40 *dsh-ed*)))))
-    ((= *dsh-typ* "ARC")
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
-     (setq *dsh-rad* (dsh-num (cdr (assoc 40 *dsh-ed*)))))
-    ((wcmatch *dsh-typ* "*POLYLINE")
-     (setq *dsh-obj* (vlax-ename->vla-object *dsh-en*))
-     (setq *dsh-co* (vl-catch-all-apply 'vla-get-coordinates (list *dsh-obj*)))
-     (if (not (vl-catch-all-error-p *dsh-co*))
-       (progn
-         (if (= (type *dsh-co*) 'variant) (setq *dsh-co* (vlax-variant-value *dsh-co*)))
-         (if (= (type *dsh-co*) 'safearray) (setq *dsh-co* (vlax-safearray->list *dsh-co*)))
-         (setq *dsh-pts* (apply 'strcat
-           (mapcar '(lambda (v) (strcat (dsh-num v) ",")) *dsh-co*)))
-         (if (> (strlen *dsh-pts*) 0)
-           (setq *dsh-pts* (substr *dsh-pts* 1 (1- (strlen *dsh-pts*))))
-         )
-         (if (>= (length *dsh-co*) 2)
-           (progn
-             (setq *dsh-x1* (dsh-num (car *dsh-co*)))
-             (setq *dsh-y1* (dsh-num (cadr *dsh-co*))))
-         )
-       )
-     )
-     (setq *dsh-cls*
-       (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-get-closed (list *dsh-obj*)))
-         ""
-         (if (= (vla-get-closed *dsh-obj*) :vlax-true) "1" "0"))))
-    ((= *dsh-typ* "TEXT")
-     (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
-     (setq *dsh-hgt* (dsh-num (cdr (assoc 40 *dsh-ed*))))
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
-    ((= *dsh-typ* "MTEXT")
-     (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
-     (setq *dsh-hgt* (dsh-num (cdr (assoc 40 *dsh-ed*))))
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
-    ((= *dsh-typ* "INSERT")
-     (setq *dsh-blk* (dsh-text (cdr (assoc 2 *dsh-ed*))))
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
-     (setq *dsh-ab* (dsh-block-attrs *dsh-en*))
-     (setq *dsh-att* (itoa (car *dsh-ab*)) *dsh-aem* (itoa (cadr *dsh-ab*))))
-    ((= *dsh-typ* "DIMENSION")
-     (setq *dsh-mes* (dsh-num (cdr (assoc 42 *dsh-ed*)))))
-    ((= *dsh-typ* "POINT")
-     (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
-     (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
+;; Writes the META header, one TSV row per selected entity and the LAYER table.
+;; The walk used to live at file scope and the file handle was closed only on
+;; the success path, so one LISP error leaked the AutoLISP handle (and left a
+;; partial %TEMP% dump). This function is run through vl-catch-all-apply below;
+;; the caller always closes the handle and re-raises the first error afterwards.
+;; An entity whose entget returns nil (proxy / stale object) is skipped instead
+;; of aborting the whole review.
+(defun dsh-write-review ()
+  (setq *dsh-ss* (ssget "X" (list (cons 410 (dsh-wcm-escape *dsh-canonical-layout*)))))
+  (setq *dsh-count* (if *dsh-ss* (sslength *dsh-ss*) 0))
+  (write-line (strcat "META" (chr 9) *dsh-canonical-layout* (chr 9) (itoa *dsh-count*)) *dsh-f*)
+  (setq *dsh-i* 0)
+  (while (< *dsh-i* *dsh-count*)
+    (setq *dsh-en* (ssname *dsh-ss* *dsh-i*))
+    (if (setq *dsh-ed* (entget *dsh-en*))
+      (progn
+        (setq *dsh-typ* (cdr (assoc 0 *dsh-ed*)))
+        (setq *dsh-hnd* (dsh-text (cdr (assoc 5 *dsh-ed*))))
+        (setq *dsh-lyr* (dsh-text (cdr (assoc 8 *dsh-ed*))))
+        (setq *dsh-col* (dsh-num (cdr (assoc 62 *dsh-ed*))))
+        (setq *dsh-lty* (dsh-text (cdr (assoc 6 *dsh-ed*))))
+        (setq *dsh-lwt* (dsh-num (cdr (assoc 370 *dsh-ed*))))
+        (setq *dsh-x1* "" *dsh-y1* "" *dsh-x2* "" *dsh-y2* "" *dsh-rad* "")
+        (setq *dsh-txt* "" *dsh-hgt* "" *dsh-cls* "" *dsh-pts* "")
+        (setq *dsh-blk* "" *dsh-aem* "" *dsh-att* "" *dsh-mes* "")
+        (cond
+          ((= *dsh-typ* "LINE")
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
+           (setq *dsh-p* (dsh-point (cdr (assoc 11 *dsh-ed*))))
+           (setq *dsh-x2* (car *dsh-p*) *dsh-y2* (cadr *dsh-p*)))
+          ((= *dsh-typ* "CIRCLE")
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
+           (setq *dsh-rad* (dsh-rnum (cdr (assoc 40 *dsh-ed*)))))
+          ((= *dsh-typ* "ARC")
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
+           (setq *dsh-rad* (dsh-rnum (cdr (assoc 40 *dsh-ed*)))))
+          ((wcmatch *dsh-typ* "*POLYLINE")
+           (setq *dsh-obj* (vlax-ename->vla-object *dsh-en*))
+           (setq *dsh-co* (vl-catch-all-apply 'vla-get-coordinates (list *dsh-obj*)))
+           (if (not (vl-catch-all-error-p *dsh-co*))
+             (progn
+               (if (= (type *dsh-co*) 'variant) (setq *dsh-co* (vlax-variant-value *dsh-co*)))
+               (if (= (type *dsh-co*) 'safearray) (setq *dsh-co* (vlax-safearray->list *dsh-co*)))
+               (setq *dsh-pts* (apply 'strcat
+                 (mapcar '(lambda (v) (strcat (dsh-rnum v) ",")) *dsh-co*)))
+               (if (> (strlen *dsh-pts*) 0)
+                 (setq *dsh-pts* (substr *dsh-pts* 1 (1- (strlen *dsh-pts*))))
+               )
+               (if (>= (length *dsh-co*) 2)
+                 (progn
+                   (setq *dsh-x1* (dsh-rnum (car *dsh-co*)))
+                   (setq *dsh-y1* (dsh-rnum (cadr *dsh-co*))))
+               )
+             )
+           )
+           (setq *dsh-cls*
+             (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-get-closed (list *dsh-obj*)))
+               ""
+               (if (= (vla-get-closed *dsh-obj*) :vlax-true) "1" "0"))))
+          ((= *dsh-typ* "TEXT")
+           (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
+           (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
+          ((= *dsh-typ* "MTEXT")
+           (setq *dsh-txt* (dsh-mtext *dsh-ed*))
+           (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
+          ((= *dsh-typ* "INSERT")
+           (setq *dsh-blk* (dsh-text (cdr (assoc 2 *dsh-ed*))))
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
+           (setq *dsh-ab* (dsh-block-attrs *dsh-en*))
+           (setq *dsh-att* (itoa (car *dsh-ab*)) *dsh-aem* (itoa (cadr *dsh-ab*))))
+          ((= *dsh-typ* "DIMENSION")
+           (setq *dsh-mes* (dsh-rnum (cdr (assoc 42 *dsh-ed*)))))
+          ((= *dsh-typ* "POINT")
+           (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
+           (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
+        )
+        (write-line
+          (strcat *dsh-typ* (chr 9) *dsh-hnd* (chr 9) *dsh-lyr* (chr 9)
+                  *dsh-col* (chr 9) *dsh-lty* (chr 9) *dsh-lwt* (chr 9)
+                  *dsh-x1* (chr 9) *dsh-y1* (chr 9) *dsh-x2* (chr 9) *dsh-y2* (chr 9)
+                  *dsh-rad* (chr 9) *dsh-txt* (chr 9) *dsh-hgt* (chr 9)
+                  *dsh-cls* (chr 9) *dsh-pts* (chr 9) *dsh-blk* (chr 9)
+                  *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes*)
+          *dsh-f*)
+      )
+    )
+    (setq *dsh-i* (1+ *dsh-i*))
   )
-  (write-line
-    (strcat *dsh-typ* (chr 9) *dsh-hnd* (chr 9) *dsh-lyr* (chr 9)
-            *dsh-col* (chr 9) *dsh-lty* (chr 9) *dsh-lwt* (chr 9)
-            *dsh-x1* (chr 9) *dsh-y1* (chr 9) *dsh-x2* (chr 9) *dsh-y2* (chr 9)
-            *dsh-rad* (chr 9) *dsh-txt* (chr 9) *dsh-hgt* (chr 9)
-            *dsh-cls* (chr 9) *dsh-pts* (chr 9) *dsh-blk* (chr 9)
-            *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes*)
-    *dsh-f*)
-  (setq *dsh-i* (1+ *dsh-i*))
+  (setq *dsh-lay* (tblnext "LAYER" T))
+  (while *dsh-lay*
+    (write-line
+      (strcat "LAYER" (chr 9) (dsh-text (cdr (assoc 2 *dsh-lay*))) (chr 9)
+              (dsh-num (cdr (assoc 62 *dsh-lay*))) (chr 9)
+              (dsh-text (cdr (assoc 6 *dsh-lay*))) (chr 9)
+              (dsh-num (cdr (assoc 370 *dsh-lay*))) (chr 9)
+              (dsh-num (cdr (assoc 70 *dsh-lay*))))
+      *dsh-f*)
+    (setq *dsh-lay* (tblnext "LAYER"))
+  )
 )
-(setq *dsh-lay* (tblnext "LAYER" T))
-(while *dsh-lay*
-  (write-line
-    (strcat "LAYER" (chr 9) (dsh-text (cdr (assoc 2 *dsh-lay*))) (chr 9)
-            (dsh-num (cdr (assoc 62 *dsh-lay*))) (chr 9)
-            (dsh-text (cdr (assoc 6 *dsh-lay*))) (chr 9)
-            (dsh-num (cdr (assoc 370 *dsh-lay*))) (chr 9)
-            (dsh-num (cdr (assoc 70 *dsh-lay*))))
-    *dsh-f*)
-  (setq *dsh-lay* (tblnext "LAYER")))
-(close *dsh-f*)
+
+;; Resolve the layout and open the dump file before running the walk: a missing
+;; layout or an unwritable %TEMP% path must fail with a readable message and
+;; without leaving a handle open (the worker turns the error into
+;; "layout not found: <name>" / a LISP error, never into a fake empty review).
+(if (not (= (type dsh-layout) 'STR))
+  (error "layout name must be a string")
+)
+(setq *dsh-canonical-layout* (dsh-layout-name dsh-layout))
+(if (null *dsh-canonical-layout*)
+  (error (strcat "layout not found: " dsh-layout))
+)
+(setq *dsh-f* (open dsh-out "w"))
+(if (not *dsh-f*)
+  (error (strcat "cannot open the review dump file for writing: " dsh-out))
+)
+(setq *dsh-run* (vl-catch-all-apply 'dsh-write-review nil))
+(if (= (type *dsh-f*) 'FILE) (close *dsh-f*))
+(setq *dsh-f* nil)
+(if (vl-catch-all-error-p *dsh-run*)
+  (error (vl-catch-all-error-message *dsh-run*))
+)
 (princ)

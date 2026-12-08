@@ -82,6 +82,16 @@ checkTrue('release helper documents both token sources', releaseScript.includes(
 checkTrue('release helper supports a download verification switch', releaseScript.includes('--verify-download') && releaseScript.includes('下载校验失败'))
 checkTrue('release helper can publish the current version', releaseScript.includes('--current') && releaseScript.includes('--current：发布已提交的版本'))
 checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
+// H22: a repository the token cannot read must fail the run, not look like a
+// missing remote tag; skipped Releases must not end in "✅ 发版完成".
+checkTrue('release helper separates repository access from the tag 404', releaseScript.includes('仓库不可读') && releaseScript.includes('远程没有 tag'))
+checkTrue('release helper blocks a run whose Release cannot be created', releaseScript.includes('target.apiError') && releaseScript.includes('无法创建 Release'))
+checkTrue('release helper counts skipped Releases as failures', releaseScript.includes('Release 未创建：没有找到令牌') && releaseScript.includes('failures.push'))
+checkTrue('release helper tells a failed ls-remote apart from a missing tag', releaseScript.includes('remoteTagError') && releaseScript.includes('无法查询远端'))
+// Input validation, rollback and temp-file hygiene.
+checkTrue('release helper rejects an empty --remote=', releaseScript.includes('remoteGiven') && releaseScript.includes('--remote 需要一个远端名'))
+checkTrue('release helper restores package.json when git commit fails', releaseScript.includes('restorePackageJson') && releaseScript.includes('git commit 失败'))
+checkTrue('release helper cleans up the npm pack temp directory', releaseScript.includes('rmSync') && releaseScript.includes('--keep-tarball'))
 
 // ------------------------------------------------------------ toolset switch
 const coreNames = __test.coreToolNames()
@@ -188,6 +198,17 @@ checkTrue('task bar counts projects, not operations', clientSource.includes('全
 checkTrue('empty panel hides the drawing preview', clientSource.includes('hasRecords ? h(CurrentDrawingCard'))
 checkTrue('host skips the thumbnail without records', source.includes('const hasRecords = panelState.plots.length > 0 || panelState.operations.length > 0'))
 checkTrue('guide documents the plots search', readFileSync(path.join(root, 'docs/guide.md'), 'utf8').includes('面板出图搜索'))
+// Client-side P1 fixes: host warnings after a task delete, collision-free task
+// filter sentinel, rerun/delete in-flight guards, disabled timeline reruns
+// during a long job, image retry/failure hints and an in-flight poll guard.
+checkTrue('panel shows host warnings after deleting a task', clientSource.includes('payload?.warnings') && clientSource.includes('输出文件未删除'))
+checkTrue('task filter uses a sentinel that cannot be a task name', clientSource.includes("const TASK_FILTER_ALL = '__all__'") && !clientSource.includes("taskFilter === 'all'"))
+checkTrue('task group keys cannot collide with a real task name', clientSource.includes('TASK_GROUP_PREFIX') && !clientSource.includes("group.task || '__none__'"))
+checkTrue('delete and rerun are mutually exclusive while in flight', clientSource.includes('taskDeleteBusy.current') && clientSource.includes('Boolean(deletingTask) || Boolean(rerunning)'))
+checkTrue('timeline rerun buttons are locked during a long job', clientSource.includes('lockReason') && clientSource.includes('有长任务进行中，暂不能重跑'))
+checkTrue('plot images retry once before the failure placeholder', clientSource.includes('IMAGE_RETRY_LIMIT') && clientSource.includes('预览加载失败'))
+checkTrue('current drawing thumbnail reports load failures', clientSource.includes('缩略图加载失败') && clientSource.includes('THUMB_GENERATING_TIMEOUT_MS'))
+checkTrue('panel polling skips while a request is in flight or hidden', clientSource.includes('loadInFlight') && clientSource.includes('visibilityState'))
 
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')

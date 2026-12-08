@@ -2,7 +2,7 @@
 // Run with: node scripts/test-bom-tools.mjs
 import assert from 'node:assert/strict'
 import { deflateRawSync } from 'node:zlib'
-import { detectHeaderRow, normalizeHeaderCell, readXlsxSheet } from '../bom-tools.js'
+import { detectHeaderRow, normalizeHeaderCell, readXlsxSheet, resolveHeaderRow } from '../bom-tools.js'
 
 const failures = []
 
@@ -49,6 +49,10 @@ function buildZip(entries, { compress = true, encrypt = false } = {}) {
     const payload = compress ? deflateRawSync(data) : data
     const method = compress ? 8 : 0
     const checksum = crc32(data)
+    // Declared size can be overridden to forge a zip-bomb style header.
+    const declaredUncompressed = entry.declaredUncompressedSize !== undefined
+      ? entry.declaredUncompressedSize
+      : data.length
 
     const local = Buffer.alloc(30)
     local.writeUInt32LE(0x04034b50, 0)
@@ -59,7 +63,7 @@ function buildZip(entries, { compress = true, encrypt = false } = {}) {
     local.writeUInt16LE(0x21, 12)
     local.writeUInt32LE(checksum, 14)
     local.writeUInt32LE(payload.length, 18)
-    local.writeUInt32LE(data.length, 22)
+    local.writeUInt32LE(declaredUncompressed, 22)
     local.writeUInt16LE(name.length, 26)
     local.writeUInt16LE(0, 28)
     localParts.push(local, name, payload)
@@ -74,7 +78,7 @@ function buildZip(entries, { compress = true, encrypt = false } = {}) {
     central.writeUInt16LE(0x21, 14)
     central.writeUInt32LE(checksum, 16)
     central.writeUInt32LE(payload.length, 20)
-    central.writeUInt32LE(data.length, 24)
+    central.writeUInt32LE(declaredUncompressed, 24)
     central.writeUInt16LE(name.length, 28)
     central.writeUInt16LE(0, 30)
     central.writeUInt16LE(0, 32)
@@ -473,6 +477,87 @@ test('normalizeHeaderCell collapses width/newline whitespace and lowercases Lati
   assert.equal(normalizeHeaderCell('数量（件）'), '数量（件）')
   assert.equal(normalizeHeaderCell(undefined), '')
   assert.equal(normalizeHeaderCell(null), '')
+})
+
+// --------------------------------------- 8. H1: decompression / resource limits
+
+function buildXlsxWithSheetEntry(sheetEntryOverrides) {
+  const sheet = sheetXml(rowXml(1, [inlineCell('A1', 'x')]))
+  return buildZip([
+    { name: 'xl/workbook.xml', data: buildWorkbookXml(['S']) },
+    { name: 'xl/_rels/workbook.xml.rels', data: buildRelsXml(1) },
+    { name: 'xl/worksheets/sheet1.xml', data: sheet, ...sheetEntryOverrides },
+  ])
+}
+
+test('H1: declared uncompressedSize=0 cannot skip the size/ratio check (zip bomb)', () => {
+  // 2MB of spaces compresses to a couple of KB (~1000:1) and the central
+  // directory lies that it is 0 bytes.
+  const bombXml = sheetXml(rowXml(1, [inlineCell('A1', 'x')])) + ' '.repeat(2 * 1024 * 1024)
+  const buffer = buildZip([
+    { name: 'xl/workbook.xml', data: buildWorkbookXml(['S']) },
+    { name: 'xl/_rels/workbook.xml.rels', data: buildRelsXml(1) },
+    { name: 'xl/worksheets/sheet1.xml', data: bombXml, declaredUncompressedSize: 0 },
+  ])
+  assert.throws(() => readXlsxSheet(buffer), /压缩炸弹|压缩比/)
+})
+
+test('H1: a lying non-zero uncompressedSize is detected after inflating', () => {
+  assert.throws(
+    () => readXlsxSheet(buildXlsxWithSheetEntry({ declaredUncompressedSize: 10 })),
+    /大小不一致/,
+  )
+})
+
+test('H1: an entry declaring more than the per-entry cap is rejected before inflating', () => {
+  assert.throws(
+    () => readXlsxSheet(buildXlsxWithSheetEntry({ declaredUncompressedSize: 200 * 1024 * 1024 })),
+    /条目过大/,
+  )
+})
+
+test('H1: an absurd zip entry count is rejected', () => {
+  const entries = []
+  for (let index = 0; index < 10001; index += 1) entries.push({ name: `x/${index}.txt`, data: 'x' })
+  const buffer = buildZip(entries, { compress: false })
+  assert.throws(() => readXlsxSheet(buffer), /条目数过多/)
+})
+
+// -------------------------------- 9. H1: worksheet coordinate expansion limits
+
+test('H1: a huge declared row index is rejected before the sparse grid is allocated', () => {
+  const xml = sheetXml(rowXml(200001, [inlineCell('A200001', 'x')]))
+  const buffer = makeXlsx({ sheets: [{ name: 'S', xml }] })
+  const started = Date.now()
+  assert.throws(() => readXlsxSheet(buffer), /行数超过上限/)
+  assert.ok(Date.now() - started < 2000, 'rejection happens before allocating 200k rows')
+})
+
+test('H1: an oversized merge range is rejected before it is expanded', () => {
+  const xml = sheetXml(
+    rowXml(1, [inlineCell('A1', '标题')]),
+    ['A1:XFD1048576'],
+  )
+  const buffer = makeXlsx({ sheets: [{ name: 'S', xml }] })
+  assert.throws(() => readXlsxSheet(buffer), /合并单元格区域过大/)
+  // fillMerged:false only records the range; it must stay usable.
+  const raw = readXlsxSheet(buffer, { fillMerged: false })
+  assert.equal(raw.merges.length, 1)
+  assert.equal(raw.merges[0].ref, 'A1:XFD1048576')
+})
+
+test('resolveHeaderRow rejects an out-of-range headerRow up front', () => {
+  const rows = [['a'], ['b'], ['c']]
+  assert.equal(resolveHeaderRow(2, rows), 1)
+  assert.equal(resolveHeaderRow(1, 3), 0)
+  assert.equal(resolveHeaderRow(undefined, rows), 0)
+  assert.throws(() => resolveHeaderRow(4, rows), /越界/)
+  assert.throws(() => resolveHeaderRow(99, rows), /越界/)
+  assert.throws(() => resolveHeaderRow(0, rows), /从 1 开始/)
+  assert.throws(() => resolveHeaderRow('abc', rows), /不是有效数字/)
+  assert.throws(() => resolveHeaderRow(2, -1), /行数必须是/)
+  // The old `rows.slice(headerRow - 1)` silently produced an empty table.
+  assert.deepEqual(rows.slice(99 - 1), [])
 })
 
 // ------------------------------------------------------------------ report

@@ -32,6 +32,25 @@ window.__ModuleLoader__.load({
     }
     const CANCEL_REQUESTED_NOTICE = '已请求取消，当前这张图完成后停止'
 
+    // The panel's task filter used to be the magic string 'all', but a workspace
+    // task may legally be named `all` (it is a valid folder name): that task
+    // could never be selected, so its delete button never appeared. Use a
+    // sentinel that a task name should not collide with. The filter lives in
+    // component state only (nothing is persisted, so there is no stored legacy
+    // value to migrate); group keys are prefixed as well so a task literally
+    // named `__none__` cannot share a key with the "ungrouped" bucket.
+    const TASK_FILTER_ALL = '__all__'
+    const TASK_GROUP_PREFIX = 'task:'
+    const UNGROUPED_KEY = 'task-group:none'
+
+    // One automatic retry for a failed <img>: a transient error (sleep/wake,
+    // devtools throttling, the host briefly busy rendering a PDF page) must not
+    // leave the card permanently showing "文件已删除".
+    const IMAGE_RETRY_LIMIT = 1
+    // How long to keep saying "缩略图生成中…" before admitting the background
+    // generation has not produced anything (older hosts never report the error).
+    const THUMB_GENERATING_TIMEOUT_MS = 20000
+
     // The desktop shell loads the page in Electron and cannot open a new window
     // for this app: `target="_blank"` was the reason clicking a plot looked
     // dead. Detect the shell so the UI does not offer an action that cannot work.
@@ -71,6 +90,7 @@ window.__ModuleLoader__.load({
 @keyframes cadp-spin{to{transform:rotate(360deg)}}
 .cadp-banner{margin-top:12px;padding:8px 11px;border-radius:8px;font-size:12px;display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-banner-error{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-banner-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 40%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 9%,transparent)}
 .cadp-section{margin-top:22px}
 .cadp-section + .cadp-section{margin-top:26px}
 .cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;margin-bottom:10px}
@@ -345,6 +365,10 @@ window.__ModuleLoader__.load({
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
+      // A slow /panel must not stack requests: a sleeping laptop or a host busy
+      // with a network workspace could otherwise leave many fetches in flight
+      // and starve the same-origin connection pool used by previews/downloads.
+      const loadInFlight = React.useRef(false)
       // State alone cannot stop two clicks dispatched before the next render;
       // the ref makes the "only one rerun at a time" rule hold within a tick.
       const rerunBusy = React.useRef(false)
@@ -355,6 +379,8 @@ window.__ModuleLoader__.load({
       const activeJobId = data?.activeJob?.id ?? null
 
       const load = React.useCallback(async (isManual) => {
+        if (loadInFlight.current) return
+        loadInFlight.current = true
         const seq = ++loadSeq.current
         if (isManual) setManual(true)
         try {
@@ -375,6 +401,7 @@ window.__ModuleLoader__.load({
           if (seq !== loadSeq.current) return
           setError(loadError?.message || '无法连接插件面板接口')
         } finally {
+          loadInFlight.current = false
           // Reset the manual spinner on whichever request is the latest, not
           // only the one that started it: an auto poll can supersede a manual
           // refresh, and the button must not stay disabled forever.
@@ -394,7 +421,15 @@ window.__ModuleLoader__.load({
       // start/end of `activeJob` flips the cadence; a plain poll result with the
       // same job id leaves this effect (and the running timer) untouched.
       React.useEffect(() => {
-        const timer = setInterval(() => load(false), activeJobId ? 1000 : 5000)
+        const timer = setInterval(() => {
+          // No polling while the page is hidden (a background tab or a sleeping
+          // laptop must not queue catch-up requests); `load` itself drops a tick
+          // while the previous /panel request is still in flight.
+          try {
+            if (document.visibilityState === 'hidden') return
+          } catch { /* document may be unavailable in a test harness */ }
+          load(false)
+        }, activeJobId ? 1000 : 5000)
         return () => clearInterval(timer)
       }, [load, activeJobId])
 
@@ -523,6 +558,14 @@ window.__ModuleLoader__.load({
           return
         }
         if (rerunBusy.current) return
+        // A delete in flight removes the task records and its output folder;
+        // rerunning into that state would rewrite a folder that is being
+        // deleted. The host also rejects this, but the panel should not offer
+        // the click at all.
+        if (taskDeleteBusy.current) {
+          setNotice('正在删除任务，等删除完成后再重跑')
+          return
+        }
         rerunBusy.current = true
         setRerunning(operationId)
         try {
@@ -565,6 +608,14 @@ window.__ModuleLoader__.load({
           ? data.taskDeleteEndpoint
           : TASK_DELETE_ENDPOINT
         if (taskDeleteBusy.current) return null
+        // Deleting while a rerun is in flight (especially the per-drawing
+        // cad_package phase, which has no activeJob) would remove the output
+        // folder the rerun is still writing to. Keep deletion and rerun
+        // mutually exclusive in the panel.
+        if (rerunBusy.current) {
+          setNotice('有重跑请求进行中，等它完成后再删除任务')
+          return null
+        }
         taskDeleteBusy.current = true
         setDeletingTask(task)
         try {
@@ -580,8 +631,24 @@ window.__ModuleLoader__.load({
             throw new Error(payload?.error || `HTTP ${response.status}`)
           }
           const removed = Number(payload?.removedOperations) || 0
-          const folderText = payload?.folderDeleted ? '，输出文件已删除' : ''
-          setNotice(`已删除任务「${task}」（移除 ${removed} 条记录${folderText}）`)
+          const removedPlots = Number(payload?.removedPlots) || 0
+          const warnings = Array.isArray(payload?.warnings)
+            ? payload.warnings.map(item => String(item ?? '').trim()).filter(Boolean)
+            : []
+          // The host returns ok:true even when the output folder (or the
+          // workspace "current task") could not be cleaned up; the reasons are
+          // in payload.warnings. Never show a plain success banner in that case.
+          const filesText = deleteFiles === true
+            ? (payload?.folderDeleted === true
+              ? '，输出文件已删除'
+              : warnings.length > 0 ? '，但输出文件未删除' : '，输出目录不存在或未删除')
+            : ''
+          const plotsText = removedPlots > 0 ? `、${removedPlots} 条出图记录` : ''
+          const warningText = warnings.length > 0 ? `；宿主提醒：${warnings.join('；')}` : ''
+          const cleanupHint = deleteFiles === true && warnings.length > 0 && payload?.folderDeleted !== true
+            ? '（输出目录可稍后手动清理）'
+            : ''
+          setNotice(`${warnings.length > 0 ? '⚠ ' : ''}已删除任务「${task}」（移除 ${removed} 条调用记录${plotsText}${filesText}）${warningText}${cleanupHint}`)
           load(true)
           return payload
         } catch (deleteError) {
@@ -782,20 +849,48 @@ window.__ModuleLoader__.load({
     // and refreshes it in the background, so `drawingThumb` can be null on the
     // first poll. The card is rendered regardless and shows a placeholder that
     // the next poll replaces with the image — no extra request from the panel.
+    // A failed image retries once (the host may be busy or the cache entry may
+    // have been pruned) and then explains the failure, including the most common
+    // reasons; older hosts never report the background error, so "生成中" also
+    // downgrades to "暂不可用" after a while instead of lying forever.
     function CurrentDrawingCard({ thumb }) {
       const name = typeof thumb?.name === 'string' ? thumb.name : ''
       const at = typeof thumb?.at === 'string' ? thumb.at : ''
-      const src = drawingThumbUrl(thumb)
+      const baseSrc = drawingThumbUrl(thumb)
       const [broken, setBroken] = React.useState(false)
+      const [retry, setRetry] = React.useState(0)
+      const [waitedLong, setWaitedLong] = React.useState(false)
       // A new generation (`at`) or drawing gets a fresh attempt; a stale broken
       // flag must not hide a preview that has since been regenerated.
-      React.useEffect(() => { setBroken(false) }, [src])
+      React.useEffect(() => {
+        setBroken(false)
+        setRetry(0)
+      }, [baseSrc])
       const hasThumb = Boolean(name || at)
+      React.useEffect(() => {
+        if (hasThumb) {
+          setWaitedLong(false)
+          return undefined
+        }
+        const timer = window.setTimeout(() => setWaitedLong(true), THUMB_GENERATING_TIMEOUT_MS)
+        return () => window.clearTimeout(timer)
+      }, [hasThumb])
+      const retryCurrent = React.useCallback(() => {
+        setBroken(false)
+        setRetry(current => current + 1)
+      }, [])
+      // `retry` is part of the query string so the browser cannot serve the same
+      // failed response from its cache.
+      const src = retry > 0 ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}retry=${retry}` : baseSrc
       const showImage = hasThumb && !broken
       const atText = at ? formatTime(at) : ''
-      // A missing payload and a 404 image are different situations: the host is
-      // still generating, versus the cached file is gone.
-      const placeholder = hasThumb ? '缩略图暂时不可用' : '缩略图生成中…'
+      // A missing payload and a failed image are different situations: the host
+      // is still generating, versus the image could not be loaded.
+      const placeholder = hasThumb
+        ? '缩略图加载失败（可能仅支持模型空间，或 AutoCAD 未连接/图纸未保存）；稍后会自动重试'
+        : waitedLong
+          ? '缩略图暂不可用（生成失败或当前布局为图纸空间；仅支持模型空间），稍后会自动重试'
+          : '缩略图生成中…'
       return h('section', { className: 'cadp-section cadp-thumb-section', 'aria-label': '当前图纸' },
         h('div', { className: 'cadp-section-head' },
           h('h2', { className: 'cadp-h2' }, '当前图纸'),
@@ -808,9 +903,23 @@ window.__ModuleLoader__.load({
               alt: name || '当前图纸缩略图',
               loading: 'lazy',
               decoding: 'async',
-              onError: () => setBroken(true),
+              onError: () => {
+                // One automatic retry; then show the error instead of a forever
+                // "generating" placeholder.
+                if (retry < IMAGE_RETRY_LIMIT) setRetry(current => current + 1)
+                else setBroken(true)
+              },
             })
-            : h('div', { className: 'cadp-thumb-empty', role: 'status' }, placeholder),
+            : h('div', { className: 'cadp-thumb-empty', role: 'status' },
+              h('span', null, placeholder),
+              broken
+                ? h('button', {
+                  type: 'button',
+                  className: 'cadp-btn',
+                  style: { marginTop: 8, padding: '3px 10px', fontSize: 11 },
+                  onClick: retryCurrent,
+                }, '重试')
+                : null),
           name
             ? h('div', { className: 'cadp-thumb-meta' },
               h('span', { className: 'cadp-thumb-name', title: name }, name),
@@ -824,11 +933,21 @@ window.__ModuleLoader__.load({
       const pdf = isPdfPlot(plot)
       const [imageBroken, setImageBroken] = React.useState(false)
       const [pdfThumbBroken, setPdfThumbBroken] = React.useState(false)
+      // A transient image failure (host busy rendering, sleep/wake, a PDF page
+      // render that timed out once) used to leave the card on "文件已删除"
+      // forever because the browser does not retry the same <img> src. Retry
+      // once with a cache-busting query before showing the failure placeholder.
+      const [imageRetry, setImageRetry] = React.useState(0)
+      const [pdfThumbRetry, setPdfThumbRetry] = React.useState(0)
       React.useEffect(() => {
         setImageBroken(false)
         setPdfThumbBroken(false)
+        setImageRetry(0)
+        setPdfThumbRetry(0)
       }, [plot?.id])
       const canPreviewInline = (image && !imageBroken) || (pdf && !pdfThumbBroken)
+      const retrySuffix = value => (value > 0 ? `&retry=${value}` : '')
+      const failedThumb = imageBroken || pdfThumbBroken
       return h('button', {
         type: 'button',
         className: image ? 'cadp-card' : 'cadp-card cadp-card-doc',
@@ -839,22 +958,30 @@ window.__ModuleLoader__.load({
       image && !imageBroken
         ? h('img', {
           className: 'cadp-thumb',
-          src: fileUrl(plot.id),
+          src: `${fileUrl(plot.id)}${retrySuffix(imageRetry)}`,
           alt: plot.name,
           loading: 'lazy',
-          onError: () => setImageBroken(true),
+          onError: () => {
+            if (imageRetry < IMAGE_RETRY_LIMIT) setImageRetry(current => current + 1)
+            else setImageBroken(true)
+          },
         })
         : pdf && !pdfThumbBroken
           ? h('img', {
             className: 'cadp-thumb',
-            src: pdfPageUrl(plot.id, 1, 480),
+            src: `${pdfPageUrl(plot.id, 1, 480)}${retrySuffix(pdfThumbRetry)}`,
             alt: plot.name,
             loading: 'lazy',
-            onError: () => setPdfThumbBroken(true),
+            onError: () => {
+              if (pdfThumbRetry < IMAGE_RETRY_LIMIT) setPdfThumbRetry(current => current + 1)
+              else setPdfThumbBroken(true)
+            },
           })
           : h('div', { className: 'cadp-thumb cadp-thumb-doc' },
             h(DocGlyph, null),
-            h('span', null, imageBroken ? '文件已删除' : (KIND_LABEL[plot.kind] || 'PDF'))),
+            h('span', null, failedThumb
+              ? '预览加载失败（文件可能被移动、渲染超时或暂时被占用）'
+              : (KIND_LABEL[plot.kind] || 'PDF'))),
       h('div', { className: 'cadp-card-body' },
         h('div', { className: 'cadp-card-name' }, h(Highlight, { text: plot.name, terms })),
         h('div', { className: 'cadp-card-meta' },
@@ -1013,15 +1140,20 @@ window.__ModuleLoader__.load({
 
     // A row stays presentational: the rerun callback is passed down from
     // CadPanel, and the button exists only when the host marks the operation
-    // replayable and advertises a rerun endpoint.
-    function TimelineRow({ operation, rerunning, onRerun }) {
+    // replayable and advertises a rerun endpoint. `lockReason` disables every
+    // rerun button while a long job runs (or a task delete is in flight): the
+    // host answers 409 in that case, and guide.md promises the button is
+    // disabled rather than failing with "重跑失败".
+    function TimelineRow({ operation, rerunning, lockReason, onRerun }) {
       const status = operation.ok ? '成功' : '失败'
       const canRerun = operation.rerunable === true && typeof onRerun === 'function'
       const isRerunning = canRerun && rerunning === operation.id
       const busy = Boolean(rerunning)
+      const blocked = busy || Boolean(lockReason)
       const rerunTitle = isRerunning
         ? '正在重跑…'
-        : busy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
+        : busy ? '已有重跑请求进行中'
+          : lockReason || '用上次记录的参数重跑'
       return h('div', { className: 'cadp-row', title: `${status} · ${operation.tool} · ${operation.ms} ms` },
         h('span', { className: 'cadp-row-time' }, formatTime(operation.at).split(' ').pop()),
         h('div', { className: 'cadp-row-main' },
@@ -1043,7 +1175,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'cadp-row-rerun',
             onClick: () => onRerun(operation),
-            disabled: busy,
+            disabled: blocked,
             title: rerunTitle,
             'aria-label': isRerunning ? `正在重跑 ${operation.tool}` : `重跑 ${operation.tool}，用上次记录的参数`,
             'aria-busy': isRerunning ? 'true' : undefined,
@@ -1064,7 +1196,7 @@ window.__ModuleLoader__.load({
     function CadPanel() {
       const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask } = usePanelData()
       const [preview, setPreview] = React.useState(null)
-      const [taskFilter, setTaskFilter] = React.useState('all')
+      const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
       // the task filter: the list shows this task's plots that also match.
       const [plotQuery, setPlotQuery] = React.useState('')
@@ -1089,7 +1221,7 @@ window.__ModuleLoader__.load({
         return seen
       }, [data])
       const matchesTask = React.useCallback(item => {
-        if (taskFilter === 'all') return true
+        if (taskFilter === TASK_FILTER_ALL) return true
         return (item?.task ?? '') === taskFilter
       }, [taskFilter])
       // Task filter first, text filter second: the header count can then read
@@ -1102,7 +1234,7 @@ window.__ModuleLoader__.load({
       // Hits that exist but live in another task: the empty state offers the jump
       // instead of leaving the user guessing which project holds the drawing.
       const plotHitsInOtherTasks = React.useMemo(() => {
-        if (plotTerms.length === 0 || taskFilter === 'all') return 0
+        if (plotTerms.length === 0 || taskFilter === TASK_FILTER_ALL) return 0
         return plots.filter(plot => (plot?.task ?? '') !== taskFilter && matchesSearchTerms(plotSearchText(plot), plotTerms)).length
       }, [plots, plotTerms, taskFilter])
       const plotSearchActive = plotTerms.length > 0
@@ -1116,15 +1248,20 @@ window.__ModuleLoader__.load({
         ? data.taskCommands
         : null
       const taskCommandList = React.useMemo(() => {
-        if (!canRerun || !taskCommands || taskFilter === 'all') return []
+        if (!canRerun || !taskCommands || taskFilter === TASK_FILTER_ALL) return []
         const list = taskCommands[taskFilter]
         if (!Array.isArray(list)) return []
         return list.filter(command => command && typeof command.operationId === 'string' && command.operationId)
       }, [canRerun, taskCommands, taskFilter])
-      // Chips are disabled while a long job runs: a rerun queues another worker
-      // call, and stacking it behind a batch would only fight for AutoCAD.
+      // Chips and row buttons are disabled while a long job runs: a rerun queues
+      // another worker call, and stacking it behind a batch would only fight for
+      // AutoCAD. A task delete in flight also blocks reruns (and vice versa in
+      // usePanelData): deleting removes the folder a rerun would write into.
       const commandsLocked = Boolean(data?.activeJob)
       const rerunBusy = Boolean(rerunning)
+      const timelineLockReason = commandsLocked
+        ? '有长任务进行中，暂不能重跑'
+        : deletingTask ? '正在删除任务，暂不能重跑' : ''
       const plotGroups = React.useMemo(() => {
         const groups = []
         const byTask = new Map()
@@ -1157,7 +1294,10 @@ window.__ModuleLoader__.load({
         return counts
       }, [operations])
       React.useEffect(() => {
-        if (taskFilter !== 'all' && tasks.length > 0 && !tasks.includes(taskFilter)) setTaskFilter('all')
+        // Also reset when the task list becomes empty: the task bar is hidden
+        // then, so without this the panel would stay stuck on a task that no
+        // longer exists with no way back to "全部".
+        if (taskFilter !== TASK_FILTER_ALL && !tasks.includes(taskFilter)) setTaskFilter(TASK_FILTER_ALL)
       }, [tasks, taskFilter])
       // Close an open delete confirmation when the selected task changes or
       // disappears from the refreshed payload.
@@ -1166,9 +1306,19 @@ window.__ModuleLoader__.load({
           setConfirmDeleteTask(null)
         }
       }, [confirmDeleteTask, taskFilter, tasks])
-      const selectedTask = taskFilter !== 'all' && tasks.includes(taskFilter) ? taskFilter : null
-      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask)
+      const selectedTask = taskFilter !== TASK_FILTER_ALL && tasks.includes(taskFilter) ? taskFilter : null
+      // Deleting is a destructive, irreversible operation on the output folder;
+      // it must not race a long job, a rerun or another delete request.
+      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask) || Boolean(rerunning)
+      const deleteTitle = commandsLocked
+        ? '有长任务进行中，暂不能删除任务'
+        : rerunning ? '有重跑请求进行中，暂不能删除任务'
+          : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
       const updatedText = flash ? '已刷新' : refreshedAt ? `更新于 ${formatClock(refreshedAt)}` : (loading ? '读取中…' : '')
+      // A delete can succeed while the host reports warnings (output folder or
+      // workspace current-task cleanup failed); those notices start with ⚠ and
+      // are rendered on the warning surface instead of a neutral success banner.
+      const noticeIsWarning = notice.startsWith('⚠ ')
 
       // Keep the list behind the preview from scrolling under the dialog.
       React.useEffect(() => {
@@ -1230,9 +1380,21 @@ window.__ModuleLoader__.load({
                     : '停用并重新启用 dsh-auto-cad，然后刷新页面',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
-            notice ? h('div', { className: 'cadp-banner', role: 'status', 'aria-live': 'polite' },
-              h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-business-primary,#2563eb)', marginTop: '5px' } }),
-              h('span', null, notice)) : null,
+            notice ? h('div', {
+              className: noticeIsWarning ? 'cadp-banner cadp-banner-warn' : 'cadp-banner',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+            h('span', {
+              className: 'cadp-dot',
+              style: {
+                background: noticeIsWarning
+                  ? 'var(--dsw-alias-state-warning-primary,#b45309)'
+                  : 'var(--dsw-alias-state-business-primary,#2563eb)',
+                marginTop: '5px',
+              },
+            }),
+            h('span', null, notice)) : null,
             error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null,
             dshCheck && dshCheck.status !== 'ok' ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
@@ -1242,8 +1404,8 @@ window.__ModuleLoader__.load({
             tasks.length > 0 ? h('div', { className: 'cadp-taskbar', role: 'group', 'aria-label': '按任务筛选' },
               h('button', {
                 type: 'button',
-                className: taskFilter === 'all' ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
-                onClick: () => setTaskFilter('all'),
+                className: taskFilter === TASK_FILTER_ALL ? 'cadp-taskchip cadp-taskchip-active' : 'cadp-taskchip',
+                onClick: () => setTaskFilter(TASK_FILTER_ALL),
                 title: '显示所有任务的操作和出图',
               }, `全部 ${tasks.length} 个项目`),
               tasks.map(task => h('button', {
@@ -1258,9 +1420,7 @@ window.__ModuleLoader__.load({
                 className: 'cadp-task-delete',
                 disabled: deleteDisabled,
                 onClick: () => setConfirmDeleteTask(selectedTask),
-                title: data?.activeJob
-                  ? '有长任务进行中，暂不能删除任务'
-                  : `删除任务「${selectedTask}」（会先二次确认）`,
+                title: deleteTitle,
               }, deletingTask === selectedTask ? '删除中…' : '删除任务') : null) : null,
             confirmDeleteTask ? h('div', { className: 'cadp-task-confirm', role: 'alert' },
               h('span', { className: 'cadp-task-confirm-text' },
@@ -1270,7 +1430,7 @@ window.__ModuleLoader__.load({
                 disabled: deleteDisabled,
                 onClick: async () => {
                   const result = await deleteTask(confirmDeleteTask, false)
-                  if (result) { setConfirmDeleteTask(null); setTaskFilter('all') }
+                  if (result) { setConfirmDeleteTask(null); setTaskFilter(TASK_FILTER_ALL) }
                 },
               }, deletingTask ? '处理中…' : '仅移除记录'),
               h('button', {
@@ -1279,7 +1439,7 @@ window.__ModuleLoader__.load({
                 disabled: deleteDisabled,
                 onClick: async () => {
                   const result = await deleteTask(confirmDeleteTask, true)
-                  if (result) { setConfirmDeleteTask(null); setTaskFilter('all') }
+                  if (result) { setConfirmDeleteTask(null); setTaskFilter(TASK_FILTER_ALL) }
                 },
               }, deletingTask ? '处理中…' : '连同输出文件删除'),
               h('button', {
@@ -1296,7 +1456,7 @@ window.__ModuleLoader__.load({
             taskCommandList.map(command => {
               const commandId = command.operationId
               const runningThis = rerunning === commandId
-              const disabled = rerunBusy || commandsLocked
+              const disabled = rerunBusy || commandsLocked || Boolean(deletingTask)
               const toolLabel = String(command.tool ?? '').replace(/^cad_/, '') || '命令'
               const summaryText = typeof command.summary === 'string' ? command.summary : ''
               const label = summaryText ? `${toolLabel} · ${summaryText}` : toolLabel
@@ -1305,7 +1465,8 @@ window.__ModuleLoader__.load({
                 ? '正在重跑…'
                 : commandsLocked
                   ? '有长任务进行中，暂不能重跑'
-                  : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
+                  : deletingTask ? '正在删除任务，暂不能重跑'
+                    : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
               return h('button', {
                 key: commandId,
                 type: 'button',
@@ -1359,7 +1520,7 @@ window.__ModuleLoader__.load({
                   text: error ? '暂时读不到出图记录，点「刷新」重试。'
                     : plotSearchActive
                       ? `没有匹配「${plotQuery.trim()}」的出图记录。`
-                      : taskFilter === 'all'
+                      : taskFilter === TASK_FILTER_ALL
                         ? '还没有出图记录。调用 cad_preview、cad_batch_plot 或 cad_file export_pdf 后会出现在这里。'
                         : `任务「${taskFilter}」下还没有出图记录。`,
                   actions: !error && plotSearchActive
@@ -1367,9 +1528,9 @@ window.__ModuleLoader__.load({
                       h('button', { key: 'clear', type: 'button', onClick: () => setPlotQuery('') }, '清除搜索'),
                       plotHitsInOtherTasks > 0
                         ? h('button', {
-                          key: 'all',
+                          key: 'all-tasks',
                           type: 'button',
-                          onClick: () => setTaskFilter('all'),
+                          onClick: () => setTaskFilter(TASK_FILTER_ALL),
                         }, `在全部任务中查找（${plotHitsInOtherTasks} 条）`)
                         : null,
                     ]
@@ -1378,7 +1539,7 @@ window.__ModuleLoader__.load({
                   : showPlotGroups
                     ? plotGroups.map(group => {
                       const thumb = group.plots.find(item => item.thumbnail)
-                      return h(React.Fragment, { key: group.task || '__none__' },
+                      return h(React.Fragment, { key: group.task ? `${TASK_GROUP_PREFIX}${group.task}` : UNGROUPED_KEY },
                         h('div', { className: 'cadp-group-head' },
                           h('div', { className: 'cadp-group-left' },
                             thumb ? h('img', { className: 'cadp-group-thumb', src: fileUrl(thumb.id), alt: '', onError: event => { event.currentTarget.style.visibility = 'hidden' } }) : null,
@@ -1397,9 +1558,15 @@ window.__ModuleLoader__.load({
               loading && visibleOperations.length === 0 ? h(EmptyState, { text: '正在读取调用记录…' })
                 : visibleOperations.length === 0 ? h(EmptyState, {
                   text: error ? '暂时读不到调用记录，点「刷新」重试。'
-                    : taskFilter === 'all' ? '还没有 CAD 调用记录。' : `任务「${taskFilter}」下还没有调用记录。`,
+                    : taskFilter === TASK_FILTER_ALL ? '还没有 CAD 调用记录。' : `任务「${taskFilter}」下还没有调用记录。`,
                 })
-                  : h('div', { className: 'cadp-timeline' }, visibleOperations.map(operation => h(TimelineRow, { key: operation.id, operation, rerunning, onRerun: canRerun ? rerunOperation : null })))))),
+                  : h('div', { className: 'cadp-timeline' }, visibleOperations.map(operation => h(TimelineRow, {
+                    key: operation.id,
+                    operation,
+                    rerunning,
+                    lockReason: timelineLockReason,
+                    onRerun: canRerun ? rerunOperation : null,
+                  })))))),
         h(PreviewDialog, { plot: preview, onClose: closePreview }))
     }
 

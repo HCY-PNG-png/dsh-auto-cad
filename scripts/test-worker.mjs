@@ -10,7 +10,7 @@
  * `npm test` only runs the offline suites; use `npm run test:integration`.
  */
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -142,6 +142,11 @@ async function main() {
     ? review.entities.length
     : Number(review.entities ?? review.count ?? 0)
   assert(reviewedEntities >= 2, `review entities expected >=2, got ${reviewedEntities}`)
+  // H5: the worker must report the real entity count and whether the 20000
+  // entity cap truncated the review, even for a small drawing.
+  assert(typeof review.reportedCount === 'number', `review has no reportedCount: ${JSON.stringify(review)}`)
+  assert(review.reportedCount >= reviewedEntities, `review reportedCount ${review.reportedCount} < rows ${reviewedEntities}`)
+  assert(review.truncated === false, `review of a small drawing reported truncated=${review.truncated}`)
   const bom = await request('bom', {})
   assert(Array.isArray(bom.blocks), 'BOM blocks is not an array')
   assert(Array.isArray(bom.tables), 'BOM tables is not an array')
@@ -187,6 +192,206 @@ async function main() {
     String(statusAfterClose.document?.path ?? '').toLowerCase() === String(tempDwg).toLowerCase(),
     `path-scoped close did not leave the original drawing active: ${statusAfterClose.document?.path}`,
   )
+
+  console.log('3f. polyline type filter is exact (H2)')
+  const polyDrawn = await request('draw', {
+    entities: [
+      { type: 'polyline', points: [[0, 200], [50, 200], [50, 240], [0, 240]], closed: true, layer: 'THIN' },
+    ],
+  })
+  assert(polyDrawn.created && polyDrawn.created.length === 1, 'polyline was not created: ' + JSON.stringify(polyDrawn.failed ?? polyDrawn).slice(0, 400))
+  // AcDbXline contains "line" and passed the old wildcard polyline filter.
+  let xlineCreated = false
+  try {
+    const xline = await request('lisp', {
+      code: '(if (entmake (list (quote (0 . "XLINE")) (quote (100 . "AcDbEntity")) (quote (100 . "AcDbXline")) (quote (10 0.0 0.0 0.0)) (quote (11 1.0 0.0 0.0)))) "OK" "FAIL")',
+    }, 60000)
+    xlineCreated = String(xline.result ?? '').includes('OK')
+  } catch (error) {
+    console.log(`   (note: could not create an XLINE for the H2 check: ${error.message})`)
+  }
+  const polyQuery = await request('query', { what: 'entities', type: 'polyline', limit: 100 })
+  assert(polyQuery.entities.length >= 1, 'polyline type filter returned nothing')
+  assert(
+    polyQuery.entities.every(entity => entity.type === 'AcDbPolyline'),
+    `polyline type filter mixed in ${JSON.stringify(Array.from(new Set(polyQuery.entities.map(entity => entity.type))))}`,
+  )
+  const cleanupHandles = [polyDrawn.created[0].handle]
+  if (xlineCreated) {
+    const allEntities = await request('query', { what: 'entities', limit: 1000 })
+    const xlineEntity = allEntities.entities.find(entity => entity.type === 'AcDbXline')
+    assert(xlineEntity, 'entmake reported an XLINE but the entity dump does not contain it')
+    const lineQuery = await request('query', { what: 'entities', type: 'line', limit: 200 })
+    assert(!lineQuery.entities.some(entity => entity.type === 'AcDbXline'), 'type=line filter returned an XLINE')
+    if (xlineEntity) cleanupHandles.push(xlineEntity.handle)
+  } else {
+    console.log('   (note: entmake XLINE failed on this build; the exact polyline set was still verified)')
+  }
+  await request('edit', { action: 'delete', handles: cleanupHandles })
+
+  console.log('3g. malformed coordinates are rejected or reported as failed (H9)')
+  // cad_draw is a batch op: an invalid entity may come back as ok:true with a
+  // "failed" entry instead of failing the whole request. Both are acceptable as
+  // long as nothing is created silently with a wrong coordinate.
+  async function expectRejectedOrFailed(label, payload) {
+    let message = ''
+    let response = null
+    try {
+      response = await request(payload.op, payload.args)
+    } catch (error) {
+      message = String(error?.message ?? error)
+    }
+    if (message) {
+      assert(/coordinate|number|numbers|array/i.test(message), `${label} failed with an unreadable message: ${message}`)
+      return
+    }
+    const failures = Array.isArray(response?.failed)
+      ? response.failed
+      : (Array.isArray(response?.results) ? response.results.filter(item => item && item.ok === false) : [])
+    assert(failures.length > 0, `${label} was accepted silently: ${JSON.stringify(response).slice(0, 400)}`)
+    const text = JSON.stringify(failures)
+    assert(/coordinate|number|numbers|array/i.test(text), `${label} failure is unreadable: ${text.slice(0, 400)}`)
+    if (payload.op === 'draw') {
+      assert(Array.isArray(response.created) && response.created.length === 0, `${label} created a wrong entity`)
+    }
+  }
+  await expectRejectedOrFailed('string line start', { op: 'draw', args: { entities: [{ type: 'line', start: '10,20', end: [100, 40] }] } })
+  await expectRejectedOrFailed('one-component line start', { op: 'draw', args: { entities: [{ type: 'line', start: [10], end: [100, 40] }] } })
+  await expectRejectedOrFailed('scalar line start', { op: 'draw', args: { entities: [{ type: 'line', start: 5, end: [100, 40] }] } })
+  await expectRejectedOrFailed('one-component displacement', { op: 'edit', args: { action: 'move', handles: [lineEntity.handle], displacement: [10] } })
+
+  console.log('3h. layout create orientation + viewport paper size (H8/H19)')
+  const layoutA4 = await request('layout', { action: 'create', name: 'TEST-A4-PORTRAIT', paper: 'A4', landscape: false })
+  assert(/210\.00_x_297\.00/.test(String(layoutA4.media)), `A4 portrait media is ${layoutA4.media}`)
+  assert(
+    Math.abs(Number(layoutA4.widthMm) - 210) < 0.01 && Math.abs(Number(layoutA4.heightMm) - 297) < 0.01,
+    `A4 portrait reported ${layoutA4.widthMm}x${layoutA4.heightMm}`,
+  )
+  assert(layoutA4.landscape === false, 'A4 portrait reported landscape=true')
+  const layoutA2 = await request('layout', { action: 'create', name: 'TEST-A2-LANDSCAPE', paper: 'A2', landscape: true })
+  assert(
+    Math.abs(Number(layoutA2.widthMm) - 594) < 0.01 && Math.abs(Number(layoutA2.heightMm) - 420) < 0.01,
+    `A2 landscape reported ${layoutA2.widthMm}x${layoutA2.heightMm}`,
+  )
+  assert(/594\.00_x_420\.00/.test(String(layoutA2.media)), `A2 landscape media is ${layoutA2.media}`)
+  const viewport = await request('layout', { action: 'viewport', layout: 'TEST-A2-LANDSCAPE', scale: '1:2', margin: 10 })
+  assert(
+    Number(viewport.widthMm) > 570 && Number(viewport.widthMm) < 578,
+    `viewport width should follow the A2 media (574 mm), got ${viewport.widthMm}`,
+  )
+  assert(
+    Number(viewport.heightMm) > 396 && Number(viewport.heightMm) < 404,
+    `viewport height should follow the A2 media (400 mm), got ${viewport.heightMm}`,
+  )
+  assert(Math.abs(Number(viewport.customScale) - 0.5) < 1e-6, `viewport customScale is ${viewport.customScale}`)
+  // Leave the Model tab active for the plot tests below.
+  await request('lisp', {
+    code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "Model")) (setvar "TILEMODE" 1) "OK")',
+  })
+
+  console.log('3i. ambiguous open drawing names are rejected (Find-OpenDocument)')
+  const ambA = path.join(tempDir, 'amb-a')
+  const ambB = path.join(tempDir, 'amb-b')
+  mkdirSync(ambA, { recursive: true })
+  mkdirSync(ambB, { recursive: true })
+  const ambPathA = path.join(ambA, 'same-name.dwg')
+  const ambPathB = path.join(ambB, 'same-name.dwg')
+  copyFileSync(tempDwg, ambPathA)
+  copyFileSync(tempDwg, ambPathB)
+  await request('file', { action: 'open', path: ambPathA }, 180000)
+  await request('file', { action: 'open', path: ambPathB }, 180000)
+  let ambiguousError = ''
+  try {
+    await request('query', { what: 'count', drawing: 'same-name.dwg' })
+  } catch (error) {
+    ambiguousError = String(error?.message ?? error)
+  }
+  assert(/several open drawings match/i.test(ambiguousError), `ambiguous drawing name was not rejected: "${ambiguousError}"`)
+  await request('file', { action: 'close', path: ambPathA, discard: true }, 60000)
+  await request('file', { action: 'close', path: ambPathB, discard: true }, 60000)
+
+  console.log('3j. cad_text replace without find must not fail (matcher fix)')
+  const replaceOnly = await request('text', { replace: 'X', dryRun: true })
+  assert(Array.isArray(replaceOnly.files), 'cad_text replace-only returned no files array')
+  assert(
+    Array.isArray(replaceOnly.failures) && replaceOnly.failures.length === 0,
+    `cad_text replace-only failed: ${JSON.stringify(replaceOnly.failures)}`,
+  )
+
+  console.log('3k. cad_text save=false must leave the opened drawing open (no discard)')
+  const textCopyPath = path.join(tempDir, 'worker-test-textcopy.dwg')
+  copyFileSync(tempDwg, textCopyPath)
+  const textNoSave = await request('text', { paths: [textCopyPath], find: 'WORKER', replace: 'WORKER-2', dryRun: false, save: false })
+  const textFile = Array.isArray(textNoSave.files) ? textNoSave.files[0] : null
+  assert(textFile && textFile.saved === false, `cad_text save=false reported ${JSON.stringify(textFile)}`)
+  assert(
+    Array.isArray(textNoSave.leftOpen) && textNoSave.leftOpen.some(name => /worker-test-textcopy/i.test(String(name))),
+    `cad_text save=false closed the modified drawing instead of leaving it open: ${JSON.stringify(textNoSave.leftOpen)}`,
+  )
+  await request('file', { action: 'close', path: textCopyPath, discard: true }, 60000)
+
+  console.log('3l. cad_clean steps:[] must be rejected, not run the default clean')
+  let emptyStepsError = ''
+  try {
+    await request('clean', { steps: [], dryRun: true })
+  } catch (error) {
+    emptyStepsError = String(error?.message ?? error)
+  }
+  assert(/steps/i.test(emptyStepsError), `clean steps:[] was not rejected: "${emptyStepsError}"`)
+
+  console.log('3m. long MTEXT is not truncated in the dump/review paths (H11)')
+  const longText = 'LONGKEY-' + 'A'.repeat(640)
+  const mtextDrawn = await request('draw', {
+    entities: [{ type: 'mtext', position: [0, -30], width: 200, text: longText }],
+  })
+  assert(mtextDrawn.created && mtextDrawn.created.length === 1, `long MTEXT was not created: ${JSON.stringify(mtextDrawn.failed ?? {})}`)
+  const longQuery = await request('query', { what: 'text', contains: 'LONGKEY' })
+  assert(longQuery.matches.length === 1, `long MTEXT query matched ${longQuery.matches.length} rows`)
+  assert(
+    String(longQuery.matches[0].text ?? '').length === longText.length,
+    `long MTEXT was truncated by the dump path (${String(longQuery.matches[0].text ?? '').length} of ${longText.length} chars)`,
+  )
+  const longReview = await request('review', { layout: 'Model' })
+  const longRow = (Array.isArray(longReview.entities) ? longReview.entities : [])
+    .find(row => String(row?.text ?? row?.Text ?? '').includes('LONGKEY'))
+  if (longRow) {
+    const reviewedText = String(longRow.text ?? longRow.Text ?? '')
+    assert(
+      reviewedText.length === longText.length,
+      `long MTEXT was truncated by the review path (${reviewedText.length} of ${longText.length} chars)`,
+    )
+  } else {
+    console.log('   (note: review row shape has no text field on this build; the dump path length was verified)')
+  }
+  await request('edit', { action: 'delete', handles: [mtextDrawn.created[0].handle] })
+
+  console.log('3n. special layout names stay isolated in review (review.lsp wcmatch escape)')
+  const specialLayouts = ['A3.1', 'FIG#1']
+  for (const name of specialLayouts) {
+    await request('layout', { action: 'create', name, paper: 'A3', landscape: true })
+    await request('draw', { layout: name, entities: [{ type: 'text', text: `IN-${name}`, position: [20, 20], height: 3 }] })
+  }
+  await request('lisp', {
+    code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "Model")) (setvar "TILEMODE" 1) "OK")',
+  })
+  for (const name of specialLayouts) {
+    const specialReview = await request('review', { layout: name })
+    const textRows = (Array.isArray(specialReview.entities) ? specialReview.entities : [])
+      .filter(row => String(row?.type ?? '').toUpperCase() === 'TEXT')
+    assert(
+      textRows.length === 1 && String(textRows[0].text ?? '') === 'IN-' + name,
+      `review for layout ${name} leaked other layouts: ${JSON.stringify(textRows.map(row => row.text ?? row.type)).slice(0, 300)}`,
+    )
+    assert(String(specialReview.layout ?? '') === name, `review reported layout ${specialReview.layout} for ${name}`)
+  }
+  let missingLayoutError = ''
+  try {
+    await request('review', { layout: 'NO-SUCH-LAYOUT' })
+  } catch (error) {
+    missingLayoutError = String(error?.message ?? error)
+  }
+  assert(/layout not found/i.test(missingLayoutError), `missing layout was not reported: "${missingLayoutError}"`)
+  await request('lisp', { code: '(setvar "TILEMODE" 1)' })
 
   console.log('3e. worker preflight rejects a command hidden behind CR/LF')
   let chainedCommandError = ''
@@ -248,6 +453,9 @@ async function main() {
 
   console.log('5b. export_pdf (command-line -PLOT engine, temporary copy)')
   await request('file', { action: 'save' })
+  // H7/FILEDIA: the plot lowers FILEDIA/BACKGROUNDPLOT to 0 and restores them;
+  // a missing restore would leak into every later open/plot in the session.
+  const plotVarsBefore = await request('query', { what: 'variables', names: ['FILEDIA', 'BACKGROUNDPLOT'] })
   const pdfPath = path.join(tempDir, 'worker-test.pdf')
   const exported = await request('file', {
     action: 'export_pdf',
@@ -298,6 +506,15 @@ async function main() {
     assert(readFileSync(sheetPdf).subarray(0, 4).toString('ascii') === '%PDF', 'paper-layout export_pdf wrote a file that is not a PDF')
     assert(sheetExport.plotArea === 'layout', `paper-layout export_pdf reported plotArea ${sheetExport.plotArea}`)
   }
+  const plotVarsAfter = await request('query', { what: 'variables', names: ['FILEDIA', 'BACKGROUNDPLOT'] })
+  assert(
+    plotVarsAfter.variables?.FILEDIA === plotVarsBefore.variables?.FILEDIA,
+    `export_pdf did not restore FILEDIA (${plotVarsBefore.variables?.FILEDIA} -> ${plotVarsAfter.variables?.FILEDIA})`,
+  )
+  assert(
+    plotVarsAfter.variables?.BACKGROUNDPLOT === plotVarsBefore.variables?.BACKGROUNDPLOT,
+    `export_pdf did not restore BACKGROUNDPLOT (${plotVarsBefore.variables?.BACKGROUNDPLOT} -> ${plotVarsAfter.variables?.BACKGROUNDPLOT})`,
+  )
 
   console.log('6. clear + verify empty')
   await request('file', { action: 'clear', layout: 'Model', save: false })
@@ -321,3 +538,4 @@ try {
   try { child.kill() } catch { }
   try { rmSync(tempDir, { recursive: true, force: true }) } catch { }
 }
+

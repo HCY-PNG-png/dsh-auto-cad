@@ -22,6 +22,18 @@ const ZIP64_MARKER_32 = 0xffffffff
 const MAX_COLUMN_INDEX = 16383
 const MAX_ROW_INDEX = 1048575
 
+// Untrusted-input limits. A worksheet declares its own row/merge coordinates and
+// a zip entry declares its own sizes, so both a zip bomb (deflate reaches about
+// 1000:1) and a `r="1048576"` / `A1:XFD1048576` merge could otherwise expand to
+// GBs of arrays inside the host process.
+const MAX_WORKSHEET_ROWS = 200_000
+const MAX_WORKSHEET_CELLS = 30_000_000
+const MAX_MERGE_CELLS = 30_000_000
+const MAX_ZIP_ENTRIES = 10_000
+const MAX_ENTRY_UNCOMPRESSED = 64 * 1024 * 1024
+const MAX_TOTAL_UNCOMPRESSED = 256 * 1024 * 1024
+const MAX_COMPRESSION_RATIO = 100
+
 const XML_ENTITIES = new Map([
   ['amp', '&'],
   ['lt', '<'],
@@ -163,6 +175,9 @@ function readZipDirectory(buffer) {
   if (entryCount === ZIP64_MARKER_16 || centralSize === ZIP64_MARKER_32 || centralOffset === ZIP64_MARKER_32) {
     throw new Error('不支持 ZIP64 格式的 xlsx（工作簿过大），请另存为普通 xlsx 再读取')
   }
+  if (entryCount > MAX_ZIP_ENTRIES) {
+    throw new Error(`xlsx 条目数过多（${entryCount}，上限 ${MAX_ZIP_ENTRIES}），文件可能损坏或异常`)
+  }
   if (centralOffset + centralSize > buffer.length) {
     throw new Error('zip 中央目录越界，xlsx 文件可能不完整')
   }
@@ -198,7 +213,17 @@ function readZipDirectory(buffer) {
   return entries
 }
 
-function readZipEntry(buffer, entry) {
+/**
+ * Read (and inflate) one zip entry. All limits are enforced on attacker-declared
+ * numbers *before* inflating and on the actual output afterwards:
+ * - the declared uncompressed size is checked even when it is 0 (0 used to skip
+ *   the consistency check entirely);
+ * - inflateRawSync gets `maxOutputLength`, so a lying header cannot expand past
+ *   the per-entry cap;
+ * - a compression ratio over the threshold rejects suspected zip bombs;
+ * - the running total across entries is capped (context.uncompressed).
+ */
+function readZipEntry(buffer, entry, context) {
   const offset = entry.localOffset
   if (offset < 0 || offset + 30 > buffer.length || buffer.readUInt32LE(offset) !== ZIP_LOCAL_SIGNATURE) {
     throw new Error(`zip 条目损坏：${entry.name}`)
@@ -208,20 +233,51 @@ function readZipEntry(buffer, entry) {
   const dataStart = offset + 30 + nameLength + extraLength
   const dataEnd = dataStart + entry.compressedSize
   if (dataEnd > buffer.length) throw new Error(`zip 条目被截断：${entry.name}`)
+  if (entry.uncompressedSize > MAX_ENTRY_UNCOMPRESSED) {
+    throw new Error(`xlsx 条目过大：${entry.name}（声明 ${entry.uncompressedSize} 字节，上限 ${MAX_ENTRY_UNCOMPRESSED}）`)
+  }
+  if (entry.compressedSize > 0 && entry.uncompressedSize > 0
+    && entry.uncompressedSize / entry.compressedSize > MAX_COMPRESSION_RATIO) {
+    throw new Error(`xlsx 条目压缩比异常，疑似压缩炸弹：${entry.name}`)
+  }
+  const used = context?.uncompressed ?? 0
+  const remaining = MAX_TOTAL_UNCOMPRESSED - used
+  if (remaining <= 0) {
+    throw new Error(`xlsx 解压后的内容过大（累计超过 ${MAX_TOTAL_UNCOMPRESSED} 字节上限）`)
+  }
   const raw = buffer.subarray(dataStart, dataEnd)
+  const charge = (size) => {
+    if (size > remaining) {
+      throw new Error(`xlsx 解压后的内容过大（累计超过 ${MAX_TOTAL_UNCOMPRESSED} 字节上限）`)
+    }
+    if (context) context.uncompressed = used + size
+    return size
+  }
   if (entry.method === 0) {
     if (entry.uncompressedSize !== raw.length) throw new Error(`zip 条目大小不一致：${entry.name}`)
+    charge(raw.length)
     return raw
   }
   let inflated
   try {
-    inflated = inflateRawSync(raw)
+    inflated = inflateRawSync(raw, { maxOutputLength: Math.min(MAX_ENTRY_UNCOMPRESSED, remaining) })
   } catch (error) {
-    throw new Error(`解压 xlsx 条目失败：${entry.name}（${error.message}）`)
+    const message = error?.message ?? ''
+    if (error?.code === 'ERR_BUFFER_TOO_LARGE' || /larger than|maxOutputLength|too large/i.test(message)) {
+      throw new Error(`xlsx 条目解压后过大，疑似压缩炸弹：${entry.name}`)
+    }
+    throw new Error(`解压 xlsx 条目失败：${entry.name}（${message}）`)
   }
+  // Declared 0 is not trusted (and used to skip this check): the real size is
+  // still compared below through the ratio limit.
   if (entry.uncompressedSize !== 0 && inflated.length !== entry.uncompressedSize) {
     throw new Error(`zip 条目解压后大小不一致：${entry.name}`)
   }
+  if (entry.uncompressedSize === 0 && entry.compressedSize > 0
+    && inflated.length / entry.compressedSize > MAX_COMPRESSION_RATIO) {
+    throw new Error(`xlsx 条目压缩比异常，疑似压缩炸弹：${entry.name}`)
+  }
+  charge(inflated.length)
   return inflated
 }
 
@@ -272,11 +328,11 @@ function fallbackSheetsFromEntries(entries) {
   }))
 }
 
-function readWorkbookRelationships(buffer, entries) {
+function readWorkbookRelationships(buffer, entries, context) {
   const relationships = new Map()
   const relsEntry = findZipEntry(entries, 'xl/_rels/workbook.xml.rels')
   if (!relsEntry) return relationships
-  const xml = readZipEntry(buffer, relsEntry).toString('utf8')
+  const xml = readZipEntry(buffer, relsEntry, context).toString('utf8')
   for (const match of xml.matchAll(/<Relationship\b([^>]*?)\/?>/g)) {
     const attributes = match[1]
     const id = readXmlAttribute(attributes, 'Id')
@@ -289,15 +345,15 @@ function readWorkbookRelationships(buffer, entries) {
   return relationships
 }
 
-function readWorkbookSheets(buffer, entries) {
+function readWorkbookSheets(buffer, entries, context) {
   const workbookEntry = findZipEntry(entries, 'xl/workbook.xml')
   if (!workbookEntry) {
     const fallback = fallbackSheetsFromEntries(entries)
     if (fallback.length === 0) throw new Error('不是有效的 xlsx 文件（缺少 xl/workbook.xml 且找不到工作表）')
     return fallback
   }
-  const workbookXml = readZipEntry(buffer, workbookEntry).toString('utf8')
-  const relationships = readWorkbookRelationships(buffer, entries)
+  const workbookXml = readZipEntry(buffer, workbookEntry, context).toString('utf8')
+  const relationships = readWorkbookRelationships(buffer, entries, context)
   const sheets = []
   for (const match of workbookXml.matchAll(/<sheet\b([^>]*?)\/?>/g)) {
     const attributes = match[1]
@@ -332,10 +388,10 @@ function readWorkbookSheets(buffer, entries) {
   return sheets
 }
 
-function readSharedStrings(buffer, entries) {
+function readSharedStrings(buffer, entries, context) {
   const sharedEntry = findZipEntry(entries, 'xl/sharedStrings.xml')
   if (!sharedEntry) return []
-  const xml = readZipEntry(buffer, sharedEntry).toString('utf8')
+  const xml = readZipEntry(buffer, sharedEntry, context).toString('utf8')
   const sharedStrings = []
   for (const match of xml.matchAll(/<si\b([^>]*?)(?:\/>|>([\s\S]*?)<\/si>)/g)) {
     sharedStrings.push(collectTextRuns(match[2] ?? ''))
@@ -348,6 +404,7 @@ function readSharedStrings(buffer, entries) {
 function parseWorksheetXml(xml, sharedStrings) {
   const rows = []
   const merges = []
+  let materializedCells = 0
 
   for (const rowMatch of xml.matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
     const rowAttributes = rowMatch[1]
@@ -355,6 +412,11 @@ function parseWorksheetXml(xml, sharedStrings) {
     const rowReference = /\br="(\d+)"/.exec(rowAttributes)
     const rowIndex = rowReference ? Number(rowReference[1]) - 1 : rows.length
     if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex > MAX_ROW_INDEX) continue
+    // A declared row index drives `rows.length` directly, so it must be capped
+    // before the sparse-row padding below can allocate the whole grid.
+    if (rowIndex >= MAX_WORKSHEET_ROWS) {
+      throw new Error(`工作表行数超过上限（第 ${rowIndex + 1} 行，上限 ${MAX_WORKSHEET_ROWS} 行）`)
+    }
     const cells = []
     if (rowBody) {
       for (const cellMatch of rowBody.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
@@ -392,6 +454,10 @@ function parseWorksheetXml(xml, sharedStrings) {
     }
     while (rows.length < rowIndex) rows.push([])
     rows[rowIndex] = cells
+    materializedCells += cells.length
+    if (materializedCells > MAX_WORKSHEET_CELLS) {
+      throw new Error(`工作表单元格过多（超过上限 ${MAX_WORKSHEET_CELLS} 个），疑似异常文件`)
+    }
   }
 
   for (const match of xml.matchAll(/<mergeCell\b([^>]*?)\/?>/g)) {
@@ -407,7 +473,23 @@ function parseWorksheetXml(xml, sharedStrings) {
 }
 
 function fillMergedValues(rows, merges) {
+  let filledCells = 0
   for (const merge of merges) {
+    // A merge range declares its own extent; `A1:XFD1048576` would otherwise
+    // loop about 1.7e10 times and push millions of empty rows/columns.
+    if (merge.endRow >= MAX_WORKSHEET_ROWS) {
+      throw new Error(`合并单元格区域过大（${merge.ref}：结束行 ${merge.endRow + 1}，上限 ${MAX_WORKSHEET_ROWS} 行）`)
+    }
+    const rowSpan = merge.endRow - merge.startRow + 1
+    const columnSpan = merge.endCol - merge.startCol + 1
+    const cellCount = rowSpan * columnSpan
+    if (!Number.isSafeInteger(cellCount) || cellCount > MAX_MERGE_CELLS) {
+      throw new Error(`合并单元格区域过大（${merge.ref} 约 ${cellCount} 个单元格，上限 ${MAX_MERGE_CELLS}）`)
+    }
+    filledCells += cellCount
+    if (filledCells > MAX_WORKSHEET_CELLS) {
+      throw new Error(`合并单元格展开后单元格过多（超过上限 ${MAX_WORKSHEET_CELLS} 个），疑似异常文件`)
+    }
     const sourceRow = rows[merge.startRow]
     const value = sourceRow ? sourceRow[merge.startCol] : undefined
     if (value === undefined || value === null || value === '') continue
@@ -436,7 +518,8 @@ export function readXlsxSheet(buffer, options = {}) {
   const { sheet, fillMerged = true } = settings
   const data = toBuffer(buffer)
   const entries = readZipDirectory(data)
-  const sheets = readWorkbookSheets(data, entries)
+  const context = { uncompressed: 0 }
+  const sheets = readWorkbookSheets(data, entries, context)
   const sheetNames = sheets.map(item => item.name)
 
   let sheetIndex = 0
@@ -463,12 +546,12 @@ export function readXlsxSheet(buffer, options = {}) {
   if (!target || !target.path) throw new Error(`工作表「${target?.name ?? sheetIndex + 1}」缺少内容文件`)
   const sheetEntry = findZipEntry(entries, target.path)
   if (!sheetEntry) throw new Error(`xlsx 里找不到工作表「${target.name}」的内容文件（${target.path}）`)
-  const sheetXml = readZipEntry(data, sheetEntry).toString('utf8')
+  const sheetXml = readZipEntry(data, sheetEntry, context).toString('utf8')
   if (/<chartsheet\b/.test(sheetXml.slice(0, 4096))) {
     throw new Error(`工作表「${target.name}」是图表工作表，暂不支持读取`)
   }
 
-  const sharedStrings = readSharedStrings(data, entries)
+  const sharedStrings = readSharedStrings(data, entries, context)
   const { rows, merges } = parseWorksheetXml(sheetXml, sharedStrings)
   if (fillMerged) fillMergedValues(rows, merges)
 
@@ -608,4 +691,27 @@ export function detectHeaderRow(rows, options = {}) {
   const fallbackIndex = findFirstNonEmptyRow(list)
   if (fallbackIndex < 0) return { index: -1, score: 0, row: [], normalized: [] }
   return headerResult(list, fallbackIndex, 0)
+}
+
+/**
+ * Validate a user-supplied 1-based `headerRow` against the parsed sheet and
+ * return the 0-based row index (the equivalent of `rows.slice(headerRow - 1)`
+ * done safely). A headerRow past the last row used to yield an empty table:
+ * dryRun reported success and only the real write failed, so callers should
+ * validate up front with this helper.
+ */
+export function resolveHeaderRow(headerRow, rows) {
+  const rowCount = Array.isArray(rows) ? rows.length : Number(rows)
+  if (!Number.isInteger(rowCount) || rowCount < 0) {
+    throw new Error(`行数必须是 0 起的整数（收到 ${rows}）`)
+  }
+  if (headerRow === undefined || headerRow === null) return 0
+  const value = Number(headerRow)
+  if (!Number.isFinite(value)) throw new Error(`headerRow 不是有效数字（收到 ${headerRow}）`)
+  const rounded = Math.trunc(value)
+  if (rounded < 1) throw new Error(`headerRow 必须从 1 开始（收到 ${headerRow}）`)
+  if (rounded > rowCount) {
+    throw new Error(`headerRow 越界：指定第 ${rounded} 行，但工作表只有 ${rowCount} 行`)
+  }
+  return rounded - 1
 }

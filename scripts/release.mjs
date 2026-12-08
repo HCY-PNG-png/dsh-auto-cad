@@ -14,6 +14,7 @@
  *   node scripts/release.mjs --current --yes                  # release the version already committed in package.json
  *   node scripts/release.mjs patch --verify-download          # also download each asset back and compare hashes
  *   node scripts/release.mjs patch --integration              # also run the AutoCAD test
+ *   node scripts/release.mjs patch --yes --keep-tarball       # keep the temporary npm pack directory
  *
  * Workflow: write the CHANGELOG section for the target version and commit it
  * first (the helper requires a clean tree), then run this script. It updates
@@ -30,7 +31,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -50,7 +51,9 @@ const FLAGS = {
   current: false,
   allowMissingChangelog: false,
   verifyDownload: false,
+  keepTarball: false,
   remote: '',
+  remoteGiven: false,
 }
 
 const positional = []
@@ -65,9 +68,18 @@ for (const arg of process.argv.slice(2)) {
   else if (arg === '--current') FLAGS.current = true
   else if (arg === '--allow-missing-changelog') FLAGS.allowMissingChangelog = true
   else if (arg === '--verify-download') FLAGS.verifyDownload = true
-  else if (arg.startsWith('--remote=')) FLAGS.remote = arg.slice('--remote='.length).trim()
-  else if (arg.startsWith('-')) fail(`未知参数：${arg}`)
+  else if (arg === '--keep-tarball') FLAGS.keepTarball = true
+  else if (arg.startsWith('--remote=')) {
+    FLAGS.remoteGiven = true
+    FLAGS.remote = arg.slice('--remote='.length).trim()
+  } else if (arg.startsWith('-')) fail(`未知参数：${arg}`)
   else positional.push(arg)
+}
+// `--remote=` with an empty value used to fall through to "all remotes", which
+// silently published to every host. An explicitly empty remote is an input
+// error, not a request for the default.
+if (FLAGS.remoteGiven && !FLAGS.remote) {
+  fail('--remote 需要一个远端名（例如 --remote=origin）；传空值不会再默认发布到所有远端')
 }
 if (FLAGS.dryRun) FLAGS.yes = false
 
@@ -182,10 +194,14 @@ function listRemotes() {
 }
 
 function remoteHasTag(remote, tagName) {
+  // "The remote has no such tag" and "the ls-remote query failed" are different
+  // results: the old code returned false for both, so a network/credential
+  // failure inside the Release step looked like a missing tag and was skipped
+  // silently. Only a successful empty listing means "no tag".
   try {
     return sh('git', ['ls-remote', '--tags', remote, `refs/tags/${tagName}`]).length > 0
-  } catch {
-    return false
+  } catch (error) {
+    throw new Error(`无法查询远端 ${remote} 的标签 ${tagName}：${error.message}`)
   }
 }
 
@@ -475,9 +491,17 @@ async function collectState() {
   state.localTag = git('tag', '-l', tagName).trim() === tagName
 
   for (const targetInfo of state.targets) {
-    targetInfo.remoteTag = remoteHasTag(targetInfo.remote, tagName)
+    try {
+      targetInfo.remoteTag = remoteHasTag(targetInfo.remote, tagName)
+    } catch (error) {
+      // Do not treat a failed query as "no tag": keep the reason and let the
+      // preflight/release steps decide. A hard failure here must not silently
+      // turn into a skipped Release later.
+      targetInfo.remoteTag = false
+      targetInfo.remoteTagError = error.message
+    }
     if (!targetInfo.token) {
-      targetInfo.apiError = '没有找到令牌（见下方说明）'
+      targetInfo.apiError = '没有找到令牌（GITHUB_TOKEN / GH_TOKEN / CNB_TOKEN 或 git credential fill）'
       continue
     }
     // Read-only sanity check so a dry run already reports a broken token.
@@ -521,6 +545,7 @@ function printPlan(state) {
     if (target.apiRepo) tokenText = `令牌 ✅（${target.apiRepo.private ? 'private' : 'public'}）`
     else if (target.apiError) tokenText = `令牌 ✖ ${target.apiError}`
     else tokenText = '令牌 未找到'
+    if (target.remoteTagError) tokenText += '；远端标签查询 ✖'
     lines.push(`    · ${target.label}  [remote ${target.remote}]  ${push} + ${release}  ${tokenText}`)
   }
   if (FLAGS.verifyDownload) lines.push('  校验     : 上传后会下载附件并比对 SHA256')
@@ -553,10 +578,18 @@ function printIssues(state) {
   if (!state.changelog && FLAGS.allowMissingChangelog) {
     warnings.push(`CHANGELOG 缺少 v${state.targetText}，发布说明将回退到 git log`)
   }
-  if (!FLAGS.noRelease) {
+  if (!FLAGS.noRelease && !FLAGS.noPush) {
+    // A Release that cannot be created is not a warning: the whole point of
+    // `--yes` without --no-release is that every detected host gets one. Fail
+    // the preflight before the push instead of reporting success at the end.
     for (const target of state.targets) {
-      if (!target.token) warnings.push(`${target.label} 没有找到令牌，该远端只推送、不建 Release`)
+      if (target.apiError) {
+        errors.push(`${target.label} 无法创建 Release：${target.apiError}（只推送、不建 Release 时请显式加 --no-release）`)
+      }
     }
+  }
+  for (const target of state.targets) {
+    if (target.remoteTagError) warnings.push(`${target.label} 远端标签查询失败：${target.remoteTagError}`)
   }
   const previousTag = latestTag()
   if (previousTag && !FLAGS.resume) {
@@ -615,14 +648,38 @@ function releaseBody(state, tarballName, sha256) {
 
 // ------------------------------------------------------------- publishing
 
+/**
+ * Turn a repository metadata failure into an actionable error. A 404 here means
+ * the token cannot read the repository (fine-grained token without Contents
+ * read, another account, renamed/removed repository) — it must never be
+ * mistaken for "the remote tag does not exist".
+ */
+function repoAccessError(error, label) {
+  if (error.status === 401 || error.status === 403) {
+    return new Error(`令牌无效或无权限（HTTP ${error.status}）：${error.message}`)
+  }
+  if (error.status === 404) {
+    return new Error(`仓库不可读（HTTP 404：${error.message}；令牌可能没有该仓库的读取权限，或仓库已改名/删除）：${label}`)
+  }
+  if (error.status) return new Error(`无法访问仓库（HTTP ${error.status}）：${error.message}（${label}）`)
+  return new Error(`无法访问仓库：${error.message}（${label}）`)
+}
+
 async function publishGithubRelease(target, context) {
   const { tagName, title, body, tarballPath, tarballName, sha256 } = context
   const apiBase = target.apiBase
+  // Repository access is checked separately from the tag lookup so a repo-level
+  // 404 is a blocking failure instead of a silent "no tag" skip.
   try {
     await githubApi(target.token, apiBase)
-    // A Release must point at a tag that is already on the remote, otherwise
-    // GitHub creates that tag on the default branch and the version history
-    // no longer matches what was released.
+  } catch (error) {
+    throw repoAccessError(error, target.label)
+  }
+
+  // A Release must point at a tag that is already on the remote, otherwise
+  // GitHub creates that tag on the default branch and the version history
+  // no longer matches what was released.
+  try {
     await githubApi(target.token, `${apiBase}/git/ref/tags/${tagName}`)
   } catch (error) {
     if (error.status === 404) {
@@ -633,7 +690,7 @@ async function publishGithubRelease(target, context) {
     if (error.status === 401 || error.status === 403) {
       throw new Error(`令牌无效或无权限（HTTP ${error.status}）：${error.message}`)
     }
-    throw error
+    throw new Error(`无法确认远程标签 ${tagName}${error.status ? `（HTTP ${error.status}）` : ''}：${error.message}`)
   }
 
   let release
@@ -690,12 +747,17 @@ async function publishCnbRelease(target, context) {
   try {
     await cnbApi(target.token, apiBase)
   } catch (error) {
-    if (error.status === 401 || error.status === 403) {
-      throw new Error(`令牌无效或无权限（HTTP ${error.status}）：${error.message}`)
-    }
-    throw error
+    throw repoAccessError(error, target.label)
   }
-  if (!remoteHasTag(target.remote, tagName)) {
+  // A failed `git ls-remote` throws (see remoteHasTag); only a successful empty
+  // listing may be reported as "the remote has no tag".
+  let hasTag
+  try {
+    hasTag = remoteHasTag(target.remote, tagName)
+  } catch (error) {
+    throw new Error(`无法确认远端标签${error.message ? `：${error.message}` : ''}`)
+  }
+  if (!hasTag) {
     target.note = `Release 未创建：远程没有 tag ${tagName}`
     log(`  ⚠ 远程没有 tag ${tagName}，跳过（先推送标签：git push ${target.remote} refs/tags/${tagName}）`)
     return
@@ -738,6 +800,16 @@ async function publishCnbRelease(target, context) {
 
 // --------------------------------------------------------------- main steps
 
+/**
+ * Undo a version bump after a failure. `git checkout -- <path>` copies from the
+ * index, and a failed `git commit` may already have staged the bump, so the
+ * staged copy has to be reset before the working tree can be restored.
+ */
+function restorePackageJson() {
+  try { git('reset', '-q', 'HEAD', '--', 'package.json') } catch { }
+  try { git('checkout', '--', 'package.json') } catch { }
+}
+
 async function main() {
   const state = await collectState()
   printPlan(state)
@@ -752,7 +824,7 @@ async function main() {
   const tagName = state.tagName
   const title = state.changelog?.title ?? ''
   const tagMessage = [`${tagName}${title ? ` ${title}` : ''}`, `dsh-auto-cad ${state.targetText}`].join('\n')
-  const tarballDir = mkdtempSync(path.join(os.tmpdir(), `dsh-release-${state.targetText}-`))
+  let tarballDir = ''
   let tarballPath = ''
   let tarballName = ''
   let sha256 = ''
@@ -779,7 +851,7 @@ async function main() {
     try {
       npmRun(['test'], { stdio: 'inherit' })
     } catch (error) {
-      if (versionBumped) git('checkout', '--', 'package.json')
+      if (versionBumped) restorePackageJson()
       fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
     }
     if (FLAGS.integration) {
@@ -787,7 +859,7 @@ async function main() {
       try {
         npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
       } catch (error) {
-        if (versionBumped) git('checkout', '--', 'package.json')
+        if (versionBumped) restorePackageJson()
         fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}：${error.message}`)
       }
     }
@@ -795,9 +867,18 @@ async function main() {
 
   if (versionBumped) {
     log(`> git commit -m "chore: ${tagName}"`)
-    git('add', 'package.json')
-    git('commit', '-m', `chore: ${tagName}`)
-    commitCreated = true
+    try {
+      git('add', 'package.json')
+      git('commit', '-m', `chore: ${tagName}`)
+      commitCreated = true
+    } catch (error) {
+      // A failed commit (hook, missing user.email, index.lock, ...) left the
+      // bumped package.json in the working tree and the index; restore both so
+      // the next run is not blocked by a dirty tree with a version that was
+      // never released.
+      restorePackageJson()
+      fail(`git commit 失败，已还原 package.json：${error.message}`)
+    }
   }
 
   // 2. tag
@@ -843,75 +924,99 @@ async function main() {
     }
   }
 
-  // 4. pack once, share the same bytes with every host
-  log(`> npm pack --pack-destination ${tarballDir}`)
-  const packResult = npmRun(['pack', '--json', '--pack-destination', tarballDir])
-  let packInfo = null
+  // 4. pack once, share the same bytes with every host. The temporary directory
+  // is created here and removed in the finally below, so a success, a failure
+  // and an aborted run all leave no dsh-release-* copy behind in %TEMP%
+  // (--keep-tarball opts out for debugging).
+  tarballDir = mkdtempSync(path.join(os.tmpdir(), `dsh-release-${state.targetText}-`))
   try {
-    const start = packResult.indexOf('[')
-    packInfo = JSON.parse(packResult.slice(start))[0]
-  } catch {
-    packInfo = null
-  }
-  tarballName = packInfo?.filename ?? `dsh-auto-cad-${state.targetText}.tgz`
-  tarballPath = path.join(tarballDir, tarballName)
-  if (!existsSync(tarballPath)) fail(`npm pack 没有生成 ${tarballPath}`)
-  sha256 = createHash('sha256').update(readFileSync(tarballPath)).digest('hex').toUpperCase()
-  log(`  附件：${tarballName}（${(readFileSync(tarballPath).length / 1024 / 1024).toFixed(2)} MB，SHA256 ${sha256}）`)
-
-  // 5. Release per remote
-  const body = releaseBody(state, tarballName, sha256)
-  const failures = []
-  for (const target of state.targets) {
-    log(`\n> ${target.label}：Release ${tagName}`)
-    if (FLAGS.noRelease) {
-      target.note = '未创建 Release（--no-release）'
-      log('  跳过（--no-release）')
-      continue
-    }
-    if (!target.pushed) {
-      target.note = 'Release 未创建：标签还没推送（--no-push）'
-      log('  跳过：标签尚未推送到远程（推送后可用 --resume --yes 补建）')
-      continue
-    }
-    if (!target.token) {
-      target.note = 'Release 未创建：没有找到令牌'
-      log('  ⚠ 没有找到令牌，跳过（GITHUB_TOKEN/GH_TOKEN/CNB_TOKEN 或 git credential fill）')
-      continue
-    }
+    log(`> npm pack --pack-destination ${tarballDir}`)
+    const packResult = npmRun(['pack', '--json', '--pack-destination', tarballDir])
+    let packInfo = null
     try {
-      const context = { tagName, title, body, tarballPath, tarballName, sha256 }
-      if (target.kind === 'github') await publishGithubRelease(target, context)
-      else await publishCnbRelease(target, context)
-    } catch (error) {
-      failures.push(`${target.label}：${error.message}`)
-      log(`  ✖ 失败：${error.message}`)
+      const start = packResult.indexOf('[')
+      packInfo = JSON.parse(packResult.slice(start))[0]
+    } catch {
+      packInfo = null
     }
-  }
+    tarballName = packInfo?.filename ?? `dsh-auto-cad-${state.targetText}.tgz`
+    tarballPath = path.join(tarballDir, tarballName)
+    if (!existsSync(tarballPath)) throw new Error(`npm pack 没有生成 ${tarballPath}`)
+    sha256 = createHash('sha256').update(readFileSync(tarballPath)).digest('hex').toUpperCase()
+    log(`  附件：${tarballName}（${(readFileSync(tarballPath).length / 1024 / 1024).toFixed(2)} MB，SHA256 ${sha256}）`)
 
-  // 6. summary
-  const summary = ['', failures.length === 0 ? '✅ 发版完成' : '⚠ 部分完成（有失败项）']
-  summary.push(`  版本    : ${state.targetText}`)
-  summary.push(`  标签    : ${tagName}${FLAGS.noPush ? '（未推送）' : ''}`)
-  if (commitCreated) summary.push(`  提交    : chore: ${tagName}`)
-  summary.push(`  SHA256  : ${sha256}`)
-  summary.push(`  本地包  : ${tarballPath}`)
-  for (const target of state.targets) {
-    summary.push(`  ${target.label}`)
-    if (target.release) {
-      const releaseUrl = target.kind === 'github' ? target.release.html_url : `${target.webUrl}/-/releases`
-      summary.push(`    Release : ${releaseUrl}`)
+    // 5. Release per remote
+    const body = releaseBody(state, tarballName, sha256)
+    const failures = []
+    for (const target of state.targets) {
+      log(`\n> ${target.label}：Release ${tagName}`)
+      if (FLAGS.noRelease) {
+        target.note = '未创建 Release（--no-release）'
+        log('  跳过（--no-release）')
+        continue
+      }
+      if (!target.pushed) {
+        target.note = 'Release 未创建：标签还没推送（--no-push）'
+        log('  跳过：标签尚未推送到远程（--no-push 是有意跳过，推送后可用 --resume --yes 补建）')
+        continue
+      }
+      if (!target.token) {
+        // Reachable only defensively: the preflight already blocks a real run
+        // without --no-release/--no-push when a target has no token.
+        target.note = 'Release 未创建：没有找到令牌'
+        log('  ✖ 没有找到令牌，跳过（GITHUB_TOKEN/GH_TOKEN/CNB_TOKEN 或 git credential fill）')
+        failures.push(`${target.label}：没有找到令牌，Release 未创建（只推送、不建 Release 请显式加 --no-release）`)
+        continue
+      }
+      try {
+        const context = { tagName, title, body, tarballPath, tarballName, sha256 }
+        if (target.kind === 'github') await publishGithubRelease(target, context)
+        else await publishCnbRelease(target, context)
+        // A publisher returns without creating a Release when the remote tag is
+        // missing; that skip must be counted as a failure so the summary never
+        // claims success without the Release/attachment.
+        if (!target.release && target.note) {
+          failures.push(`${target.label}：${target.note}`)
+          log(`  ✖ ${target.note}`)
+        }
+      } catch (error) {
+        failures.push(`${target.label}：${error.message}`)
+        log(`  ✖ 失败：${error.message}`)
+      }
     }
-    if (target.asset) {
-      summary.push(`    附件    : ${target.asset.browser_download_url ?? target.asset.url}`)
+
+    // 6. summary
+    const summary = ['', failures.length === 0 ? '✅ 发版完成' : '⚠ 部分完成（有失败项）']
+    summary.push(`  版本    : ${state.targetText}`)
+    summary.push(`  标签    : ${tagName}${FLAGS.noPush ? '（未推送）' : ''}`)
+    if (commitCreated) summary.push(`  提交    : chore: ${tagName}`)
+    summary.push(`  SHA256  : ${sha256}`)
+    summary.push(`  本地包  : ${tarballPath}${FLAGS.keepTarball ? '（--keep-tarball 保留）' : '（临时目录结束后清理）'}`)
+    for (const target of state.targets) {
+      summary.push(`  ${target.label}`)
+      if (target.release) {
+        const releaseUrl = target.kind === 'github' ? target.release.html_url : `${target.webUrl}/-/releases`
+        summary.push(`    Release : ${releaseUrl}`)
+      }
+      if (target.asset) {
+        summary.push(`    附件    : ${target.asset.browser_download_url ?? target.asset.url}`)
+      }
+      if (target.note) summary.push(`    说明    : ${target.note}`)
     }
-    if (target.note) summary.push(`    说明    : ${target.note}`)
+    if (failures.length > 0) {
+      for (const failure of failures) summary.push(`  ✖ ${failure}`)
+      process.exitCode = 1
+    }
+    log(summary.join('\n'))
+  } finally {
+    // The tarball copy (README/docs/templates, several MB) must not pile up in
+    // %TEMP% after every release; failures clean up the same way.
+    if (FLAGS.keepTarball && tarballPath) {
+      log(`\n  临时包保留：${tarballPath}（--keep-tarball）`)
+    } else {
+      try { rmSync(tarballDir, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
   }
-  if (failures.length > 0) {
-    for (const failure of failures) summary.push(`  ✖ ${failure}`)
-    process.exitCode = 1
-  }
-  log(summary.join('\n'))
 }
 
 const isDirectRun = Boolean(process.argv[1])

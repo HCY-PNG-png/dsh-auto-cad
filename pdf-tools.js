@@ -12,6 +12,18 @@
 const MM_PER_PT = 25.4 / 72
 const PT_PER_MM = 72 / 25.4
 
+// Untrusted input limits. A page selection is expanded before use, so it has to
+// be validated (and length-capped) *before* the expansion loop, and every
+// inflate of a PDF stream/xlsx entry needs an output cap: deflate reaches about
+// 1000:1, so a few KB can otherwise expand to GBs inside the host process.
+const MAX_PAGE_SELECTION_TEXT = 64 * 1024
+const MAX_EXPANDED_PAGES = 100_000
+const MAX_XREF_SECTIONS = 200
+const MAX_INFLATED_STREAM = 64 * 1024 * 1024
+const MAX_TOTAL_INFLATED_CONTENT = 256 * 1024 * 1024
+
+const ENCRYPTED_PDF_ERROR = '加密 PDF 不支持（检测到 /Encrypt）：请先另存为未加密 PDF 再操作'
+
 import { inflateSync } from 'node:zlib'
 
 /** Format a number for a PDF array without exponent notation. */
@@ -20,24 +32,99 @@ function pdfNumber(value) {
   return fixed === '-0' ? '0' : fixed
 }
 
+/** Parse `x1 y1 x2 y2` (or a `[...]` array body) into a normalised box. */
+function boxFromPdfArray(values) {
+  const body = String(values ?? '').trim().replace(/^\[/, '').replace(/\]$/, '').trim()
+  const numbers = body.split(/\s+/).filter(Boolean).map(Number)
+  if (numbers.length !== 4 || numbers.some((value) => !Number.isFinite(value))) return null
+  const [x0, y0, x1, y1] = numbers
+  return {
+    x0: Math.min(x0, x1),
+    y0: Math.min(y0, y1),
+    x1: Math.max(x0, x1),
+    y1: Math.max(y0, y1),
+  }
+}
+
 /**
- * Read the first page box of a PDF.
+ * Read `/Key` from a dictionary: either as a literal array or through an
+ * indirect object (`/MediaBox 12 0 R`), which is legal and used by several
+ * producers. Returns a normalised box or null.
+ */
+function resolvePdfBoxInDict(dict, key, objects, depth = 0) {
+  if (!dict || depth > 10) return null
+  const literal = new RegExp(`/${key}\\s*\\[([^\\]]*)\\]`).exec(dict)
+  if (literal) return boxFromPdfArray(literal[1])
+  const indirect = new RegExp(`/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(dict)
+  if (indirect) {
+    const target = objects?.get(Number(indirect[1]))
+    if (target) {
+      return boxFromPdfArray(target.dict) ?? resolvePdfBoxInDict(target.dict, key, objects, depth + 1)
+    }
+  }
+  return null
+}
+
+/**
+ * Effective page box: the page's own value first, then inherited values from
+ * the /Parent (/Pages) chain — /MediaBox, /CropBox and /Rotate are all
+ * inheritable page attributes in PDF.
+ */
+function inheritedPdfBox(dict, key, objects) {
+  let current = dict
+  for (let depth = 0; current && depth < 10; depth += 1) {
+    const box = resolvePdfBoxInDict(current, key, objects)
+    if (box) return box
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(current)
+    if (!parent) break
+    current = objects.get(Number(parent[1]))?.dict ?? ''
+  }
+  return null
+}
+
+function pageBoxResult(box) {
+  return {
+    box: [box.x0, box.y0, box.x1, box.y1],
+    widthMm: (box.x1 - box.x0) * MM_PER_PT,
+    heightMm: (box.y1 - box.y0) * MM_PER_PT,
+  }
+}
+
+/** Replace or append an explicit /MediaBox array on a page dictionary. */
+function setMediaBox(dict, arrayText) {
+  if (/\/MediaBox\s*\[[^\]]*\]/.test(dict)) return dict.replace(/\/MediaBox\s*\[[^\]]*\]/, `/MediaBox ${arrayText}`)
+  if (/\/MediaBox\s+\d+\s+\d+\s+R/.test(dict)) return dict.replace(/\/MediaBox\s+\d+\s+\d+\s+R/, `/MediaBox ${arrayText}`)
+  return beforeClosingDict(dict, ` /MediaBox ${arrayText}`)
+}
+
+/**
+ * Read the effective first page box of a PDF. Prefers the object graph so an
+ * inherited or indirect /MediaBox is resolved and the *first page* (not the
+ * first /MediaBox literal anywhere in the file) wins; falls back to the literal
+ * scan for PDFs the classic-xref parser cannot read.
+ *
  * @returns `{ box, widthMm, heightMm }` or throws when no MediaBox exists.
  */
 export function readPdfPageBox(buffer) {
+  let parsed = null
+  try {
+    parsed = parsePdf(buffer)
+  } catch (error) {
+    if (/加密/.test(error?.message ?? '')) throw error
+  }
+  if (parsed) {
+    const firstPage = parsed.objects.get(parsed.pageOrder[0])
+    const box = inheritedPdfBox(firstPage?.dict ?? '', 'MediaBox', parsed.objects)
+    if (!box) throw new Error('this PDF has no /MediaBox')
+    return pageBoxResult(box)
+  }
   const text = buffer.toString('latin1')
+  if (/\/Encrypt\b/.test(text)) throw new Error(ENCRYPTED_PDF_ERROR)
   const match = /\/MediaBox\s*\[([^\]]*)\]/.exec(text)
   if (!match) throw new Error('this PDF has no /MediaBox')
-  const numbers = match[1].trim().split(/\s+/).map(Number)
-  if (numbers.length !== 4 || numbers.some((value) => !Number.isFinite(value))) {
-    throw new Error('this PDF has an unreadable /MediaBox')
-  }
-  const [x0, y0, x1, y1] = numbers
-  return {
-    box: [x0, y0, x1, y1],
-    widthMm: (x1 - x0) * MM_PER_PT,
-    heightMm: (y1 - y0) * MM_PER_PT,
-  }
+  const box = boxFromPdfArray(match[1])
+  if (!box) throw new Error('this PDF has an unreadable /MediaBox')
+  return pageBoxResult(box)
 }
 
 /**
@@ -55,42 +142,46 @@ export function cropPdf(buffer, { widthMm, heightMm, marginMm = 0 }) {
   const source = parsePdf(buffer)
   const firstPage = source.objects.get(source.pageOrder[0])
   if (!firstPage) throw new Error('this PDF has no page object')
-  const boxMatch = /\/MediaBox\s*\[([^\]]*)\]/.exec(firstPage.dict)
-  if (!boxMatch) throw new Error('this PDF page has no /MediaBox')
-  const numbers = boxMatch[1].trim().split(/\s+/).map(Number)
-  if (numbers.length !== 4 || numbers.some((value) => !Number.isFinite(value))) {
-    throw new Error('this PDF has an unreadable /MediaBox')
-  }
-  const [x0, y0, x1, y1] = numbers
-  const pageWidth = x1 - x0
-  const pageHeight = y1 - y0
+  const firstBox = inheritedPdfBox(firstPage.dict, 'MediaBox', source.objects)
+  if (!firstBox) throw new Error('this PDF page has no /MediaBox')
   const targetWidth = (widthMm + marginMm * 2) * PT_PER_MM
   const targetHeight = (heightMm + marginMm * 2) * PT_PER_MM
   if (!(targetWidth > 0) || !(targetHeight > 0)) throw new Error('crop size must be positive')
-  const cropped = targetWidth <= pageWidth + 0.5 && targetHeight <= pageHeight + 0.5
-  let box
-  if (cropped) {
-    const centerX = (x0 + x1) / 2
-    const centerY = (y0 + y1) / 2
-    box = [
-      centerX - targetWidth / 2,
-      centerY - targetHeight / 2,
-      centerX + targetWidth / 2,
-      centerY + targetHeight / 2,
-    ]
-  } else {
-    box = [x0, y0, x1, y1]
+  const cropBoxFor = (original) => {
+    const pageWidth = original.x1 - original.x0
+    const pageHeight = original.y1 - original.y0
+    if (targetWidth <= pageWidth + 0.5 && targetHeight <= pageHeight + 0.5) {
+      const centerX = (original.x0 + original.x1) / 2
+      const centerY = (original.y0 + original.y1) / 2
+      return {
+        cropped: true,
+        box: [
+          centerX - targetWidth / 2,
+          centerY - targetHeight / 2,
+          centerX + targetWidth / 2,
+          centerY + targetHeight / 2,
+        ],
+      }
+    }
+    return { cropped: false, box: [original.x0, original.y0, original.x1, original.y1] }
   }
-  const arrayText = `[${box.map(pdfNumber).join(' ')}]`
+  const firstTarget = cropBoxFor(firstBox)
+  const box = firstTarget.box
+  const cropped = firstTarget.cropped
+  // Each page is cropped around its own effective box: an inherited or indirect
+  // /MediaBox must be written out explicitly on the page, otherwise the page
+  // keeps inheriting the old box and the crop silently does nothing.
   for (const pageId of source.pageOrder) {
     const page = source.objects.get(pageId)
     if (!page) continue
-    page.dict = page.dict.replace(/\/MediaBox\s*\[[^\]]*\]/, `/MediaBox ${arrayText}`)
+    const pageBox = inheritedPdfBox(page.dict, 'MediaBox', source.objects) ?? firstBox
+    const target = cropBoxFor(pageBox)
+    page.dict = setMediaBox(page.dict, `[${target.box.map(pdfNumber).join(' ')}]`)
   }
   const output = serializePdf(source.objects, { rootId: source.rootId, infoId: source.infoId })
   return {
     buffer: output,
-    originalBox: [x0, y0, x1, y1],
+    originalBox: [firstBox.x0, firstBox.y0, firstBox.x1, firstBox.y1],
     pageBox: box,
     cropped,
     widthMm: (box[2] - box[0]) * MM_PER_PT,
@@ -130,15 +221,33 @@ function readDictionary(text, index) {
   throw new Error('unterminated PDF dictionary')
 }
 
+/**
+ * Read the classic xref chain from the newest section backwards (/Prev).
+ *
+ * Incremental updates append a new xref section whose entries override the older
+ * ones, so the traversal must be newest-first and the *first* entry seen for an
+ * object id wins. A newest-section `f` entry marks the id as free, which stops an
+ * older section's `n` entry from resurrecting a deleted object. Live entries keep
+ * their generation: a `N 1 R` reference is only valid against `N 1 obj`.
+ */
 function parseXref(text, start) {
-  const offsets = new Map()
-  let trailer = ''
+  const offsets = new Map() // id -> { offset, generation }
+  const trailers = []
+  const seen = new Set()
+  const visited = new Set()
   let cursor = start
-  let guard = 0
-  while (guard < 20) {
-    guard += 1
-    if (text.slice(cursor, cursor + 4) !== 'xref') break
-    cursor += 4
+  let sections = 0
+  while (sections < MAX_XREF_SECTIONS) {
+    let at = cursor
+    while (at < text.length && (text[at] === '\r' || text[at] === '\n' || text[at] === ' ')) at += 1
+    if (!Number.isInteger(at) || at < 0 || at >= text.length || visited.has(at)) break
+    visited.add(at)
+    sections += 1
+    if (text.slice(at, at + 4) !== 'xref') {
+      if (sections === 1) throw new Error('this PDF has no classic xref table (xref streams are not supported)')
+      break
+    }
+    cursor = at + 4
     while (text[cursor] === '\r' || text[cursor] === '\n' || text[cursor] === ' ') cursor += 1
     while (true) {
       const sub = /^(\d+)\s+(\d+)\s*\r?\n/.exec(text.slice(cursor))
@@ -146,22 +255,30 @@ function parseXref(text, start) {
       cursor += sub[0].length
       const first = Number(sub[1])
       const count = Number(sub[2])
+      if (!Number.isSafeInteger(first) || !Number.isSafeInteger(count) || first < 0 || count < 0) {
+        throw new Error('malformed xref subsection header')
+      }
       for (let i = 0; i < count; i += 1) {
         const entry = /^(\d{10})\s+(\d{5})\s+([nf])\s*/.exec(text.slice(cursor))
         if (!entry) throw new Error('malformed xref entry')
         cursor += entry[0].length
-        if (entry[3] === 'n') offsets.set(first + i, Number(entry[1]))
+        const id = first + i
+        if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue
+        seen.add(id)
+        if (entry[3] === 'n') offsets.set(id, { offset: Number(entry[1]), generation: Number(entry[2]) })
+        // A free entry still marks the id as seen: older sections must not
+        // restore an object the newest section deleted.
       }
     }
     const trailerIndex = text.indexOf('trailer', cursor)
     if (trailerIndex < 0) break
     const parsed = readDictionary(text, trailerIndex + 'trailer'.length)
-    trailer += parsed.dict
+    trailers.push(parsed.dict)
     const prev = /\/Prev\s+(\d+)/.exec(parsed.dict)
     if (!prev) break
     cursor = Number(prev[1])
   }
-  return { offsets, trailer }
+  return { offsets, trailer: trailers.join('\n') }
 }
 
 export function parsePdf(buffer) {
@@ -169,51 +286,64 @@ export function parsePdf(buffer) {
   const start = findStartXref(text)
   if (start === null) throw new Error('this PDF has no classic xref table')
   const { offsets, trailer } = parseXref(text, start)
+  if (/\/Encrypt\b/.test(trailer)) throw new Error(ENCRYPTED_PDF_ERROR)
   const rootMatch = /\/Root\s+(\d+)\s+(\d+)\s+R/.exec(trailer)
   if (!rootMatch) throw new Error('this PDF has no /Root catalog')
   const catalogId = Number(rootMatch[1])
 
   const ids = [...offsets.keys()].sort((a, b) => a - b)
-  const offsetsByPosition = [...offsets.values()].sort((a, b) => a - b)
+  const offsetsByPosition = [...offsets.values()].map((entry) => entry.offset).sort((a, b) => a - b)
+  const positionByOffset = new Map()
+  offsetsByPosition.forEach((value, index) => {
+    if (!positionByOffset.has(value)) positionByOffset.set(value, index)
+  })
   const objects = new Map()
   for (let i = 0; i < ids.length; i += 1) {
     const id = ids[i]
-    const offset = offsets.get(id)
-    // Object numbers are not written in file order (the content stream can be
-    // first), so the next object is the next higher byte offset, not the next id.
-    const position = offsetsByPosition.indexOf(offset)
-    const limit = position + 1 < offsetsByPosition.length ? offsetsByPosition[position + 1] : text.length
+    const offset = offsets.get(id).offset
     const header = /^(\d+)\s+(\d+)\s+obj\b/.exec(text.slice(offset, offset + 60))
-    if (!header) throw new Error(`object ${id} is not at its xref offset`)
+    if (!header || Number(header[1]) !== id) throw new Error(`object ${id} is not at its xref offset`)
+    const generation = Number(header[2])
     const bodyStart = offset + header[0].length
-    const segment = text.slice(bodyStart, limit)
-    let streamAt = -1
-    let search = 0
-    while (search < segment.length) {
-      const at = segment.indexOf('stream', search)
-      if (at < 0) break
-      if (/^stream(?:\r\n|\n|\r)/.test(segment.slice(at, at + 10))) {
-        streamAt = at
-        break
+    try {
+      // The dictionary boundary — not the next live xref offset — decides where
+      // this object ends. In an incrementally updated PDF the superseded bytes
+      // of an earlier version stay in the gap between live objects, and an old
+      // `stream` keyword there used to be mistaken for this object's stream.
+      const parsedDict = readDictionary(text, bodyStart)
+      const afterDict = parsedDict.end
+      const streamMatch = /^\s*stream(?:\r\n|\n|\r)/.exec(text.slice(afterDict, afterDict + 12))
+      if (streamMatch) {
+        const dict = parsedDict.dict
+        const lengthMatch = /\/Length\s+(\d+)(?:\s+(\d+)\s+R)?/.exec(dict)
+        objects.set(id, {
+          id,
+          generation,
+          dict,
+          dataStart: afterDict + streamMatch[0].length,
+          directLength: lengthMatch && lengthMatch[2] === undefined ? Number(lengthMatch[1]) : null,
+          indirectLength: lengthMatch && lengthMatch[2] !== undefined ? Number(lengthMatch[1]) : null,
+        })
+      } else {
+        objects.set(id, {
+          id,
+          generation,
+          dict: parsedDict.dict,
+          dataStart: 0,
+          directLength: null,
+          indirectLength: null,
+        })
       }
-      search = at + 6
-    }
-    if (streamAt >= 0) {
-      const dict = segment.slice(0, streamAt)
-      const marker = /^stream(?:\r\n|\n|\r)/.exec(segment.slice(streamAt, streamAt + 10))[0]
-      const dataStart = bodyStart + streamAt + marker.length
-      const lengthMatch = /\/Length\s+(\d+)(?:\s+(\d+)\s+R)?/.exec(dict)
-      objects.set(id, {
-        id,
-        dict,
-        dataStart,
-        directLength: lengthMatch && lengthMatch[2] === undefined ? Number(lengthMatch[1]) : null,
-        indirectLength: lengthMatch && lengthMatch[2] !== undefined ? Number(lengthMatch[1]) : null,
-      })
-    } else {
+    } catch {
+      // Non-dictionary objects (indirect /Length integers, indirect box arrays)
+      // end at their own `endobj`.
+      const position = positionByOffset.get(offset) ?? 0
+      const limit = position + 1 < offsetsByPosition.length ? offsetsByPosition[position + 1] : text.length
+      const segment = text.slice(bodyStart, limit)
       const end = segment.indexOf('endobj')
       objects.set(id, {
         id,
+        generation,
         dict: end >= 0 ? segment.slice(0, end) : segment,
         dataStart: 0,
         directLength: null,
@@ -279,11 +409,42 @@ export function parsePdf(buffer) {
   }
 }
 
-/** Re-serialize a parsed PDF with a rebuilt xref table. */
+/**
+ * Reject generation-nonzero references that cannot be kept valid. Objects are
+ * re-serialised with their original generation, so a `N 1 R` reference is only
+ * written when the matching `N 1 obj` is present; otherwise the output would
+ * silently point at a different (`N 0 obj`) slot.
+ */
+function assertPdfGenerations(list) {
+  const byId = new Map(list.map((object) => [object.id, object]))
+  for (const object of list) {
+    for (const match of object.dict.matchAll(/(\d+)\s+(\d+)\s+R/g)) {
+      const generation = Number(match[2])
+      if (generation === 0) continue
+      const targetId = Number(match[1])
+      const target = byId.get(targetId)
+      if (!target) {
+        throw new Error(`PDF 引用了不存在的对象 ${targetId} ${generation} R（增量更新可能已删除它），不支持重写此 PDF`)
+      }
+      const targetGeneration = Number(target.generation ?? 0)
+      if (targetGeneration !== generation) {
+        throw new Error(`PDF 引用 ${targetId} ${generation} R 与对象实际 generation ${targetGeneration} 不一致，不支持重写此 PDF`)
+      }
+    }
+  }
+}
+
+/** Re-serialize a parsed PDF with a rebuilt xref table, keeping generations. */
 function serializePdf(objects, { rootId, infoId = null }) {
   const list = [...objects.values()].sort((a, b) => a.id - b.id)
   if (list.length === 0) throw new Error('nothing to serialize')
   const maxId = list[list.length - 1].id
+  assertPdfGenerations(list)
+  const byId = new Map(list.map((object) => [object.id, object]))
+  const generationOf = (object) => {
+    const generation = Number(object?.generation ?? 0)
+    return Number.isInteger(generation) && generation > 0 && generation <= 65535 ? generation : 0
+  }
   const chunks = []
   let offset = 0
   const push = (value) => {
@@ -296,7 +457,7 @@ function serializePdf(objects, { rootId, infoId = null }) {
   const offsets = new Map()
   for (const object of list) {
     offsets.set(object.id, offset)
-    push(`${object.id} 0 obj\n`)
+    push(`${object.id} ${generationOf(object)} obj\n`)
     push(`${object.dict.trim()}\n`)
     if (object.stream) {
       push('stream\n')
@@ -311,7 +472,7 @@ function serializePdf(objects, { rootId, infoId = null }) {
   for (let id = 1; id <= maxId; id += 1) {
     const position = offsets.get(id)
     if (position === undefined) push('0000000000 00000 f \n')
-    else push(`${String(position).padStart(10, '0')} 00000 n \n`)
+    else push(`${String(position).padStart(10, '0')} ${String(generationOf(byId.get(id))).padStart(5, '0')} n \n`)
   }
   const info = infoId === null ? '' : ` /Info ${infoId} 0 R`
   push(`trailer\n<< /Size ${maxId + 1} /Root ${rootId} 0 R${info} >>\nstartxref\n${xrefStart}\n%%EOF\n`)
@@ -350,10 +511,34 @@ function stamp() {
     + `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 }
 
+/**
+ * Every object written by serializeObjects gets generation 0 (the copy/move
+ * operations renumber objects via rewriteReferences). References that survive
+ * verbatim — stampPdf keeps object numbers — may point at a nonzero generation
+ * of an incremental-update source; rewrite those to `<id> 0 R` so they match
+ * the generation-0 objects actually written.
+ */
+function normalizeReferenceGenerations(dict, idSet) {
+  return dict.replace(/(\d+)\s+(\d+)\s+R/g, (whole, idText, generationText) => {
+    if (Number(generationText) === 0) return whole
+    if (!idSet.has(Number(idText))) return whole
+    return `${idText} 0 R`
+  })
+}
+
+function needsGenerationRewrite(dict, idSet) {
+  for (const match of dict.matchAll(/(\d+)\s+(\d+)\s+R/g)) {
+    if (Number(match[2]) !== 0 && idSet.has(Number(match[1]))) return true
+  }
+  return false
+}
+
 /** Write a list of {id, dict, stream} objects as a fresh, xref-complete PDF. */
 function serializeObjects(objects, { rootId, infoId = null } = {}) {
   const allObjects = objects.sort((a, b) => a.id - b.id)
   const maxId = allObjects[allObjects.length - 1]?.id ?? 0
+  const idSet = new Set(allObjects.map((object) => object.id))
+  const rewriteGenerations = allObjects.some((object) => needsGenerationRewrite(object.dict, idSet))
   const chunks = []
   let offset = 0
   const push = (value) => {
@@ -366,8 +551,9 @@ function serializeObjects(objects, { rootId, infoId = null } = {}) {
   const offsets = new Map()
   for (const object of allObjects) {
     offsets.set(object.id, offset)
+    const dict = object.dict.trim()
     push(`${object.id} 0 obj\n`)
-    push(`${object.dict.trim()}\n`)
+    push(`${rewriteGenerations ? normalizeReferenceGenerations(dict, idSet) : dict}\n`)
     if (object.stream) {
       push('stream\n')
       push(object.stream)
@@ -668,23 +854,144 @@ function beforeClosingDict(dict, addition) {
   return `${dict.slice(0, index)}${addition}${dict.slice(index)}`
 }
 
-function mediaBoxOf(dict, objects, depth = 0) {
-  const match = /\/MediaBox\s*\[([^\]]*)\]/.exec(dict)
-  if (match) {
-    const values = match[1].trim().split(/\s+/).map(Number)
-    if (values.length === 4 && values.every(Number.isFinite)) {
-      return {
-        x0: Math.min(values[0], values[2]),
-        y0: Math.min(values[1], values[3]),
-        width: Math.abs(values[2] - values[0]),
-        height: Math.abs(values[3] - values[1]),
-      }
-    }
+/**
+ * Visible page area: the effective /CropBox intersected with /MediaBox (both may
+ * be inherited or indirect). Falls back to /MediaBox when there is no CropBox.
+ */
+function visiblePageBox(dict, objects) {
+  const media = inheritedPdfBox(dict, 'MediaBox', objects)
+  if (!media) return { x0: 0, y0: 0, x1: 595.28, y1: 841.89 }
+  const crop = inheritedPdfBox(dict, 'CropBox', objects)
+  if (!crop) return media
+  const box = {
+    x0: Math.max(media.x0, crop.x0),
+    y0: Math.max(media.y0, crop.y0),
+    x1: Math.min(media.x1, crop.x1),
+    y1: Math.min(media.y1, crop.y1),
   }
-  const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(dict)
-  if (parent && depth < 10) {
-    const parentObject = objects.get(Number(parent[1]))
-    if (parentObject) return mediaBoxOf(parentObject.dict, objects, depth + 1)
+  return box.x1 > box.x0 && box.y1 > box.y0 ? box : media
+}
+
+/**
+ * `/Rotate` is applied by the reader to the whole page, including an appended
+ * content stream, so a stamp drawn in plain user space appears rotated. This
+ * returns the inverse rotation as a `cm` matrix plus the displayed page size, so
+ * the stamp can be positioned in display coordinates (origin = bottom-left of
+ * the page as the reader shows it, CropBox applied).
+ */
+function rotationCompensation(rotation, box) {
+  const value = normalizeRotation(rotation)
+  const width = box.x1 - box.x0
+  const height = box.y1 - box.y0
+  switch (value) {
+    case 90:
+      return { matrix: [0, 1, -1, 0, box.x1, box.y0], width: height, height: width }
+    case 180:
+      return { matrix: [-1, 0, 0, -1, box.x1, box.y1], width, height }
+    case 270:
+      return { matrix: [0, -1, 1, 0, box.x0, box.y1], width: height, height: width }
+    default:
+      return { matrix: [1, 0, 0, 1, box.x0, box.y0], width, height }
+  }
+}
+
+function matrixText(matrix) {
+  return matrix.map((value) => pdfNumber(value)).join(' ')
+}
+
+/** Locate an inline `/Resources << ... >>` dictionary inside a page/parent dict. */
+function locateInlineResources(dict) {
+  const keyAt = dict.indexOf('/Resources')
+  if (keyAt < 0) return null
+  const tail = dict.slice(keyAt)
+  if (!/^\/Resources\s*<</.test(tail)) return null
+  const dictStart = keyAt + tail.indexOf('<<')
+  try {
+    const parsed = readDictionary(dict, dictStart)
+    return { start: dictStart, end: parsed.end, dict: parsed.dict }
+  } catch {
+    return null
+  }
+}
+
+/** Add the stamp font to a font-mapping dictionary object (`<< /F1 5 0 R >>`). */
+function injectStampFontIntoFontDict(dict, fontId) {
+  if (dict.includes(STAMP_FONT_RESOURCE)) return dict
+  const open = dict.indexOf('<<')
+  if (open < 0) return dict
+  return `${dict.slice(0, open + 2)} ${STAMP_FONT_RESOURCE} ${fontId} 0 R${dict.slice(open + 2)}`
+}
+
+/**
+ * Merge the stamp font into a resources dictionary. The existing /Font entry is
+ * reused — direct `<< ... >>` by injecting a name, indirect `N 0 R` by patching
+ * the referenced font-mapping object — so the file never ends up with two /Font
+ * keys or with a font resource that the content stream cannot reference.
+ */
+function injectStampFontIntoResourcesDict(dict, objects, patched, fontId) {
+  if (dict.includes(STAMP_FONT_RESOURCE)) return dict
+  const directFont = /\/Font\s*<</.exec(dict)
+  const indirectFont = /\/Font\s+(\d+)\s+\d+\s+R/.exec(dict)
+  if (directFont && (!indirectFont || directFont.index < indirectFont.index)) {
+    const insertAt = directFont.index + '/Font <<'.length
+    return `${dict.slice(0, insertAt)} ${STAMP_FONT_RESOURCE} ${fontId} 0 R${dict.slice(insertAt)}`
+  }
+  if (indirectFont) {
+    const fontObjectId = Number(indirectFont[1])
+    const fontObject = objects.get(fontObjectId)
+    const currentFontDict = patched.get(fontObjectId) ?? fontObject?.dict
+    if (typeof currentFontDict === 'string' && currentFontDict.includes('<<')) {
+      patched.set(fontObjectId, injectStampFontIntoFontDict(currentFontDict, fontId))
+      return dict
+    }
+    // Dangling /Font reference: replace it rather than emitting a second /Font key.
+    return dict.replace(indirectFont[0], `/Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R >>`)
+  }
+  const open = dict.indexOf('<<')
+  if (open < 0) return dict
+  return `${dict.slice(0, open + 2)} /Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R >>${dict.slice(open + 2)}`
+}
+
+/**
+ * Find where a page gets its resources from and merge the stamp font in: the
+ * page's own inline/indirect /Resources first, then the inherited /Resources of
+ * the /Parent chain. Returns the patched owner dict, or null when the page has
+ * no resources anywhere (the caller then writes a new /Resources).
+ */
+function ensureStampFontOnPage(pageDict, objects, patched, fontId) {
+  const attachToOwner = (ownerDict) => {
+    if (ownerDict === null || ownerDict === undefined) return null
+    const resourceRef = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(ownerDict)
+    if (resourceRef) {
+      const resourceId = Number(resourceRef[1])
+      const resourceObject = objects.get(resourceId)
+      const current = patched.get(resourceId) ?? resourceObject?.dict
+      if (typeof current === 'string') {
+        patched.set(resourceId, injectStampFontIntoResourcesDict(current, objects, patched, fontId))
+      }
+      return ownerDict
+    }
+    const inline = locateInlineResources(ownerDict)
+    if (!inline) return null
+    const updated = injectStampFontIntoResourcesDict(inline.dict, objects, patched, fontId)
+    return `${ownerDict.slice(0, inline.start)}${updated}${ownerDict.slice(inline.end)}`
+  }
+  const pageResult = attachToOwner(pageDict)
+  if (pageResult !== null) return pageResult
+  let current = pageDict
+  for (let depth = 0; depth < 10; depth += 1) {
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(current)
+    if (!parent) break
+    const parentId = Number(parent[1])
+    const parentObject = objects.get(parentId)
+    if (!parentObject) break
+    const parentDict = patched.get(parentId) ?? parentObject.dict
+    const parentResult = attachToOwner(parentDict)
+    if (parentResult !== null) {
+      patched.set(parentId, parentResult)
+      return pageDict
+    }
+    current = parentDict
   }
   return null
 }
@@ -736,14 +1043,26 @@ function replaceContentsClause(pageDict, clause, replacement) {
   return beforeClosingDict(pageDict, ` /Contents ${replacement}`)
 }
 
-function contentStreamText(object) {
+function contentStreamText(object, budget) {
   if (!object?.stream) return ''
   const filterMatch = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(object.dict ?? '')
+  const remaining = MAX_TOTAL_INFLATED_CONTENT - budget.used
+  if (remaining <= 0) return ''
   if (filterMatch) {
     if (!/FlateDecode/.test(filterMatch[1])) return ''
-    try { return inflateSync(object.stream).toString('latin1') } catch { return '' }
+    const maxOutputLength = Math.min(MAX_INFLATED_STREAM, remaining)
+    try {
+      const inflated = inflateSync(object.stream, { maxOutputLength }).toString('latin1')
+      budget.used += inflated.length
+      return inflated
+    } catch {
+      return ''
+    }
   }
-  return object.stream.toString('latin1')
+  if (object.stream.length > Math.min(MAX_INFLATED_STREAM, remaining)) return ''
+  const raw = object.stream.toString('latin1')
+  budget.used += raw.length
+  return raw
 }
 
 /**
@@ -751,12 +1070,12 @@ function contentStreamText(object) {
  * unbalanced `q`/clip behind, which would also clip an appended stamp, so the
  * wrapper emits one `Q` per leftover level.
  */
-function graphicsStackImbalance(pageDict, objects) {
+function graphicsStackImbalance(pageDict, objects, budget) {
   const { refs } = pageContentReferences(pageDict, objects)
   let text = ''
   for (const ref of refs) {
     const object = objects.get(Number(ref))
-    if (object) text += `${contentStreamText(object)}\n`
+    if (object) text += `${contentStreamText(object, budget)}\n`
   }
   const cleaned = text
     .replace(/%[^\r\n]*/g, '')
@@ -773,7 +1092,9 @@ function graphicsStackImbalance(pageDict, objects) {
  * content and uses a built-in Helvetica font, so no font file is embedded and
  * only Latin-1 text can be drawn. Existing content, layers and bookmarks are
  * untouched: object numbers are preserved and the page dictionaries are patched
- * in place before re-serialising.
+ * in place before re-serialising. The position compensates the page /Rotate and
+ * uses the visible (CropBox ∩ MediaBox) area, so the watermark stays upright and
+ * the page number stays at the bottom of the displayed page.
  *
  * @returns the stamped PDF as a Buffer.
  */
@@ -799,82 +1120,54 @@ export function stampPdf(buffer, { watermark = '', pageNumbers = false, fontSize
     { id: prefixContextId, dict: '<< /Length 2 >>', stream: Buffer.from('q\n', 'latin1') },
   ]
   const escapeText = pdfLiteralText(text)
+  const inflateBudget = { used: 0 }
 
-  const ensureFontOnObject = (objectId, depth = 0) => {
-    if (depth > 3) return
-    const object = objects.get(objectId)
-    if (!object) return
-    let dict = patched.get(objectId) ?? object.dict
-    if (dict.includes(STAMP_FONT_RESOURCE)) return
-    const directFont = /\/Font\s*<</.exec(dict)
-    if (directFont) {
-      patched.set(objectId, dict.replace(/\/Font\s*<</, `/Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R `))
-      return
-    }
-    const indirectFont = /\/Font\s+(\d+)\s+\d+\s+R/.exec(dict)
-    if (indirectFont) {
-      ensureFontOnObject(Number(indirectFont[1]), depth + 1)
-      return
-    }
-    const open = dict.indexOf('<<')
-    if (open < 0) return
-    patched.set(objectId, `${dict.slice(0, open + 2)} /Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R >>${dict.slice(open + 2)}`)
-  }
+  const watermarkSize = Math.min(500, Math.max(8, Number(fontSize) || 56))
+  const pageNumberSize = Math.min(500, Math.max(6, Number(numberSize) || 10))
 
   for (let index = 0; index < pageCount; index += 1) {
     const pageId = source.pageOrder[index]
     const page = objects.get(pageId)
     if (!page) continue
     let dict = page.dict
-    const box = mediaBoxOf(dict, objects) ?? { x0: 0, y0: 0, width: 595.28, height: 841.89 }
 
-    const resourceRef = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(dict)
-    if (resourceRef) {
-      ensureFontOnObject(Number(resourceRef[1]))
-    } else if (/\/Resources\s*<</.test(dict)) {
-      if (dict.includes(STAMP_FONT_RESOURCE)) {
-        // font already present
-      } else {
-        const afterResources = dict.indexOf('/Resources')
-        const tail = dict.slice(afterResources)
-        const fontMatch = /\/Font\s*<</.exec(tail)
-        if (fontMatch) {
-          const absolute = afterResources + fontMatch.index
-          dict = `${dict.slice(0, absolute)}/Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R ${dict.slice(absolute + '/Font <<'.length)}`
-        } else {
-          dict = dict.replace(/\/Resources\s*<</, `/Resources << /Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R >> `)
-        }
-      }
+    const resourceResult = ensureStampFontOnPage(dict, objects, patched, fontId)
+    if (resourceResult !== null) {
+      dict = resourceResult
     } else {
       dict = beforeClosingDict(dict, ` /Resources << /Font << ${STAMP_FONT_RESOURCE} ${fontId} 0 R >> >>`)
     }
 
+    const box = visiblePageBox(dict, objects)
+    const compensation = rotationCompensation(pageRotation(dict, objects), box)
+    const display = compensation
+
     const operations = []
     if (text) {
-      const size = Math.max(8, Number(fontSize) || 56)
-      const angle = Math.atan2(box.height, box.width)
+      const angle = Math.atan2(display.height, display.width)
       const cos = Math.cos(angle)
       const sin = Math.sin(angle)
-      const x = box.x0 + box.width * 0.12
-      const y = box.y0 + box.height * 0.22
+      const x = display.width * 0.12
+      const y = display.height * 0.22
       operations.push('q 0.82 0.82 0.82 rg')
-      operations.push(`BT ${STAMP_FONT_RESOURCE} ${size} Tf ${cos.toFixed(4)} ${sin.toFixed(4)} ${(-sin).toFixed(4)} ${cos.toFixed(4)} ${x.toFixed(2)} ${y.toFixed(2)} Tm (${escapeText}) Tj ET`)
+      operations.push(`q ${matrixText(compensation.matrix)} cm`)
+      operations.push(`BT ${STAMP_FONT_RESOURCE} ${watermarkSize} Tf ${cos.toFixed(4)} ${sin.toFixed(4)} ${(-sin).toFixed(4)} ${cos.toFixed(4)} ${x.toFixed(2)} ${y.toFixed(2)} Tm (${escapeText}) Tj ET`)
+      operations.push('Q')
       operations.push('Q')
     }
     if (pageNumbers) {
       const label = pdfLiteralText(`${index + 1} / ${pageCount}`)
-      const size = Math.max(6, Number(numberSize) || 10)
-      const labelWidth = String(`${index + 1} / ${pageCount}`).length * size * 0.5
-      const x = box.x0 + (box.width - labelWidth) / 2
-      const y = box.y0 + 18
-      operations.push(`q 0 0 0 rg BT ${STAMP_FONT_RESOURCE} ${size} Tf 1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm (${label}) Tj ET Q`)
+      const labelWidth = String(`${index + 1} / ${pageCount}`).length * pageNumberSize * 0.5
+      const x = (display.width - labelWidth) / 2
+      const y = 18
+      operations.push(`q 0 0 0 rg q ${matrixText(compensation.matrix)} cm BT ${STAMP_FONT_RESOURCE} ${pageNumberSize} Tf 1 0 0 1 ${x.toFixed(2)} ${y.toFixed(2)} Tm (${label}) Tj ET Q Q`)
     }
     const content = operations.join('\n')
     const contentBuffer = Buffer.from(content, 'latin1')
     const streamId = nextId
     nextId += 1
     streams.push({ id: streamId, dict: `<< /Length ${contentBuffer.length} >>`, stream: contentBuffer })
-    const closeCount = Math.max(1, graphicsStackImbalance(dict, objects) + 1)
+    const closeCount = Math.max(1, graphicsStackImbalance(dict, objects, inflateBudget) + 1)
     const restoreBody = Buffer.from('Q\n'.repeat(closeCount), 'latin1')
     const restoreId = nextId
     nextId += 1
@@ -912,16 +1205,259 @@ function decodePdfOutlineString(raw) {
   return raw.slice(1, -1).replace(/\\([()\\])/g, '$1')
 }
 
+// ------------------------------------------------- named destinations / bookmarks
+// Word/WPS-style PDFs bookmark with named destinations (/Dest (name) plus a
+// /Names /Dests tree) instead of a direct `[page 0 R /Fit]` array. Resolving
+// them keeps the TOC page numbers and the reorder bookmark titles.
+
+function skipPdfWhitespace(text, index) {
+  let cursor = index
+  while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1
+  return cursor
+}
+
+/** Read one PDF literal/hex string token starting at `index`. */
+function readPdfStringToken(text, index) {
+  const cursor = skipPdfWhitespace(text, index)
+  if (text[cursor] === '(') {
+    let depth = 0
+    let i = cursor
+    while (i < text.length) {
+      const char = text[i]
+      if (char === '\\') {
+        i += 2
+        continue
+      }
+      if (char === '(') depth += 1
+      else if (char === ')') {
+        depth -= 1
+        if (depth === 0) return { raw: text.slice(cursor, i + 1), end: i + 1 }
+      }
+      i += 1
+    }
+    return null
+  }
+  if (text[cursor] === '<' && text[cursor + 1] !== '<') {
+    const close = text.indexOf('>', cursor + 1)
+    if (close < 0) return null
+    return { raw: text.slice(cursor, close + 1), end: close + 1 }
+  }
+  return null
+}
+
+/** Read a balanced `[...]` token; strings and hex strings may contain brackets. */
+function readPdfArrayToken(text, index) {
+  let cursor = skipPdfWhitespace(text, index)
+  if (text[cursor] !== '[') return null
+  const start = cursor
+  let depth = 0
+  while (cursor < text.length) {
+    const char = text[cursor]
+    if (char === '(' || (char === '<' && text[cursor + 1] !== '<')) {
+      const token = readPdfStringToken(text, cursor)
+      if (!token) return null
+      cursor = token.end
+      continue
+    }
+    if (char === '[') depth += 1
+    else if (char === ']') {
+      depth -= 1
+      if (depth === 0) return { raw: text.slice(start, cursor + 1), end: cursor + 1 }
+    }
+    cursor += 1
+  }
+  return null
+}
+
+/** Decode a PDF name token (`/Name#20X` -> `Name X`). */
+function decodePdfName(raw) {
+  return String(raw ?? '').replace(/^\//, '').replace(/#([0-9A-Fa-f]{2})/g, (match, hex) => {
+    const code = parseInt(hex, 16)
+    return code > 0 && code < 128 ? String.fromCharCode(code) : match
+  })
+}
+
+/** Read the value of `/key` from a dictionary: array, dict, string, name or indirect object. */
+function readPdfValueForKey(dict, key, objects, depth = 0) {
+  if (!dict || depth > 8) return null
+  const keyMatch = new RegExp(`/${key}(?![A-Za-z0-9])`).exec(dict)
+  if (!keyMatch) return null
+  const valueAt = skipPdfWhitespace(dict, keyMatch.index + keyMatch[0].length)
+  const rest = dict.slice(valueAt)
+  if (rest.startsWith('[')) {
+    const array = readPdfArrayToken(dict, valueAt)
+    return array ? array.raw : null
+  }
+  if (rest.startsWith('<<')) {
+    try {
+      return readDictionary(dict, valueAt).dict
+    } catch {
+      return null
+    }
+  }
+  if (rest.startsWith('(') || (rest.startsWith('<') && rest[1] !== '<')) {
+    return readPdfStringToken(dict, valueAt)?.raw ?? null
+  }
+  const nameMatch = /^\/[^\s/<>\[\](){}%]*/.exec(rest)
+  if (nameMatch) return nameMatch[0]
+  const refMatch = /^(\d+)\s+(\d+)\s+R/.exec(rest)
+  if (refMatch && objects) {
+    const target = objects.get(Number(refMatch[1]))
+    return target ? target.dict.trim() : null
+  }
+  return null
+}
+
+/** Read any PDF value token (array/dict/string/name/ref/number) at `index`. */
+function readPdfObjectToken(text, index, objects) {
+  const at = skipPdfWhitespace(text, index)
+  if (text[at] === '[') return readPdfArrayToken(text, at)
+  if (text.startsWith('<<', at)) {
+    try {
+      const parsed = readDictionary(text, at)
+      return { raw: parsed.dict, end: parsed.end }
+    } catch {
+      return null
+    }
+  }
+  if (text[at] === '(' || (text[at] === '<' && text[at + 1] !== '<')) return readPdfStringToken(text, at)
+  const nameMatch = /^\/[^\s/<>\[\](){}%]*/.exec(text.slice(at))
+  if (nameMatch) return { raw: nameMatch[0], end: at + nameMatch[0].length }
+  const refMatch = /^(\d+)\s+(\d+)\s+R/.exec(text.slice(at))
+  if (refMatch) {
+    const target = objects.get(Number(refMatch[1]))
+    return { raw: target ? target.dict.trim() : null, end: at + refMatch[0].length }
+  }
+  const numberMatch = /^[-+]?\d+(?:\.\d+)?/.exec(text.slice(at))
+  if (numberMatch) return { raw: numberMatch[0], end: at + numberMatch[0].length }
+  return null
+}
+
+/** Resolve a destination value (array, named string or `<< /D ... >>`) to a page index. */
+function destinationPageIndex(rawValue, objects, pageIndexMap, namedDestinations, depth = 0) {
+  if (rawValue === null || rawValue === undefined || depth > 6) return undefined
+  const value = String(rawValue).trim()
+  if (value.startsWith('<<')) {
+    const nested = readPdfValueForKey(value, 'D', objects, depth + 1)
+    return nested === null ? undefined : destinationPageIndex(nested, objects, pageIndexMap, namedDestinations, depth + 1)
+  }
+  if (value.startsWith('[')) {
+    const refMatch = /^\[\s*(\d+)\s+(\d+)\s+R/.exec(value)
+    if (refMatch) return pageIndexMap.get(Number(refMatch[1]))
+    const numberMatch = /^\[\s*(\d+)(?=\s|\])/.exec(value)
+    if (numberMatch) {
+      const index = Number(numberMatch[1])
+      return Number.isInteger(index) && index >= 0 ? index : undefined
+    }
+    return undefined
+  }
+  if (value.startsWith('(') || (value.startsWith('<') && !value.startsWith('<<'))) {
+    const name = decodePdfOutlineString(value)
+    const named = namedDestinations.get(name)
+    return named === undefined ? undefined : destinationPageIndex(named, objects, pageIndexMap, namedDestinations, depth + 1)
+  }
+  if (value.startsWith('/')) {
+    const named = namedDestinations.get(decodePdfName(value))
+    return named === undefined ? undefined : destinationPageIndex(named, objects, pageIndexMap, namedDestinations, depth + 1)
+  }
+  return undefined
+}
+
+/** Collect named destinations from catalog /Dests and /Names /Dests name trees. */
+function collectNamedDestinations(source) {
+  const destinations = new Map()
+  const objects = source.objects
+  const addEntry = (name, value) => {
+    const key = decodePdfName(name)
+    if (key && value && !destinations.has(key)) destinations.set(key, value)
+  }
+  const addNameTreePairs = (arrayText) => {
+    let cursor = arrayText.indexOf('[') + 1
+    let guard = 0
+    while (cursor > 0 && cursor < arrayText.length && guard < 20000) {
+      guard += 1
+      cursor = skipPdfWhitespace(arrayText, cursor)
+      if (cursor >= arrayText.length || arrayText[cursor] === ']') break
+      const nameToken = readPdfStringToken(arrayText, cursor)
+      if (!nameToken) {
+        cursor += 1
+        continue
+      }
+      const value = readPdfObjectToken(arrayText, nameToken.end, objects)
+      if (!value) break
+      if (value.raw !== null) addEntry(decodePdfOutlineString(nameToken.raw), value.raw)
+      cursor = value.end
+    }
+  }
+  const addDestsDict = (dictText) => {
+    // Old style `<< /name [page 0 R /Fit] ... >>`.
+    let cursor = dictText.indexOf('<<')
+    if (cursor < 0) return
+    cursor += 2
+    let guard = 0
+    while (cursor < dictText.length && guard < 20000) {
+      guard += 1
+      cursor = skipPdfWhitespace(dictText, cursor)
+      if (dictText.startsWith('>>', cursor) || cursor >= dictText.length) break
+      const nameMatch = /^\/[^\s/<>\[\](){}%]*/.exec(dictText.slice(cursor))
+      if (!nameMatch) {
+        cursor += 1
+        continue
+      }
+      const value = readPdfObjectToken(dictText, cursor + nameMatch[0].length, objects)
+      if (!value) {
+        cursor += 1
+        continue
+      }
+      if (value.raw !== null) addEntry(nameMatch[0], value.raw)
+      cursor = value.end
+    }
+  }
+  const addDestsValue = (value, depth = 0) => {
+    if (value === null || value === undefined || depth > 8) return
+    const text = String(value).trim()
+    if (text.startsWith('[')) {
+      addNameTreePairs(text)
+      return
+    }
+    if (!text.startsWith('<<')) return
+    const kids = readPdfValueForKey(text, 'Kids', objects)
+    if (kids) {
+      for (const match of kids.matchAll(/(\d+)\s+\d+\s+R/g)) {
+        const object = objects.get(Number(match[1]))
+        if (object) addDestsValue(object.dict, depth + 1)
+      }
+      return
+    }
+    const namesValue = readPdfValueForKey(text, 'Names', objects)
+    if (namesValue !== null) {
+      addDestsValue(namesValue, depth + 1)
+      return
+    }
+    addDestsDict(text)
+  }
+  const catalog = source.catalog.dict
+  const catalogDests = readPdfValueForKey(catalog, 'Dests', objects)
+  if (catalogDests) addDestsValue(catalogDests)
+  const namesValue = readPdfValueForKey(catalog, 'Names', objects)
+  if (namesValue) {
+    const namesDests = readPdfValueForKey(namesValue, 'Dests', objects)
+    if (namesDests) addDestsValue(namesDests)
+  }
+  return destinations
+}
+
 /**
  * Read bookmark entries from a PDF: [{title, pageIndex}] where pageIndex is the
- * 0-based page the bookmark points at (or null when the destination is not a
- * direct page reference). Nested bookmarks are flattened in document order.
+ * 0-based page the bookmark points at (or null when the destination cannot be
+ * resolved). Nested bookmarks are flattened in document order.
  */
 export function readPdfOutlines(buffer) {
   const source = parsePdf(buffer)
   const catalogRef = /\/Outlines\s+(\d+)\s+\d+\s+R/.exec(source.catalog.dict)
   if (!catalogRef) return []
   const pageIndex = new Map(source.pageOrder.map((id, index) => [id, index]))
+  const namedDestinations = collectNamedDestinations(source)
   const entries = []
   const walk = (startId, depth) => {
     if (depth > 20 || !startId) return
@@ -933,11 +1469,19 @@ export function readPdfOutlines(buffer) {
       if (!object) break
       const titleMatch = /\/Title\s*(<[0-9A-Fa-f\s]+>|\((?:\\.|[^)\\]|\\(?:[()\\]|\d{1,3}))*\))/.exec(object.dict)
       const title = titleMatch ? decodePdfOutlineString(titleMatch[1]) : ''
-      const dest = /\/Dest\s*\[\s*(\d+)\s+\d+\s+R/.exec(object.dict)
-      let targetIndex = dest ? pageIndex.get(Number(dest[1])) : undefined
+      let targetIndex
+      const destValue = readPdfValueForKey(object.dict, 'Dest', source.objects)
+      if (destValue !== null) {
+        targetIndex = destinationPageIndex(destValue, source.objects, pageIndex, namedDestinations)
+      }
       if (targetIndex === undefined) {
-        const actionDest = /\/A\s*<<[\s\S]*?\/D\s*\[\s*(\d+)\s+\d+\s+R/.exec(object.dict)
-        if (actionDest) targetIndex = pageIndex.get(Number(actionDest[1]))
+        const actionValue = readPdfValueForKey(object.dict, 'A', source.objects)
+        if (actionValue && String(actionValue).trim().startsWith('<<')) {
+          const actionDest = readPdfValueForKey(actionValue, 'D', source.objects)
+          if (actionDest !== null) {
+            targetIndex = destinationPageIndex(actionDest, source.objects, pageIndex, namedDestinations)
+          }
+        }
       }
       if (title) entries.push({ title, pageIndex: targetIndex === undefined ? null : targetIndex })
       const first = /\/First\s+(\d+)\s+\d+\s+R/.exec(object.dict)
@@ -988,9 +1532,26 @@ function rotationDelta(degrees) {
   return normalizeRotation(value)
 }
 
-/** Parse a page selection into 1-based numbers; duplicates are kept. */
+/**
+ * Parse a page selection into 1-based numbers; duplicates are kept.
+ *
+ * Every limit is checked *before* a range is expanded: a token like
+ * `1-999999999999999999999` used to push numbers in a loop until the process ran
+ * out of memory (and `page += 1` stops making progress above 2^53, so the loop
+ * never ended). A range longer than the document is necessarily out of bounds,
+ * so it is rejected without expanding.
+ */
 function parsePageSelection(pages, pageCount, optionName = 'pages') {
   const numbers = []
+  const pushChecked = (value, token) => {
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`${optionName} has an invalid page number "${token}"`)
+    }
+    numbers.push(value)
+    if (numbers.length > MAX_EXPANDED_PAGES) {
+      throw new Error(`${optionName} selects more than ${MAX_EXPANDED_PAGES} pages`)
+    }
+  }
   const addToken = (raw) => {
     const token = String(raw).trim()
     if (!token) throw new Error(`${optionName} has an empty page number`)
@@ -998,18 +1559,34 @@ function parsePageSelection(pages, pageCount, optionName = 'pages') {
     if (range) {
       const from = Number(range[1])
       const to = Number(range[2])
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) {
+        throw new Error(`${optionName} range "${token}" is not a valid page range`)
+      }
       if (from > to) throw new Error(`${optionName} range "${token}" is reversed`)
+      const length = to - from + 1
+      if (!Number.isSafeInteger(length) || length > pageCount) {
+        throw new Error(`${optionName} range "${token}" is outside 1-${pageCount}`)
+      }
+      if (from > pageCount) throw new Error(`page ${from} is outside 1-${pageCount}`)
+      if (numbers.length + length > MAX_EXPANDED_PAGES) {
+        throw new Error(`${optionName} selects more than ${MAX_EXPANDED_PAGES} pages`)
+      }
       for (let page = from; page <= to; page += 1) numbers.push(page)
       return
     }
     if (!/^\d+$/.test(token)) throw new Error(`${optionName} has an invalid page number "${token}"`)
-    numbers.push(Number(token))
+    pushChecked(Number(token), token)
   }
   if (pages === 'all' || pages === undefined) {
+    if (pageCount > MAX_EXPANDED_PAGES) throw new Error(`this PDF has more than ${MAX_EXPANDED_PAGES} pages; select pages explicitly`)
     for (let page = 1; page <= pageCount; page += 1) numbers.push(page)
   } else if (Array.isArray(pages)) {
+    if (pages.length > MAX_EXPANDED_PAGES) throw new Error(`${optionName} selects more than ${MAX_EXPANDED_PAGES} pages`)
     for (const entry of pages) addToken(entry)
   } else if (typeof pages === 'string') {
+    if (pages.length > MAX_PAGE_SELECTION_TEXT) {
+      throw new Error(`${optionName} is longer than ${MAX_PAGE_SELECTION_TEXT} characters`)
+    }
     for (const entry of pages.split(',')) addToken(entry)
   } else {
     throw new Error(`${optionName} must be 'all', an array or a page range string`)

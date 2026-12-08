@@ -76,3 +76,19 @@
 - **`cad_file export_dxf` 与文档关联（v0.34.1）**：改为在磁盘 DWG 的临时副本上导出 DXF，不再用 `SaveAs` 把当前文档重指向 `.dxf`。因此导出后 `save`/自动备份仍针对原 DWG；图纸有未保存修改时，DXF 只包含磁盘上最后一次保存的版本（结果带 warning，需先 `cad_file action=save` 才能包含最新修改），从未保存过的图纸会直接报错。
 - **`cad_preview` 的输出路径（v0.34.1）**：`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切和缓存写回都只写 `.png` 文件，不会再用 PNG 数据覆盖 `.dwg` 等非图片文件。
 - **`cad_package` 的版本与重名（v0.34.1）**：`dwgVersion` 仅接受 `native`/`2018`/`2013`/`2000`（其它值直接报参数错误，不再拼进输出目录名）；同名不同目录的图纸会自动加 `-2`、`-3` 后缀，不再互相覆盖；`counts.dwg`/`counts.dxf` 是实际落盘数，全部失败时工具直接报错。
+
+## v0.35.0 新增/变化的行为限制（P1 修复批次）
+
+- **review/diff 的大图截断**：单个布局最多分析 20000 个图元，超出时 `cad_inspect` 返回 `truncated:true`/`reportedEntities` 并给 warning；`cad_diff` 的 section 增加 `reportedEntities/readTruncated/truncated`，截断时不会再给出「没有差异」的暗示。
+- **review 的布局处理**：布局名大小写不符会自动换成图纸里的真实布局名；布局不存在时明确报 `LAYOUT_NOT_FOUND`（此前返回 0 图元 + healthy 的假体检）。布局名里的通配符（`# . @ [ ] ~`）会被转义，不会再把多个布局混在一起。
+- **长 MTEXT**：dump/review 现在会拼接 MTEXT 的全部组码 3 + 组码 1，>250 字符的多行文字不再被截断（`cad_query what=text`、`cad_inspect`、`cad_diff` 受益）。
+- **`cad_batch_plot`**：临时副本优先放源图同目录以保留相对外部参照（目录不可写才退 `%TEMP%` 并 warning）；按 `INSUNITS` 换算真实毫米后再选图幅，非 mm 图纸不再按图形单位当毫米；`media` 覆盖时纸张小于图形范围会报错而不是静默裁掉；`layouts` 模式忽略 `titles/titleMap/titleFromTitleBlock/titleTag/media` 时会 warning；图纸有重名时 `Find-OpenDocument` 报错而不猜第一张。
+- **`cad_layout`**：`create` 的 `landscape` 真正决定 canonical media 与图幅（A4 默认纵向），返回 `orientation/requestedLandscape`；`viewport` 不再默认 A3，而是用布局自身 media 的尺寸（可显式传 `paper` 覆盖，方向跟随布局）；先建新视口成功后才删旧视口，失败会回滚并报错。
+- **`cad_xref`**：`list` 对 UNC/映射网络盘参照不做 `Test-Path`（避免触发 SMB 认证），返回 `remote/unverified/pathKind/reason`；`pack` 拒绝网络/UNC 参照；`repair` 的 resolved 同语义。
+- **`cad_text`**：`save:false` 或保存失败时不再 `Close($false)` 丢弃修改，图纸保持打开并在 `leftOpen` 中返回；保存已打开且有未保存修改的图纸前给 warning。
+- **`cad_clean`**：重复判定键补充 Z/旋转/宽度因子/样式/对齐/MTEXT 71/LWPOLYLINE bulge/宽度/标高；`steps:[]` 明确报错（不再当作全部清理步骤）。
+- **`cad_layer move`**：非 dryRun 一次最多迁移 2000 个图元（超出报错并提示分批），并加撤销标记。
+- **CSV/XLSX**：`cad_bom` 读取 CSV 会检测 UTF-8/UTF-8 BOM/UTF-16LE/GBK 编码，扩展名与 `format` 冲突会报错；导出 CSV 会对 `= + - @` 开头的单元格做公式注入转义；`headerRow` 越界在任何写入前报错。xlsx 解析增加条目数/解压大小/压缩比/行数/合并区域硬上限，超限报错（不再 OOM）。
+- **`cad_pdf`**：加密 PDF 明确报「不支持」；增量更新 PDF 的 xref 现在新段优先并保留 generation；页范围先校验后展开（`1-999999999` 之类直接报错）；stamp 补偿页面 `/Rotate` 并合并继承资源；`readPdfPageBox` 取页序第一页。
+- **`cad_preview` 的坐标换算**：`origin` 现在包含居中留白（letterbox）的偏移，`px=(x-origin[0])*scale` 在非等比裁切下也成立。
+- **发版脚本**：无令牌/仓库不可读时预检直接阻塞（只推送不建 Release 需显式 `--no-release`）；远程 tag 缺失、Release 被跳过会计入 failures 并以非 0 退出；`--remote=` 空值报错；commit 失败会还原 `package.json`；临时目录会清理（`--keep-tarball` 保留）。

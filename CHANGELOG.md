@@ -2,6 +2,19 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.35.0 正确性与交付修复（审计 P1）
+
+本版处理内部安全审计列出的 P1（静默错结果 / 交付正确性）问题，行为变化详见 `docs/limits.md` 的 v0.35.0 段落。
+
+- **查询与体检**：`Match-Type` 的 `polyline` 改为精确集合（不再误匹配 SPLINE/XLINE/MLINE，`cad_edit filter` 因此不会误删）；review/diff 的 20000 图元截断透出 `truncated/reportedCount`；布局名大小写自动归一、不存在报 `LAYOUT_NOT_FOUND`；布局名 wcmatch 转义；MTEXT 长文本拼接组码 3（>250 字符不再截断）；review 实数精度提升到 9 位小数。
+- **坐标与安全**：`cad_draw`/`cad_edit` 的坐标严格校验（字符串/标量/缺分量/NaN 直接报错或进 `failed`，不再静默补 0）；`Invoke-AcadEsc` 按 COM 进程 HWND 定位目标实例、Focus 失败不发按键、Enter 仅在检测到模态框时发送；`cad_xref` 的 UNC/网络盘参照不再自动探测，`pack` 拒绝网络参照。
+- **批量出图与布局**：临时副本优先放源图同目录保留相对外部参照；按 `INSUNITS` 换算真实毫米；`media` 过小报错；`Find-OpenDocument` 多匹配报错；`cad_layout create` 的 `landscape` 真正作用到 canonical media（A4 默认纵向）；`viewport` 用布局自身图幅、先建后删并回滚；`A4`/`A2` 方向与返回一致。
+- **标题与清理**：标题识别增加最低分阈值与 GB 优先级、`titleTag` 未命中回退文字启发式并 warning；`cad_clean` 重复键补全几何属性、`steps:[]` 报错；`cad_text` `save:false`/保存失败保留图纸打开（`leftOpen`）；`cad_batch_attr` 动态块按有效名+定义名双匹配；`cad_fonts` 支持用户级字体；`cad_frame` 检测支持属性块/纸空间且检测失败不改图；`cad_hatch`/`cad_layer move` 失败回滚、迁移上限 2000 + undo mark。
+- **PDF/XLSX/BOM**：增量 xref 新段优先/free 不复活/generation 保留；页范围先校验后展开（防 OOM）；`MediaBox` 继承与间接引用、`readPdfPageBox` 取第一页；`stamp` 补偿 `/Rotate` 并合并继承资源；加密 PDF 明确拒绝；xlsx 解压/压缩比/条目/行数/merge 上限；CSV 编码检测、`format` 冲突、公式注入转义、`headerRow` 越界前置校验。
+- **预览与出图**：`cad_preview` 的 `origin` 包含 letterbox 偏移，像素↔图纸换算在非等比裁切下正确；`export_pdf/preview/export_dxf` 先写临时文件再原子替换（延续 v0.34.1）；`FILEDIA/BACKGROUNDPLOT` 中断后由 journal 恢复。
+- **面板与发版**：面板删除任务/报告在无法确定工作区时返回 400/409（不再猜路径）、先删目录成功再清历史、长任务期间拒绝删除；PDF 页码越界返回 404 并回显 `requestedPage/pages`；`release.mjs` 区分仓库不可读与 tag 404、被跳过的 Release 计入失败并非 0 退出、空 `--remote=` 报错、commit 失败还原 `package.json`、临时目录清理（`--keep-tarball` 保留）。
+- **测试**：`test-host`/`test-transport` 大量新增宿主规则；`test-pdf-ops` 28 例、`test-bom-tools` 21 例（含增量 xref/zip bomb/页范围攻击）；`test-worker` 新增 H2/H8/H9/H11/H19/cad_text/clean/MTEXT/特殊布局名等集成断言；`test-catalog` 增加 release/client 门禁。离线与真实 AutoCAD 集成测试全绿。
+
 ## v0.34.1 安全修复（审计 P0）：数据丢失、覆盖写与备份绕过
 
 本版处理内部安全审计列出的 P0 数据安全问题（行为变化见 `docs/limits.md` 的 v0.34.1 条目）。

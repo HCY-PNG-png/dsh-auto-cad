@@ -74,7 +74,13 @@ function Warn([string]$message) { $script:Warnings.Add($message) }
 
 # ---------------------------------------------------------------- COM helpers
 
-$script:RejectedHResults = @(0x80010001, 0x8001010A, 0x8001010D, 0x80010108, 0x80010007, 0x800401FD)
+# COM error codes worth retrying: the server was busy / the call was rejected.
+$script:TransientHResults = @(0x80010001, 0x8001010A, 0x8001010D)
+# Permanent disconnect codes (0x80010108 RPC_E_DISCONNECTED, 0x80010007
+# RPC_E_SERVER_DIED, 0x800401FD CO_E_OBJNOTCONNECTED): the drawing was closed or
+# AutoCAD is exiting. Retrying them only burns the whole timeout and hides the
+# real cause, so they fail immediately with an actionable message.
+$script:PermanentHResults = @(0x80010108, 0x80010007, 0x800401FD)
 
 function Com {
     param([scriptblock]$Block, [int]$TimeoutMs = 20000)
@@ -94,13 +100,16 @@ function Com {
             }
             $hr = 0
             if ($ex -is [System.Runtime.InteropServices.COMException]) { $hr = [int]$ex.HResult }
-            # The rejected table is written as Int32 hex literals, which PowerShell
-            # parses as signed values; converting to UInt32 here would throw before
-            # the retry decision and hide the real state.
-            $retry = $script:RejectedHResults -contains $hr
+            # The tables are written as Int32 hex literals, which PowerShell
+            # parses as signed values; converting to UInt32 here would throw
+            # before the decision and hide the real state.
+            $hex = ([long]$hr -band 0xFFFFFFFF).ToString('X8')
+            if ($script:PermanentHResults -contains $hr) {
+                throw ("AutoCAD is no longer accepting automation calls (0x{0}): the drawing was closed or AutoCAD is shutting down. Call cad_connect to reconnect, then retry." -f $hex)
+            }
+            $retry = $script:TransientHResults -contains $hr
             if (-not $retry) { throw }
             if ($sw.ElapsedMilliseconds -ge $TimeoutMs) {
-                $hex = ([long]$hr -band 0xFFFFFFFF).ToString('X8')
                 throw ("AutoCAD kept rejecting the call for {0} ms (0x{1}). It is probably showing a dialog or still busy: close the dialog and retry." -f $TimeoutMs, $hex)
             }
             Start-Sleep -Milliseconds $delay
@@ -356,6 +365,27 @@ public class DshCadFocus {
     }
     return GetForegroundWindow() == hWnd;
   }
+  public static uint GetWindowPid(IntPtr hWnd) {
+    uint pid; GetWindowThreadProcessId(hWnd, out pid); return pid;
+  }
+  public static bool IsForeground(IntPtr hWnd) {
+    return GetForegroundWindow() == hWnd;
+  }
+  // A modal message box uses the dialog class #32770; Enter must only be
+  // pressed when one is really open (Enter on an idle command line repeats the
+  // last command).
+  public static bool HasDialog(uint pid) {
+    bool found = false;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid) {
+        var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+        if (c.ToString() == "#32770") { found = true; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
 }
 "@
     try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch { return $false }
@@ -363,29 +393,95 @@ public class DshCadFocus {
     return $true
 }
 
-function Invoke-AcadEsc {
-    param([int]$Presses = 2, [switch]$Enter)
+# Resolve the acad.exe process the attached automation object belongs to. Using
+# the first acad.exe process is wrong when several instances or AutoCAD versions
+# run at the same time: the keys then land in another instance, or in whatever
+# window happens to be in the foreground.
+function Get-AcadAutomationProcess {
+    param($App)
     if (-not (Ensure-UiHelpers)) {
-        return [ordered]@{ attempted = $false; reason = 'UI automation helpers are unavailable on this system' }
+        return [ordered]@{ Proc = $null; Frame = [IntPtr]::Zero; Pid = 0; Reason = 'UI automation helpers are unavailable on this system' }
     }
-    $proc = Get-Process -Name acad -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $proc) { return [ordered]@{ attempted = $false; reason = 'acad.exe is not running' } }
-    $frame = [DshCadFocus]::FindFrame([uint32]$proc.Id)
-    if ($frame -eq [IntPtr]::Zero) { return [ordered]@{ attempted = $false; reason = 'AutoCAD main window was not found' } }
+    $hwndValue = 0
+    if ($null -ne $App) {
+        try { $hwndValue = [int64](Com -TimeoutMs 3000 -Block { $App.HWND }).Value } catch { $hwndValue = 0 }
+    }
+    if ($hwndValue -ne 0) {
+        $hwnd = [IntPtr]$hwndValue
+        $targetPid = 0
+        try { $targetPid = [int][DshCadFocus]::GetWindowPid($hwnd) } catch { $targetPid = 0 }
+        if ($targetPid -gt 0) {
+            $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($null -ne $proc) {
+                $frame = [DshCadFocus]::FindFrame([uint32]$targetPid)
+                if ($frame -eq [IntPtr]::Zero) { $frame = $hwnd }
+                return [ordered]@{ Proc = $proc; Frame = $frame; Pid = $targetPid; Reason = '' }
+            }
+        }
+    }
+    # Fallback for cleanup paths that only have a Document object: act only when
+    # a single acad.exe is running, otherwise stay out of the way.
+    $procs = @(Get-Process -Name acad -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) {
+        return [ordered]@{ Proc = $null; Frame = [IntPtr]::Zero; Pid = 0; Reason = 'acad.exe is not running' }
+    }
+    if ($procs.Count -gt 1) {
+        return [ordered]@{ Proc = $null; Frame = [IntPtr]::Zero; Pid = 0; Reason = ('several acad.exe instances are running (' + $procs.Count + ') and the automation instance could not be identified; press Esc in the right AutoCAD window manually') }
+    }
+    $frame = [DshCadFocus]::FindFrame([uint32]$procs[0].Id)
+    if ($frame -eq [IntPtr]::Zero) {
+        return [ordered]@{ Proc = $null; Frame = [IntPtr]::Zero; Pid = [int]$procs[0].Id; Reason = 'the AutoCAD main window was not found' }
+    }
+    return [ordered]@{ Proc = $procs[0]; Frame = $frame; Pid = [int]$procs[0].Id; Reason = '' }
+}
+
+function Invoke-AcadEsc {
+    param([int]$Presses = 2, [switch]$Enter, $App)
+    $target = Get-AcadAutomationProcess -App $App
+    if ($null -eq $target.Proc) {
+        return [ordered]@{ attempted = $false; focused = $false; enter = $false; dialog = $false; reason = $target.Reason }
+    }
+    $frame = $target.Frame
+    if ($frame -eq [IntPtr]::Zero) {
+        return [ordered]@{ attempted = $false; focused = $false; enter = $false; dialog = $false; pid = $target.Pid; reason = 'the AutoCAD main window was not found' }
+    }
     $focused = $false
-    try { $focused = [DshCadFocus]::Focus($frame) } catch { }
-    Start-Sleep -Milliseconds 500
+    try { $focused = [DshCadFocus]::Focus($frame) } catch { $focused = $false }
+    if (-not $focused) {
+        # Sending keys without the target window in the foreground would type
+        # into whatever application currently has focus.
+        return [ordered]@{ attempted = $false; focused = $false; enter = $false; dialog = $false; pid = $target.Pid; reason = 'could not bring the AutoCAD window to the foreground, so no keys were pressed (a locked desktop, a minimized window or a different privilege level can cause this)' }
+    }
+    Start-Sleep -Milliseconds 400
+    $foreground = [IntPtr]::Zero
+    try { $foreground = [DshCadFocus]::GetForegroundWindow() } catch { }
+    if ($foreground -ne $frame) {
+        return [ordered]@{ attempted = $false; focused = $false; enter = $false; dialog = $false; pid = $target.Pid; reason = 'the AutoCAD window did not keep the foreground, so no keys were pressed' }
+    }
+    $dialogBefore = $false
+    try { $dialogBefore = [bool][DshCadFocus]::HasDialog([uint32]$target.Pid) } catch { $dialogBefore = $false }
     for ($i = 0; $i -lt $Presses; $i++) {
         try { [System.Windows.Forms.SendKeys]::SendWait('{ESC}') } catch { }
         Start-Sleep -Milliseconds 350
     }
-    # A modal message box needs its OK button pressed; Enter after Esc is harmless
-    # when no dialog is open.
-    if ($Enter) {
-        try { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') } catch { }
+    # Enter is only sent when a modal #32770 dialog is still open: on an idle
+    # command line Enter repeats the last command and can enter a new prompt
+    # instead of clearing the old one.
+    $dialogAfter = $false
+    try { $dialogAfter = [bool][DshCadFocus]::HasDialog([uint32]$target.Pid) } catch { $dialogAfter = $false }
+    $enterSent = $false
+    if ($Enter -and $dialogAfter) {
+        try { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); $enterSent = $true } catch { }
         Start-Sleep -Milliseconds 350
     }
-    return [ordered]@{ attempted = $true; focused = $focused; enter = [bool]$Enter }
+    return [ordered]@{
+        attempted = $true
+        focused   = $true
+        enter     = $enterSent
+        dialog    = ($dialogBefore -or $dialogAfter)
+        pid       = $target.Pid
+        presses   = $Presses
+    }
 }
 
 function Op-Recover {
@@ -395,11 +491,23 @@ function Op-Recover {
     if ($null -ne $before -and $before -eq 0) {
         return [ordered]@{ recovered = $true; needed = $false; cmdActive = 0; note = 'AutoCAD was already idle; nothing was pressed.' }
     }
-    # A modal message box (for example "already processing a print job") does not
-    # always react to Esc, so Esc twice is followed by one Enter to press its OK
-    # button. Enter on an idle command line just repeats the empty command, so it
-    # is harmless when no dialog is open.
-    $esc = Invoke-AcadEsc -Presses 2 -Enter
+    # Esc clears a command prompt. Enter is only pressed for a real modal dialog
+    # (the helper checks the #32770 dialog class), because Enter on an idle
+    # command line repeats the last command and can re-enter the stuck prompt.
+    $esc = Invoke-AcadEsc -Presses 2 -Enter -App $App
+    if (-not $esc.attempted) {
+        $activeNow = $null
+        try { $activeNow = [int](Com -TimeoutMs 1500 -Block { $App.ActiveDocument.GetVariable('CMDACTIVE') }).Value } catch { $activeNow = $null }
+        if ($null -ne $activeNow -and $activeNow -eq 0) {
+            return [ordered]@{ recovered = $true; needed = $false; cmdActive = 0; focus = $esc; note = 'AutoCAD was already idle; nothing was pressed.' }
+        }
+        return [ordered]@{
+            recovered = $false
+            needed    = $true
+            focus     = $esc
+            hint      = ('could not send Esc to AutoCAD: ' + [string]$esc.reason + '. Press Esc in the AutoCAD window manually, then retry.')
+        }
+    }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 15000) {
         try {
@@ -473,6 +581,114 @@ function Restore-Journal {
     }
 }
 
+# ------------------------------------------------------- plot variable journal
+# FILEDIA and BACKGROUNDPLOT are session variables stored in the registry. The
+# plot LISP restores them at the end of the same expression, but an Esc/timeout
+# or a killed worker never reaches those lines. Their original values are
+# journaled before every plot and restored by the next cad_* call (the same
+# journal/restore pattern as the cad_command variables; a separate file because
+# these values are application-wide, not per drawing).
+
+$script:PlotVarJournalPath = Join-Path $env:TEMP 'dsh-cad-plot-vars.json'
+$script:PlotVarNames = @('FILEDIA', 'BACKGROUNDPLOT')
+
+function Read-PlotVars {
+    param($Document)
+    $values = [ordered]@{}
+    foreach ($name in $script:PlotVarNames) {
+        $value = $null
+        try { $value = [int](Com -TimeoutMs 5000 -Block { $Document.GetVariable($name) }).Value } catch { $value = $null }
+        $values[$name] = $value
+    }
+    return $values
+}
+
+function Read-PlotVarJournal {
+    if (-not (Test-Path -LiteralPath $script:PlotVarJournalPath)) { return $null }
+    try { return (Get-Content -LiteralPath $script:PlotVarJournalPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+function Write-PlotVarJournal {
+    param($Vars)
+    if ($null -eq $Vars) { return }
+    # Never overwrite an older journal with values that were read after an
+    # interruption: the existing record holds the original values.
+    if ($null -ne (Read-PlotVarJournal)) { return }
+    $payload = [ordered]@{ savedAt = (Get-Date).ToString('o'); vars = $Vars }
+    try { $payload | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:PlotVarJournalPath -Encoding UTF8 }
+    catch { Warn ('could not journal FILEDIA/BACKGROUNDPLOT: ' + $_.Exception.Message) }
+}
+
+function Clear-PlotVarJournal {
+    if (Test-Path -LiteralPath $script:PlotVarJournalPath) { Remove-Item -LiteralPath $script:PlotVarJournalPath -Force -ErrorAction SilentlyContinue }
+}
+
+function Restore-PlotVarJournal {
+    param($App)
+    $journal = Read-PlotVarJournal
+    if ($null -eq $journal) { return $null }
+    if ($null -eq $journal.vars) {
+        # A corrupt/half-written journal must not fail every later call.
+        Warn 'the pending plot-settings journal is unreadable; it was removed'
+        Clear-PlotVarJournal
+        return [ordered]@{ skipped = $true; reason = 'the journal has no vars' }
+    }
+    $doc = $null
+    try { $doc = $App.ActiveDocument } catch { return [ordered]@{ skipped = $true; reason = 'no active drawing' } }
+    $restored = @()
+    $failed = @()
+    foreach ($name in $script:PlotVarNames) {
+        $property = $journal.vars.PSObject.Properties[$name]
+        if ($null -eq $property) { continue }
+        $original = $property.Value
+        if ($null -eq $original) { continue }
+        $current = $null
+        try { $current = [int](Com -TimeoutMs 5000 -Block { $doc.GetVariable($name) }).Value } catch { $current = $null }
+        if ($null -ne $current -and $current -eq [int]$original) { continue }
+        try { $null = (Com -TimeoutMs 5000 -Block { $doc.SetVariable($name, [int]$original) }).Value; $restored += $name }
+        catch { $failed += $name }
+    }
+    if ($failed.Count -eq 0) { Clear-PlotVarJournal }
+    return [ordered]@{ skipped = $false; restored = $restored; failed = $failed }
+}
+
+function Complete-PlotVarJournal {
+    # Called after the plot LISP returned (normally or with an error). Verifies
+    # FILEDIA/BACKGROUNDPLOT are back, restores them when the LISP was
+    # interrupted, and clears the journal. Returns $true when the journal is clear.
+    param($Document, $Expected)
+    if ($null -eq $Expected) { return $true }
+    $targets = $Expected
+    $journal = Read-PlotVarJournal
+    if ($null -ne $journal -and $null -ne $journal.vars) {
+        # A journal left by an earlier interrupted plot holds the values from
+        # before that interruption. Restore those instead of the values read at
+        # the start of this call (which may already be 0).
+        $targets = [ordered]@{}
+        foreach ($name in $script:PlotVarNames) {
+            $property = $journal.vars.PSObject.Properties[$name]
+            if ($null -ne $property -and $null -ne $property.Value) { $targets[$name] = [int]$property.Value }
+            elseif ($null -ne $Expected[$name]) { $targets[$name] = [int]$Expected[$name] }
+        }
+    }
+    $failed = @()
+    foreach ($name in $script:PlotVarNames) {
+        $original = $targets[$name]
+        if ($null -eq $original) { continue }
+        $current = $null
+        try { $current = [int](Com -TimeoutMs 5000 -Block { $Document.GetVariable($name) }).Value } catch { $current = $null }
+        if ($null -ne $current -and $current -eq [int]$original) { continue }
+        try { $null = (Com -TimeoutMs 5000 -Block { $Document.SetVariable($name, [int]$original) }).Value }
+        catch { $failed += $name }
+    }
+    if ($failed.Count -gt 0) {
+        Warn ('could not restore ' + ($failed -join ', ') + ' after plotting; the next cad_* call will retry')
+        return $false
+    }
+    Clear-PlotVarJournal
+    return $true
+}
+
 # ---------------------------------------------------------- safety helpers
 # The Host writes this marker when a call had to be killed (AutoCAD stuck at a
 # prompt). The next drawing operation checks it, presses Esc once and retries.
@@ -497,8 +713,23 @@ function Invoke-AutoRecovery {
         Clear-RecoverMarker
         return [ordered]@{ attempted = $false; recovered = $true; note = 'AutoCAD was already idle; recover marker cleared.' }
     }
-    # A message box left over from the aborted call also gets one Enter (OK).
-    $esc = Invoke-AcadEsc -Presses 2 -Enter
+    # Esc clears a command prompt; Enter is only added for a real modal dialog
+    # (the helper detects the #32770 dialog class itself).
+    $esc = Invoke-AcadEsc -Presses 2 -Enter -App $App
+    if (-not $esc.attempted) {
+        $activeNow = $null
+        try { $activeNow = [int](Com -TimeoutMs 1500 -Block { $App.ActiveDocument.GetVariable('CMDACTIVE') }).Value } catch { $activeNow = $null }
+        if ($null -ne $activeNow -and $activeNow -eq 0) {
+            Clear-RecoverMarker
+            return [ordered]@{ attempted = $false; recovered = $true; focus = $esc; note = 'AutoCAD was already idle; recover marker cleared.' }
+        }
+        return [ordered]@{
+            attempted = $false
+            recovered = $false
+            focus     = $esc
+            hint      = ('could not send Esc to AutoCAD: ' + [string]$esc.reason + '. Press Esc in the AutoCAD window manually, or restart AutoCAD.')
+        }
+    }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 12000) {
         try {
@@ -759,6 +990,25 @@ function Get-SaveVersionInfo {
     return [ordered]@{ Label = $year; Enum = [int]$table[$year] }
 }
 
+# AutoCAD can finish writing a DWG a moment after SaveAs returns; the host
+# fingerprint includes size+mtime, so a second query right after save_as could
+# miss the entity-dump cache. Wait until both are stable before reporting success.
+function Wait-FileStable {
+    param([string]$Path, [int]$TimeoutMs = 3000)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastSignature = ''
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+            $signature = [string]$item.Length + '|' + [string]$item.LastWriteTimeUtc.Ticks
+            if ($item.Length -gt 0 -and $signature -eq $lastSignature) { return $item }
+            $lastSignature = $signature
+        } catch { }
+        Start-Sleep -Milliseconds 120
+    }
+    try { return (Get-Item -LiteralPath $Path -ErrorAction Stop) } catch { return $null }
+}
+
 function Read-SavedCadVersion {
     param([string]$Path)
     try {
@@ -960,13 +1210,56 @@ function Op-Lisp {
 
 # ------------------------------------------------------------ geometry helpers
 
+# Coordinates arrive as JSON arrays. Validate them strictly before use so a
+# string, a scalar, a hashtable or an array with missing components can never be
+# turned into a wrong coordinate silently ("10,20" used to become (49,48,44)).
+function Convert-CoordinateNumber {
+    param([object]$Value, [string]$Label)
+    if ($null -eq $Value) {
+        throw ($Label + ' must contain only finite numbers (found an empty value)')
+    }
+    if (($Value -is [string]) -or ($Value -is [char]) -or ($Value -is [bool])) {
+        throw ($Label + ' must contain only finite numbers (found ' + $Value.GetType().Name + " '" + [string]$Value + "')")
+    }
+    if (($Value -is [System.Collections.IList]) -or ($Value -is [System.Collections.IDictionary])) {
+        throw ($Label + ' must contain only finite numbers (found a nested ' + $Value.GetType().Name + ')')
+    }
+    $text = ''
+    try { $text = [System.Convert]::ToString($Value, [System.Globalization.CultureInfo]::InvariantCulture) } catch { $text = [string]$Value }
+    $number = 0.0
+    if (-not [double]::TryParse($text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) {
+        throw ($Label + ' must contain only finite numbers (found ' + $Value.GetType().Name + " '" + $text + "')")
+    }
+    if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) {
+        throw ($Label + ' must contain only finite numbers (found NaN or Infinity)')
+    }
+    return $number
+}
+
+function Test-CoordinateArray {
+    param([object]$Value, [string]$Label)
+    if ($null -eq $Value) {
+        throw ($Label + ' is required: an array of at least two finite numbers')
+    }
+    if (($Value -is [string]) -or ($Value -is [char]) -or ($Value -is [bool]) -or ($Value -is [System.Collections.IDictionary])) {
+        throw ($Label + ' must be an array of at least two finite numbers (got ' + $Value.GetType().Name + ')')
+    }
+    if (-not (($Value -is [System.Collections.IList]) -or ($Value -is [System.Array]))) {
+        throw ($Label + ' must be an array of at least two finite numbers (got ' + $Value.GetType().Name + ')')
+    }
+}
+
 function Pt {
-    param([object]$Value)
-    if ($null -eq $Value) { throw 'a coordinate array is required' }
-    $x = [double]$Value[0]
-    $y = [double]$Value[1]
+    param([object]$Value, [string]$Label = 'a coordinate')
+    Test-CoordinateArray -Value $Value -Label $Label
+    $items = @($Value)
+    if ($items.Count -lt 2) {
+        throw ($Label + ' needs at least two numbers (got ' + $items.Count + ')')
+    }
+    $x = Convert-CoordinateNumber -Value $items[0] -Label ($Label + '[0]')
+    $y = Convert-CoordinateNumber -Value $items[1] -Label ($Label + '[1]')
     $z = 0.0
-    if ($null -ne $Value[2]) { $z = [double]$Value[2] }
+    if ($items.Count -ge 3) { $z = Convert-CoordinateNumber -Value $items[2] -Label ($Label + '[2]') }
     return @($x, $y, $z)
 }
 
@@ -1029,15 +1322,15 @@ function New-Entity {
     if (-not $type) { throw 'each entity needs a "type"' }
     switch ($type.ToLowerInvariant()) {
         'line' {
-            $p1 = [double[]](Pt $Spec.start); $p2 = [double[]](Pt $Spec.end)
+            $p1 = [double[]](Pt $Spec.start 'line start'); $p2 = [double[]](Pt $Spec.end 'line end')
             $ent = (Com { $Space.AddLine($p1, $p2) }).Value
         }
         'circle' {
-            $c = [double[]](Pt $Spec.center)
+            $c = [double[]](Pt $Spec.center 'circle center')
             $ent = (Com { $Space.AddCircle($c, [double]$Spec.radius) }).Value
         }
         'arc' {
-            $c = [double[]](Pt $Spec.center)
+            $c = [double[]](Pt $Spec.center 'arc center')
             $a1 = [double]$Spec.startAngle; $a2 = [double]$Spec.endAngle
             if ($Spec.angleUnit -and ([string]$Spec.angleUnit).ToLowerInvariant() -eq 'deg') {
                 $a1 = $a1 * [math]::PI / 180.0; $a2 = $a2 * [math]::PI / 180.0
@@ -1047,20 +1340,28 @@ function New-Entity {
         'polyline' {
             $points = @($Spec.points)
             if ($points.Count -lt 2) { throw 'polyline needs at least two points' }
+            # Validate every vertex through Pt: a flat array such as
+            # points:[0,0,100,50] used to index characters/components and built a
+            # silently wrong polyline.
+            $vertices = New-Object System.Collections.Generic.List[object]
             $use3d = $false
-            foreach ($p in $points) { if ($null -ne $p[2] -and [double]$p[2] -ne 0.0) { $use3d = $true } }
+            for ($i = 0; $i -lt $points.Count; $i++) {
+                $vertex = [double[]](Pt $points[$i] ('polyline points[' + $i + ']'))
+                $vertices.Add($vertex)
+                if ([math]::Abs([double]$vertex[2]) -gt 0.0) { $use3d = $true }
+            }
             if ($use3d) {
-                $flat = New-Object 'double[]' ($points.Count * 3)
-                for ($i = 0; $i -lt $points.Count; $i++) {
-                    $p = [double[]](Pt $points[$i])
+                $flat = New-Object 'double[]' ($vertices.Count * 3)
+                for ($i = 0; $i -lt $vertices.Count; $i++) {
+                    $p = $vertices[$i]
                     $flat[$i * 3] = $p[0]; $flat[$i * 3 + 1] = $p[1]; $flat[$i * 3 + 2] = $p[2]
                 }
                 $ent = (Com { $Space.AddPolyline($flat) }).Value
             } else {
-                $flat = New-Object 'double[]' ($points.Count * 2)
-                for ($i = 0; $i -lt $points.Count; $i++) {
-                    $flat[$i * 2] = [double]$points[$i][0]
-                    $flat[$i * 2 + 1] = [double]$points[$i][1]
+                $flat = New-Object 'double[]' ($vertices.Count * 2)
+                for ($i = 0; $i -lt $vertices.Count; $i++) {
+                    $flat[$i * 2] = [double]$vertices[$i][0]
+                    $flat[$i * 2 + 1] = [double]$vertices[$i][1]
                 }
                 $ent = (Com { $Space.AddLightWeightPolyline($flat) }).Value
             }
@@ -1068,7 +1369,7 @@ function New-Entity {
             if ($null -ne $Spec.width) { try { $ent.ConstantWidth = [double]$Spec.width } catch { } }
         }
         'text' {
-            $pos = [double[]](Pt $Spec.position)
+            $pos = [double[]](Pt $Spec.position 'text position')
             $ent = (Com { $Space.AddText([string]$Spec.text, $pos, [double]$Spec.height) }).Value
             if ($Spec.rotation) { Set-Num $ent 'Rotation' ([double]$Spec.rotation * [math]::PI / 180.0) }
             if ($Spec.style) { try { $ent.StyleName = [string]$Spec.style } catch { Warn ('style: ' + $_.Exception.Message) } }
@@ -1084,18 +1385,18 @@ function New-Entity {
             }
         }
         'mtext' {
-            $pos = [double[]](Pt $Spec.position)
+            $pos = [double[]](Pt $Spec.position 'mtext position')
             $ent = (Com { $Space.AddMText($pos, [double]$Spec.width, [string]$Spec.text) }).Value
             if ($Spec.height) { Set-Num $ent 'Height' $Spec.height }
             if ($Spec.rotation) { Set-Num $ent 'Rotation' ([double]$Spec.rotation * [math]::PI / 180.0) }
             if ($Spec.style) { try { $ent.StyleName = [string]$Spec.style } catch { Warn ('style: ' + $_.Exception.Message) } }
         }
         'point' {
-            $pos = [double[]](Pt $Spec.position)
+            $pos = [double[]](Pt $Spec.position 'point position')
             $ent = (Com { $Space.AddPoint($pos) }).Value
         }
         'block' {
-            $pos = [double[]](Pt $Spec.position)
+            $pos = [double[]](Pt $Spec.position 'block position')
             $sx = 1.0; $sy = 1.0; $sz = 1.0; $rot = 0.0
             if ($null -ne $Spec.scale) {
                 if ($Spec.scale -is [array]) { $sx = [double]$Spec.scale[0]; $sy = [double]$Spec.scale[1]; if ($null -ne $Spec.scale[2]) { $sz = [double]$Spec.scale[2] } }
@@ -1108,35 +1409,35 @@ function New-Entity {
             $kind = ([string]$Spec.kind).ToLowerInvariant()
             switch ($kind) {
                 'aligned' {
-                    $e1 = [double[]](Pt $Spec.p1); $e2 = [double[]](Pt $Spec.p2); $tp = [double[]](Pt $Spec.textPosition)
+                    $e1 = [double[]](Pt $Spec.p1 'dim p1'); $e2 = [double[]](Pt $Spec.p2 'dim p2'); $tp = [double[]](Pt $Spec.textPosition 'dim textPosition')
                     $ent = (Com { $Space.AddDimAligned($e1, $e2, $tp) }).Value
                 }
                 'linear' {
-                    $e1 = [double[]](Pt $Spec.p1); $e2 = [double[]](Pt $Spec.p2); $lp = [double[]](Pt $Spec.dimLinePoint)
+                    $e1 = [double[]](Pt $Spec.p1 'dim p1'); $e2 = [double[]](Pt $Spec.p2 'dim p2'); $lp = [double[]](Pt $Spec.dimLinePoint 'dim dimLinePoint')
                     $rot = 0.0
                     if ($null -ne $Spec.rotation) { $rot = ([double]$Spec.rotation) * [math]::PI / 180.0 }
                     $ent = (Com { $Space.AddDimRotated($e1, $e2, $lp, $rot) }).Value
                 }
                 'radial' {
-                    $c = [double[]](Pt $Spec.center); $cp = [double[]](Pt $Spec.chordPoint)
+                    $c = [double[]](Pt $Spec.center 'dim center'); $cp = [double[]](Pt $Spec.chordPoint 'dim chordPoint')
                     $lead = 0.0
                     if ($null -ne $Spec.leaderLength) { $lead = [double]$Spec.leaderLength }
                     $ent = (Com { $Space.AddDimRadial($c, $cp, $lead) }).Value
                 }
                 'diametric' {
-                    $c1 = [double[]](Pt $Spec.chordPoint); $c2 = [double[]](Pt $Spec.farChordPoint)
+                    $c1 = [double[]](Pt $Spec.chordPoint 'dim chordPoint'); $c2 = [double[]](Pt $Spec.farChordPoint 'dim farChordPoint')
                     $lead = 0.0
                     if ($null -ne $Spec.leaderLength) { $lead = [double]$Spec.leaderLength }
                     $ent = (Com { $Space.AddDimDiametric($c1, $c2, $lead) }).Value
                 }
                 'angular' {
-                    $v = [double[]](Pt $Spec.vertex); $p1 = [double[]](Pt $Spec.p1); $p2 = [double[]](Pt $Spec.p2)
-                    $tp = [double[]](Pt $Spec.textPosition)
+                    $v = [double[]](Pt $Spec.vertex 'dim vertex'); $p1 = [double[]](Pt $Spec.p1 'dim p1'); $p2 = [double[]](Pt $Spec.p2 'dim p2')
+                    $tp = [double[]](Pt $Spec.textPosition 'dim textPosition')
                     $ent = (Com { $Space.AddDimAngular($v, $p1, $p2, $tp) }).Value
                 }
                 'arc' {
-                    $v = [double[]](Pt $Spec.center); $p1 = [double[]](Pt $Spec.p1); $p2 = [double[]](Pt $Spec.p2)
-                    $tp = [double[]](Pt $Spec.textPosition)
+                    $v = [double[]](Pt $Spec.center 'dim center'); $p1 = [double[]](Pt $Spec.p1 'dim p1'); $p2 = [double[]](Pt $Spec.p2 'dim p2')
+                    $tp = [double[]](Pt $Spec.textPosition 'dim textPosition')
                     $ent = (Com { $Space.AddDimArc($v, $p1, $p2, $tp) }).Value
                 }
                 default { throw "unknown dimension kind: $kind (aligned|linear|radial|diametric|angular|arc)" }
@@ -1154,9 +1455,18 @@ function New-Entity {
 
 function Read-Point($Value) {
     if ($null -eq $Value) { return $null }
-    $out = @()
-    foreach ($v in $Value) { $out += [double]$v }
-    return $out
+    # Strict validation: this helper feeds extents, preview sizes and hatch
+    # points, so a malformed value must fail loudly instead of becoming (0,0,0).
+    Test-CoordinateArray -Value $Value -Label 'a coordinate'
+    $items = @($Value)
+    if ($items.Count -lt 2) {
+        throw ('a coordinate needs at least two numbers (got ' + $items.Count + ')')
+    }
+    $out = New-Object System.Collections.Generic.List[double]
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $out.Add((Convert-CoordinateNumber -Value $items[$i] -Label ('coordinate[' + $i + ']')))
+    }
+    return $out.ToArray()
 }
 
 function Match-Type {
@@ -1168,7 +1478,9 @@ function Match-Type {
         'line' { return $o -eq 'acdbline' }
         'circle' { return $o -eq 'acdbcircle' }
         'arc' { return $o -eq 'acdbarc' }
-        'polyline' { return $o -like 'acdb*line*' -and $o -ne 'acdbline' }
+        # Exact set: a wildcard match also caught SPLINE/XLINE/MLINE, whose
+        # object names all contain "line" (for example AcDbSpline).
+        'polyline' { return $o -in @('acdbpolyline', 'acdb2dpolyline', 'acdb3dpolyline') }
         'text' { return $o -eq 'acdbtext' }
         'mtext' { return $o -eq 'acdbmtext' }
         'point' { return $o -eq 'acdbpoint' }
@@ -2255,13 +2567,22 @@ function Get-DrawSpace {
     }
 }
 
+# AutoCAD 2026 rejects Document.MSpace = $true ("Invalid mode"), so switching
+# between model and paper space must go through TILEMODE (1 = model).
+function Set-ModelSpace {
+    param($Document, [bool]$Model)
+    $value = 0
+    if ($Model) { $value = 1 }
+    try { $null = (Com -TimeoutMs 5000 -Block { $Document.SetVariable('TILEMODE', $value) }).Value } catch { }
+}
+
 function Restore-DrawSpace {
     param($Document, $State)
     if ($null -eq $State -or -not $State.Changed) { return }
     if ($null -ne $State.PreviousLayout) {
         try { $null = Com { $Document.ActiveLayout = $State.PreviousLayout } } catch { }
     }
-    try { $null = Com { $Document.MSpace = [bool]$State.PreviousMSpace } } catch { }
+    Set-ModelSpace -Document $Document -Model ([bool]$State.PreviousMSpace)
 }
 
 function Op-Draw($app, $a) {
@@ -2422,7 +2743,7 @@ function Get-StandardScaleEnum {
 # waiting for input, so CMDACTIVE is checked and Esc is pressed before the
 # error is reported.
 function Invoke-PlotLisp {
-    param($Document, [string]$Code, [int]$TimeoutMs = 180000)
+    param($Document, [string]$Code, [int]$TimeoutMs = 180000, $App = $null)
     $errorText = $null
     $invoke = $null
     try {
@@ -2435,7 +2756,7 @@ function Invoke-PlotLisp {
     if ($null -ne $errorText) {
         try {
             $state = (Com -TimeoutMs 2000 -Block { $Document.GetVariable('CMDACTIVE') }).Value
-            if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 }
+            if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 -App $App }
         } catch { }
         throw $errorText
     }
@@ -2548,7 +2869,9 @@ function Op-File($app, $a) {
             }
             $exists = Test-Path -LiteralPath $path
             if (-not $exists) { throw "AutoCAD reported success but wrote no file at $path" }
-            $bytes = (Get-Item -LiteralPath $path).Length
+            $stable = Wait-FileStable -Path $path
+            if ($null -eq $stable) { throw "AutoCAD reported success but $path is empty or unreadable" }
+            $bytes = [long]$stable.Length
             $fileVersion = ''
             $validDxf = $null
             if ($ext -eq '.dxf') {
@@ -2811,7 +3134,17 @@ function Op-File($app, $a) {
   (t "OK"))
 "@
                 $plotSw = [System.Diagnostics.Stopwatch]::StartNew()
-                $null = Invoke-PlotLisp -Document $doc -Code $code -TimeoutMs 180000
+                # Journal FILEDIA/BACKGROUNDPLOT before the LISP sets them to 0:
+                # when this call is interrupted they stay 0, so the next cad_* call
+                # restores the originals from the journal.
+                $plotVarsBefore = Read-PlotVars -Document $doc
+                Write-PlotVarJournal -Vars $plotVarsBefore
+                try {
+                    $null = Invoke-PlotLisp -Document $doc -Code $code -TimeoutMs 180000 -App $app
+                } finally {
+                    try { $null = Complete-PlotVarJournal -Document $doc -Expected $plotVarsBefore }
+                    catch { Warn ('restoring FILEDIA/BACKGROUNDPLOT failed: ' + $_.Exception.Message) }
+                }
 
                 $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
                 $prevLength = -1
@@ -3119,7 +3452,7 @@ function Op-File($app, $a) {
                 # enumerate it into its entities.
                 if ($layoutName -ieq 'Model') {
                     try { $null = Com { $doc.ActiveLayout = $layoutObject } } catch { }
-                    try { $null = Com { $doc.MSpace = $true } } catch { }
+                    Set-ModelSpace -Document $doc -Model $true
                     $space = $doc.ModelSpace
                 } else {
                     try { $null = Com { $doc.ActiveLayout = $layoutObject } } catch { }
@@ -3171,7 +3504,7 @@ function Op-File($app, $a) {
                 if ($null -ne $previousLayout) {
                     try { $null = Com { $doc.ActiveLayout = $previousLayout } } catch { }
                 }
-                try { $null = Com { $doc.MSpace = $previousSpace } } catch { }
+                Set-ModelSpace -Document $doc -Model ([bool]$previousSpace)
             }
         }
         'list' {
@@ -3331,6 +3664,10 @@ function Op-Preview {
     $upsideArg = $upsideDown
     $areaArg = $areaFlag
 
+    # Journal FILEDIA/BACKGROUNDPLOT before the LISP lowers them; an interrupted
+    # plot leaves them at 0 and the next cad_* call restores them.
+    $plotVarsBefore = Read-PlotVars -Document $doc
+    Write-PlotVarJournal -Vars $plotVarsBefore
     try {
     $code = @"
 (setq *dsh-p-oldf* (getvar "FILEDIA"))
@@ -3376,7 +3713,7 @@ function Op-Preview {
                 $state = (Com -TimeoutMs 2000 -Block { $doc.GetVariable('CMDACTIVE') }).Value
                 if ($null -ne $state -and [int]$state -ne 0) { $busy = $true }
             } catch { $busy = $true }
-            if ($wasPrintJob -or $busy) { $null = Invoke-AcadEsc -Presses 2 -Enter }
+            if ($wasPrintJob -or $busy) { $null = Invoke-AcadEsc -Presses 2 -Enter -App $App }
             throw
         }
 
@@ -3453,6 +3790,11 @@ function Op-Preview {
         elapsedMs       = [int]$sw.ElapsedMilliseconds
     }
     } finally {
+        # The plot LISP restores the variables itself; verify and repair them when
+        # this attempt was interrupted (the journal stays for the next call when
+        # AutoCAD is still too busy to accept a SetVariable).
+        try { $null = Complete-PlotVarJournal -Document $doc -Expected $plotVarsBefore }
+        catch { }
         # The temporary plot is always removed, also when the plot failed or the
         # copy was refused because the target is locked; only a killed worker may
         # leave a %TEMP% file behind.
@@ -3591,18 +3933,18 @@ function Op-Edit {
 
     $origin = [double[]]@(0.0, 0.0, 0.0)
     $displacement = $null
-    if ($null -ne $a.displacement) { $displacement = [double[]](Pt $a.displacement) }
+    if ($null -ne $a.displacement) { $displacement = [double[]](Pt $a.displacement 'displacement') }
     if (($action -eq 'move' -or $action -eq 'copy') -and $null -eq $displacement) { throw 'displacement=[dx,dy] is required for move/copy' }
     $base = [double[]]@(0.0, 0.0, 0.0)
-    if ($null -ne $a.base) { $base = [double[]](Pt $a.base) }
+    if ($null -ne $a.base) { $base = [double[]](Pt $a.base 'base') }
     $angle = 0.0
     if ($null -ne $a.angle) { $angle = [double]$a.angle }
     $factor = 1.0
     if ($null -ne $a.factor) { $factor = [double]$a.factor }
     $p1 = $null
     $p2 = $null
-    if ($null -ne $a.p1) { $p1 = [double[]](Pt $a.p1) }
-    if ($null -ne $a.p2) { $p2 = [double[]](Pt $a.p2) }
+    if ($null -ne $a.p1) { $p1 = [double[]](Pt $a.p1 'p1') }
+    if ($null -ne $a.p2) { $p2 = [double[]](Pt $a.p2 'p2') }
     if ($action -eq 'mirror' -and ($null -eq $p1 -or $null -eq $p2)) { throw 'mirror needs p1 and p2 (two points of the mirror line)' }
     if ($action -eq 'rotate' -and $null -eq $a.angle) { throw 'rotate needs angle (degrees)' }
     if ($action -eq 'scale' -and $null -eq $a.factor) { throw 'scale needs factor' }
@@ -3762,22 +4104,43 @@ function Op-Layer {
         $dumpLayout = 'Model'
         if ($layoutName -and $layoutName -ine 'Model') { $dumpLayout = $layoutName }
         $dump = Get-EntityDump -Document $doc -Layout $dumpLayout
-        $matched = 0
-        $changed = 0
         $dryRun = [bool]$a.dryRun
+        $matchedHandles = New-Object System.Collections.Generic.List[string]
         foreach ($row in $dump.Rows) {
             if ([string]$row[2] -ne $from) { continue }
             if ($null -ne $handles -and $handles.Count -gt 0) {
                 if (-not $handles.Contains([string]$row[1])) { continue }
             }
-            $matched += 1
-            if (-not $dryRun) {
+            $matchedHandles.Add([string]$row[1])
+        }
+        $matched = $matchedHandles.Count
+        # A layer with tens of thousands of entities cannot be migrated inside the
+        # host timeout; cap it (like cad_edit's filter) instead of being killed with
+        # a half-applied change and no result.
+        $moveLimit = 2000
+        if (-not $dryRun -and $matched -gt $moveLimit) {
+            throw ("the layer move matches {0} entities but the limit is {1}; pass handles or split the operation" -f $matched, $moveLimit)
+        }
+        $changed = 0
+        $undoMarked = $false
+        if (-not $dryRun -and $matched -gt 0) {
+            try { $null = (Com -TimeoutMs 5000 -Block { $doc.StartUndoMark() }).Value; $undoMarked = $true }
+            catch { Warn ('undo mark could not be created: ' + $_.Exception.Message) }
+        }
+        try {
+            foreach ($handle in $matchedHandles) {
+                if ($dryRun) { continue }
                 try {
-                    $entity = (Com { $doc.HandleToObject([string]$row[1]) }).Value
+                    $entity = (Com { $doc.HandleToObject([string]$handle) }).Value
                     if ($null -eq $entity) { throw 'handle did not resolve to an entity' }
                     (Com { $entity.Layer = $to }).Value
                     $changed += 1
                 } catch { Warn ('could not move an entity: ' + $_.Exception.Message) }
+            }
+        } finally {
+            if ($undoMarked) {
+                try { $null = (Com -TimeoutMs 5000 -Block { $doc.EndUndoMark() }).Value }
+                catch { Warn ('undo mark could not be closed: ' + $_.Exception.Message) }
             }
         }
         $data.from = $from
@@ -3785,6 +4148,9 @@ function Op-Layer {
         $data.layout = $layoutName
         $data.matched = $matched
         $data.moved = $changed
+        $data.failed = $matched - $changed
+        $data.limit = $moveLimit
+        $data.undoMarked = $undoMarked
         $data.dryRun = $dryRun
         return $data
     }
@@ -4068,7 +4434,23 @@ function Op-Review {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
     $layoutName = 'Model'
-    if ($a.layout) { $layoutName = [string]$a.layout }
+    $requestedLayout = ''
+    if ($null -ne $a.layout -and ([string]$a.layout).Trim()) { $requestedLayout = ([string]$a.layout).Trim() }
+    if ($requestedLayout -and $requestedLayout -ine 'Model') {
+        # Resolve the exact stored name: review.lsp selects entities by the 410
+        # (layout) value with a wcmatch pattern, so the case must match.
+        $available = @(Get-DocumentLayoutNames -Document $doc)
+        $resolved = Find-LayoutName -Requested $requestedLayout -Available $available
+        if ($null -eq $resolved) {
+            foreach ($candidate in $available) {
+                if ([string]$candidate -ieq $requestedLayout) { $resolved = [string]$candidate; break }
+            }
+        }
+        if ($null -eq $resolved) {
+            throw ("layout not found: " + $requestedLayout + ' (available layouts: ' + ($available -join ', ') + ')')
+        }
+        $layoutName = [string]$resolved
+    }
     $reviewScript = Join-Path $PSScriptRoot 'review.lsp'
     if (-not (Test-Path -LiteralPath $reviewScript)) {
         throw ("review.lsp is missing next to cad-worker.ps1: " + $reviewScript + ' (the plugin folder was moved or files were deleted; reinstall dsh-auto-cad)')
@@ -4082,7 +4464,17 @@ function Op-Review {
         $safeOut = $dumpPath.Replace('\', '/').Replace('"', '\"')
         $prelude = '(setq dsh-layout "' + $safeLayout + '" dsh-out "' + $safeOut + '")' + [string][char]10
         $code = $prelude + $body
-        $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 60000
+        try {
+            $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 60000
+        } catch {
+            # review.lsp reports an unknown layout as a LISP error; map it to the
+            # same "layout not found: X" message the other tools use so the host
+            # error classification stays stable.
+            $lispMessage = [string]$_.Exception.Message
+            $layoutError = [regex]::Match($lispMessage, '(?i)layout not found:\s*(.+)$')
+            if ($layoutError.Success) { throw ('layout not found: ' + $layoutError.Groups[1].Value.Trim()) }
+            throw
+        }
         $timing.lispMs = $invoke.elapsedMs
         if (-not (Test-Path -LiteralPath $dumpPath)) { throw 'the review dump file was not written by review.lsp' }
         $clock.Restart()
@@ -4090,6 +4482,7 @@ function Op-Review {
         $entities = New-Object System.Collections.Generic.List[object]
         $layers = New-Object System.Collections.Generic.List[object]
         $meta = [ordered]@{ layout = $layoutName; count = 0 }
+        $hitLimit = $false
         foreach ($line in [System.IO.File]::ReadAllLines($dumpPath, $script:Gbk)) {
             if (-not $line) { continue }
             $fields = $line.Split([char]9)
@@ -4109,7 +4502,7 @@ function Op-Review {
                         })
                 }
                 default {
-                    if ($entities.Count -ge 20000) { continue }
+                    if ($entities.Count -ge 20000) { $hitLimit = $true; continue }
                     $entities.Add([ordered]@{
                             type        = $fields[0]
                             handle      = $fields[1]
@@ -4143,6 +4536,12 @@ function Op-Review {
             layout        = $meta.layout
             count         = $entities.Count
             reportedCount = $meta.count
+            entityLimit   = 20000
+            # Only a row actually dropped by the 20000 entity cap counts as
+            # truncated. reportedCount may legitimately exceed the row count when
+            # review.lsp skips an entity whose entget returned nil, so it must not
+            # be used for this decision.
+            truncated     = $hitLimit
             entities      = $entities
             layers        = $layers
             variables     = $variables
@@ -4168,23 +4567,53 @@ function Find-OpenDocument {
     $wantedBase = [System.IO.Path]::GetFileNameWithoutExtension($wanted)
     $allowLoose = -not ($wanted.Contains('\') -or $wanted.Contains('/'))
     $dc = [int](Com { $App.Documents.Count }).Value
-    $loose = $null
+    # Collect every match: two drawings with the same file name in different
+    # folders both match a bare name, and returning the first one silently plots
+    # / modifies the wrong drawing.
+    $exact = New-Object System.Collections.Generic.List[object]
+    $loose = New-Object System.Collections.Generic.List[object]
     for ($i = 0; $i -lt $dc; $i++) {
         $doc = (Com { $App.Documents.Item($i) }).Value
         $docName = [string](Com { $doc.Name }).Value
         $docPath = ''
         try { $docPath = [string](Com { $doc.FullName }).Value } catch { }
-        if ($docName.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) { return $doc }
-        if ($docPath) {
-            if ($docPath.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) { return $doc }
-            if ($wantedPath -and $docPath.Equals($wantedPath, [System.StringComparison]::OrdinalIgnoreCase)) { return $doc }
+        $isMatch = $false
+        if ($docName.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) { $isMatch = $true }
+        elseif ($docPath) {
+            if ($docPath.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) { $isMatch = $true }
+            elseif ($wantedPath -and $docPath.Equals($wantedPath, [System.StringComparison]::OrdinalIgnoreCase)) { $isMatch = $true }
         }
-        if ($allowLoose -and $null -eq $loose) {
-            if ($docName.Equals($wanted + '.dwg', [System.StringComparison]::OrdinalIgnoreCase)) { $loose = $doc }
-            elseif ([System.IO.Path]::GetFileNameWithoutExtension($docName).Equals($wantedBase, [System.StringComparison]::OrdinalIgnoreCase)) { $loose = $doc }
+        if ($isMatch) { $exact.Add($doc); continue }
+        if ($allowLoose) {
+            if ($docName.Equals($wanted + '.dwg', [System.StringComparison]::OrdinalIgnoreCase) -or
+                ([System.IO.Path]::GetFileNameWithoutExtension($docName).Equals($wantedBase, [System.StringComparison]::OrdinalIgnoreCase))) {
+                $loose.Add($doc)
+            }
         }
     }
-    return $loose
+    if ($exact.Count -eq 1) { return $exact[0] }
+    if ($exact.Count -gt 1) {
+        $paths = @()
+        foreach ($candidate in $exact) {
+            $candidatePath = ''
+            try { $candidatePath = [string](Com { $candidate.FullName }).Value } catch { }
+            if (-not $candidatePath) { try { $candidatePath = [string](Com { $candidate.Name }).Value } catch { } }
+            $paths += $candidatePath
+        }
+        throw ("several open drawings match '" + $wanted + "': " + ($paths -join '; ') + '. Pass the full path to choose one.')
+    }
+    if ($loose.Count -eq 1) { return $loose[0] }
+    if ($loose.Count -gt 1) {
+        $paths = @()
+        foreach ($candidate in $loose) {
+            $candidatePath = ''
+            try { $candidatePath = [string](Com { $candidate.FullName }).Value } catch { }
+            if (-not $candidatePath) { try { $candidatePath = [string](Com { $candidate.Name }).Value } catch { } }
+            $paths += $candidatePath
+        }
+        throw ("several open drawings match '" + $wanted + "': " + ($paths -join '; ') + '. Pass the full path to choose one.')
+    }
+    return $null
 }
 
 function Open-DocumentByPath {
@@ -4246,6 +4675,40 @@ function Get-DocumentExtents {
 
 # The ISO sheet table is shared by batch plotting (which detects the sheet from
 # the extents) and by the plot style op (which sets an explicit A0-A4 paper).
+# INSUNITS describes what one drawing unit means; EXTMIN/EXTMAX are drawing
+# units, not millimetres. A 1:1 plot maps one drawing unit to one paper unit, so
+# an inch drawing needs the sheet picked from inches*25.4 and a plot scale of
+# 25.4:1 to stay physically 1:1.
+function Get-DrawingUnitScale {
+    param($Document)
+    $insunits = -1
+    try { $insunits = [int](Com -TimeoutMs 5000 -Block { $Document.GetVariable('INSUNITS') }).Value } catch { $insunits = -1 }
+    $scale = 1.0
+    $name = 'millimeters'
+    $supported = $true
+    switch ($insunits) {
+        0 { $scale = 1.0; $name = 'unitless' }
+        1 { $scale = 25.4; $name = 'inches' }
+        2 { $scale = 304.8; $name = 'feet' }
+        3 { $scale = 1609344.0; $name = 'miles' }
+        4 { $scale = 1.0; $name = 'millimeters' }
+        5 { $scale = 10.0; $name = 'centimeters' }
+        6 { $scale = 1000.0; $name = 'meters' }
+        7 { $scale = 1000000.0; $name = 'kilometers' }
+        8 { $scale = 0.0000254; $name = 'microinches' }
+        9 { $scale = 0.0254; $name = 'mils' }
+        10 { $scale = 914.4; $name = 'yards' }
+        11 { $scale = 1.0e-7; $name = 'angstroms' }
+        12 { $scale = 1.0e-6; $name = 'nanometers' }
+        13 { $scale = 0.001; $name = 'microns' }
+        14 { $scale = 100.0; $name = 'decimeters' }
+        15 { $scale = 10000.0; $name = 'decameters' }
+        16 { $scale = 100000.0; $name = 'hectometers' }
+        default { $scale = 1.0; $name = 'unknown'; $supported = $false }
+    }
+    return [ordered]@{ insunits = $insunits; name = $name; scaleToMm = $scale; supported = $supported }
+}
+
 function Get-PlotSheetTable {
     return @(
         [ordered]@{ Name = 'A4'; Long = 297.0; Short = 210.0; Media = 'ISO_A4_(210.00_x_297.00_MM)' },
@@ -4260,7 +4723,30 @@ function Get-PlotMediaPlan {
     param([double]$WidthMm, [double]$HeightMm, [string]$Override)
     $sheets = Get-PlotSheetTable
     if ($Override) {
-        return [ordered]@{ Media = $Override; Detected = $null; PlotSheet = $null; TooLarge = $false }
+        # An explicit media is still validated: a sheet smaller than the drawing
+        # silently clips a 1:1 plot, so report it instead of delivering a cut PDF.
+        $overrideSize = Convert-MediaNameToSize $Override
+        if ($null -eq $overrideSize) {
+            return [ordered]@{ Media = $Override; Detected = $null; PlotSheet = $null; TooLarge = $false; TooLargeDetail = '' }
+        }
+        $mediaLong = [math]::Max([double]$overrideSize[0], [double]$overrideSize[1])
+        $mediaShort = [math]::Min([double]$overrideSize[0], [double]$overrideSize[1])
+        $neededLong = [math]::Max($WidthMm, $HeightMm)
+        $neededShort = [math]::Min($WidthMm, $HeightMm)
+        $fits = ($mediaLong -ge $neededLong + 2) -and ($mediaShort -ge $neededShort + 40)
+        $detail = ''
+        if (-not $fits) {
+            $detail = ('the requested media ' + $Override + ' is ' + [math]::Round($mediaLong, 1) + 'x' + [math]::Round($mediaShort, 1) + ' mm but the drawing is ' + [math]::Round($neededLong, 1) + 'x' + [math]::Round($neededShort, 1) + ' mm; a 1:1 plot would be clipped (DWG To PDF also loses about 34 mm on the short edge)')
+        }
+        return [ordered]@{
+            Media          = $Override
+            Detected       = $null
+            PlotSheet      = $null
+            TooLarge       = (-not $fits)
+            TooLargeDetail = $detail
+            MediaWidthMm   = [double]$overrideSize[0]
+            MediaHeightMm  = [double]$overrideSize[1]
+        }
     }
     $neededLong = [math]::Max($WidthMm, $HeightMm)
     $neededShort = [math]::Min($WidthMm, $HeightMm)
@@ -4276,10 +4762,10 @@ function Get-PlotMediaPlan {
         # size up keeps a 1:1 plot of a standard frame entirely inside the
         # printable area, ready for a centered crop.
         if ($sheet.Long -ge $neededLong + 2 -and $sheet.Short -ge $neededShort + 40) {
-            return [ordered]@{ Media = $sheet.Media; Detected = $detected; PlotSheet = $sheet.Name; TooLarge = $false }
+            return [ordered]@{ Media = $sheet.Media; Detected = $detected; PlotSheet = $sheet.Name; TooLarge = $false; TooLargeDetail = '' }
         }
     }
-    return [ordered]@{ Media = ''; Detected = $detected; PlotSheet = $null; TooLarge = $true }
+    return [ordered]@{ Media = ''; Detected = $detected; PlotSheet = $null; TooLarge = $true; TooLargeDetail = '' }
 }
 
 function Get-SafeFileBase([string]$Name) {
@@ -4308,14 +4794,18 @@ function Get-CjkText {
 
 function Get-TitleTagPriority {
     # Tag names from most to least title-like. The caller turns the order into
-    # weights; unknown tags score 0 but remain usable candidates.
+    # weights and accepts an attribute candidate only above a minimum score:
+    # zero-score tags such as BOM "name"/"material"/"design" must never win.
     return @(
         'TITLE',
-        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),  # drawing name
+        (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),  # drawing name (GB title block)
         (Get-CjkText @(0x56FE, 0x540D)),                  # drawing title
+        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),  # sheet name
         'DWGNAME',
         'DWGNO',
-        (Get-CjkText @(0x540D, 0x79F0)),                  # name
+        (Get-CjkText @(0x56FE, 0x6837, 0x4EE3, 0x53F7)),  # drawing number (GB)
+        (Get-CjkText @(0x56FE, 0x53F7)),                  # drawing number
+        (Get-CjkText @(0x540D, 0x79F0)),                  # name (also used by BOM tables)
         'NAME'
     )
 }
@@ -4326,6 +4816,7 @@ function Get-TitleBlockHints {
     return @(
         'TITLE',
         (Get-CjkText @(0x6807, 0x9898)),                  # title
+        (Get-CjkText @(0x6807, 0x9898, 0x680F)),          # title block / title bar
         (Get-CjkText @(0x56FE, 0x6846)),                  # drawing frame
         'FRAME',
         (Get-CjkText @(0x8FB9, 0x6846))                   # border
@@ -4416,6 +4907,7 @@ function Get-BatchPlotTitleInfo {
         titleSource     = ''
         titleTag        = ''
         titleBlock      = ''
+        titleTagMatched = $false
         titleCandidates = @()
     }
     $scan = Invoke-LispCode -Document $Document -Code (Get-TitleScanCode) -TimeoutMs 30000
@@ -4461,26 +4953,50 @@ function Get-BatchPlotTitleInfo {
     $wanted = ([string]$WantedTag).Trim().ToUpperInvariant()
 
     $ranked = New-Object System.Collections.Generic.List[object]
+    # A zero-score attribute (BOM column "name"/"material"/"design" or a random
+    # tag) used to become the title just because some attribute existed. Only
+    # title-like tags above a minimum score are accepted unless the caller asks
+    # for one explicit tag.
+    $minAttrScore = 30
+    $bomBlockHints = @(
+        (Get-CjkText @(0x660E, 0x7EC6, 0x8868)),   # parts list / BOM table
+        (Get-CjkText @(0x8868, 0x683C)),            # table
+        'BOM'
+    )
+    $rankedMatchedTag = $false
     foreach ($row in $attrRows) {
         $tagUpper = ([string]$row.tag).Trim().ToUpperInvariant()
         if ($wanted -and $tagUpper -ne $wanted) { continue }
+        if ($wanted) { $rankedMatchedTag = $true }
+        $blockUpper = ([string]$row.block).ToUpperInvariant()
+        if (-not $wanted) {
+            $fromBom = $false
+            foreach ($bomHint in $bomBlockHints) {
+                if ($blockUpper.Contains($bomHint)) { $fromBom = $true; break }
+            }
+            if ($fromBom) { continue }
+        }
         $score = 0
         if ($weightByTag.ContainsKey($tagUpper)) { $score = [int]$weightByTag[$tagUpper] }
-        $blockUpper = ([string]$row.block).ToUpperInvariant()
         foreach ($hint in $hints) {
-            if ($blockUpper.Contains($hint)) { $score += 5; break }
+            if ($blockUpper.Contains($hint)) { $score += 20; break }
         }
+        if (-not $wanted -and $score -lt $minAttrScore) { continue }
         $ranked.Add([ordered]@{
             block = [string]$row.block; tag = [string]$row.tag; value = [string]$row.value
             score = $score; source = 'block-attr'
         })
     }
+    $info['titleTagMatched'] = $rankedMatchedTag
+    if ($wanted -and -not $rankedMatchedTag) {
+        Warn ("titleTag '" + [string]$WantedTag + "' did not match any block attribute; falling back to the text heuristic")
+    }
 
     # Heuristic TEXT/MTEXT candidates: prefer values near a title label and
     # title-like words; ignore field labels, dimensions and pure numbers.
-    # If the title block exposes attributes, those are authoritative and the
-    # text heuristic is skipped.
-    if ($attrRows.Count -eq 0) {
+    # When no acceptable block attribute was found (no attributes at all, only
+    # BOM-ish ones, or an unmatched titleTag) the line+text heuristic is used.
+    if ($ranked.Count -eq 0) {
     $titleLabelList = @(
         (Get-CjkText @(0x56FE, 0x540D)),
         (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),
@@ -4646,7 +5162,11 @@ function Op-BatchPlot {
     $failures = New-Object System.Collections.Generic.List[object]
     $openedDocs = New-Object System.Collections.Generic.List[object]
     $tempRoot = Join-Path $env:TEMP ('dsh-cad-batch-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    # Every temporary plot copy is tracked for cleanup: copies next to the source
+    # drawings keep relative xrefs resolvable and must be removed afterwards.
+    $plotCopies = New-Object System.Collections.Generic.List[object]
     $usedNames = @{}
+    $unitWarnings = @{}
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
     foreach ($request in $requests) {
@@ -4692,15 +5212,37 @@ function Op-BatchPlot {
                 $temporaryCopy = $true
             }
             if ($temporaryCopy) {
-                if (-not (Test-Path -LiteralPath $tempRoot)) { New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null }
+                # The copy lives next to the source DWG first: AutoCAD resolves
+                # relative xrefs/images against the drawing folder, so a %TEMP%
+                # copy silently loses them. TEMP is only the fallback.
+                $copyPath = ''
+                $copySameDir = $false
+                $sourceDir = ''
+                try { $sourceDir = [System.IO.Path]::GetDirectoryName($requestedPath) } catch { $sourceDir = '' }
                 $copyBase = Get-SafeFileBase $displayName
-                $copyPath = Join-Path $tempRoot ($copyBase + '.dwg')
-                $copyIndex = 2
-                while (Test-Path -LiteralPath $copyPath) {
-                    $copyPath = Join-Path $tempRoot ($copyBase + '-' + $copyIndex + '.dwg')
-                    $copyIndex += 1
+                $uniqueBase = 'dsh-batch-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+                if ($sourceDir) {
+                    try {
+                        $candidate = Join-Path $sourceDir ($uniqueBase + '.dwg')
+                        Copy-Item -LiteralPath $requestedPath -Destination $candidate -Force -ErrorAction Stop
+                        $copyPath = $candidate
+                        $copySameDir = $true
+                    } catch {
+                        Warn ('the drawing folder is not writable, so the temporary plot copy goes to TEMP (relative xrefs may not resolve): ' + $_.Exception.Message)
+                        $copyPath = ''
+                    }
                 }
-                Copy-Item -LiteralPath $requestedPath -Destination $copyPath -Force
+                if (-not $copyPath) {
+                    if (-not (Test-Path -LiteralPath $tempRoot)) { New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null }
+                    $copyPath = Join-Path $tempRoot ($copyBase + '.dwg')
+                    $copyIndex = 2
+                    while (Test-Path -LiteralPath $copyPath) {
+                        $copyPath = Join-Path $tempRoot ($copyBase + '-' + $copyIndex + '.dwg')
+                        $copyIndex += 1
+                    }
+                    Copy-Item -LiteralPath $requestedPath -Destination $copyPath -Force
+                }
+                $plotCopies.Add([ordered]@{ path = $copyPath; sameDir = $copySameDir })
                 $opened = Open-DocumentByPath -App $App -Path $copyPath
                 $doc = $opened.Document
                 $openedByTool = $opened.Opened
@@ -4709,12 +5251,32 @@ function Op-BatchPlot {
             $null = Com { $App.ActiveDocument = $doc }
             $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
             $extents = Get-DocumentExtents -Document $doc
-            $plan = Get-PlotMediaPlan -WidthMm $extents.widthMm -HeightMm $extents.heightMm -Override ([string]$a.media)
+            # EXTMIN/EXTMAX are drawing units. Convert them to millimetres for the
+            # sheet choice and plot at scaleToMm:1 so an inch/metre drawing is not
+            # delivered 25.4x / 1000x too small.
+            $units = Get-DrawingUnitScale -Document $doc
+            if (-not $units.supported -and -not $unitWarnings.ContainsKey([string]$units.insunits)) {
+                $unitWarnings[[string]$units.insunits] = $true
+                Warn ('drawing unit INSUNITS=' + [string]$units.insunits + ' is not a linear unit; the extents are treated as millimetres for the sheet choice')
+            }
+            $unitScale = [double]$units.scaleToMm
+            $widthMm = [double]$extents.widthMm * $unitScale
+            $heightMm = [double]$extents.heightMm * $unitScale
+            $plotScaleText = '1:1'
+            $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+            if ([math]::Abs($unitScale - 1.0) -gt 1.0e-9) {
+                $plotScaleText = $unitScale.ToString('0.############', $invariant) + ':1'
+            }
+            $plan = Get-PlotMediaPlan -WidthMm $widthMm -HeightMm $heightMm -Override ([string]$a.media)
             if ($plan.TooLarge) {
-                throw ("the drawing is larger than an A0 sheet (" + [math]::Round($extents.widthMm, 1) + "x" + [math]::Round($extents.heightMm, 1) + " mm), so a 1:1 plot cannot fit any standard sheet")
+                $detail = [string]$plan.TooLargeDetail
+                if (-not $detail) {
+                    $detail = ('the drawing is larger than an A0 sheet (' + [math]::Round($widthMm, 1) + 'x' + [math]::Round($heightMm, 1) + ' mm at 1:1), so no standard sheet fits')
+                }
+                throw ($detail + '; use a smaller scale or cad_file export_pdf with an explicit paperSize')
             }
             $orientation = '_L'
-            if ($extents.heightMm -gt $extents.widthMm) { $orientation = '_P' }
+            if ($heightMm -gt $widthMm) { $orientation = '_P' }
             $drawingName = $displayName
             if (-not $drawingName) { $drawingName = [string](Com { $doc.Name }).Value }
             $base = Get-SafeFileBase $drawingName
@@ -4732,12 +5294,16 @@ function Op-BatchPlot {
             $savedBefore = $true
             try { $savedBefore = [bool](Com { $doc.Saved }).Value } catch { }
             $plotSw = [System.Diagnostics.Stopwatch]::StartNew()
+            # Journal FILEDIA/BACKGROUNDPLOT before the LISP lowers them; if this
+            # drawing is interrupted they stay 0 until the next cad_* call.
+            $plotVarsBefore = Read-PlotVars -Document $doc
+            Write-PlotVarJournal -Vars $plotVarsBefore
             $code = @"
 (setq *dsh-bp-oldf* (getvar "FILEDIA"))
 (setq *dsh-bp-oldb* (getvar "BACKGROUNDPLOT"))
 (setvar "FILEDIA" 0)
 (setvar "BACKGROUNDPLOT" 0)
-(setq *dsh-bp-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" "_Y" "$escapedLayout" "DWG To PDF.pc3" "$escapedMedia" "_M" "$orientation" "_N" "_E" "1:1" "_C" "_Y" "." "_N" "_A" "$escapedBase" "_N" "_Y"))))
+(setq *dsh-bp-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" "_Y" "$escapedLayout" "DWG To PDF.pc3" "$escapedMedia" "_M" "$orientation" "_N" "_E" "$plotScaleText" "_C" "_Y" "." "_N" "_A" "$escapedBase" "_N" "_Y"))))
 (setvar "FILEDIA" *dsh-bp-oldf*)
 (setvar "BACKGROUNDPLOT" *dsh-bp-oldb*)
 (if (vl-catch-all-error-p *dsh-bp-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-bp-r*)) "OK")
@@ -4750,9 +5316,14 @@ function Op-BatchPlot {
             } catch {
                 try {
                     $state = (Com -TimeoutMs 2000 -Block { $doc.GetVariable('CMDACTIVE') }).Value
-                    if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 }
+                    if ($null -ne $state -and [int]$state -ne 0) { $null = Invoke-AcadEsc -Presses 2 -App $App }
                 } catch { }
                 throw
+            } finally {
+                # The LISP restores the variables itself when it runs to the end;
+                # repair them here when this drawing was interrupted so the next
+                # drawing in the batch starts from the original values.
+                try { $null = Complete-PlotVarJournal -Document $doc -Expected $plotVarsBefore } catch { }
             }
             $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
             $prevLength = -1
@@ -4831,15 +5402,18 @@ function Op-BatchPlot {
                     path            = $(if ($sourcePath) { $sourcePath } else { [string](Com { $doc.FullName }).Value })
                     pdfPath         = $pdfPath
                     bytes           = (Get-Item -LiteralPath $pdfPath).Length
-                    widthMm         = [math]::Round($extents.widthMm, 3)
-                    heightMm        = [math]::Round($extents.heightMm, 3)
+                    widthMm         = [math]::Round($widthMm, 3)
+                    heightMm        = [math]::Round($heightMm, 3)
+                    drawingWidthMm  = [math]::Round($extents.widthMm, 3)
+                    drawingHeightMm = [math]::Round($extents.heightMm, 3)
+                    units           = $units
                     min             = $extents.min
                     max             = $extents.max
                     sheet           = $plan.Detected
                     plotSheet       = $plan.PlotSheet
                     media           = $plan.Media
                     orientation     = $orientation
-                    scale           = '1:1'
+                    scale           = $plotScaleText
                     drawingModified = (-not $temporaryCopy -and $savedBefore -and -not $savedAfter)
                     temporaryCopy   = $temporaryCopy
                     sourceUntouched = $temporaryCopy
@@ -4897,6 +5471,18 @@ function Op-BatchPlot {
             Warn ('could not close a drawing opened for plotting: ' + $_.Exception.Message)
         }
         Start-Sleep -Milliseconds 300
+    }
+    # Remove the temporary plot copies. The same-folder copies are what keeps
+    # relative xrefs resolvable; they carry a dsh-batch-<hex> name, so no user
+    # file can be hit by this cleanup.
+    foreach ($copyInfo in $plotCopies) {
+        $copyFile = [string]$copyInfo.path
+        if (-not $copyFile) { continue }
+        $copySw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($copySw.ElapsedMilliseconds -lt 8000 -and (Test-Path -LiteralPath $copyFile)) {
+            try { Remove-Item -LiteralPath $copyFile -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
+        }
+        if (Test-Path -LiteralPath $copyFile) { Warn ('could not remove the temporary plot copy ' + $copyFile + '; delete it manually') }
     }
     if (Test-Path -LiteralPath $tempRoot) {
         Start-Sleep -Milliseconds 500
@@ -5276,7 +5862,16 @@ function Op-PlotStyle {
                         try { $doc = Get-AcadDocument -App $App } catch { $doc = $null }
                     }
                     if ($null -eq $doc) { throw ('could not activate ' + $fullPath) }
-                    if ($openedByTool) { $openedDocs.Add($doc) }
+                    if ($openedByTool) {
+                        # Remember the name at open time: reading .Name from a document
+                        # that is no longer active can fail later and used to report
+                        # an empty leftOpen entry.
+                        $openedDocs.Add([pscustomobject]@{
+                                Document = $doc
+                                Name     = [System.IO.Path]::GetFileName($fullPath)
+                                FullName = $fullPath
+                            })
+                    }
                 }
             }
             if ($null -eq $doc) { throw ('could not resolve a drawing for ' + $target) }
@@ -5453,9 +6048,10 @@ function Op-PlotStyle {
     if ($null -ne $previousDoc) {
         try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { Warn ('could not restore the active drawing: ' + $_.Exception.Message) }
     }
-    foreach ($openedDoc in $openedDocs) {
+    foreach ($openedRecord in $openedDocs) {
+        $openedDoc = $openedRecord.Document
         try {
-            $openedName = [string](Com { $openedDoc.Name }).Value
+            $openedName = [string]$openedRecord.Name
             $null = (Com -TimeoutMs 15000 -Block { $openedDoc.Close($false) }).Value
             $closed += $openedName
         } catch {
@@ -5891,24 +6487,88 @@ function Op-Selftest {
 
 # --------------------------------------------------------------- frame drawing
 
+# One LISP pass over every layout (attributes + TEXT/MTEXT) decides whether the
+# drawing already carries a title block. This replaces a per-entity COM scan that
+# only looked at model-space TEXT/MTEXT and therefore missed attribute-block
+# title bars and paper-space frames (and cost two COM calls per entity).
+function Test-ExistingTitleBlock {
+    param($Document)
+    $result = [ordered]@{ detected = $false; method = ''; scanned = 0; truncated = $false; scannedOk = $true; reason = '' }
+    $scan = $null
+    try { $scan = Invoke-LispCode -Document $Document -Code (Get-TitleScanCode) -TimeoutMs 30000 }
+    catch {
+        $result.scannedOk = $false
+        $result.reason = $_.Exception.Message
+        return $result
+    }
+    $attrLabels = @(
+        'TITLE',
+        (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x56FE, 0x540D)),
+        (Get-CjkText @(0x56FE, 0x53F7)),
+        (Get-CjkText @(0x56FE, 0x6837, 0x4EE3, 0x53F7)),
+        'DWGNO',
+        'DWGNAME'
+    )
+    $labelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($label in $attrLabels) { $null = $labelSet.Add($label) }
+    $textLabels = @(
+        (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),
+        (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0))
+    )
+    $hints = @(Get-TitleBlockHints | ForEach-Object { ([string]$_).Trim().ToUpperInvariant() })
+    $blockAttrCounts = @{}
+    $blockNames = @{}
+    $limit = 20000
+    foreach ($line in ([string]$scan.result -split "`n")) {
+        $result.scanned += 1
+        if ($result.scanned -gt $limit) { $result.truncated = $true; break }
+        $entry = $line.TrimEnd("`r")
+        if (-not $entry) { continue }
+        $parts = $entry.Split("`t")
+        if ($parts.Count -ge 5 -and $parts[0] -eq 'A') {
+            $block = [string]$parts[2]
+            $tag = ([string]$parts[3]).Trim()
+            if ($labelSet.Contains($tag)) {
+                $result.detected = $true
+                $result.method = 'attribute'
+                return $result
+            }
+            $blockNames[$block] = $true
+            $blockAttrCounts[$block] = 1 + [int]$blockAttrCounts[$block]
+        } elseif ($parts.Count -ge 8 -and $parts[0] -eq 'T') {
+            $text = [string]$parts[4]
+            foreach ($label in $textLabels) {
+                if ($text.Contains($label)) {
+                    $result.detected = $true
+                    $result.method = 'text'
+                    return $result
+                }
+            }
+        }
+    }
+    # A block whose name looks like a title block/frame and that carries at least
+    # three attributes is treated as an existing title block too.
+    foreach ($block in @($blockNames.Keys)) {
+        $upper = ([string]$block).ToUpperInvariant()
+        foreach ($hint in $hints) {
+            if ($upper.Contains($hint) -and [int]$blockAttrCounts[[string]$block] -ge 3) {
+                $result.detected = $true
+                $result.method = 'attribute-block'
+                return $result
+            }
+        }
+    }
+    return $result
+}
+
 function Op-Frame {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
-    # The title block uses Chinese labels; make sure the GB SHX style exists
-    # (the bundled templates already carry it, but cad_frame can run on a blank
-    # drawing that only has Standard / txt.shx).
-    try {
-        $gbStyle = (Com { $doc.TextStyles.Item('GB') }).Value
-    } catch {
-        $gbStyle = $null
-    }
-    if ($null -eq $gbStyle) {
-        try {
-            $gbStyle = (Com { $doc.TextStyles.Add('GB') }).Value
-            try { (Com { $gbStyle.FontFile = 'gbenor.shx' }).Value } catch { }
-            try { (Com { $gbStyle.BigFontFile = 'gbcbig.shx' }).Value } catch { }
-        } catch { Warn ('could not create GB text style: ' + $_.Exception.Message) }
-    }
+    # The GB text style is created only AFTER the existing-title-block check, so a
+    # skipped call does not modify the drawing (it used to add a style and a
+    # backup even when it then returned skipped:true).
     $paperKey = ([string]$a.paper).Trim().ToUpperInvariant()
     if (-not $paperKey) { $paperKey = 'A3' }
     $sizes = @{
@@ -6094,52 +6754,62 @@ function Op-Frame {
 
     $created = 0
     $failed = 0
-    # Snapshot the saved DWG before the frame geometry is added.
     $backup = $null
+    $styleCreated = $false
+    $detection = [ordered]@{ detected = $false; method = ''; scanned = 0; truncated = $false; scannedOk = $true; reason = '' }
+    # A drawing created from one of the bundled GB templates already has this
+    # frame/title block. Do not stack a second one unless explicitly forced.
+    # The check runs BEFORE the GB style and the backup are created: a skipped
+    # call used to add a text style and a snapshot while reporting skipped:true.
+    if ($titleBlock -and -not [bool]$a.force) {
+        $detection = Test-ExistingTitleBlock -Document $doc
+        if ($detection.detected) {
+            return [ordered]@{
+                paper           = $paperKey
+                landscape       = $landscape
+                widthMm         = [math]::Round($paperWidth * $factor, 3)
+                heightMm        = [math]::Round($paperHeight * $factor, 3)
+                scale           = $scaleText
+                factor          = $factor
+                insertion       = @($x0, $y0)
+                created         = 0
+                failed          = 0
+                titleBlock      = $titleBlock
+                skipped         = $true
+                reason          = 'existing-title-block'
+                detection       = $detection.method
+                drawingModified = $false
+                styleCreated    = $false
+                backup          = $null
+                hint            = 'an existing title block was detected; the frame was not drawn again. Pass force=true to add another copy.'
+            }
+        }
+        if (-not $detection.scannedOk) {
+            Warn ('could not check for an existing title block (' + [string]$detection.reason + '); a frame will be added - pass force=true to acknowledge that')
+        } elseif ($detection.truncated) {
+            Warn 'the existing-title-block check stopped after 20000 scan rows; a frame will be added'
+        }
+    }
+    # The GB style is created only when a frame is really drawn.
+    try {
+        $gbStyle = (Com { $doc.TextStyles.Item('GB') }).Value
+    } catch {
+        $gbStyle = $null
+    }
+    if ($null -eq $gbStyle) {
+        try {
+            $gbStyle = (Com { $doc.TextStyles.Add('GB') }).Value
+            try { (Com { $gbStyle.FontFile = 'gbenor.shx' }).Value } catch { }
+            try { (Com { $gbStyle.BigFontFile = 'gbcbig.shx' }).Value } catch { }
+            $styleCreated = $true
+        } catch { Warn ('could not create GB text style: ' + $_.Exception.Message) }
+    }
+    # Snapshot the saved DWG before the frame geometry is added.
     if ($a.backupDir) {
         try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
         catch { throw ('backup failed, write aborted: backup before frame: ' + $_.Exception.Message) }
     }
     $space = $doc.ModelSpace
-    # A drawing created from one of the bundled GB templates already has this
-    # frame/title block. Do not stack a second one unless explicitly forced.
-    if ($titleBlock -and -not [bool]$a.force) {
-        $titleChecks = @(
-            (Get-CjkText @(0x56FE, 0x6837, 0x540D, 0x79F0)),
-            (Get-CjkText @(0x56FE, 0x7EB8, 0x540D, 0x79F0))
-        )
-        $existingTitle = $false
-        try {
-            $spaceCount = [int](Com { $space.Count }).Value
-            for ($i = 0; $i -lt $spaceCount -and -not $existingTitle; $i++) {
-                $entity = (Com { $space.Item($i) }).Value
-                $objectName = [string](Com { $entity.ObjectName }).Value
-                if ($objectName -notmatch 'Text$' -and $objectName -notmatch 'MText$') { continue }
-                $text = [string](Com { $entity.TextString }).Value
-                foreach ($check in $titleChecks) {
-                    if ($text.Contains($check)) { $existingTitle = $true; break }
-                }
-            }
-        } catch { Warn ('existing title block detection: ' + $_.Exception.Message) }
-        if ($existingTitle) {
-            return [ordered]@{
-                paper      = $paperKey
-                landscape  = $landscape
-                widthMm    = [math]::Round($paperWidth * $factor, 3)
-                heightMm   = [math]::Round($paperHeight * $factor, 3)
-                scale      = $scaleText
-                factor     = $factor
-                insertion  = @($x0, $y0)
-                created    = 0
-                failed     = 0
-                titleBlock = $titleBlock
-                skipped    = $true
-                reason     = 'existing-title-block'
-                hint       = 'an existing title block was detected; the frame was not drawn again. Pass force=true to add another copy.'
-                backup     = $backup
-            }
-        }
-    }
     foreach ($line in $lines) {
         try {
             $lx1 = [double]$line.x1
@@ -6190,18 +6860,20 @@ function Op-Frame {
 
     $scaleValue = $scaleText
     return [ordered]@{
-        paper      = $paperKey
-        landscape  = $landscape
-        widthMm    = [math]::Round($paperWidth * $factor, 3)
-        heightMm   = [math]::Round($paperHeight * $factor, 3)
-        scale      = $scaleValue
-        factor     = $factor
-        insertion  = @($x0, $y0)
-        created    = $created
-        failed     = $failed
-        titleBlock = $titleBlock
-        layers     = @('FRAME', 'TEXT')
-        backup     = $backup
+        paper        = $paperKey
+        landscape    = $landscape
+        widthMm      = [math]::Round($paperWidth * $factor, 3)
+        heightMm     = [math]::Round($paperHeight * $factor, 3)
+        scale        = $scaleValue
+        factor       = $factor
+        insertion    = @($x0, $y0)
+        created      = $created
+        failed       = $failed
+        titleBlock   = $titleBlock
+        layers       = @('FRAME', 'TEXT')
+        detection    = $detection.method
+        styleCreated = $styleCreated
+        backup       = $backup
     }
 }
 
@@ -6281,11 +6953,14 @@ function Get-LayoutReview {
     $null = Wait-ModelSpace -Document $Document -TimeoutMs 5000
     $dump = Op-Review -App $App -a ([pscustomobject]@{ layout = $Name })
     return [ordered]@{
-        path      = $SourcePath
-        count     = $dump.count
-        entities  = $dump.entities
-        layers    = $dump.layers
-        variables = $dump.variables
+        path          = $SourcePath
+        count         = $dump.count
+        reportedCount = $dump.reportedCount
+        truncated     = $dump.truncated
+        entityLimit   = $dump.entityLimit
+        entities      = $dump.entities
+        layers        = $dump.layers
+        variables     = $dump.variables
     }
 }
 
@@ -6387,11 +7062,29 @@ function Op-Diff {
             before = @($available['before'])
             after  = @($available['after'])
         }
+        # A review keeps only the first 20000 entities per layout. When either
+        # side is truncated the comparison is incomplete; say so at the top level
+        # so the host can warn instead of reporting "no differences".
+        $anyTruncated = $false
+        $maxReportedCount = 0
+        foreach ($layoutName in $layoutNames) {
+            foreach ($key in @('before', 'after')) {
+                $review = $sideReviews[$key][[string]$layoutName]
+                if ($null -eq $review) { continue }
+                if ([bool]$review.truncated) { $anyTruncated = $true }
+                if ($null -ne $review.reportedCount -and [int]$review.reportedCount -gt $maxReportedCount) { $maxReportedCount = [int]$review.reportedCount }
+            }
+        }
+        if ($anyTruncated) {
+            Warn ('the drawing has more than 20000 entities in some layout, so the comparison only covers the first 20000; differences beyond that limit are not reported')
+        }
         if ($allLayouts) {
             return [ordered]@{
                 layout           = 'all'
                 availableLayouts = $availablePayload
                 layouts          = $layoutEntries
+                truncated        = $anyTruncated
+                reportedCount    = $maxReportedCount
                 elapsedMs        = [int]$clock.ElapsedMilliseconds
             }
         }
@@ -6401,6 +7094,8 @@ function Op-Diff {
             before           = $single['before']
             after            = $single['after']
             availableLayouts = $availablePayload
+            truncated        = $anyTruncated
+            reportedCount    = $maxReportedCount
             elapsedMs        = [int]$clock.ElapsedMilliseconds
         }
     } finally {
@@ -6558,6 +7253,36 @@ function Op-DiffMark {
 
 # --------------------------------------------------------------- layouts
 
+# ISO media names in both orientations, shared by layout create and viewport.
+function Get-PlotMediaNames {
+    return [ordered]@{
+        landscape = [ordered]@{
+            'A0' = 'ISO_A0_(1189.00_x_841.00_MM)'
+            'A1' = 'ISO_A1_(841.00_x_594.00_MM)'
+            'A2' = 'ISO_A2_(594.00_x_420.00_MM)'
+            'A3' = 'ISO_A3_(420.00_x_297.00_MM)'
+            'A4' = 'ISO_A4_(297.00_x_210.00_MM)'
+        }
+        portrait  = [ordered]@{
+            'A0' = 'ISO_A0_(841.00_x_1189.00_MM)'
+            'A1' = 'ISO_A1_(594.00_x_841.00_MM)'
+            'A2' = 'ISO_A2_(420.00_x_594.00_MM)'
+            'A3' = 'ISO_A3_(297.00_x_420.00_MM)'
+            'A4' = 'ISO_A4_(210.00_x_297.00_MM)'
+        }
+    }
+}
+
+# "ISO_A3_(420.00_x_297.00_MM)" -> @(420.0, 297.0); $null when the name does not
+# carry the size (a custom or device-defined media).
+function Convert-MediaNameToSize {
+    param([string]$MediaName)
+    if (-not $MediaName) { return $null }
+    $match = [regex]::Match([string]$MediaName, '\(([0-9.]+)_x_([0-9.]+)_(?:MM|Pixels)\)')
+    if (-not $match.Success) { return $null }
+    return @([double]$match.Groups[1].Value, [double]$match.Groups[2].Value)
+}
+
 function Op-Layout {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
@@ -6595,6 +7320,7 @@ function Op-Layout {
     if ($action -eq 'create') {
         $paperKey = ([string]$a.paper).Trim().ToUpperInvariant()
         if (-not $paperKey) { $paperKey = 'A3' }
+        # Landscape long/short edges (A4 portrait is the documented default).
         $paperSizes = @{
             'A0' = @(1189.0, 841.0)
             'A1' = @(841.0, 594.0)
@@ -6603,13 +7329,11 @@ function Op-Layout {
             'A4' = @(297.0, 210.0)
         }
         if (-not $paperSizes.ContainsKey($paperKey)) { throw "unknown paper '$paperKey' (use A0, A1, A2, A3 or A4)" }
-        $mediaNames = @{
-            'A0' = 'ISO_A0_(1189.00_x_841.00_MM)'
-            'A1' = 'ISO_A1_(841.00_x_594.00_MM)'
-            'A2' = 'ISO_A2_(594.00_x_420.00_MM)'
-            'A3' = 'ISO_A3_(420.00_x_297.00_MM)'
-            'A4' = 'ISO_A4_(297.00_x_210.00_MM)'
-        }
+        $mediaNames = Get-PlotMediaNames
+        $landscape = ($paperKey -ne 'A4')
+        if ($null -ne $a.landscape) { $landscape = [bool]$a.landscape }
+        $mediaName = [string]$mediaNames.landscape[$paperKey]
+        if (-not $landscape) { $mediaName = [string]$mediaNames.portrait[$paperKey] }
         $name = [string]$a.name
         if (-not $name) { $name = 'CAD-' + $paperKey }
         $existing = $null
@@ -6619,55 +7343,98 @@ function Op-Layout {
         $null = Com { $layout.ConfigName = 'DWG To PDF.pc3' }
         try { $null = Com { $layout.RefreshPlotDeviceInfo() } } catch { }
         $null = Com { $layout.PaperUnits = 1 }
-        $null = Com { $layout.CanonicalMediaName = $mediaNames[$paperKey] }
+        # The orientation has to land in the canonical media name itself: swapping
+        # the returned numbers only used to make the report claim portrait while
+        # the real layout stayed landscape (H8).
+        try { $null = Com { $layout.CanonicalMediaName = $mediaName } }
+        catch {
+            throw ("could not set the paper size of layout '" + $name + "' to '" + $mediaName + "': " + $_.Exception.Message + ' (check that the DWG To PDF.pc3 plotter and that media name exist on this machine)')
+        }
         try { $null = Com { $layout.PlotType = 5 } } catch { Warn ('layout plot type: ' + $_.Exception.Message) }
         try { $null = Com { $layout.PlotRotation = 0 } } catch { }
         try { $doc.ActiveLayout = $layout } catch { Warn ('activate layout: ' + $_.Exception.Message) }
         try { $doc.MSpace = $false } catch { }
+        # Read the real direction back instead of trusting the request. The plot
+        # device may need a moment to publish the canonical media name after
+        # ConfigName/media changes, so retry briefly before reporting an empty one.
         $usedMedia = ''
-        try { $usedMedia = [string](Com { $layout.CanonicalMediaName }).Value } catch { }
-        $width = [double]$paperSizes[$paperKey][0]
-        $height = [double]$paperSizes[$paperKey][1]
-        $landscape = $true
-        if ($null -ne $a.landscape) { $landscape = [bool]$a.landscape }
-        if (-not $landscape) { $swap = $width; $width = $height; $height = $swap }
+        $mediaSw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($mediaSw.ElapsedMilliseconds -lt 2500) {
+            try { $usedMedia = [string](Com { $layout.CanonicalMediaName }).Value } catch { $usedMedia = '' }
+            if ($usedMedia) { break }
+            try { $null = (Com { $layout.RefreshPlotDeviceInfo() }).Value } catch { }
+            Start-Sleep -Milliseconds 150
+        }
+        if (-not $usedMedia) { throw ("could not read the paper size of layout '" + $name + "' back from AutoCAD (media name is empty); the plot device may not be ready, retry once AutoCAD finished loading") }
+        $usedSize = Convert-MediaNameToSize $usedMedia
+        $width = 0.0
+        $height = 0.0
+        if ($null -ne $usedSize) {
+            $width = [double]$usedSize[0]
+            $height = [double]$usedSize[1]
+        } else {
+            if ($landscape) { $width = [double]$paperSizes[$paperKey][0]; $height = [double]$paperSizes[$paperKey][1] }
+            else { $width = [double]$paperSizes[$paperKey][1]; $height = [double]$paperSizes[$paperKey][0] }
+            Warn ('could not read the paper size back from layout ' + $name + ' (media: ' + $usedMedia + '); reporting the requested size')
+        }
+        $actualLandscape = ($width -ge $height)
+        if ($actualLandscape -ne $landscape) {
+            Warn ('layout ' + $name + ' uses media ' + $usedMedia + ', which is not the requested direction')
+        }
         return [ordered]@{
-            action    = 'create'
-            name      = $name
-            paper     = $paperKey
-            media     = $usedMedia
-            widthMm   = $width
-            heightMm  = $height
-            landscape = $landscape
+            action             = 'create'
+            name               = $name
+            paper              = $paperKey
+            media              = $usedMedia
+            widthMm            = $width
+            heightMm           = $height
+            landscape          = $actualLandscape
+            orientation        = $(if ($actualLandscape) { 'landscape' } else { 'portrait' })
+            requestedLandscape = $landscape
         }
     }
 
     if ($action -eq 'viewport') {
         $layoutName = [string]$a.layout
         if (-not $layoutName) { $layoutName = [string](Com { $doc.ActiveLayout.Name }).Value }
-        $layout = (Com { $doc.Layouts.Item($layoutName) }).Value
+        $layout = $null
+        try { $layout = (Com { $doc.Layouts.Item($layoutName) }).Value } catch { $layout = $null }
+        if ($null -eq $layout) { throw ("layout not found: " + $layoutName) }
         $null = Com { $doc.ActiveLayout = $layout }
         $null = Com { $doc.MSpace = $false }
         try { $null = Com { $layout.PaperUnits = 1 } } catch { }
+        # The layout's OWN media defines the sheet size. The host no longer injects
+        # A3 for a viewport, and the old 420x297 default silently shrank the
+        # viewport on A0/A1/A2/A4 layouts (H19).
         $media = ''
-        try { $media = [string](Com { $layout.CanonicalMediaName }).Value } catch { }
-        $paperWidth = 420.0
-        $paperHeight = 297.0
-        $match = [regex]::Match($media, '\(([0-9.]+)_x_([0-9.]+)_MM\)')
-        if ($match.Success) {
-            $paperWidth = [double]$match.Groups[1].Value
-            $paperHeight = [double]$match.Groups[2].Value
+        try { $media = [string](Com { $layout.CanonicalMediaName }).Value } catch { $media = '' }
+        $paperSize = Convert-MediaNameToSize $media
+        if ($null -eq $paperSize) {
+            try {
+                $plotSettings = Get-LayoutPlotSettings -Layout $layout
+                $media = [string]$plotSettings.canonicalMediaName
+                $paperSize = Convert-MediaNameToSize $media
+            } catch { }
         }
+        if ($null -eq $paperSize) {
+            throw ("could not determine the paper size of layout '" + $layoutName + "' from its media name ('" + $media + "'); pass paper=A3 (or the real paper size) explicitly")
+        }
+        $paperWidth = [double]$paperSize[0]
+        $paperHeight = [double]$paperSize[1]
         if ($null -ne $a.paper) {
             $paperKey = ([string]$a.paper).Trim().ToUpperInvariant()
             $paperSizes = @{ 'A0' = @(1189.0, 841.0); 'A1' = @(841.0, 594.0); 'A2' = @(594.0, 420.0); 'A3' = @(420.0, 297.0); 'A4' = @(297.0, 210.0) }
-            if ($paperSizes.ContainsKey($paperKey)) {
-                $paperWidth = [double]$paperSizes[$paperKey][0]
-                $paperHeight = [double]$paperSizes[$paperKey][1]
-            }
+            if (-not $paperSizes.ContainsKey($paperKey)) { throw ("unknown paper '" + $paperKey + "' (use A0, A1, A2, A3 or A4)") }
+            # Keep the layout's own orientation: a portrait layout must not get
+            # landscape bounds from the paper override.
+            $wasPortrait = ($paperHeight -gt $paperWidth)
+            $paperWidth = [double]$paperSizes[$paperKey][0]
+            $paperHeight = [double]$paperSizes[$paperKey][1]
+            if ($wasPortrait) { $swap = $paperWidth; $paperWidth = $paperHeight; $paperHeight = $swap }
         }
         $margin = 10.0
         if ($null -ne $a.margin) { $margin = [double]$a.margin }
+        if ($margin -lt 0) { throw 'margin must not be negative' }
         $bounds = @($margin, $margin, ($paperWidth - $margin), ($paperHeight - $margin))
         if ($null -ne $a.bounds -and @($a.bounds).Count -ge 4) {
             $bounds = @([double]$a.bounds[0], [double]$a.bounds[1], [double]$a.bounds[2], [double]$a.bounds[3])
@@ -6715,18 +7482,37 @@ function Op-Layout {
 
         $clearViewports = $true
         if ($null -ne $a.clear) { $clearViewports = [bool]$a.clear }
+        # Remember the existing viewports instead of deleting them up front: they
+        # are removed only after the new viewport was created successfully, and a
+        # failed creation removes its own half-built viewport (no empty layout).
+        $oldViewportHandles = New-Object System.Collections.Generic.List[string]
         if ($clearViewports) {
             try {
                 $psObject = (Com { $doc.PaperSpace }).Value
                 $psCount = [int](Com { $psObject.Count }).Value
-                for ($i = $psCount - 1; $i -ge 0; $i--) {
+                for ($i = 0; $i -lt $psCount; $i++) {
                     $candidate = (Com { $psObject.Item($i) }).Value
-                    $objectName = [string](Com { $candidate.ObjectName }).Value
-                    if ($objectName -eq 'AcDbViewport') { $null = Com -TimeoutMs 10000 -Block { $candidate.Delete() } }
+                    $objectName = ''
+                    try { $objectName = [string](Com { $candidate.ObjectName }).Value } catch { $objectName = '' }
+                    if ($objectName -ne 'AcDbViewport') { continue }
+                    $handle = ''
+                    try { $handle = [string](Com { $candidate.Handle }).Value } catch { $handle = '' }
+                    if ($handle) { $oldViewportHandles.Add($handle) }
                 }
-            } catch { Warn ('clear existing viewports: ' + $_.Exception.Message) }
+            } catch { Warn ('could not list the existing viewports: ' + $_.Exception.Message) }
         }
 
+        # LISP here-strings interpolate with the current culture; format the
+        # numbers with InvariantCulture so a comma decimal separator cannot break
+        # the generated code.
+        $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+        $centerXText = $centerX.ToString('0.######', $invariant)
+        $centerYText = $centerY.ToString('0.######', $invariant)
+        $widthText = $width.ToString('0.######', $invariant)
+        $heightText = $height.ToString('0.######', $invariant)
+        $customScaleText = $customScale.ToString('0.##########', $invariant)
+        $viewCenterXText = $viewCenterX.ToString('0.######', $invariant)
+        $viewCenterYText = $viewCenterY.ToString('0.######', $invariant)
         $safeName = $layoutName.Replace('\', '\\').Replace('"', '\"')
         $code = @"
 (progn
@@ -6735,32 +7521,67 @@ function Op-Layout {
   (vla-put-activelayout *dsh-d* *dsh-lay*)
   (vla-put-mspace *dsh-d* :vlax-false)
   (setq *dsh-ps* (vla-get-paperspace *dsh-d*))
-  (setq *dsh-vp* (vla-addpviewport *dsh-ps* (vlax-3d-point $centerX $centerY 0.0) $width $height))
-  (setq *dsh-on* (vl-catch-all-apply 'vla-put-viewporton (list *dsh-vp* :vlax-true)))
-  (setq *dsh-s* (vl-catch-all-apply 'vla-put-customscale (list *dsh-vp* $customScale)))
-  (setq *dsh-t* (vl-catch-all-apply 'vlax-put-property (list *dsh-vp* 'Target (vlax-3d-point $viewCenterX $viewCenterY 0.0))))
-  (setq *dsh-l* (vl-catch-all-apply 'vla-put-displaylocked (list *dsh-vp* :vlax-true)))
-  (vla-regen *dsh-d* 0)
-  (strcat "handle=" (vla-get-handle *dsh-vp*)
-          " on=" (if (vl-catch-all-error-p *dsh-on*) "ERR" "ok")
-          " target=" (if (vl-catch-all-error-p *dsh-t*) "ERR" "ok")
-          " scale=" (if (vl-catch-all-error-p *dsh-s*) "ERR" "ok")
-          " locked=" (if (vl-catch-all-error-p *dsh-l*) "ERR" "ok")
-          " custom=" (vl-princ-to-string (vla-get-customscale *dsh-vp*))))
+  (setq *dsh-vp* (vl-catch-all-apply (quote vla-addpviewport) (list *dsh-ps* (vlax-3d-point $centerXText $centerYText 0.0) $widthText $heightText)))
+  (if (vl-catch-all-error-p *dsh-vp*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-vp*))
+    (progn
+      (setq *dsh-hd* (vla-get-handle *dsh-vp*))
+      (setq *dsh-on* (vl-catch-all-apply 'vla-put-viewporton (list *dsh-vp* :vlax-true)))
+      (setq *dsh-s* (vl-catch-all-apply 'vla-put-customscale (list *dsh-vp* $customScaleText)))
+      (setq *dsh-t* (vl-catch-all-apply 'vlax-put-property (list *dsh-vp* 'Target (vlax-3d-point $viewCenterXText $viewCenterYText 0.0))))
+      (setq *dsh-l* (vl-catch-all-apply 'vla-put-displaylocked (list *dsh-vp* :vlax-true)))
+      (vla-regen *dsh-d* 0)
+      (strcat "handle=" *dsh-hd*
+              " on=" (if (vl-catch-all-error-p *dsh-on*) "ERR" "ok")
+              " target=" (if (vl-catch-all-error-p *dsh-t*) "ERR" "ok")
+              " scale=" (if (vl-catch-all-error-p *dsh-s*) "ERR" "ok")
+              " locked=" (if (vl-catch-all-error-p *dsh-l*) "ERR" "ok")
+              " custom=" (vl-princ-to-string (vl-catch-all-apply 'vla-get-customscale (list *dsh-vp*)))))))
 "@
         $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
-        if ([string]$invoke.result -match '^ERR ') { throw ('viewport creation failed: ' + ([string]$invoke.result).Substring(4)) }
+        $resultText = [string]$invoke.result
+        if ($resultText -match '^ERR ') { throw ('viewport creation failed: ' + $resultText.Substring(4).Trim()) }
+        $handleMatch = [regex]::Match($resultText, 'handle=([^\s]+)')
+        $newHandle = ''
+        if ($handleMatch.Success) { $newHandle = $handleMatch.Groups[1].Value }
+        if (-not $newHandle) { throw ('viewport creation failed: unexpected LISP result: ' + $resultText) }
+        $failedSettings = @()
+        if ($resultText -match 'on=ERR') { $failedSettings += 'viewportOn' }
+        if ($resultText -match 'target=ERR') { $failedSettings += 'target' }
+        if ($resultText -match 'scale=ERR') { $failedSettings += 'customScale' }
+        if ($resultText -match 'locked=ERR') { $failedSettings += 'displayLocked' }
+        if ($failedSettings.Count -gt 0) {
+            # Roll the half-configured viewport back so the layout keeps its
+            # previous state; report the failure instead of returning scale=1:2.
+            try {
+                $newEntity = (Com -TimeoutMs 10000 -Block { $doc.HandleToObject([string]$newHandle) }).Value
+                if ($null -ne $newEntity) { $null = (Com -TimeoutMs 10000 -Block { $newEntity.Delete() }).Value }
+            } catch { Warn ('could not remove the half-created viewport: ' + $_.Exception.Message) }
+            throw ('viewport creation failed: ' + ($failedSettings -join ', ') + ' could not be set; the new viewport was removed')
+        }
+        # The new viewport is in place, so the previous ones can go now.
+        $cleared = 0
+        foreach ($oldHandle in $oldViewportHandles) {
+            if ($oldHandle -eq $newHandle) { continue }
+            try {
+                $oldEntity = (Com -TimeoutMs 10000 -Block { $doc.HandleToObject([string]$oldHandle) }).Value
+                if ($null -ne $oldEntity) { $null = (Com -TimeoutMs 10000 -Block { $oldEntity.Delete() }).Value; $cleared += 1 }
+            } catch { Warn ('could not delete an old viewport: ' + $_.Exception.Message) }
+        }
         return [ordered]@{
-            action      = 'viewport'
-            layout      = $layoutName
-            bounds      = @($x0, $y0, $x1, $y1)
-            center      = @($centerX, $centerY)
-            widthMm     = $width
-            heightMm    = $height
-            scale       = $scaleText
-            customScale = $customScale
-            viewCenter  = @($viewCenterX, $viewCenterY)
-            lisp        = [string]$invoke.result
+            action           = 'viewport'
+            layout           = $layoutName
+            media            = $media
+            bounds           = @($x0, $y0, $x1, $y1)
+            center           = @($centerX, $centerY)
+            widthMm          = $width
+            heightMm         = $height
+            scale            = $scaleText
+            customScale      = $customScale
+            viewCenter       = @($viewCenterX, $viewCenterY)
+            clearedViewports = $cleared
+            handle           = $newHandle
+            lisp             = $resultText
         }
     }
 
@@ -6993,7 +7814,10 @@ function Get-CleanLispCode {
     $code = @'
 (progn
   (defun dsh-c-num (v) (rtos (atof (rtos v 2 6)) 2 4))
-  (defun dsh-c-pt (p) (strcat (dsh-c-num (car p)) "," (dsh-c-num (cadr p))))
+  (defun dsh-c-nn (v) (if (null v) "" (dsh-c-num v)))
+  (defun dsh-c-ii (v) (if (null v) "" (itoa v)))
+  (defun dsh-c-ss (v) (if (null v) "" (vl-princ-to-string v)))
+  (defun dsh-c-pt (p) (strcat (dsh-c-num (car p)) "," (dsh-c-num (cadr p)) "," (dsh-c-nn (caddr p))))
   (defun dsh-c-trim (s) (vl-string-trim " \t\r\n" s))
   (defun dsh-c-strip (s / i n c nx out)
     (setq i 1 n (strlen s) out "")
@@ -7012,7 +7836,7 @@ function Get-CleanLispCode {
             (T (setq out (strcat out nx) i (+ i 2)))))
         (progn (setq out (strcat out c) i (1+ i)))))
     (dsh-c-trim out))
-  (defun dsh-c-key (e / d typ lay pts fl p1 p2)
+  (defun dsh-c-key (e / d typ lay pts fl elev p1 p2)
     (setq d (entget e) typ (cdr (assoc 0 d)) lay (strcase (cdr (assoc 8 d))))
     (cond
       ((= typ "LINE")
@@ -7020,14 +7844,24 @@ function Get-CleanLispCode {
         (strcat "L|" lay "|" (if (< p1 p2) (strcat p1 ";" p2) (strcat p2 ";" p1))))
       ((= typ "CIRCLE") (strcat "C|" lay "|" (dsh-c-pt (cdr (assoc 10 d))) "|" (dsh-c-num (cdr (assoc 40 d)))))
       ((= typ "ARC") (strcat "A|" lay "|" (dsh-c-pt (cdr (assoc 10 d))) "|" (dsh-c-num (cdr (assoc 40 d))) "|" (dsh-c-num (cdr (assoc 50 d))) "|" (dsh-c-num (cdr (assoc 51 d)))))
-      ((= typ "TEXT") (strcat "T|" lay "|" (dsh-c-strip (cdr (assoc 1 d))) "|" (dsh-c-pt (cdr (assoc 10 d))) "|" (dsh-c-num (cdr (assoc 40 d)))))
-      ((= typ "MTEXT") (strcat "M|" lay "|" (dsh-c-strip (cdr (assoc 1 d))) "|" (dsh-c-pt (cdr (assoc 10 d))) "|" (dsh-c-num (cdr (assoc 40 d)))))
+      ((= typ "TEXT")
+        (strcat "T|" lay "|" (dsh-c-strip (cdr (assoc 1 d))) "|" (dsh-c-pt (cdr (assoc 10 d))) "|"
+                (dsh-c-nn (cdr (assoc 40 d))) "|" (dsh-c-nn (cdr (assoc 50 d))) "|" (dsh-c-nn (cdr (assoc 41 d))) "|"
+                (dsh-c-ii (cdr (assoc 72 d))) "|" (dsh-c-ii (cdr (assoc 73 d))) "|" (dsh-c-ss (cdr (assoc 7 d)))))
+      ((= typ "MTEXT")
+        (strcat "M|" lay "|" (dsh-c-strip (cdr (assoc 1 d))) "|" (dsh-c-pt (cdr (assoc 10 d))) "|"
+                (dsh-c-nn (cdr (assoc 40 d))) "|" (dsh-c-nn (cdr (assoc 50 d))) "|" (dsh-c-nn (cdr (assoc 41 d))) "|"
+                (dsh-c-ii (cdr (assoc 71 d))) "|" (dsh-c-ss (cdr (assoc 7 d)))))
       ((= typ "POINT") (strcat "P|" lay "|" (dsh-c-pt (cdr (assoc 10 d)))))
       ((= typ "LWPOLYLINE")
-        (setq pts "" fl (cdr (assoc 70 d)))
+        (setq pts "" fl (cdr (assoc 70 d)) elev (cdr (assoc 38 d)))
         (if (null fl) (setq fl 0))
-        (foreach pr d (if (= (car pr) 10) (setq pts (strcat pts (dsh-c-pt (cdr pr)) ";"))))
-        (strcat "W|" lay "|" pts "|" (itoa (if (= 1 (logand 1 fl)) 1 0))))
+        (foreach pr d
+          (cond
+            ((= (car pr) 10) (setq pts (strcat pts (dsh-c-pt (cdr pr)) ";")))
+            ((= (car pr) 42) (setq pts (strcat pts "b" (dsh-c-num (cdr pr)) ";")))
+            ((or (= (car pr) 40) (= (car pr) 41)) (setq pts (strcat pts "w" (itoa (car pr)) "=" (dsh-c-num (cdr pr)) ";")))))
+        (strcat "W|" lay "|" pts "|" (itoa (if (= 1 (logand 1 fl)) 1 0)) "|" (dsh-c-nn elev)))
       (T nil)))
   (setq *dsh-c-doc* (vla-get-activedocument (vlax-get-acad-object)))
   (setq *dsh-c-sep* (chr 1))
@@ -7099,7 +7933,12 @@ function Op-Clean {
             $name = ([string]$value).Trim().ToLowerInvariant()
             if ($name) { $requested += $name }
         }
-        if ($requested.Count -gt 0) { $steps = $requested }
+        # An explicitly supplied empty array means "do nothing"; it used to fall
+        # back to the full destructive default set and then save the drawing.
+        if ($requested.Count -eq 0) {
+            throw 'steps was empty; pass at least one of duplicates, zero, text, purge, audit, or omit steps to run them all'
+        }
+        $steps = $requested
     }
     $known = @('duplicates', 'zero', 'text', 'purge', 'audit')
     foreach ($name in $steps) {
@@ -7257,22 +8096,38 @@ function Get-FontSearchInfo {
     }
     $windowsFonts = Join-Path $env:WINDIR 'Fonts'
     if ((Test-Path -LiteralPath $windowsFonts) -and $seen.Add($windowsFonts)) { $paths.Add($windowsFonts) }
+    # Fonts installed for the current user only live here and are registered under
+    # HKCU; ignoring both reported perfectly usable fonts as missing and "fixed"
+    # them with fallback fonts.
+    $userFonts = ''
+    if ($env:LOCALAPPDATA) { $userFonts = Join-Path $env:LOCALAPPDATA (Join-Path 'Microsoft\Windows' 'Fonts') }
+    if ($userFonts -and (Test-Path -LiteralPath $userFonts) -and $seen.Add($userFonts)) { $paths.Add($userFonts) }
     $families = @{}
-    try {
-        $registry = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-        foreach ($property in $registry.PSObject.Properties) {
-            if ($property.Name.StartsWith('PS')) { continue }
-            $display = [string]$property.Name
-            $family = ($display -replace '\s*\((TrueType|OpenType|Type 1|All res)\)\s*$', '').Trim()
-            $file = [string]$property.Value
-            if ($family) { $families[$family.ToLowerInvariant()] = $file }
-            if ($file) { $families[([System.IO.Path]::GetFileNameWithoutExtension($file)).ToLowerInvariant()] = $file }
+    foreach ($registryPath in @('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts', 'HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts')) {
+        try {
+            $registry = Get-ItemProperty -Path $registryPath -ErrorAction Stop
+            foreach ($property in $registry.PSObject.Properties) {
+                if ($property.Name.StartsWith('PS')) { continue }
+                $display = [string]$property.Name
+                $family = ($display -replace '\s*\((TrueType|OpenType|Type 1|All res)\)\s*$', '').Trim()
+                $file = [string]$property.Value
+                if ($family -and -not $families.ContainsKey($family.ToLowerInvariant())) { $families[$family.ToLowerInvariant()] = $file }
+                if ($file) {
+                    $stem = [System.IO.Path]::GetFileNameWithoutExtension($file).ToLowerInvariant()
+                    if ($stem -and -not $families.ContainsKey($stem)) { $families[$stem] = $file }
+                }
+            }
+        } catch {
+            # A missing HKCU key just means no per-user fonts; only the machine
+            # key failing is worth a warning.
+            if ($registryPath.StartsWith('HKLM')) { Warn ('could not read installed fonts from the registry: ' + $_.Exception.Message) }
         }
-    } catch { Warn ('could not read installed fonts from the registry: ' + $_.Exception.Message) }
+    }
     return [pscustomobject]@{
         paths        = $paths
         families     = $families
         windowsFonts = $windowsFonts
+        userFonts    = $userFonts
         acadPath     = $acadPath
     }
 }
@@ -7282,7 +8137,20 @@ function Find-FontPath {
     $name = ''
     if ($null -ne $FontFile) { $name = ([string]$FontFile).Trim() }
     if (-not $name) { $name = 'txt' }
-    $lower = $name.ToLowerInvariant()
+    # A FontFile may carry a folder (fonts/hztxt.shx, D:/CAD/fonts/hztxt.shx).
+    # Check that path first: the old code joined it onto every support directory,
+    # which can never match, and the font was then reported as missing.
+    if ($name.Contains('\') -or $name.Contains('/')) {
+        $direct = ''
+        try { $direct = [System.IO.Path]::GetFullPath($name) } catch { $direct = '' }
+        if ($direct -and (Test-Path -LiteralPath $direct -PathType Leaf)) { return $direct }
+        $previousName = $name
+        $name = [System.IO.Path]::GetFileName($name)
+        if (-not $name) { $name = $previousName }
+        $lower = $name.ToLowerInvariant()
+    } else {
+        $lower = $name.ToLowerInvariant()
+    }
     $extension = [System.IO.Path]::GetExtension($lower)
     $candidates = @()
     if ($extension) {
@@ -7300,8 +8168,13 @@ function Find-FontPath {
     if ($extension) { $family = [System.IO.Path]::GetFileNameWithoutExtension($lower) }
     if ($Search.families.ContainsKey($family)) {
         $file = [string]$Search.families[$family]
-        $full = Join-Path $Search.windowsFonts $file
-        if (Test-Path -LiteralPath $full) { return $full }
+        $fontDirs = @()
+        if ($Search.windowsFonts) { $fontDirs += $Search.windowsFonts }
+        if ($Search.userFonts) { $fontDirs += $Search.userFonts }
+        foreach ($fontDir in $fontDirs) {
+            $full = Join-Path $fontDir $file
+            if (Test-Path -LiteralPath $full) { return $full }
+        }
         foreach ($directory in $Search.paths) {
             $full = Join-Path $directory $file
             if (Test-Path -LiteralPath $full) { return $full }
@@ -7619,18 +8492,20 @@ function Get-BatchAttrScanCode {
     (setq *dsh-bs-e* (ssname *dsh-bs-ss* *dsh-bs-i*))
     (setq *dsh-bs-o* (vlax-ename->vla-object *dsh-bs-e*))
     (setq *dsh-bs-bn* (vla-get-name *dsh-bs-o*))
+    (setq *dsh-bs-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-bs-o*)))
+    (if (vl-catch-all-error-p *dsh-bs-en*) (setq *dsh-bs-en* *dsh-bs-bn*))
     (setq *dsh-bs-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-bs-o*)))
     (if (not (vl-catch-all-error-p *dsh-bs-at*))
       (progn
         (setq *dsh-bs-l* (vlax-safearray->list (vlax-variant-value *dsh-bs-at*)))
         (if (and *dsh-bs-l* (> (length *dsh-bs-l*) 0))
           (progn
-            (setq *dsh-bs-out* (strcat *dsh-bs-out* "INS\t" *dsh-bs-bn* "\n"))
+            (setq *dsh-bs-out* (strcat *dsh-bs-out* "INS\t" *dsh-bs-bn* "\t" *dsh-bs-en* "\n"))
             (foreach *dsh-bs-a* *dsh-bs-l*
-              (setq *dsh-bs-out* (strcat *dsh-bs-out* "ATTR\t" *dsh-bs-bn* "\t" (vla-get-tagstring *dsh-bs-a*) "\t" (dsh-ba-esc (vla-get-textstring *dsh-bs-a*)) "\n"))
+              (setq *dsh-bs-out* (strcat *dsh-bs-out* "ATTR\t" *dsh-bs-bn* "\t" *dsh-bs-en* "\t" (vla-get-tagstring *dsh-bs-a*) "\t" (dsh-ba-esc (vla-get-textstring *dsh-bs-a*)) "\n"))
             )
           )
-          (setq *dsh-bs-out* (strcat *dsh-bs-out* "EMPTY\t" *dsh-bs-bn* "\n"))
+          (setq *dsh-bs-out* (strcat *dsh-bs-out* "EMPTY\t" *dsh-bs-bn* "\t" *dsh-bs-en* "\n"))
         )
       )
     )
@@ -7641,11 +8516,13 @@ function Get-BatchAttrScanCode {
 }
 
 function Get-BatchAttrApplyCode {
-    param([string]$BlockName, [object[]]$Pairs, [bool]$DryRun)
+    param([string]$BlockName, [string]$BlockEffectiveName, [object[]]$Pairs, [bool]$DryRun)
     $pairText = @()
     foreach ($pair in $Pairs) {
         $pairText += ('(cons ' + (Format-LispString ([string]$pair.tag)) + ' ' + (Format-LispString ([string]$pair.value)) + ')')
     }
+    $effectiveName = $BlockEffectiveName
+    if (-not $effectiveName) { $effectiveName = $BlockName }
     $code = @'
 (progn
   (defun dsh-ba-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
@@ -7660,7 +8537,9 @@ function Get-BatchAttrApplyCode {
     (setq *dsh-ba-e* (ssname *dsh-ba-ss* *dsh-ba-i*))
     (setq *dsh-ba-o* (vlax-ename->vla-object *dsh-ba-e*))
     (setq *dsh-ba-bn* (vla-get-name *dsh-ba-o*))
-    (if (= (strcase *dsh-ba-bn*) __BLOCK__)
+    (setq *dsh-ba-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-ba-o*)))
+    (if (vl-catch-all-error-p *dsh-ba-en*) (setq *dsh-ba-en* *dsh-ba-bn*))
+    (if (or (= (strcase *dsh-ba-bn*) __BLOCK__) (= (strcase *dsh-ba-en*) __BLOCKEF__))
       (progn
         (setq *dsh-ba-inst* (1+ *dsh-ba-inst*))
         (setq *dsh-ba-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-ba-o*)))
@@ -7695,6 +8574,7 @@ function Get-BatchAttrApplyCode {
 '@
     $code = $code.Replace('__DRY__', $(if ($DryRun) { 'T' } else { 'nil' }))
     $code = $code.Replace('__BLOCK__', (Format-LispString $BlockName.ToUpperInvariant()))
+    $code = $code.Replace('__BLOCKEF__', (Format-LispString $effectiveName.ToUpperInvariant()))
     $code = $code.Replace('__PAIRS__', ($pairText -join ' '))
     return $code
 }
@@ -7728,7 +8608,22 @@ function Op-BatchAttr {
     foreach ($property in $a.attributes.PSObject.Properties) {
         $tag = ([string]$property.Name).Trim()
         if (-not $tag) { continue }
-        $pairs.Add([ordered]@{ tag = $tag.ToUpperInvariant(); value = [string]$property.Value })
+        # Values are written into DWG attributes; an array or nested object would
+        # otherwise be flattened to "System.Object[]" without a word.
+        $raw = $property.Value
+        $value = ''
+        if ($null -eq $raw) {
+            $value = ''
+        } elseif ($raw -is [string]) {
+            $value = $raw
+        } elseif (($raw -is [System.Collections.IList]) -or ($raw -is [System.Collections.IDictionary]) -or ($raw -is [pscustomobject])) {
+            throw ("attribute '" + $tag + "' must be a string or a number (got " + $raw.GetType().Name + ')')
+        } elseif ($raw -is [System.IFormattable]) {
+            $value = $raw.ToString($null, [System.Globalization.CultureInfo]::InvariantCulture)
+        } else {
+            $value = [string]$raw
+        }
+        $pairs.Add([ordered]@{ tag = $tag.ToUpperInvariant(); value = $value })
     }
     if ($pairs.Count -eq 0) { throw 'attributes must contain at least one tag' }
     $blockFilter = ''
@@ -7768,7 +8663,16 @@ function Op-BatchAttr {
                         try { $doc = Get-AcadDocument -App $App } catch { $doc = $null }
                     }
                     if ($null -eq $doc) { throw ('could not activate ' + $fullPath) }
-                    if ($openedByTool) { $openedDocs.Add($doc) }
+                    if ($openedByTool) {
+                        # Remember the name at open time: reading .Name from a document
+                        # that is no longer active can fail later and used to report
+                        # an empty leftOpen entry.
+                        $openedDocs.Add([pscustomobject]@{
+                                Document = $doc
+                                Name     = [System.IO.Path]::GetFileName($fullPath)
+                                FullName = $fullPath
+                            })
+                    }
                 }
             }
             $null = Com { $App.ActiveDocument = $doc }
@@ -7788,19 +8692,27 @@ function Op-BatchAttr {
             $scan = Invoke-LispCode -Document $doc -Code $scanCode -TimeoutMs 30000
             $attributes = New-Object System.Collections.Generic.List[object]
             $blockNames = New-Object System.Collections.Generic.List[string]
+            $effectiveByReal = @{}
             $instanceCounts = @{}
             foreach ($line in ([string]$scan.result -split "`n")) {
                 $entry = $line.TrimEnd("`r")
                 if (-not $entry) { continue }
                 $parts = $entry.Split("`t")
-                if ($parts[0] -eq 'INS' -and $parts.Count -ge 2) {
-                    $instanceCounts[$parts[1]] = 1 + [int]$instanceCounts[$parts[1]]
-                } elseif ($parts[0] -eq 'ATTR' -and $parts.Count -ge 4) {
-                    $attributes.Add([ordered]@{ block = $parts[1]; tag = $parts[2]; value = $parts[3] })
-                    if (-not ($blockNames -contains $parts[1])) { $blockNames.Add($parts[1]) }
+                if ($parts[0] -eq 'INS' -and $parts.Count -ge 3) {
+                    $real = [string]$parts[1]
+                    $instanceCounts[$real] = 1 + [int]$instanceCounts[$real]
+                    $effectiveByReal[$real] = [string]$parts[2]
+                } elseif ($parts[0] -eq 'ATTR' -and $parts.Count -ge 5) {
+                    $real = [string]$parts[1]
+                    $effectiveByReal[$real] = [string]$parts[2]
+                    $attributes.Add([ordered]@{ block = $real; effective = [string]$parts[2]; tag = $parts[3]; value = $parts[4] })
+                    if (-not ($blockNames -contains $real)) { $blockNames.Add($real) }
                 }
             }
 
+            # Candidate blocks are reported by their effective (user visible) name:
+            # a dynamic block variant has an anonymous *U definition name but the
+            # effective name is the block name the user knows.
             $candidates = @()
             foreach ($blockName in $blockNames) {
                 $hit = $false
@@ -7811,7 +8723,10 @@ function Op-BatchAttr {
                     }
                     if ($hit) { break }
                 }
-                if ($hit) { $candidates += $blockName }
+                if (-not $hit) { continue }
+                $display = [string]$effectiveByReal[$blockName]
+                if (-not $display) { $display = $blockName }
+                if ($candidates -notcontains $display) { $candidates += $display }
             }
 
             $chosen = $blockFilter
@@ -7826,11 +8741,34 @@ function Op-BatchAttr {
                     throw ('several blocks match the requested tags (' + ($candidates -join ', ') + '); pass block=... to choose one')
                 }
             }
-            $blockAttributes = @($attributes | Where-Object { $_.block -eq $chosen })
+            # Match the requested name against BOTH the definition name and the
+            # effective name, so block='<title block name>' also catches modified *U variants.
+            $chosenReal = ''
+            $chosenEffective = $chosen
+            foreach ($real in $blockNames) {
+                $effective = [string]$effectiveByReal[$real]
+                if ($real -ieq $chosen) { $chosenReal = $real; $chosenEffective = $effective; break }
+                if ($effective -and $effective -ieq $chosen) { $chosenReal = $real; $chosenEffective = $effective; break }
+            }
+            if (-not $chosenReal) {
+                $known = @()
+                foreach ($real in $blockNames) {
+                    $display = [string]$effectiveByReal[$real]
+                    if (-not $display) { $display = $real }
+                    $known += $display
+                }
+                throw ("no block named '" + $chosen + "' with attributes was found in model space; blocks with attributes: " + ($known -join ', '))
+            }
+            $blockAttributes = @($attributes | Where-Object { $_.block -eq $chosenReal -or ([string]$_.effective) -ieq $chosenEffective })
             if ($blockAttributes.Count -eq 0) {
                 throw ("no block named '" + $chosen + "' with attributes was found in model space")
             }
-            $instances = [int]$instanceCounts[$chosen]
+            $instances = 0
+            foreach ($real in $blockNames) {
+                if ($real -eq $chosenReal -or ([string]$effectiveByReal[$real]) -ieq $chosenEffective) {
+                    $instances += [int]$instanceCounts[$real]
+                }
+            }
             if ($instances -lt 1) { $instances = 1 }
 
             $presentTags = @()
@@ -7869,7 +8807,7 @@ function Op-BatchAttr {
                     try { $backup = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
                     catch { throw ('backup failed, write aborted: backup before attribute update: ' + $_.Exception.Message) }
                 }
-                $applyCode = Get-BatchAttrApplyCode -BlockName $chosen -Pairs $filePairs -DryRun $false
+                $applyCode = Get-BatchAttrApplyCode -BlockName $chosenReal -BlockEffectiveName $chosenEffective -Pairs $filePairs -DryRun $false
                 $applyInvoke = Invoke-LispCode -Document $doc -Code $applyCode -TimeoutMs 60000
                 $applyText = [string]$applyInvoke.result
                 $applyHeader = [regex]::Match($applyText, 'instances=(\d+) changes=(\d+)')
@@ -7908,6 +8846,8 @@ function Op-BatchAttr {
                 name            = $displayName
                 openedByTool    = $openedByTool
                 block           = $chosen
+                blockDefinition = $chosenReal
+                blockEffective  = $chosenEffective
                 candidateBlocks = $candidates
                 instances       = $instances
                 changes         = $changes
@@ -7930,9 +8870,10 @@ function Op-BatchAttr {
     if ($null -ne $previousDoc) {
         try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { }
     }
-    foreach ($openedDoc in $openedDocs) {
+    foreach ($openedRecord in $openedDocs) {
+        $openedDoc = $openedRecord.Document
         try {
-            $name = [string](Com { $openedDoc.Name }).Value
+            $name = [string]$openedRecord.Name
             $null = (Com -TimeoutMs 15000 -Block { $openedDoc.Close($false) }).Value
             $closed += $name
         } catch {
@@ -7983,6 +8924,9 @@ function Op-Hatch {
     if ($null -ne $a.layer -and ([string]$a.layer).Trim()) { $layer = ([string]$a.layer).Trim() }
     $color = $null
     if ($null -ne $a.color) { $color = [int]$a.color }
+    if ($null -ne $color -and ($color -lt 0 -or $color -gt 256)) {
+        throw 'color must be an ACI value between 0 and 256 (256 = ByLayer)'
+    }
     $point = Read-Point $a.point
     $boundary = @()
     if ($null -ne $a.boundary) {
@@ -8048,7 +8992,7 @@ function Op-Hatch {
   (setvar "HPSCALE" *dsh-h-oldscl*)
   (setvar "HPANG" *dsh-h-oldang*)
   (setvar "HPASSOC" *dsh-h-oldassoc*)
-  (setq *dsh-h-out* "")
+  (setq *dsh-h-out* "" *dsh-h-news* nil *dsh-h-modok* T)
   (setq *dsh-h-ss1* (ssget "_X" (quote ((0 . "HATCH")))))
   (if *dsh-h-ss1*
     (progn
@@ -8057,18 +9001,28 @@ function Op-Hatch {
         (setq *dsh-h-hd* (cdr (assoc 5 (entget (ssname *dsh-h-ss1* *dsh-h-i*)))))
         (if (not (vl-string-search (strcat "|" *dsh-h-hd* "|") *dsh-h-seen*))
           (progn
+            (setq *dsh-h-news* (cons *dsh-h-hd* *dsh-h-news*))
             (setq *dsh-h-ed* (entget (handent *dsh-h-hd*)))
             (setq *dsh-h-ed* (subst (cons 8 __LAYER__) (assoc 8 *dsh-h-ed*) *dsh-h-ed*))
             __COLORBLOCK__
-            (entmod *dsh-h-ed*)
-            (entupd (handent *dsh-h-hd*))
-            (setq *dsh-h-out* (strcat *dsh-h-out* *dsh-h-hd* "\t"))
+            (if (entmod *dsh-h-ed*)
+              (progn
+                (entupd (handent *dsh-h-hd*))
+                (setq *dsh-h-out* (strcat *dsh-h-out* *dsh-h-hd* "\t")))
+              (setq *dsh-h-modok* nil))
           )
         )
         (setq *dsh-h-i* (1+ *dsh-h-i*)))
     )
   )
-  (strcat (if (vl-catch-all-error-p *dsh-h-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-h-r*)) "OK") "\t" *dsh-h-out*)
+  (if (or (vl-catch-all-error-p *dsh-h-r*) (not *dsh-h-modok*))
+    (progn
+      (foreach *dsh-h-x* *dsh-h-news*
+        (vl-catch-all-apply (quote vla-delete) (list (vlax-ename->vla-object (handent *dsh-h-x*)))))
+      (strcat "ERR " (if (vl-catch-all-error-p *dsh-h-r*)
+                         (vl-catch-all-error-message *dsh-h-r*)
+                         "could not update the layer/colour of the new hatch; it was removed")))
+    (strcat "OK\t" *dsh-h-out*))
 )
 '@
         $code = $code.Replace('__PATTERN__', $patternLiteral)
@@ -8106,11 +9060,22 @@ function Op-Hatch {
             if (-not $closed) {
                 throw 'the boundary entity is not closed; close the polyline first, or pass an internal point instead'
             }
-        } elseif (-not (@('AcDbCircle', 'AcDbEllipse', 'AcDbSpline', 'AcDbRegion') -contains $objectType)) {
+        } elseif ($objectType -eq 'AcDbSpline') {
+            # A spline is only usable as a hatch boundary when it is closed too.
+            $closed = $false
+            try { $closed = [bool](Com { $entity.Closed }).Value } catch { $closed = $false }
+            if (-not $closed) {
+                throw 'the boundary spline is not closed; close it first, or pass an internal point instead'
+            }
+        } elseif (-not (@('AcDbCircle', 'AcDbEllipse', 'AcDbRegion') -contains $objectType)) {
             throw ('boundary must be a closed polyline, circle, ellipse, spline or region (got ' + $objectType + '); for a boundary made of several objects pass an internal point')
         }
         $colorCall = ''
-        if ($null -ne $color) { $colorCall = '(vla-put-color *dsh-h-h* ' + $color + ')' }
+        if ($null -ne $color) {
+            # Guarded so a rejected colour deletes the half-built hatch instead of
+            # leaving an empty HATCH in the drawing.
+            $colorCall = '(if (vl-catch-all-error-p (vl-catch-all-apply (quote (lambda () (vla-put-color *dsh-h-h* ' + $color + ')))) nil) (setq *dsh-h-ok* nil))'
+        }
         $code = @'
 (progn
   (setq *dsh-h-doc* (vla-get-activedocument (vlax-get-acad-object)))
@@ -8123,23 +9088,29 @@ function Op-Hatch {
       (if (vl-catch-all-error-p *dsh-h-h*)
         (strcat "ERR " (vl-catch-all-error-message *dsh-h-h*))
         (progn
-          (vla-put-layer *dsh-h-h* __LAYER__)
-          (vla-put-patternscale *dsh-h-h* __SCALE__)
-          (vla-put-patternangle *dsh-h-h* __ANGLERAD__)
+          (setq *dsh-h-ok* T)
+          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-layer) (list *dsh-h-h* __LAYER__))) (setq *dsh-h-ok* nil))
+          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternscale) (list *dsh-h-h* __SCALE__))) (setq *dsh-h-ok* nil))
+          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternangle) (list *dsh-h-h* __ANGLERAD__))) (setq *dsh-h-ok* nil))
           __COLORCALL__
-          (setq *dsh-h-arr* (vlax-make-safearray vlax-vbObject (cons 0 0)))
-          (vlax-safearray-put-element *dsh-h-arr* 0 *dsh-h-o*)
-          (setq *dsh-h-r* (vl-catch-all-apply (quote vla-appendouterloop) (list *dsh-h-h* (vlax-make-variant *dsh-h-arr*))))
-          (if (vl-catch-all-error-p *dsh-h-r*)
-            (strcat "ERR " (vl-catch-all-error-message *dsh-h-r*))
+          (if *dsh-h-ok*
             (progn
-              (setq *dsh-h-r* (vl-catch-all-apply (quote vla-evaluate) (list *dsh-h-h*)))
+              (setq *dsh-h-arr* (vlax-make-safearray vlax-vbObject (cons 0 0)))
+              (vlax-safearray-put-element *dsh-h-arr* 0 *dsh-h-o*)
+              (setq *dsh-h-r* (vl-catch-all-apply (quote vla-appendouterloop) (list *dsh-h-h* (vlax-make-variant *dsh-h-arr*))))
               (if (vl-catch-all-error-p *dsh-h-r*)
-                (strcat "ERR " (vl-catch-all-error-message *dsh-h-r*))
-                (strcat "OK " (cdr (assoc 5 (entget (entlast)))))
-              )
-            )
-          )
+                (setq *dsh-h-ok* nil)
+                (progn
+                  (setq *dsh-h-r* (vl-catch-all-apply (quote vla-evaluate) (list *dsh-h-h*)))
+                  (if (vl-catch-all-error-p *dsh-h-r*) (setq *dsh-h-ok* nil)))))
+            nil)
+          (if *dsh-h-ok*
+            (strcat "OK " (vla-get-handle *dsh-h-h*))
+            (progn
+              (vl-catch-all-apply (quote vla-delete) (list *dsh-h-h*))
+              (strcat "ERR " (if (vl-catch-all-error-p *dsh-h-r*)
+                                 (vl-catch-all-error-message *dsh-h-r*)
+                                 "could not configure the new hatch; it was removed"))))
         )
       )
     )
@@ -8366,7 +9337,16 @@ function Op-Text {
                         try { $doc = Get-AcadDocument -App $App } catch { $doc = $null }
                     }
                     if ($null -eq $doc) { throw ('could not activate ' + $fullPath) }
-                    if ($openedByTool) { $openedDocs.Add($doc) }
+                    if ($openedByTool) {
+                        # Remember the name at open time: reading .Name from a document
+                        # that is no longer active can fail later and used to report
+                        # an empty leftOpen entry.
+                        $openedDocs.Add([pscustomobject]@{
+                                Document = $doc
+                                Name     = [System.IO.Path]::GetFileName($fullPath)
+                                FullName = $fullPath
+                            })
+                    }
                 }
             }
             $null = Com { $App.ActiveDocument = $doc }
@@ -8411,7 +9391,13 @@ function Op-Text {
                 $newText = $textValue
                 $textChanged = $false
                 if ($hasReplace) {
-                    $newText = $matcher.Replace($textValue, $replacement)
+                    if ($null -ne $matcher) {
+                        $newText = $matcher.Replace($textValue, $replacement)
+                    } else {
+                        # find omitted means "match all": the whole text becomes the
+                        # replacement. (The old code called a null matcher here.)
+                        $newText = $replacement
+                    }
                     $textChanged = ($newText -cne $textValue)
                 }
                 $oldHeight = $null
@@ -8469,17 +9455,26 @@ function Op-Text {
                 $successCount = @($applied | Where-Object { $_.ok }).Count
                 if ($successCount -gt 0) {
                     if (-not $save) {
-                        $saveSkipped = 'save=false keeps the text changes in memory only'
+                        $saveSkipped = 'save=false keeps the text changes in memory; the drawing is left open so they are not discarded'
                     } else {
                         $targetPath = ''
                         try { $targetPath = [string](Com { $doc.FullName }).Value } catch { }
                         if (-not $targetPath -or -not (Test-Path -LiteralPath $targetPath)) {
-                            $saveSkipped = 'the drawing has never been saved, so the text changes stay in memory'
+                            $saveSkipped = 'the drawing has never been saved, so the text changes stay in memory and the drawing is left open'
                         } else {
+                            $savedBeforeSave = $true
+                            try { $savedBeforeSave = [bool](Com { $doc.Saved }).Value } catch { }
+                            if (-not $savedBeforeSave) {
+                                Warn ('drawing ' + $fullName + ' had unsaved changes before the text update; saving it also saves those changes')
+                            }
                             try {
                                 $null = (Com -TimeoutMs 60000 -Block { $doc.Save() }).Value
                                 $saved = $true
-                            } catch { Warn ('saving ' + $fullName + ' failed: ' + $_.Exception.Message) }
+                            } catch {
+                                $saveSkipped = 'saving failed; the text changes are kept in memory and the drawing is left open: ' + $_.Exception.Message
+                                $failures.Add([ordered]@{ target = $fullName; error = 'saving failed: ' + $_.Exception.Message })
+                                Warn ('saving ' + $fullName + ' failed: ' + $_.Exception.Message)
+                            }
                         }
                     }
                 }
@@ -8516,11 +9511,23 @@ function Op-Text {
     if (-not $currentOnly -and $null -ne $previousDoc) {
         try { $null = Com { $App.ActiveDocument = $previousDoc } } catch { }
     }
-    foreach ($openedDoc in $openedDocs) {
+    $closed = @()
+    $leftOpen = @()
+    foreach ($openedRecord in $openedDocs) {
+        $openedDoc = $openedRecord.Document
+        $openedName = [string]$openedRecord.Name
+        # Never Close($false) over unsaved changes: save=false (or a failed save)
+        # must leave the drawing open so the edits are not silently discarded.
+        $stillModified = $true
+        try { $stillModified = -not [bool](Com { $openedDoc.Saved }).Value } catch { $stillModified = $true }
+        if ($stillModified) {
+            $leftOpen += $openedName
+            Warn ('drawing ' + $openedName + ' was left open because it has unsaved text changes; save it with cad_file action=save')
+            continue
+        }
         try {
-            $name = [string](Com { $openedDoc.Name }).Value
             $null = (Com -TimeoutMs 15000 -Block { $openedDoc.Close($false) }).Value
-            $closed += $name
+            $closed += $openedName
         } catch {
             Warn ('could not close a drawing opened for the text update: ' + $_.Exception.Message)
         }
@@ -8547,6 +9554,7 @@ function Op-Text {
         files       = $files
         failures    = $failures
         closed      = $closed
+        leftOpen    = $leftOpen
         backupDir   = $backupDirValue
         elapsedMs   = [int]$clock.ElapsedMilliseconds
     }
@@ -8737,15 +9745,23 @@ function Get-StandardCheck {
             continue
         }
         $color = $null
+        $colorAbs = $null
+        $layerOff = $false
         $linetype = ''
         $lineweight = $null
         try { $color = [int](Com { $layer.color }).Value } catch { }
+        if ($null -ne $color) {
+            # DXF group 62 is negative when a layer is switched off; compare the
+            # magnitude so a closed layer is not reported as a wrong colour.
+            $colorAbs = [math]::Abs([int]$color)
+            $layerOff = ([int]$color -lt 0)
+        }
         try { $linetype = [string](Com { $layer.Linetype }).Value } catch { }
         try { $lineweight = [int](Com { $layer.Lineweight }).Value } catch { }
-        $ok = ($null -ne $color -and $color -eq $spec.color) -and ($linetype -ieq $spec.linetype) -and ($null -ne $lineweight -and $lineweight -eq $spec.lineweight)
+        $ok = ($null -ne $colorAbs -and $colorAbs -eq $spec.color) -and ($linetype -ieq $spec.linetype) -and ($null -ne $lineweight -and $lineweight -eq $spec.lineweight)
         $layerResults.Add([ordered]@{
             name = $spec.name; exists = $true; ok = $ok
-            color = $color; expectedColor = $spec.color
+            color = $color; colorAbs = $colorAbs; off = $layerOff; expectedColor = $spec.color
             linetype = $linetype; expectedLinetype = $spec.linetype
             lineweight = $lineweight; expectedLineweight = $spec.lineweight
         })
@@ -8800,8 +9816,14 @@ function Op-Standard {
     $scaleMatch = [regex]::Match($scaleText, '^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$')
     if (-not $scaleMatch.Success) { throw ("scale must look like 1:1, 1:2 or 2:1 (got '" + $scaleText + "')") }
     $scaleNumerator = [double]$scaleMatch.Groups[1].Value
-    if ($scaleNumerator -le 0) { throw 'scale must be greater than 0' }
-    $ratio = [double]$scaleMatch.Groups[2].Value / $scaleNumerator
+    $scaleDenominator = [double]$scaleMatch.Groups[2].Value
+    if ($scaleNumerator -le 0 -or $scaleDenominator -le 0) {
+        throw 'scale numbers must both be greater than 0 (use 1:1, 1:2 or 2:1)'
+    }
+    $ratio = $scaleDenominator / $scaleNumerator
+    if ($ratio -le 0 -or $ratio -gt 1000) {
+        throw ("scale ratio " + $ratio + ' is outside the supported range (0 < ratio <= 1000)')
+    }
     $dimStyleName = 'GB'
     if ($null -ne $a.dimStyleName -and ([string]$a.dimStyleName).Trim()) { $dimStyleName = ([string]$a.dimStyleName).Trim() }
 
@@ -8851,7 +9873,14 @@ function Op-Standard {
                     $created = $true
                 }
                 $detail = New-Object System.Collections.Generic.List[string]
+                $wasOn = $true
+                try { $wasOn = [bool](Com { $layer.LayerOn }).Value } catch { $wasOn = $true }
                 try { $layer.color = [int]$spec.color } catch { $detail.Add('color: ' + $_.Exception.Message) }
+                # Writing a positive colour can clear the "layer off" flag; put the
+                # user's layer state back (check reports it as off separately).
+                if (-not $wasOn) {
+                    try { $layer.LayerOn = $false } catch { $detail.Add('layerOn: ' + $_.Exception.Message) }
+                }
                 try { $layer.Linetype = [string]$spec.linetype } catch { $detail.Add('linetype: ' + $_.Exception.Message) }
                 try { $layer.Lineweight = [int]$spec.lineweight } catch { $detail.Add('lineweight: ' + $_.Exception.Message) }
                 $applied.Add([ordered]@{ kind = 'layer'; name = $spec.name; created = $created; errors = $detail.ToArray() })
@@ -9294,21 +10323,90 @@ function Get-XrefEntries {
     return $entries.ToArray()
 }
 
+# Classifies an xref path WITHOUT touching the network: Test-Path on a UNC path
+# makes Windows open an SMB connection (and leak the user's NetNTLM hash) for a
+# read-only xref listing, so remote paths are reported but never probed.
+function Get-XrefPathKind {
+    param([string]$Path)
+    if (-not $Path) { return 'empty' }
+    $text = ([string]$Path).Replace('/', '\').Trim()
+    if (-not $text) { return 'empty' }
+    if ($text.StartsWith('\\')) { return 'unc' }
+    if ($text -match '^[A-Za-z]:') {
+        try {
+            $root = [System.IO.Path]::GetPathRoot($text)
+            if ($root) {
+                $drive = New-Object System.IO.DriveInfo ($root)
+                if ($drive.DriveType -eq [System.IO.DriveType]::Network) { return 'network' }
+            }
+        } catch { }
+        return 'local'
+    }
+    return 'relative'
+}
+
 # Turns the stored xref path (absolute, or relative to the drawing folder) into
 # an existing absolute file path, or $null when the reference is unresolved.
+# With -Detailed it returns a record {path, display, kind, remote, verified,
+# reason} instead of only the path. UNC and mapped-network paths are never
+# checked with Test-Path: they are returned as remote/unverified.
 function Resolve-XrefPath {
-    param($Document, [string]$Path)
-    if (-not $Path) { return $null }
+    param($Document, [string]$Path, [switch]$Detailed)
+    $record = [ordered]@{
+        display  = [string]$Path
+        path     = $null
+        kind     = 'empty'
+        remote   = $false
+        verified = $false
+        reason   = ''
+    }
+    if (-not $Path) {
+        $record.reason = 'the reference path is empty'
+        if ($Detailed) { return $record }
+        return $null
+    }
     $candidate = $Path.Replace('/', '\').Trim()
-    if (-not $candidate) { return $null }
-    if (-not ([System.IO.Path]::IsPathRooted($candidate))) {
+    if (-not $candidate) {
+        $record.reason = 'the reference path is empty'
+        if ($Detailed) { return $record }
+        return $null
+    }
+    $kind = Get-XrefPathKind $candidate
+    $record.kind = $kind
+    if ($kind -eq 'relative') {
         $baseDir = ''
         try { $baseDir = [System.IO.Path]::GetDirectoryName([string](Com { $Document.FullName }).Value) } catch { $baseDir = '' }
-        if (-not $baseDir) { return $null }
+        if (-not $baseDir) {
+            $record.reason = 'the drawing has never been saved, so a relative xref path cannot be resolved'
+            if ($Detailed) { return $record }
+            return $null
+        }
         $candidate = Join-Path $baseDir $candidate
     }
-    try { $candidate = [System.IO.Path]::GetFullPath($candidate) } catch { return $null }
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    try { $candidate = [System.IO.Path]::GetFullPath($candidate) }
+    catch {
+        $record.reason = 'the stored path is not a valid file path'
+        if ($Detailed) { return $record }
+        return $null
+    }
+    $kind = Get-XrefPathKind $candidate
+    $record.kind = $kind
+    $record.path = $candidate
+    if ($kind -eq 'unc' -or $kind -eq 'network') {
+        # No Test-Path / Copy-Item from here on: a network probe can hang for
+        # seconds and sending credentials to an untrusted host is a security bug.
+        $record.remote = $true
+        $record.reason = 'network path: existence is not checked (probing it would open an SMB connection)'
+        if ($Detailed) { return $record }
+        return $null
+    }
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $record.verified = $true
+        if ($Detailed) { return $record }
+        return $candidate
+    }
+    $record.reason = 'the referenced file was not found'
+    if ($Detailed) { return $record }
     return $null
 }
 
@@ -9394,11 +10492,19 @@ function Op-Xref {
     if ($action -eq 'list') {
         $items = New-Object System.Collections.Generic.List[object]
         foreach ($xref in $xrefs) {
+            $resolution = Resolve-XrefPath -Document $doc -Path ([string]$xref.path) -Detailed
             $items.Add([ordered]@{
-                    name     = [string]$xref.name
-                    path     = [string]$xref.path
-                    resolved = ($null -ne (Resolve-XrefPath -Document $doc -Path ([string]$xref.path)))
-                    count    = [int]$xref.count
+                    name         = [string]$xref.name
+                    path         = [string]$xref.path
+                    resolved     = [bool]$resolution.verified
+                    resolvedPath = $resolution.path
+                    remote       = [bool]$resolution.remote
+                    pathKind     = [string]$resolution.kind
+                    # remote / UNC references are reported but never probed, so
+                    # their existence is explicitly unverified.
+                    unverified   = [bool]($resolution.remote -or ($resolution.kind -ne 'local' -and -not $resolution.verified))
+                    reason       = [string]$resolution.reason
+                    count        = [int]$xref.count
                 })
         }
         return [ordered]@{
@@ -9514,11 +10620,14 @@ function Op-Xref {
                 if ($null -ne $stored -and $got -ne $want) {
                     throw ('AutoCAD reported success but the stored path is still ' + [string]$stored)
                 }
+                $resolution = Resolve-XrefPath -Document $doc -Path $newPath -Detailed
                 $repaired.Add([ordered]@{
-                        name     = $name
-                        oldPath  = $oldPath
-                        newPath  = $newPath
-                        resolved = ($null -ne (Resolve-XrefPath -Document $doc -Path $newPath))
+                        name       = $name
+                        oldPath    = $oldPath
+                        newPath    = $newPath
+                        resolved   = [bool]$resolution.verified
+                        remote     = [bool]$resolution.remote
+                        unverified = [bool]($resolution.remote -or ($resolution.kind -ne 'local' -and -not $resolution.verified))
                     })
             } catch {
                 $failures.Add([ordered]@{ name = $name; error = $_.Exception.Message })
@@ -9555,11 +10664,20 @@ function Op-Xref {
     $usedNames = @{}
     foreach ($xref in $xrefs) {
         $name = [string]$xref.name
-        $fromPath = Resolve-XrefPath -Document $doc -Path ([string]$xref.path)
-        if ($null -eq $fromPath) {
-            $failures.Add([ordered]@{ name = $name; error = ('the referenced file was not found: ' + [string]$xref.path) })
+        $resolution = Resolve-XrefPath -Document $doc -Path ([string]$xref.path) -Detailed
+        if ($resolution.remote) {
+            # Copying from a UNC/network path would contact an untrusted host and
+            # could pull a remote file into the deliverable; refuse it explicitly.
+            $failures.Add([ordered]@{ name = $name; error = ('refusing to pack a network/UNC reference: ' + [string]$xref.path + ' (' + [string]$resolution.reason + ')') })
             continue
         }
+        if (-not $resolution.verified) {
+            $reason = [string]$resolution.reason
+            if (-not $reason) { $reason = 'the referenced file was not found' }
+            $failures.Add([ordered]@{ name = $name; error = ($reason + ': ' + [string]$xref.path) })
+            continue
+        }
+        $fromPath = [string]$resolution.path
         try {
             $fileName = [System.IO.Path]::GetFileName($fromPath)
             if (-not $fileName) { $fileName = $name + '.dwg' }
@@ -9568,6 +10686,15 @@ function Op-Xref {
             }
             $usedNames[$fileName.ToLowerInvariant()] = $true
             $toPath = Join-Path $targetDir $fileName
+            $fromFull = ''
+            $toFull = ''
+            try { $fromFull = [System.IO.Path]::GetFullPath($fromPath) } catch { $fromFull = $fromPath }
+            try { $toFull = [System.IO.Path]::GetFullPath($toPath) } catch { $toFull = $toPath }
+            if ($fromFull.Equals($toFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                # Packing twice: the reference already points at its packed copy.
+                $packed.Add([ordered]@{ name = $name; from = $fromPath; to = $toPath; copySkipped = $true })
+                continue
+            }
             Copy-Item -LiteralPath $fromPath -Destination $toPath -Force -ErrorAction Stop
             $relativeDir = Get-RelativeSubPath -BaseDir $baseDir -TargetDir $targetDir
             $storedPath = $toPath
@@ -9809,6 +10936,11 @@ function Invoke-CadRequest {
         if ($null -ne $journalResult -and -not $journalResult.skipped -and $journalResult.restored.Count -gt 0) {
             Warn ('restored system variables from an aborted call: ' + ($journalResult.restored -join ', '))
         }
+        $plotJournalResult = Restore-PlotVarJournal -App $connected.App
+        if ($null -ne $plotJournalResult) {
+            if ($plotJournalResult.failed.Count -gt 0) { Warn ('pending plot settings were not restored: ' + ($plotJournalResult.failed -join ', ')) }
+            elseif ($plotJournalResult.restored.Count -gt 0) { Warn ('restored plot settings from an aborted call: ' + ($plotJournalResult.restored -join ', ')) }
+        }
         $status = Op-Status $connected.App
         $status.started = $connected.Started
         if ($recover) { $status.recovered = $true }
@@ -9862,6 +10994,13 @@ function Invoke-CadRequest {
     if ($null -ne $journalResult) {
         if ($journalResult.skipped) { Warn ('pending system variables were not restored: ' + $journalResult.reason) }
         elseif ($journalResult.restored.Count -gt 0) { Warn ('restored system variables from an aborted call: ' + ($journalResult.restored -join ', ')) }
+    }
+    # An aborted plot may have left FILEDIA/BACKGROUNDPLOT at 0 (plot prompts
+    # would then no longer open dialogs, printing would stay synchronous).
+    $plotJournalResult = Restore-PlotVarJournal -App $app
+    if ($null -ne $plotJournalResult) {
+        if ($plotJournalResult.failed.Count -gt 0) { Warn ('pending plot settings were not restored: ' + ($plotJournalResult.failed -join ', ')) }
+        elseif ($plotJournalResult.restored.Count -gt 0) { Warn ('restored plot settings from an aborted call: ' + ($plotJournalResult.restored -join ', ')) }
     }
     # Optional per-call drawing routing: activate the requested open drawing,
     # run the operation against it, then restore the previously active drawing.
@@ -9941,6 +11080,13 @@ function Invoke-CadRequest {
         if ($null -ne $route -and $route.Switched -and $null -ne $route.Previous) {
             try { $null = Com { $app.ActiveDocument = $route.Previous } } catch { Warn ('could not restore the active drawing: ' + $_.Exception.Message) }
         }
+        # A write op may have built a dump entry while it resolved its targets
+        # (filter based edit/layer move), which describes the drawing BEFORE the
+        # change. Drop the cache again so the next read sees the modified database.
+        # A dry run makes no change, so its (valid) dump can stay warm.
+        $clearDumpAfter = ($script:ReadOnlyOps -notcontains $op)
+        if ($clearDumpAfter -and $null -ne $a.dryRun -and [bool]$a.dryRun) { $clearDumpAfter = $false }
+        if ($clearDumpAfter) { Clear-EntityDumpCache }
     }
     if ($null -ne $route) { $data.routedTo = $route.Name }
     $payload = [ordered]@{ ok = $true; data = $data; warnings = $script:Warnings.ToArray() }

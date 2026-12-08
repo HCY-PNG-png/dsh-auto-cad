@@ -634,3 +634,17 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 与任务筛选叠加：先选任务 chip，再输入关键字；当前任务下没命中时，空状态里的「在全部任务中查找（N 条）」会切回「全部」并保留关键字。
 - 清空：点输入框右侧 `✕`，或焦点在输入框时按 `Esc`。没有出图记录时不显示搜索框。
 - 只作用于「最近出图」，「操作时间线」不受影响。实现是 `client.js` 里的 `searchTerms` / `plotSearchText` / `Highlight`，改完需要刷新页面（或点面板「重载插件」）。
+
+## v0.35 行为变化速查（P1 修复批次）
+
+- `cad_inspect`/`cad_diff` 返回新增 `truncated/reportedEntities/readTruncated` 字段；大图（>20000 图元/布局）会明确提示截断。
+- `cad_batch_plot`：`widthMm/heightMm` 现在是按 `INSUNITS` 换算的真实毫米，新增 `drawingWidthMm/drawingHeightMm/units`；`scale` 可能不再是 1:1；layouts 模式忽略参数会给 warning；失败项不再占用 `titles` 槽位。
+- `cad_layout {action:"create"}` 返回 `orientation/requestedLandscape`，图幅方向真正生效；`viewport` 省略 `paper` 时用布局自身图幅（不再默认 A3）。
+- `cad_layout {action:"export"}` 的相对路径现在落到当前任务 `交付/`（与 `cad_file export_pdf` 一致），支持 `kind`/`drawing`。
+- `cad_file {action:"open"}` 的相对路径按会话工作区解析（输入型路径不再被当成输出文件路由）。
+- `cad_text`：`save:false`/保存失败时图纸保持打开，结果新增 `leftOpen`；`cad_clean` 的 `steps:[]` 改为报错。
+- `cad_xref list` 新增 `remote/unverified/pathKind/reason`；`pack` 拒绝 UNC/网络盘参照。
+- 面板：删除任务/导出报告在无法确定工作区时返回 400/409（不再猜路径）；删除失败会保留历史可重试；PDF 预览页码越界返回 404 并在错误里带 `requestedPage/pages`；`/cancel` 可选传 `{jobId}` 校验。
+- 发版脚本：无令牌/仓库不可读会预检失败；被跳过的 Release 计入失败并非 0 退出；新增 `--keep-tarball`。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.35.0 段落。

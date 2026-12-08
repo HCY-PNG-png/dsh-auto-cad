@@ -30,7 +30,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
-import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell } from './bom-tools.js'
+import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell, resolveHeaderRow } from './bom-tools.js'
 import { checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { detectFilesystemTemplateDirs, installGbTemplates } from './gb-templates.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
@@ -231,6 +231,11 @@ function outputRootName() {
 let lastWorkspaceDir = null
 
 function resolveWorkspaceDir(exec) {
+  // An explicit override (used by panel rerun, which knows the workspace the
+  // operation originally ran in) always wins: the panel route has no session,
+  // so guessing from `lastWorkspaceDir` could target another project.
+  const explicit = exec?.workspaceDir
+  if (typeof explicit === 'string' && explicit.trim() && path.isAbsolute(explicit)) return explicit
   const service = pluginCtx?.get?.('workingDirectory')
   try {
     const session = exec?.agent?.session
@@ -665,6 +670,8 @@ function isPromptStuckError(message) {
 // AutoCAD accepts one automation call at a time, so tool calls queue here even
 // when the model issues several in one step.
 let tail = Promise.resolve()
+/** Monotonic count of actual worker invocations (see withTransactionGuard). */
+let workerCallSeq = 0
 function serialize(job) {
   const next = tail.then(job, job)
   tail = next.then(() => undefined, () => undefined)
@@ -687,6 +694,8 @@ const daemon = {
   everResponded: false,
   idleTimer: null,
 }
+/** The process-exit cleanup hook is installed at most once per module load. */
+let daemonExitHookInstalled = false
 
 function daemonUnavailable() {
   const error = new Error('无法启动常驻 worker')
@@ -725,10 +734,15 @@ function resetDaemon(error) {
 function handleDaemonLine(line) {
   let payload
   try { payload = JSON.parse(line) } catch { return }
+  // A stray stdout line ("null", a number, an array) must never be dereferenced.
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
   daemon.everResponded = true
   // Long-running jobs (batch plot) stream progress frames before their final
   // response; they carry the request id but must not settle the pending call.
-  if (payload && payload.event === 'progress') {
+  if (payload.event === 'progress') {
+    // Only accept a frame for a request this daemon is actually running: a
+    // late frame from a previous/killed batch job must not move the new job.
+    if (!daemon.pending.has(payload.id)) return
     applyProgressFrame(payload)
     return
   }
@@ -760,6 +774,15 @@ function scheduleDaemonIdleStop() {
 function stopDaemon() {
   daemon.disabled = true
   resetDaemon(new Error('常驻 worker 已停止'))
+}
+
+/**
+ * Reset state that must not survive a plugin (re)load: dispose disables the warm
+ * worker, so a reload has to re-enable it, and cached drawing data may be stale.
+ */
+function resetRuntimeStateForReload() {
+  daemon.disabled = false
+  invalidateDrawingCaches()
 }
 
 function ensureDaemon() {
@@ -795,7 +818,12 @@ function ensureDaemon() {
     if (!daemon.everResponded) error.code = 'DAEMON_UNAVAILABLE'
     resetDaemon(error)
   })
-  process.once('exit', () => { try { child.kill() } catch { /* exiting */ } })
+  // Install the exit cleanup once, not once per spawned worker: a long session
+  // with many restarts used to accumulate MaxListeners warnings.
+  if (!daemonExitHookInstalled) {
+    daemonExitHookInstalled = true
+    process.once('exit', () => { try { daemon.child?.kill() } catch { /* exiting */ } })
+  }
   return child
 }
 
@@ -920,6 +948,10 @@ function runWorker(op, args, signal, hardTimeoutMs) {
   if (!host.ok) {
     return Promise.reject(new Error(`运行环境不满足要求：\n${describeBlockingIssues(host.issues)}`))
   }
+  // Count real worker attempts: withTransactionGuard uses this to tell a
+  // host-side argument/environment failure (drawing untouched, no rollback) from
+  // a failure that happened after the worker was already involved.
+  workerCallSeq += 1
   return serialize(async () => {
     if (signal?.aborted) throw new Error('已取消')
     try {
@@ -992,6 +1024,7 @@ const CAD_ERROR_CODES = [
   ['PDF_BUSY', /already\s+processing|print\/?publish|print\s+job|打印.*作业|发布.*作业|正在处理.*打印/i],
   ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
+  ['LAYOUT_NOT_FOUND', /layout\s+['"].*['"]\s+does\s+not\s+exist|布局.*不存在/i],
   ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
   ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
   ['FILE_LOCKED', /being\s+used\s+by\s+another\s+process|cannot\s+access\s+the\s+file|文件被占用|另一个程序|正在使用/i],
@@ -1079,19 +1112,55 @@ async function rollbackActiveTransaction(exec) {
 }
 
 async function withTransactionGuard(tool, args, exec) {
+  const workerCallsBefore = workerCallSeq
   try {
     return await tool.execute(args, exec)
   } catch (raw) {
     const error = classifyCadError(raw)
     if (activeTransaction && tool.name !== 'cad_transaction') {
-      const rollback = await rollbackActiveTransaction(exec)
-      error.message += rollback.rolledBack
-        ? '（事务已自动回滚到最后一次 begin 的标记）'
-        : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）`
-      error.transactionRolledBack = rollback.rolledBack
+      const workerTouched = workerCallSeq !== workerCallsBefore
+      // A failed READ-ONLY call, or a write tool that failed its host-side
+      // argument checks before any worker call, did not touch the drawing:
+      // rolling back would throw away edits the user still wants. Keep the
+      // transaction open and say so.
+      if (!shouldRollbackTransaction(tool.name, workerTouched)) {
+        error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
+        error.transactionStillOpen = true
+      } else {
+        const rollback = await rollbackActiveTransaction(exec)
+        error.message += rollback.rolledBack
+          ? '（事务已自动回滚到最后一次 begin 的标记）'
+          : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）`
+        error.transactionRolledBack = rollback.rolledBack
+      }
     }
     throw error
   }
+}
+
+/**
+ * Decide whether a failed tool call should auto-rollback the open transaction.
+ * Only tools that can modify the drawing AND that already reached the worker do.
+ */
+function shouldRollbackTransaction(toolName, workerTouched) {
+  return workerTouched === true && toolModifiesDrawing(toolName)
+}
+
+/**
+ * Tools that can change the drawing (or the open-document set). Only these
+ * trigger the automatic transaction rollback on failure; a failed read must
+ * leave the user's open transaction untouched.
+ */
+const TRANSACTION_WRITE_TOOLS = new Set([
+  'cad_connect', 'cad_draw', 'cad_command', 'cad_lisp', 'cad_edit', 'cad_layer',
+  'cad_dim', 'cad_undo', 'cad_clean', 'cad_hatch', 'cad_symbol', 'cad_part',
+  'cad_frame', 'cad_text', 'cad_batch_attr', 'cad_bom', 'cad_standard',
+  'cad_plot_style', 'cad_rename', 'cad_snapshot', 'cad_file', 'cad_batch_plot',
+  'cad_package', 'cad_layout', 'cad_title',
+])
+
+function toolModifiesDrawing(name) {
+  return TRANSACTION_WRITE_TOOLS.has(String(name ?? ''))
 }
 
 /** Look up a registered tool by name; returns null when it is not available. */
@@ -1191,7 +1260,11 @@ async function getReviewSnapshot(args, exec, refresh) {
     const cached = cacheGet(reviewRawCache, key)
     if (cached) return { raw: cached.raw, hit: true, ageMs: Date.now() - cached.at, fingerprint }
   }
-  const raw = await callCadSilent('review', { layout: args.layout, drawing: args.drawing }, exec, 150000)
+  const raw = await callCadSilent('review', {
+    layout: args.layout,
+    drawing: args.drawing,
+    ...(refresh === true ? { refresh: true } : {}),
+  }, exec, 150000)
   if (key) {
     const size = JSON.stringify(raw).length
     if (size <= 8_000_000) cacheSet(reviewRawCache, key, { raw, at: Date.now(), size }, 8)
@@ -1388,6 +1461,7 @@ const OP_TOOL_NAME = {
   lisp: 'cad_lisp',
   command: 'cad_command',
   file: 'cad_file',
+  workspace: 'cad_workspace',
   layer: 'cad_layer',
   dim: 'cad_dim',
   title_scan: 'cad_title',
@@ -1405,7 +1479,7 @@ const OP_TOOL_NAME = {
 }
 
 function emptyPanelState() {
-  return { version: PANEL_STATE_VERSION, operations: [], plots: [], currentTask: null }
+  return { version: PANEL_STATE_VERSION, operations: [], plots: [], currentTask: null, currentWorkspace: null }
 }
 
 function loadPanelState() {
@@ -1417,6 +1491,9 @@ function loadPanelState() {
       operations: parsed.operations.slice(0, PANEL_OPERATION_LIMIT),
       plots: parsed.plots.slice(0, PANEL_PLOT_LIMIT),
       currentTask: typeof parsed.currentTask === 'string' ? parsed.currentTask : null,
+      currentWorkspace: typeof parsed.currentWorkspace === 'string' && path.isAbsolute(parsed.currentWorkspace)
+        ? path.normalize(parsed.currentWorkspace)
+        : null,
     }
   } catch {
     return emptyPanelState()
@@ -1435,6 +1512,13 @@ let activeJob = null
 
 /** Start tracking a long job; returns the mutable job object. */
 function startActiveJob(kind, total, label = '') {
+  // Never silently replace a running job: the panel would lose its progress and
+  // the old job's finishActiveJob() would clear the new one.
+  if (activeJob) {
+    const error = new Error(`已有长任务进行中（${activeJob.kind}，${activeJob.done}/${activeJob.total}）；请等它完成或先在面板取消。`)
+    error.code = 'AUTOCAD_BUSY'
+    throw error
+  }
   const cancelFile = path.join(tmpdir(), `dsh-cad-cancel-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.flag`)
   try { rmSync(cancelFile, { force: true }) } catch { }
   activeJob = {
@@ -1482,14 +1566,16 @@ function panelActiveJob() {
   return { ...rest }
 }
 
-/** Stop tracking the job and remove its cancel flag. */
-function finishActiveJob() {
-  const job = activeJob
+/** Stop tracking the job and remove its cancel flag. A stale caller (a job that
+ * was already replaced/finished) must not clear a newer job. */
+function finishActiveJob(job = null) {
+  if (job && activeJob !== job) return null
+  const current = activeJob
   activeJob = null
-  if (job?.cancelFile) {
-    try { rmSync(job.cancelFile, { force: true }) } catch { }
+  if (current?.cancelFile) {
+    try { rmSync(current.cancelFile, { force: true }) } catch { }
   }
-  return job
+  return current
 }
 
 // ------------------------------------------------- panel drawing thumbnail
@@ -1556,13 +1642,38 @@ function panelThumbResponse() {
 }
 
 // ------------------------------------------------------ panel operation report
-function panelReportDirectory() {
-  const workspace = resolveWorkspaceDir(undefined)
-  const root = path.join(workspace, outputRootName())
-  const state = readWorkspaceState(root)
-  const task = (typeof state?.current === 'string' && state.current) || panelState.currentTask || '面板操作'
-  const safe = taskSlug(task)
-  return path.join(root, safe, '交付')
+/** The panel task the report should describe: current task, else newest record. */
+function panelReportTask(state = panelState) {
+  const current = typeof state?.currentTask === 'string' && state.currentTask ? state.currentTask : ''
+  if (current) return current
+  for (const record of [...(state?.operations ?? []), ...(state?.plots ?? [])]) {
+    const task = typeof record?.task === 'string' ? record.task : ''
+    if (task) return task
+  }
+  return ''
+}
+
+/**
+ * Report target directory. Resolved from the workspace recorded on the panel
+ * records only: the panel route has no session, so writing into a guessed
+ * workspace could overwrite another project's deliverable.
+ */
+function panelReportDirectory(state = panelState) {
+  const task = panelReportTask(state)
+  if (!task) {
+    const error = new Error('无法确定面板任务的工作区：面板历史里没有可用的操作记录。请先在会话里调用一次 cad_* 工具（或 cad_workspace）后再导出报告。')
+    error.code = 'PANEL_WORKSPACE_UNKNOWN'
+    throw error
+  }
+  const resolved = panelTaskWorkspace(task, state)
+  if (!resolved.dir) {
+    const error = new Error(resolved.ambiguous
+      ? `任务「${task}」在多个工作区里都有记录（${resolved.candidates.join('、')}），为避免写错目录已拒绝导出报告。`
+      : `无法确定任务「${task}」的工作区：面板历史里没有记录它的绝对路径。请先在该工作区调用一次 cad_* 工具后再导出报告。`)
+    error.code = 'PANEL_WORKSPACE_UNKNOWN'
+    throw error
+  }
+  return path.join(resolved.dir, outputRootName(), taskSlug(task), '交付')
 }
 
 function buildPanelReportMarkdown() {
@@ -1607,7 +1718,10 @@ function panelReportResponse() {
     writeFileSync(target, buildPanelReportMarkdown(), 'utf8')
     return panelJson({ ok: true, path: target, count: panelState.operations.length })
   } catch (error) {
-    return panelJson({ ok: false, error: error.message }, 500)
+    // An unknown/ambiguous workspace is a client error (4xx), not a server fault:
+    // never fall back to a guessed directory.
+    const status = error?.code === 'PANEL_WORKSPACE_UNKNOWN' ? 409 : 500
+    return panelJson({ ok: false, error: error.message, code: error?.code ?? null }, status)
   }
 }
 
@@ -1668,6 +1782,7 @@ function panelSummary(op, args) {
     case 'command': summary = `命令 ${(Array.isArray(a.commands) ? a.commands[0] : '') ?? ''}`; break
     case 'lisp': summary = '执行 AutoLISP'; break
     case 'status': summary = 'AutoCAD 状态'; break
+    case 'workspace': summary = `工作区任务 ${a.task ?? ''}`.trim(); break
     case 'connect': summary = '连接 AutoCAD'; break
     case 'undo': summary = `撤销 ${a.steps ?? 1} 步`; break
     default: summary = op
@@ -1801,7 +1916,15 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
   try {
     if (op === 'ping') return
     const task = panelTaskName(exec)
-    if (task) panelState.currentTask = task
+    let workspaceDir = null
+    try {
+      const candidate = resolveWorkspaceDir(exec)
+      if (typeof candidate === 'string' && path.isAbsolute(candidate)) workspaceDir = path.normalize(candidate)
+    } catch { workspaceDir = null }
+    if (task) {
+      panelState.currentTask = task
+      if (workspaceDir) panelState.currentWorkspace = workspaceDir
+    }
     const tool = OP_TOOL_NAME[op] ?? `cad_${op}`
     const rerunArgs = isRerunAllowed(tool, args) ? compactRerunArgs(args) : null
     const operation = {
@@ -1809,6 +1932,7 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
       at: new Date().toISOString(),
       tool,
       task,
+      ...(workspaceDir ? { workspaceDir } : {}),
       ok: Boolean(ok),
       ms: Math.max(0, Math.round(Number(elapsedMs) || 0)),
       summary: ok ? panelSummary(op, args) : String(error?.message ?? '调用失败').slice(0, 200),
@@ -1823,6 +1947,7 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
     const plot = ok ? collectPanelPlot(op, args, value) : null
     if (plot) {
       plot.task = task
+      if (workspaceDir) plot.workspaceDir = workspaceDir
       panelState.plots.unshift(plot)
       panelState.plots = panelState.plots.slice(0, PANEL_PLOT_LIMIT)
     }
@@ -1830,28 +1955,64 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
   } catch { /* ignore panel errors */ }
 }
 
+/** Absolute workspace directory recorded on one panel operation/plot, or null. */
+function recordedWorkspaceDir(record) {
+  const value = record?.workspaceDir
+  if (typeof value !== 'string' || !value.trim()) return null
+  try { return path.isAbsolute(value) ? path.normalize(value) : null } catch { return null }
+}
+
+/**
+ * Resolve the workspace recorded for a panel task. The panel history is
+ * process-wide (it mixes sessions), so a task name alone is NOT enough: the
+ * delete/report/rerun routes must use the directory captured when the task ran.
+ * A task seen in more than one workspace is ambiguous and resolves to null.
+ * @returns {{dir:string|null, candidates:string[], ambiguous:boolean}}
+ */
+function panelTaskWorkspace(task, state = panelState) {
+  const wanted = String(task ?? '').trim()
+  const candidates = new Set()
+  if (!wanted) return { dir: null, candidates: [], ambiguous: false }
+  for (const record of [...(state?.operations ?? []), ...(state?.plots ?? [])]) {
+    if (String(record?.task ?? '') !== wanted) continue
+    const dir = recordedWorkspaceDir(record)
+    if (dir) candidates.add(dir)
+  }
+  if (candidates.size === 0 && state?.currentTask === wanted) {
+    const current = recordedWorkspaceDir({ workspaceDir: state?.currentWorkspace })
+    if (current) candidates.add(current)
+  }
+  const list = [...candidates]
+  return { dir: list.length === 1 ? list[0] : null, candidates: list, ambiguous: list.length > 1 }
+}
+
 /** Remember the current workspace task so the panel can show it without a CAD call. */
-function setPanelCurrentTask(name) {
+function setPanelCurrentTask(name, workspaceDir = null) {
   try {
     const task = typeof name === 'string' && name.trim() ? name.trim() : null
-    if (panelState.currentTask === task) return
+    const workspace = task && typeof workspaceDir === 'string' && path.isAbsolute(workspaceDir)
+      ? path.normalize(workspaceDir)
+      : null
+    const nextWorkspace = task ? (workspace ?? panelState.currentWorkspace ?? null) : null
+    if (panelState.currentTask === task && panelState.currentWorkspace === nextWorkspace) return
     panelState.currentTask = task
+    panelState.currentWorkspace = nextWorkspace
     savePanelState()
   } catch { /* panel cache only */ }
 }
 
 /** Task names seen in the panel history, newest first. */
-function panelTaskList() {
+function panelTaskList(state = panelState) {
   const names = []
   const seen = new Set()
-  if (panelState.currentTask) {
-    names.push(panelState.currentTask)
-    seen.add(panelState.currentTask)
+  if (state?.currentTask) {
+    names.push(state.currentTask)
+    seen.add(state.currentTask)
   }
-  for (const operation of panelState.operations) {
+  for (const operation of state?.operations ?? []) {
     if (operation.task && !seen.has(operation.task)) { seen.add(operation.task); names.push(operation.task) }
   }
-  for (const plot of panelState.plots) {
+  for (const plot of state?.plots ?? []) {
     if (plot.task && !seen.has(plot.task)) { seen.add(plot.task); names.push(plot.task) }
   }
   return names
@@ -1922,17 +2083,23 @@ async function panelRerunResponse(operationId) {
   if (!tool || typeof tool.execute !== 'function') {
     return { status: 501, payload: { ok: false, error: `工具 ${operation.tool} 不存在或不可调用` } }
   }
+  // Replay in the workspace the operation originally ran in: relative paths in
+  // the saved args must not resolve against the Host cwd or another session's
+  // workspace. The recorded directory also flows into the new panel record.
+  const recordedWorkspace = recordedWorkspaceDir(operation) ?? panelTaskWorkspace(operation.task).dir
+  const rerunExec = { signal: undefined, ...(recordedWorkspace ? { workspaceDir: recordedWorkspace } : {}) }
   const started = Date.now()
   try {
     // Route through the guarded entry so a failed rerun rolls back an open
     // transaction and carries the same structured error code as a host call.
-    await runTool(tool, operation.args, { signal: undefined })
+    await runTool(tool, operation.args, rerunExec)
     return {
       status: 200,
       payload: {
         ok: true,
         tool: operation.tool,
         summary: operation.summary,
+        ...(recordedWorkspace ? { workspaceDir: recordedWorkspace } : {}),
         elapsedMs: Date.now() - started,
       },
     }
@@ -1941,42 +2108,90 @@ async function panelRerunResponse(operationId) {
   }
 }
 
-async function panelTaskDeleteResponse(taskName, deleteFiles) {
+async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState) {
   const task = String(taskName ?? '').trim()
   if (!task) return { status: 400, payload: { ok: false, error: 'task is required' } }
-  if (!panelTaskList().includes(task)) {
+  if (!panelTaskList(state).includes(task)) {
     return { status: 404, payload: { ok: false, error: `任务「${task}」不在面板历史里（可能已经删除或刷新过）` } }
   }
-  const removedOperations = panelState.operations.filter(item => item.task === task).length
-  const removedPlots = panelState.plots.filter(item => item.task === task).length
-  panelState.operations = panelState.operations.filter(item => item.task !== task)
-  panelState.plots = panelState.plots.filter(item => item.task !== task)
-  if (panelState.currentTask === task) panelState.currentTask = null
-  savePanelState()
-
+  // Deleting files while a long job is running risks racing the job's own output
+  // cleanup; the client disables the button too, but the route must not rely on it.
+  if (activeJob) {
+    return { status: 409, payload: { ok: false, error: '有长任务进行中，等它完成后再删除任务目录' } }
+  }
   const warnings = []
   let folder = null
   let folderDeleted = false
-  try {
-    const workspaceDir = resolveWorkspaceDir()
-    const root = path.resolve(path.join(workspaceDir, outputRootName()))
-    // Clear the persisted "current task" when it points at the removed task.
-    try {
-      const state = readWorkspaceState(root)
-      if (state && state.current === task) writeWorkspaceState(root, { ...state, current: null })
-    } catch (error) {
-      warnings.push(`工作区当前任务没有清除：${error.message}`)
+  // Resolve the task's recorded workspace BEFORE the history is changed: the
+  // delete/report routes run without a session and must never guess.
+  const recorded = panelTaskWorkspace(task, state)
+  if (deleteFiles) {
+    // Only a recorded absolute workspace can identify the folder: the panel
+    // history is shared by every session, so a task name alone is not enough.
+    if (!recorded.dir) {
+      return {
+        status: recorded.ambiguous ? 409 : 400,
+        payload: {
+          ok: false,
+          error: recorded.ambiguous
+            ? `任务「${task}」在多个工作区里都有记录（${recorded.candidates.join('、')}），无法确定要删除哪一个，已拒绝。请清空面板历史后重试。`
+            : `无法确定任务「${task}」的工作区：面板历史里没有记录它的绝对路径。为避免误删其它项目，已拒绝删除文件；可只在面板里删除记录（deleteFiles=false）。`,
+          code: 'PANEL_WORKSPACE_UNKNOWN',
+          candidates: recorded.candidates,
+        },
+      }
     }
-    if (deleteFiles) {
-      const target = path.resolve(path.join(root, taskSlug(task)))
-      if (target !== root && target.startsWith(root + path.sep) && existsSync(target)) {
+    const root = path.resolve(path.join(recorded.dir, outputRootName()))
+    const target = path.resolve(path.join(root, taskSlug(task)))
+    folder = target
+    if (target === root || !target.startsWith(root + path.sep)) {
+      return { status: 400, payload: { ok: false, error: '解析出的任务目录不在输出根目录内，已拒绝删除', folder: target } }
+    }
+    try {
+      if (existsSync(target)) {
         rmSync(target, { recursive: true, force: true })
         folderDeleted = true
       }
-      folder = target
+    } catch (error) {
+      // Keep the history so the user can retry once the lock is gone.
+      return {
+        status: 500,
+        payload: {
+          ok: false,
+          error: `删除任务目录失败（文件可能正被 AutoCAD/资源管理器占用）：${error.message}`,
+          task,
+          folder: target,
+          folderDeleted: false,
+          warnings: [`操作记录已保留，可在解除占用后重试删除「${task}」。`],
+        },
+      }
     }
-  } catch (error) {
-    warnings.push(`删除任务目录失败：${error.message}`)
+  }
+
+  const removedOperations = (state.operations ?? []).filter(item => item.task === task).length
+  const removedPlots = (state.plots ?? []).filter(item => item.task === task).length
+  state.operations = (state.operations ?? []).filter(item => item.task !== task)
+  state.plots = (state.plots ?? []).filter(item => item.task !== task)
+  if (state.currentTask === task) {
+    state.currentTask = null
+    state.currentWorkspace = null
+  }
+  if (state === panelState) savePanelState()
+
+  // Clear the persisted "current task" marker only when its workspace is known.
+  const workspace = recorded.dir
+  if (workspace) {
+    try {
+      const root = path.join(workspace, outputRootName())
+      const workspaceState = readWorkspaceState(root)
+      if (workspaceState && workspaceState.current === task) {
+        writeWorkspaceState(root, { ...workspaceState, current: null })
+      }
+    } catch (error) {
+      warnings.push(`工作区当前任务没有清除：${error.message}`)
+    }
+  } else if (!deleteFiles) {
+    warnings.push('工作区当前任务标记未能清除（面板历史里没有该任务的绝对工作区）。')
   }
   return {
     status: 200,
@@ -2249,6 +2464,24 @@ function runPdfPageRenderer(inputPath, outputPath, page, width) {
   })
 }
 
+/**
+ * Validate the requested PDF preview page against the real page count. The old
+ * code clamped to 200, so a 250-page PDF silently rendered page 200 for every
+ * request above it. Out-of-range pages are now explicit errors.
+ * @returns {{status:number, page:number|null, requestedPage:number|null, error?:string}}
+ */
+function resolvePdfPreviewPage(rawPage, pageCount) {
+  const text = String(rawPage ?? '').trim()
+  const requestedPage = text ? Number(text) : 1
+  if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+    return { status: 400, page: null, requestedPage: null, error: 'page 必须是 >= 1 的整数' }
+  }
+  if (Number.isFinite(pageCount) && pageCount > 0 && requestedPage > pageCount) {
+    return { status: 404, page: null, requestedPage, error: `PDF 只有 ${pageCount} 页（请求第 ${requestedPage} 页）` }
+  }
+  return { status: 0, page: requestedPage, requestedPage }
+}
+
 async function panelPdfPreviewResponse(request) {
   try {
     const url = new URL(request.url, 'http://127.0.0.1')
@@ -2257,13 +2490,19 @@ async function panelPdfPreviewResponse(request) {
     if (!plot || !plot.path) return panelJson({ ok: false, error: 'plot not found' }, 404)
     if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
     if (!/\.pdf$/i.test(plot.path)) return panelJson({ ok: false, error: 'not a PDF plot' }, 400)
-    const page = Math.max(1, Math.min(200, Math.trunc(Number(url.searchParams.get('page')) || 1)))
     const width = Math.max(320, Math.min(2400, Math.trunc(Number(url.searchParams.get('width')) || 1200)))
     let pageCount = null
     try { pageCount = readPdfPageCount(readFileSync(plot.path)) } catch { pageCount = null }
-    if (pageCount && page > pageCount) {
-      return panelJson({ ok: false, error: `PDF 只有 ${pageCount} 页`, pages: pageCount }, 404)
+    const pageState = resolvePdfPreviewPage(url.searchParams.get('page'), pageCount)
+    if (pageState.status !== 0) {
+      return panelJson({
+        ok: false,
+        error: pageState.error,
+        ...(Number.isFinite(pageCount) ? { pages: pageCount } : {}),
+        ...(pageState.requestedPage !== null ? { requestedPage: pageState.requestedPage } : {}),
+      }, pageState.status)
     }
+    const page = pageState.page
     const stat = statSync(plot.path)
     const key = pdfPreviewCacheKey(plot.path, stat, page, width)
     const cachePath = path.join(panelPdfCacheDir, `${key}.png`)
@@ -2409,6 +2648,17 @@ function registerPanelRoutes(ctx) {
           const job = activeJob
           if (!job) {
             writeJson(409, { ok: false, error: '没有进行中的长任务' })
+            return
+          }
+          // The client can pass the jobId it is displaying; a mismatch means the
+          // panel is stale and must not cancel whatever job replaced it.
+          let requestedJobId = ''
+          try {
+            const body = await readRequestJson(request)
+            requestedJobId = typeof body?.jobId === 'string' ? body.jobId.trim() : ''
+          } catch { requestedJobId = '' }
+          if (requestedJobId && requestedJobId !== job.id) {
+            writeJson(409, { ok: false, error: '长任务已变化，请刷新面板后再取消', jobId: job.id })
             return
           }
           try {
@@ -2674,12 +2924,49 @@ function duplicateKey(entity) {
   }
 }
 
+/** Normalize an angle to [0,360). */
+function normalizeAngle(value) {
+  return ((value % 360) + 360) % 360
+}
+
+/** True when `angle` lies on the CCW sweep start→end (start==end means full circle). */
+function angleOnArc(start, end, angle) {
+  const sweep = normalizeAngle(end - start)
+  if (sweep < 1e-9) return true
+  return normalizeAngle(angle - start) <= sweep + 1e-9
+}
+
+/**
+ * Bounding box of a real ARC (circle bounds are only correct for a full circle).
+ * Without start/end angles the caller falls back to the full-circle box.
+ * @returns {{minX:number,minY:number,maxX:number,maxY:number}|null}
+ */
+function arcBoundingBox(cx, cy, radius, startDeg, endDeg) {
+  if (![cx, cy, radius, startDeg, endDeg].every(Number.isFinite) || radius <= 0) return null
+  const points = [[cx + radius * Math.cos(startDeg * Math.PI / 180), cy + radius * Math.sin(startDeg * Math.PI / 180)]]
+  points.push([cx + radius * Math.cos(endDeg * Math.PI / 180), cy + radius * Math.sin(endDeg * Math.PI / 180)])
+  for (const angle of [0, 90, 180, 270]) {
+    if (!angleOnArc(startDeg, endDeg, angle)) continue
+    points.push([
+      cx + radius * Math.cos(angle * Math.PI / 180),
+      cy + radius * Math.sin(angle * Math.PI / 180),
+    ])
+  }
+  return {
+    minX: Math.min(...points.map(point => point[0])),
+    minY: Math.min(...points.map(point => point[1])),
+    maxX: Math.max(...points.map(point => point[0])),
+    maxY: Math.max(...points.map(point => point[1])),
+  }
+}
+
 /** Bounding box of the drawable geometry in the dump (dimensions excluded). */
 function computeExtents(entities) {
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
+  let approximate = false
   const push = (x, y) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return
     if (x < minX) minX = x
@@ -2692,16 +2979,44 @@ function computeExtents(entities) {
     if (type === 'LINE') {
       push(entity.x1, entity.y1)
       push(entity.x2, entity.y2)
-    } else if (type === 'CIRCLE' || type === 'ARC') {
+    } else if (type === 'CIRCLE') {
       const radius = Number(entity.radius)
       if (!Number.isFinite(radius)) continue
+      push(Number(entity.x1) - radius, Number(entity.y1) - radius)
+      push(Number(entity.x1) + radius, Number(entity.y1) + radius)
+    } else if (type === 'ARC') {
+      const radius = Number(entity.radius)
+      if (!Number.isFinite(radius)) continue
+      const start = Number(entity.startAngle ?? entity.angleStart ?? entity.angles?.[0])
+      const end = Number(entity.endAngle ?? entity.angleEnd ?? entity.angles?.[1])
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        const box = arcBoundingBox(Number(entity.x1), Number(entity.y1), radius, start, end)
+        if (box) {
+          push(box.minX, box.minY)
+          push(box.maxX, box.maxY)
+          continue
+        }
+      }
+      // review.lsp does not dump ARC angles yet: a full-circle box is an upper bound.
+      approximate = true
       push(Number(entity.x1) - radius, Number(entity.y1) - radius)
       push(Number(entity.x1) + radius, Number(entity.y1) + radius)
     } else if (type === 'TEXT' || type === 'MTEXT' || type === 'POINT' || type === 'INSERT') {
       push(entity.x1, entity.y1)
     } else if (type.includes('POLYLINE') && entity.points) {
       const values = String(entity.points).split(',').map(Number)
-      const step = type.includes('3D') ? 3 : 2
+      let step = 2
+      if (type.includes('3D')) {
+        step = 3
+      } else if (type === 'POLYLINE' && values.length % 3 === 0 && values.length % 2 !== 0) {
+        // Old-style POLYLINE is the only type that can be a 3D polyline (its DXF
+        // type is still POLYLINE); an odd coordinate count proves 3D triples.
+        step = 3
+      } else if (type === 'POLYLINE' && values.length % 6 === 0) {
+        // 3D polyline with an even vertex count is indistinguishable from a 2D
+        // one without the DXF 70 flag; keep the 2D reading and mark it approximate.
+        approximate = true
+      }
       for (let i = 0; i + 1 < values.length; i += step) push(values[i], values[i + 1])
     }
   }
@@ -2711,6 +3026,7 @@ function computeExtents(entities) {
     max: [roundCoord(maxX), roundCoord(maxY)],
     width: roundCoord(maxX - minX),
     height: roundCoord(maxY - minY),
+    approximate,
   }
 }
 
@@ -3160,6 +3476,7 @@ function analyzeDrawing(raw, args = {}) {
     sheetMessage = sheet
       ? `图形范围约 ${size} mm，接近 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm）。`
       : `图形范围约 ${size} mm，与常见 A0-A4 标准图幅（横向或纵向）都不匹配；如果图纸有图框，建议核对图幅和绘图比例。`
+    if (extents.approximate) sheetMessage += '（包围盒按近似估算：圆弧可能按整圆、3D 多段线维度未知，结果可能偏大。）'
   }
   addIssue('sheet-size', 'info', sheet || extents ? 1 : 0, [], sheetMessage, {
     sheet: sheet ? { name: sheet.name, width: sheet.width, height: sheet.height } : null,
@@ -3174,11 +3491,14 @@ function analyzeDrawing(raw, args = {}) {
   const verbose = args.verbose === true
   const visibleIssues = verbose ? issues : issues.filter(issue => issue.level !== 'info')
   const textHeights = texts.map(entity => Number(entity.height)).filter(Number.isFinite)
+  const reviewCounts = reviewEntityCounts(raw)
   return {
     issues: visibleIssues,
     summary: {
       layout,
-      entities: entities.length,
+      entities: reviewCounts.returned,
+      reportedEntities: reviewCounts.reported,
+      entitiesTruncated: reviewCounts.truncated,
       layers: layers.length,
       dimensions: dimensions.length,
       blocks: inserts.length,
@@ -3193,6 +3513,35 @@ function analyzeDrawing(raw, args = {}) {
       verbose,
     },
   }
+}
+
+/**
+ * Review/diff worker results carry at most 20000 entities per layout while
+ * `reportedCount` keeps the real total. Report both so a truncated compare is
+ * never presented as "no differences".
+ * @returns {{returned:number, reported:number, truncated:boolean}}
+ */
+function reviewEntityCounts(review) {
+  const returned = Array.isArray(review?.entities) ? review.entities.length : 0
+  const reportedRaw = Number(review?.reportedCount)
+  const reported = Number.isFinite(reportedRaw) && reportedRaw >= returned ? reportedRaw : returned
+  // Prefer the worker's own truncation flag (review.lsp may skip entities whose
+  // entget is nil, so reported can legitimately exceed the returned rows).
+  const workerTruncated = review?.truncated
+  const truncated = workerTruncated === true
+    || (workerTruncated === undefined && reported > returned)
+  return { returned, reported, truncated }
+}
+
+/** Match a requested layout name against the available list (exact, then case-insensitive). */
+function findLayoutName(requested, available) {
+  const wanted = String(requested ?? '').trim()
+  if (!wanted) return null
+  const names = Array.isArray(available) ? available.map(value => String(value ?? '')).filter(Boolean) : []
+  const exact = names.find(name => name === wanted)
+  if (exact !== undefined) return exact
+  const lowered = wanted.toLowerCase()
+  return names.find(name => name.toLowerCase() === lowered) ?? null
 }
 
 /** Short, concrete next actions derived from a review analysis. */
@@ -3246,7 +3595,7 @@ function entityBrief(entity) {
   return brief
 }
 
-function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50 } = {}) {
+function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50, includeComplete = false } = {}) {
   const beforeEntities = Array.isArray(before?.entities) ? before.entities : []
   const afterEntities = Array.isArray(after?.entities) ? after.entities : []
   const beforeMap = new Map()
@@ -3261,6 +3610,7 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
   const textRemoved = []
   const textChanged = []
   let unchanged = 0
+  let changedWithoutPosition = 0
 
   for (const [handle, entity] of afterMap) {
     if (!beforeMap.has(handle)) {
@@ -3283,10 +3633,20 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
       }
     }
     if (Object.keys(fieldChanges).length > 0) {
+      // A text-only/layer-only change (or a single-axis move) carries no after
+      // coordinates in `changes`, so the marker placement needs a saved
+      // reference point from the entity snapshots themselves.
+      const beforePosition = entityReferencePoint(previous)
+      const afterPosition = entityReferencePoint(current)
+      const position = afterPosition ?? beforePosition
+      if (!position) changedWithoutPosition += 1
       const record = {
         handle,
         type: current.type,
         layer: current.layer,
+        ...(position ? { position } : {}),
+        ...(beforePosition ? { beforePosition } : {}),
+        ...(afterPosition ? { afterPosition } : {}),
         changes: fieldChanges,
       }
       changed.push(record)
@@ -3303,7 +3663,7 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
 
   const limit = items => items.slice(0, detailLimit)
   const truncated = added.length > detailLimit || removed.length > detailLimit || changed.length > detailLimit
-  return {
+  const result = {
     summary: {
       beforeEntities: beforeEntities.length,
       afterEntities: afterEntities.length,
@@ -3311,6 +3671,7 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
       removed: removed.length,
       changed: changed.length,
       unchanged,
+      changedWithoutPosition,
       textAdded: textAdded.length,
       textRemoved: textRemoved.length,
       textChanged: textChanged.length,
@@ -3325,6 +3686,30 @@ function analyzeDrawingDiff(before, after, { tolerance = 0.001, detailLimit = 50
     textChanged: limit(textChanged),
     truncated,
   }
+  if (includeComplete) {
+    // Untruncated lists for the diff-marker generator; never part of the
+    // public payload (diffSectionPayload copies fields explicitly).
+    result.complete = {
+      added: added.map(entityBrief),
+      removed: removed.map(entityBrief),
+      changed,
+    }
+  }
+  return result
+}
+
+/** Best reference point of an entity snapshot for a diff marker; null when it has no coordinates. */
+function entityReferencePoint(entity) {
+  if (!entity) return null
+  const x = Number(entity.x1)
+  const y = Number(entity.y1)
+  if (Number.isFinite(x) && Number.isFinite(y)) return [x, y]
+  const points = typeof entity.points === 'string' ? entity.points : ''
+  if (points) {
+    const values = points.split(',').map(Number).filter(Number.isFinite)
+    if (values.length >= 2) return [values[0], values[1]]
+  }
+  return null
 }
 
 // ------------------------------------------------------- diff report / marking
@@ -3344,25 +3729,73 @@ function diffMarkerRadius(entity) {
   return 12
 }
 
-/** Build worker-side markers from an analysis section (added + changed + removed). */
+/**
+ * Build worker-side markers from an analysis section (added + changed + removed).
+ * Prefers the untruncated `complete` lists so `detailLimit` does not silently
+ * hide markers; changed records use their saved reference point (a text-only or
+ * single-axis change has no x1/y1 in `changes`).
+ * @returns {{markers:Array, total:number, truncated:boolean, unplaced:number}}
+ */
 function collectDiffMarkers(analysis, limit = 300) {
   const markers = []
-  const push = (entity, kind) => {
+  const added = analysis?.complete?.added ?? analysis?.added ?? []
+  const removed = analysis?.complete?.removed ?? analysis?.removed ?? []
+  const changed = analysis?.complete?.changed ?? analysis?.changed ?? []
+  let unplaced = 0
+  const push = (point, radius, kind) => {
     if (markers.length >= limit) return
+    markers.push({ x: point[0], y: point[1], r: radius, kind })
+  }
+  for (const entity of added) {
     const point = diffEntityPoint(entity)
-    if (!point) return
-    markers.push({ x: point[0], y: point[1], r: diffMarkerRadius(entity), kind })
+    if (!point) { unplaced += 1; continue }
+    push(point, diffMarkerRadius(entity), 'added')
   }
-  for (const entity of analysis.added ?? []) push(entity, 'added')
-  for (const record of analysis.changed ?? []) {
+  for (const record of changed) {
     if (markers.length >= limit) break
-    const x = record.changes?.x1?.after ?? record.changes?.x2?.after
-    const y = record.changes?.y1?.after ?? record.changes?.y2?.after
-    if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) continue
-    markers.push({ x: Number(x), y: Number(y), r: 12, kind: 'changed' })
+    const point = diffChangedRecordPoint(record)
+    if (!point) { unplaced += 1; continue }
+    push(point, diffMarkerRadius({
+      radius: record.changes?.radius?.after ?? record.changes?.radius?.before,
+    }), 'changed')
   }
-  for (const entity of analysis.removed ?? []) push(entity, 'removed')
-  return markers
+  for (const entity of removed) {
+    if (markers.length >= limit) break
+    const point = diffEntityPoint(entity)
+    if (!point) { unplaced += 1; continue }
+    push(point, diffMarkerRadius(entity), 'removed')
+  }
+  const total = added.length + changed.length + removed.length
+  return { markers, total, truncated: total > markers.length + unplaced, unplaced }
+}
+
+/** [x,y] from an optional coordinate pair, or null when either value is not finite. */
+function pointFromPair(pair) {
+  if (!Array.isArray(pair) || pair.length < 2) return null
+  const x = Number(pair[0])
+  const y = Number(pair[1])
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  return [x, y]
+}
+
+/** Reference point of a changed diff record (new position field, legacy changes fallback). */
+function diffChangedRecordPoint(record) {
+  const direct = pointFromPair(record?.position)
+    ?? pointFromPair(record?.afterPosition)
+    ?? pointFromPair(record?.beforePosition)
+  if (direct) return direct
+  const changes = record?.changes ?? {}
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = Number(changes[key]?.after ?? changes[key]?.before)
+      if (Number.isFinite(value)) return value
+    }
+    return null
+  }
+  const x = pick('x1', 'x2')
+  const y = pick('y1', 'y2')
+  if (x === null || y === null) return null
+  return [x, y]
 }
 
 function escapeHtml(value) {
@@ -3429,16 +3862,24 @@ ${missing}
 </body></html>`
 }
 
-/** Recursively map a relative lower-case path -> absolute DWG path. */
-function collectDwgMap(root, prefix = '') {
+/** Recursively map a relative lower-case path -> absolute DWG path.
+ * Read errors are collected in `errors` (when given) instead of being silently
+ * treated as an empty directory: a permission failure must not look like
+ * "no DWG to pair". */
+function collectDwgMap(root, prefix = '', errors = null) {
   const map = new Map()
   let entries = []
-  try { entries = readdirSync(root, { withFileTypes: true }) } catch { return map }
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch (error) {
+    if (Array.isArray(errors)) errors.push({ dir: root, error: String(error?.message ?? error) })
+    return map
+  }
   for (const entry of entries) {
     const relative = prefix ? `${prefix}/${entry.name}` : entry.name
     const full = path.join(root, entry.name)
     if (entry.isDirectory()) {
-      for (const [key, value] of collectDwgMap(full, relative)) map.set(key, value)
+      for (const [key, value] of collectDwgMap(full, relative, errors)) map.set(key, value)
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.dwg')) {
       map.set(relative.toLowerCase(), full)
     }
@@ -3447,6 +3888,11 @@ function collectDwgMap(root, prefix = '') {
 }
 
 function diffSectionPayload(layout, analysis, extra = {}) {
+  const beforeReported = Number(extra.beforeReportedEntities ?? extra.beforeEntities ?? 0)
+  const afterReported = Number(extra.afterReportedEntities ?? extra.afterEntities ?? 0)
+  const beforeEntities = Number(extra.beforeEntities ?? 0)
+  const afterEntities = Number(extra.afterEntities ?? 0)
+  const readTruncated = beforeReported > beforeEntities || afterReported > afterEntities
   return {
     layout,
     ...extra,
@@ -3457,49 +3903,73 @@ function diffSectionPayload(layout, analysis, extra = {}) {
     textAdded: analysis.textAdded,
     textRemoved: analysis.textRemoved,
     textChanged: analysis.textChanged,
-    truncated: analysis.truncated,
+    // `truncated` now covers BOTH list truncation (detailLimit) and the worker's
+    // 20000-entity scan cap, so a partial compare can never look complete.
+    truncated: analysis.truncated || readTruncated,
+    detailTruncated: analysis.truncated,
+    readTruncated,
   }
 }
 
 /** Compare one layout (or every layout with layout="all") of two DWGs. */
-async function compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec) {
+async function compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec, includeComplete = false) {
   if (layout === 'all') {
     const raw = await callCad('diff', { before: beforePath, after: afterPath, layout: 'all' }, exec)
-    const sections = (Array.isArray(raw.layouts) ? raw.layouts : []).map((section) => {
+    const sections = []
+    const analyses = []
+    for (const section of (Array.isArray(raw.layouts) ? raw.layouts : [])) {
       const before = section.before ?? {}
       const after = section.after ?? {}
-      const analysis = analyzeDrawingDiff(before, after, { tolerance, detailLimit })
-      return diffSectionPayload(section.name ?? 'Model', analysis, {
+      const analysis = analyzeDrawingDiff(before, after, { tolerance, detailLimit, includeComplete })
+      const beforeCounts = reviewEntityCounts(before)
+      const afterCounts = reviewEntityCounts(after)
+      analyses.push(analysis)
+      sections.push(diffSectionPayload(section.name ?? 'Model', analysis, {
         missingBefore: Boolean(before.missing),
         missingAfter: Boolean(after.missing),
-        beforeEntities: Number(before.count ?? 0),
-        afterEntities: Number(after.count ?? 0),
-      })
-    })
-    return { mode: 'all', sections, availableLayouts: raw.availableLayouts ?? null }
+        beforeEntities: beforeCounts.returned,
+        afterEntities: afterCounts.returned,
+        beforeReportedEntities: beforeCounts.reported,
+        afterReportedEntities: afterCounts.reported,
+      }))
+    }
+    return { mode: 'all', sections, analyses, availableLayouts: raw.availableLayouts ?? null }
   }
   const raw = await callCad('diff', { before: beforePath, after: afterPath, layout }, exec)
-  const analysis = analyzeDrawingDiff(raw.before, raw.after, { tolerance, detailLimit })
+  const analysis = analyzeDrawingDiff(raw.before, raw.after, { tolerance, detailLimit, includeComplete })
+  const beforeCounts = reviewEntityCounts(raw.before)
+  const afterCounts = reviewEntityCounts(raw.after)
   return {
     mode: 'single',
     sections: [diffSectionPayload(raw.layout ?? layout, analysis, {
-      beforeEntities: Array.isArray(raw.before?.entities) ? raw.before.entities.length : 0,
-      afterEntities: Array.isArray(raw.after?.entities) ? raw.after.entities.length : 0,
+      beforeEntities: beforeCounts.returned,
+      afterEntities: afterCounts.returned,
+      beforeReportedEntities: beforeCounts.reported,
+      afterReportedEntities: afterCounts.reported,
     })],
+    analyses: [analysis],
     availableLayouts: raw.availableLayouts ?? null,
   }
 }
 
 /** Generate marked copies of the "after" drawing, one per changed layout. */
-async function generateDiffMarkedCopies(afterPath, sections, exec, stamp, prefix) {
+async function generateDiffMarkedCopies(afterPath, entries, exec, stamp, prefix) {
   const marked = []
   const warnings = []
   const probe = await resolveOutputPath(path.join(`差异标记-${stamp}`, '_probe.dwg'), 'test', exec)
   const outDir = path.dirname(probe.absolutePath)
-  for (const section of sections) {
-    if (section.error || section.missingAfter) continue
-    const markers = collectDiffMarkers(section)
-    if (markers.length === 0) continue
+  for (const entry of entries) {
+    const section = entry?.section ?? entry
+    const analysis = entry?.analysis ?? null
+    if (!section || section.error || section.missingAfter) continue
+    const collected = collectDiffMarkers(analysis ?? section)
+    const markers = collected.markers
+    if (markers.length === 0) {
+      if (collected.unplaced > 0) {
+        warnings.push(`布局「${section.layout}」有 ${collected.unplaced} 个差异图元没有坐标参考点，未能生成差异标记。`)
+      }
+      continue
+    }
     mkdirSync(outDir, { recursive: true })
     const suffix = section.layout === 'Model' ? '' : `-${safePdfBase(section.layout)}`
     const output = path.join(outDir, `${safePdfBase(prefix ?? path.basename(afterPath, path.extname(afterPath)))}${suffix}-差异标记.dwg`)
@@ -3510,7 +3980,16 @@ async function generateDiffMarkedCopies(afterPath, sections, exec, stamp, prefix
         markers,
         layout: section.layout,
       }, exec)
-      marked.push({ layout: section.layout, path: result.output ?? output, count: result.count ?? markers.length })
+      marked.push({
+        layout: section.layout,
+        path: result.output ?? output,
+        count: result.count ?? markers.length,
+        markersTruncated: collected.truncated,
+        ...(collected.unplaced > 0 ? { unplaced: collected.unplaced } : {}),
+      })
+      if (collected.truncated) {
+        warnings.push(`布局「${section.layout}」的差异标记被上限截断（共 ${collected.total} 处，已标 ${markers.length} 处）。`)
+      }
     } catch (error) {
       warnings.push(`差异标记生成失败（${section.layout}）：${error.message}`)
     }
@@ -3762,8 +4241,24 @@ function parsePageGroups(spec, pageCount) {
   return groups
 }
 
+/**
+ * True when a CSV cell would be executed as a formula by Excel/LibreOffice:
+ * cells starting with = + - @ (or tab/CR) are formulas. Plain negative numbers
+ * stay numeric.
+ */
+function csvFormulaRisk(text) {
+  const value = String(text ?? '')
+  if (!value) return false
+  if (/^[=+@]/.test(value)) return true
+  if (value.startsWith('-')) return !/^-\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value)
+  return /^[\t\r]/.test(value)
+}
+
 function csvCell(value) {
-  const text = value === null || value === undefined ? '' : String(value)
+  let text = value === null || value === undefined ? '' : String(value)
+  // Neutralize formula injection with a leading apostrophe (Excel treats the
+  // cell as text; a BOM/attribute value must never run as a formula).
+  if (csvFormulaRisk(text)) text = `'${text}`
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 
@@ -4244,6 +4739,39 @@ function resolveTitleOverride(overrides, name, index) {
 }
 
 /**
+ * Bind worker batch-plot results to the requested inputs. The worker only
+ * returns successes in `results`, so an input listed in `failures` must consume
+ * its slot without taking a result; otherwise titles/titleMap shift by one for
+ * every earlier failure.
+ * @returns {Array<{sourceIndex:number, input:object, result:object}>}
+ */
+function alignBatchPlotResults(inputs, rawResults, workerFailures) {
+  const failureQueue = new Map()
+  for (const failure of Array.isArray(workerFailures) ? workerFailures : []) {
+    const target = typeof failure?.target === 'string' ? failure.target : ''
+    failureQueue.set(target, (failureQueue.get(target) ?? 0) + 1)
+  }
+  const takeFailure = (sent) => {
+    const remaining = failureQueue.get(sent) ?? 0
+    if (remaining <= 0) return false
+    if (remaining === 1) failureQueue.delete(sent)
+    else failureQueue.set(sent, remaining - 1)
+    return true
+  }
+  const bindings = []
+  const results = Array.isArray(rawResults) ? rawResults : []
+  let resultIndex = 0
+  for (let sourceIndex = 0; sourceIndex < inputs.length; sourceIndex += 1) {
+    const input = inputs[sourceIndex]
+    if (takeFailure(input.sent)) continue
+    if (resultIndex >= results.length) break
+    bindings.push({ sourceIndex, input, result: results[resultIndex] })
+    resultIndex += 1
+  }
+  return bindings
+}
+
+/**
  * Close a temporary drawing this plugin opened; NEVER closes an arbitrary
  * active document. `path` is required on purpose: the worker falls back to
  * ActiveDocument when no path is given, which used to close the user's own
@@ -4293,6 +4821,31 @@ function uniquePackageStems(sources) {
     used.set(key, count)
     return count === 1 ? safe : `${safe}-${count}`
   })
+}
+
+/** cad_file actions whose path is an INPUT (must not be routed into the task folder). */
+const FILE_INPUT_ACTIONS = new Set(['open'])
+
+/** True for cad_file actions whose `path` parameter is read, not written. */
+function isFileInputAction(action) {
+  return FILE_INPUT_ACTIONS.has(String(action ?? ''))
+}
+
+/**
+ * Resolve cad_file's `path` parameter: input actions (open) resolve against the
+ * session workspace, output actions against the current task 交付/中间 folder.
+ * @returns the absolute path plus routing metadata for output actions.
+ */
+async function resolveFileRequestPath(action, rawPath, kind, exec) {
+  const trimmed = String(rawPath ?? '').trim()
+  if (!trimmed) return { absolutePath: '', routed: false, input: isFileInputAction(action) }
+  if (isFileInputAction(action)) {
+    const absolutePath = path.isAbsolute(trimmed)
+      ? path.normalize(trimmed)
+      : path.resolve(resolveWorkspaceDir(exec), trimmed)
+    return { absolutePath, routed: false, input: true }
+  }
+  return { ...(await resolveOutputPath(trimmed, kind, exec)), input: false }
 }
 
 /** One-click deliverable package: merged PDF + lower-version DWGs (+DXF) + report + zip. */
@@ -4933,6 +5486,19 @@ async function runLayoutBatchPlot(args, exec) {
         item.deliverablePath = target
       }
     }
+    // Parameters that only exist for the Model batch plot are ignored here; say
+    // so instead of silently dropping the caller's intent.
+    const ignoredWarnings = []
+    const ignored = []
+    if (args.titles !== undefined) ignored.push('titles')
+    if (args.titleMap !== undefined) ignored.push('titleMap')
+    if (args.titleFromTitleBlock === true) ignored.push('titleFromTitleBlock')
+    if (args.titleTag !== undefined) ignored.push('titleTag')
+    if (args.media !== undefined) ignored.push('media')
+    if (args.previewPng === true) ignored.push('previewPng')
+    if (ignored.length > 0) {
+      ignoredWarnings.push(`layouts 模式会忽略 ${ignored.join('、')}：书签固定为「文件名 - 布局名」，单张布局出图请用 cad_file export_pdf。`)
+    }
     return jsonSafe({
       ok: true,
       mode: 'layouts',
@@ -4950,14 +5516,12 @@ async function runLayoutBatchPlot(args, exec) {
       })),
       layouts: inventory,
       failures,
-      ...(args.previewPng === true
-        ? { warnings: ['previewPng 只支持模型空间批量出图；layouts 模式会忽略它（布局页可直接用 cad_file export_pdf previewPng 单张验证）。'] }
-        : {}),
+      ...(ignoredWarnings.length > 0 ? { warnings: ignoredWarnings } : {}),
       workspace: { outputDir: workingDir, deliverableDir },
       elapsedMs: Date.now() - started,
     })
   } finally {
-    finishActiveJob()
+    finishActiveJob(job)
     try { rmSync(tempRoot, { recursive: true, force: true }) } catch { }
   }
 }
@@ -4969,27 +5533,34 @@ function parseCsvText(text) {
   let row = []
   let field = ''
   let quoted = false
+  // A double quote only opens a quoted field at the START of a field. A bare
+  // quote in the middle (e.g. 规格 5" 的钢管) is literal data, not a quote start;
+  // treating it as one used to swallow the rest of the file into that field.
+  let atFieldStart = true
   for (let index = 0; index < content.length; index += 1) {
     const character = content[index]
     if (quoted) {
       if (character === '"') {
         if (content[index + 1] === '"') { field += '"'; index += 1 }
-        else quoted = false
+        else { quoted = false; atFieldStart = false }
       } else {
         field += character
       }
-    } else if (character === '"') {
+    } else if (character === '"' && atFieldStart) {
       quoted = true
     } else if (character === ',') {
       row.push(field)
       field = ''
+      atFieldStart = true
     } else if (character === '\n') {
       row.push(field)
       field = ''
       rows.push(row)
       row = []
+      atFieldStart = true
     } else if (character !== '\r') {
       field += character
+      atFieldStart = false
     }
   }
   if (field || row.length > 0) {
@@ -4999,9 +5570,80 @@ function parseCsvText(text) {
   return rows.filter(cells => cells.some(cell => String(cell).trim() !== ''))
 }
 
+/**
+ * Decode a CSV file the way the user's Excel usually saved it: UTF-8 (with or
+ * without BOM) first, then GBK. Node's UTF-8 decoder replaces invalid bytes with
+ * U+FFFD, so a clean round-trip means the file really was UTF-8.
+ * @returns {{text:string, encoding:string}}
+ */
+function decodeCsvBuffer(buffer) {
+  const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? '')
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return { text: bytes.subarray(3).toString('utf8'), encoding: 'utf-8-bom' }
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return { text: bytes.subarray(2).toString('utf16le'), encoding: 'utf-16le' }
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    const swapped = Buffer.from(bytes.subarray(2))
+    swapped.swap16()
+    return { text: swapped.toString('utf16le'), encoding: 'utf-16be' }
+  }
+  const utf8 = bytes.toString('utf8')
+  if (!utf8.includes('\uFFFD') && Buffer.from(utf8, 'utf8').equals(bytes)) {
+    return { text: utf8, encoding: 'utf-8' }
+  }
+  try {
+    const decoder = new TextDecoder('gbk', { fatal: false })
+    const gbk = decoder.decode(bytes)
+    if (gbk && !gbk.includes('\uFFFD')) return { text: gbk, encoding: 'gbk' }
+  } catch { /* GBK decoder unavailable: fall through */ }
+  return { text: utf8, encoding: 'utf-8-lossy' }
+}
+
+/** Read a CSV file with encoding fallback; returns rows plus the detected encoding. */
+function readCsvFileRows(filePath) {
+  const decoded = decodeCsvBuffer(readFileSync(filePath))
+  return { rows: parseCsvText(decoded.text), encoding: decoded.encoding }
+}
+
+/** Reject BOM input files whose extension cannot be parsed (old binary .xls etc). */
+function assertBomInputExtension(filePath) {
+  const extension = path.extname(String(filePath ?? '')).toLowerCase()
+  if (extension === '.xlsx' || extension === '.xlsm' || extension === '.csv' || extension === '.txt') return extension
+  if (extension === '.xls') {
+    throw new Error('不支持旧版 .xls 二进制格式：请在 Excel 里另存为 .xlsx 或 CSV 后再用。')
+  }
+  throw new Error(`不支持的明细表文件类型「${extension || '(无扩展名)'}」：请用 .csv / .xlsx。`)
+}
+
+/**
+ * Resolve cad_bom extract's output format/name. The file extension and `format`
+ * must agree: writing CSV bytes into a .xlsx (or the reverse) produced a file
+ * Excel cannot open.
+ * @returns {{format:'csv'|'xlsx', fileName:string, requested:string}}
+ */
+function resolveBomExportFormat(formatArg, nameArg, stamp) {
+  const requestedFormat = formatArg === 'xlsx' ? 'xlsx' : formatArg === 'csv' ? 'csv' : ''
+  let format = requestedFormat || 'csv'
+  const requested = typeof nameArg === 'string' && nameArg.trim()
+    ? nameArg.trim()
+    : `明细表-${stamp}.${format}`
+  const nameExtension = /\.(csv|xlsx)$/i.exec(requested)?.[1]?.toLowerCase() ?? ''
+  if (nameExtension) {
+    const inferred = nameExtension === 'xlsx' ? 'xlsx' : 'csv'
+    if (requestedFormat && requestedFormat !== inferred) {
+      throw new Error(`format=${requestedFormat} 与文件名扩展名 .${nameExtension} 不一致；请改 name 或 format 后再导出。`)
+    }
+    format = inferred
+  }
+  return { format, fileName: nameExtension ? requested : `${requested}.${format}`, requested }
+}
+
 /** Read a BOM CSV/XLSX as a rectangular array of strings for TABLE writing. */
 function readBomTableFile(filePath, args = {}) {
-  const isXlsx = /\.(xlsx|xlsm)$/i.test(filePath)
+  const extension = assertBomInputExtension(filePath)
+  const isXlsx = extension === '.xlsx' || extension === '.xlsm'
   if (isXlsx) {
     const buffer = readFileSync(filePath)
     const sheetName = typeof args.sheet === 'string' && args.sheet.trim() ? args.sheet.trim() : undefined
@@ -5011,9 +5653,7 @@ function readBomTableFile(filePath, args = {}) {
     const parsed = readXlsxSheet(buffer, { sheet: sheetName ?? sheetIndex, fillMerged: args.fillMerged !== false })
     return parsed.rows
   }
-  let text = readFileSync(filePath, 'utf8')
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
-  return parseCsvText(text)
+  return readCsvFileRows(filePath).rows
 }
 
 function bomTableColumnWidths(rows, count) {
@@ -5042,8 +5682,10 @@ async function runBomWriteTable(args, exec) {
   if (rows.length === 0) throw new Error('表格文件里没有可用行')
   const columns = rows.reduce((max, row) => Math.max(max, row.length), 0)
   if (args.headerRow !== undefined) {
-    const headerRow = Math.trunc(Number(args.headerRow))
-    if (Number.isFinite(headerRow) && headerRow > 1) rows = rows.slice(headerRow - 1)
+    // bom-tools owns the 1-based headerRow validation now: an out-of-range value
+    // used to make dryRun report success on an empty table and only the real
+    // write fail, so this helper throws before anything is previewed/written.
+    rows = rows.slice(resolveHeaderRow(args.headerRow, rows))
   }
   if (args.title && String(args.title).trim()) rows.unshift([String(args.title).trim()])
   const insertion = Array.isArray(args.insertion) && args.insertion.length >= 2
@@ -5111,7 +5753,8 @@ async function runBomWriteback(args, exec) {
   const workspaceDir = resolveWorkspaceDir(exec)
   const csvPath = path.isAbsolute(csvRaw) ? csvRaw : path.resolve(workspaceDir, csvRaw)
   if (!existsSync(csvPath)) throw new Error(`文件不存在：${csvPath}`)
-  const isXlsx = /\.(xlsx|xlsm)$/i.test(csvPath)
+  const inputExtension = assertBomInputExtension(csvPath)
+  const isXlsx = inputExtension === '.xlsx' || inputExtension === '.xlsm'
   let rows
   let inputMeta = { format: isXlsx ? 'xlsx' : 'csv' }
   const keyTagForDetect = typeof args.key === 'string' && args.key.trim() ? args.key.trim() : ''
@@ -5158,13 +5801,17 @@ async function runBomWriteback(args, exec) {
       throw new Error(`无法读取 Excel 文件：${error.message}`)
     }
   } else {
-    rows = parseCsvText(readFileSync(csvPath, 'utf8'))
+    const decoded = readCsvFileRows(csvPath)
+    rows = decoded.rows
+    inputMeta = { ...inputMeta, encoding: decoded.encoding }
   }
   if (rows.length < 2) throw new Error(isXlsx ? 'Excel 明细表里没有数据行' : 'CSV 里没有数据行')
   let headerRowIndex = 0
   let headerRowAuto = false
-  if (Number.isFinite(Number(args.headerRow)) && Number(args.headerRow) >= 1) {
-    headerRowIndex = Math.min(rows.length - 1, Math.trunc(Number(args.headerRow)) - 1)
+  if (args.headerRow !== undefined) {
+    // bom-tools validates the 1-based headerRow against the parsed sheet (and
+    // throws on out-of-range instead of silently using the last row).
+    headerRowIndex = resolveHeaderRow(args.headerRow, rows)
   } else {
     const detected = detectHeaderRow(rows, { keyTag: keyTagForDetect })
     headerRowIndex = detected.index >= 0 ? detected.index : 0
@@ -5627,7 +6274,12 @@ function buildPreviewMapping(preview) {
     offsetX,
     offsetY,
     basis: 'extents-fit',
-    origin: [roundMm(min[0]), roundMm(max[1])],
+    // `origin` is the drawing coordinate of the image's TOP-LEFT pixel corner,
+    // so the documented conversion px=(x-origin[0])*scale / py=(origin[1]-y)*scale
+    // stays exact. The fitted drawing box is centered, so the corner sits
+    // offsetX/scale left of min[0] and offsetY/scale above max[1]; ignoring that
+    // letterboxing shifted measured coordinates by half the padding.
+    origin: [roundMm(min[0] - offsetX / scale), roundMm(max[1] + offsetY / scale)],
     windowToPixels(window) {
       const px0 = Math.floor(offsetX + (window[0] - min[0]) * scale)
       const px1 = Math.ceil(offsetX + (window[2] - min[0]) * scale)
@@ -6070,6 +6722,7 @@ const tools = [
         media: args.media,
         rotation: args.rotation,
         drawing: args.drawing,
+        ...(refresh ? { refresh: true } : {}),
       }, exec)
       const mapping = buildPreviewMapping(value)
       if (!window) {
@@ -6499,10 +7152,50 @@ const tools = [
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
       const started = Date.now()
-      const snapshot = await getReviewSnapshot(args, exec, args.refresh === true)
-      const analysis = analyzeDrawing(snapshot.raw, args)
+      let effectiveArgs = args
+      let snapshot = await getReviewSnapshot(effectiveArgs, exec, args.refresh === true)
+      // A misspelled/wrong-case layout name used to return an empty, "healthy"
+      // result (and the case-folded cache key could keep serving it). Probe the
+      // real layout list once for an empty paper layout and either re-run with
+      // the exact name or fail with a clear message.
+      const requestedLayout = typeof args.layout === 'string' ? args.layout.trim() : ''
+      if (requestedLayout && requestedLayout.toLowerCase() !== 'model') {
+        const empty = reviewEntityCounts(snapshot.raw).reported === 0
+        if (empty) {
+          try {
+            const layoutInfo = await callCadSilent('layouts', args.drawing ? { drawing: args.drawing } : {}, exec, 30000)
+            const names = (Array.isArray(layoutInfo.layouts) ? layoutInfo.layouts : [])
+              .map(layout => (typeof layout?.name === 'string' ? layout.name : ''))
+              .filter(Boolean)
+            const actual = findLayoutName(requestedLayout, names)
+            if (!actual) {
+              const error = new Error(`布局「${requestedLayout}」不存在；${names.length > 0 ? `可用布局：${names.join('、')}。` : '当前图纸没有可用的布局。'}`)
+              error.code = 'LAYOUT_NOT_FOUND'
+              throw error
+            }
+            if (actual !== requestedLayout) {
+              // The empty result may be cached under the case-folded key; drop it
+              // and re-run with the exact layout name so a real layout is not
+              // shadowed by the wrong-case empty scan.
+              reviewRawCache.clear()
+              effectiveArgs = { ...args, layout: actual }
+              snapshot = await getReviewSnapshot(effectiveArgs, exec, true)
+            }
+          } catch (error) {
+            if (error?.code === 'LAYOUT_NOT_FOUND') throw error
+            // The layout probe is best-effort: a worker hiccup must not turn a
+            // valid empty layout into a failure.
+          }
+        }
+      }
+      const analysis = analyzeDrawing(snapshot.raw, effectiveArgs)
       const summary = analysis.summary
       const fingerprint = snapshot.fingerprint
+      const warnings = []
+      if (summary.entitiesTruncated) {
+        warnings.push(`worker 只扫描了前 ${summary.entities} 个图元（该布局实际 ${summary.reportedEntities} 个，上限 20000）：`
+          + '体检结果不完整，请缩小布局范围或先清理无关图元。')
+      }
       const result = {
         ok: true,
         drawing: {
@@ -6510,10 +7203,12 @@ const tools = [
           path: fingerprint?.path ?? null,
           saved: fingerprint?.saved ?? null,
           activeLayout: fingerprint?.activeLayout ?? summary.layout,
-          modelSpaceCount: fingerprint?.modelSpaceCount ?? summary.entities,
+          modelSpaceCount: fingerprint?.modelSpaceCount ?? summary.reportedEntities,
         },
         layout: summary.layout,
         entities: summary.entities,
+        reportedEntities: summary.reportedEntities,
+        truncated: summary.entitiesTruncated,
         layers: summary.layers,
         dimensions: summary.dimensions,
         blocks: summary.blocks,
@@ -6537,11 +7232,14 @@ const tools = [
           ...(snapshot.hit ? { ageMs: snapshot.ageMs } : {}),
         },
         elapsedMs: Date.now() - started,
-        hint: analysis.issues.length === 0
-          ? '图纸干净，可直接 cad_preview 看效果或 cad_batch_plot/cad_package 出图。'
-          : `发现 ${summary.counts.error} 个错误、${summary.counts.warning} 个警告；先看 issues/suggestions，修正后再重新 cad_inspect。`,
+        ...(warnings.length > 0 ? { warnings } : {}),
+        hint: summary.entitiesTruncated
+          ? '图元数超过 worker 扫描上限，体检只覆盖前 20000 个；不要据此认为图纸完全干净。'
+          : analysis.issues.length === 0
+            ? '图纸干净，可直接 cad_preview 看效果或 cad_batch_plot/cad_package 出图。'
+            : `发现 ${summary.counts.error} 个错误、${summary.counts.warning} 个警告；先看 issues/suggestions，修正后再重新 cad_inspect。`,
       }
-      recordPanelOperation('inspect', args, true, Date.now() - started, result, null, exec)
+      recordPanelOperation('inspect', effectiveArgs, true, Date.now() - started, result, null, exec)
       return result
     },
   },
@@ -6615,18 +7313,33 @@ const tools = [
       if (Array.isArray(args.layouts) && args.layouts.length > 0) {
         return runLayoutBatchPlot(args, exec)
       }
-      const drawings = Array.isArray(args.drawings) ? args.drawings : []
-      const paths = Array.isArray(args.paths) ? args.paths : []
-      if (drawings.length === 0 && paths.length === 0) {
+      const drawings = Array.isArray(args.drawings)
+        ? args.drawings.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+        : []
+      const rawPaths = Array.isArray(args.paths)
+        ? args.paths.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+        : []
+      if (drawings.length === 0 && rawPaths.length === 0) {
         throw new Error('请至少传 drawings（已打开图纸名）或 paths（DWG 路径）之一。')
       }
       const layout = typeof args.layout === 'string' && args.layout ? args.layout : 'Model'
       if (layout !== 'Model') {
         throw new Error('cad_batch_plot 目前只支持 Model（模型空间）；图纸空间请用 cad_file export_pdf。')
       }
+      // Relative DWG paths are session-workspace relative, exactly like every
+      // other path parameter; the worker would otherwise resolve them against
+      // the Host process cwd.
+      const workspaceDir = resolveWorkspaceDir(exec)
+      const paths = rawPaths.map(item => (path.isAbsolute(item) ? path.normalize(item) : path.resolve(workspaceDir, item)))
       const titleOverrides = combineTitleOverrides(args.titles, args.titleMap)
       const readTitle = args.titleFromTitleBlock === true
-      const job = startActiveJob('batch_plot', drawings.length + paths.length, '')
+      // one entry per requested input so titles/titleMap stay aligned even when
+      // an earlier drawing fails and its worker result is missing
+      const inputs = [
+        ...drawings.map(name => ({ kind: 'drawing', sent: name, original: name })),
+        ...paths.map((resolved, index) => ({ kind: 'path', sent: resolved, original: rawPaths[index] })),
+      ]
+      const job = startActiveJob('batch_plot', inputs.length, '')
       try {
       const marginMm = Number.isFinite(args.marginMm) ? Math.min(Math.max(Number(args.marginMm), 0), 20) : 0
       const stamp = timestampName()
@@ -6660,8 +7373,11 @@ const tools = [
       const items = []
       const mergeInputs = []
       const rawResults = Array.isArray(raw.results) ? raw.results : []
-      for (let resultIndex = 0; resultIndex < rawResults.length; resultIndex += 1) {
-        const result = rawResults[resultIndex]
+      // The worker only reports successes in `results`; inputs that failed are
+      // named in failures. Walk the requested inputs in order, consume matching
+      // failures, and bind each success to its real input index so titles /
+      // titleMap do not shift when a preceding drawing fails.
+      for (const { sourceIndex, input, result } of alignBatchPlotResults(inputs, rawResults, workerFailures)) {
         const item = { ...result }
         try {
           const source = readFileSync(result.pdfPath)
@@ -6676,12 +7392,18 @@ const tools = [
           item.pageSizeMm = [Math.round(cropped.widthMm * 100) / 100, Math.round(cropped.heightMm * 100) / 100]
           item.cropped = cropped.cropped
           const fallbackTitle = String(result.name ?? '').replace(/\.(dwg|dxf|dwt)$/i, '')
-          const overrideTitle = resolveTitleOverride(titleOverrides, result.name, resultIndex)
+          const overrideTitle = resolveTitleOverride(titleOverrides, input.original ?? result.name, sourceIndex)
+            || resolveTitleOverride(titleOverrides, result.name, sourceIndex)
           const blockTitle = typeof result.title === 'string' ? result.title.trim() : ''
+          const workerTitleSource = typeof result.titleSource === 'string' ? result.titleSource.trim() : ''
+          const blockTitleSource = ['block-attr', 'text-heuristic', 'title-block'].includes(workerTitleSource)
+            ? workerTitleSource
+            : (blockTitle ? 'title-block' : '')
           const title = overrideTitle || blockTitle || fallbackTitle
           item.title = title
-          item.titleSource = overrideTitle ? 'titles' : blockTitle ? (result.titleSource || 'title-block') : 'filename'
+          item.titleSource = overrideTitle ? 'titles' : blockTitle ? blockTitleSource : 'filename'
           item.titleBlock = result.titleBlock ?? ''
+          item.inputIndex = sourceIndex
           mergeInputs.push({ buffer: cropped.buffer, title })
           items.push(item)
         } catch (error) {
@@ -6754,7 +7476,7 @@ const tools = [
         elapsedMs: raw.elapsedMs,
       })
       } finally {
-        finishActiveJob()
+        finishActiveJob(job)
       }
     },
   },
@@ -6955,37 +7677,71 @@ const tools = [
       if (beforeDir !== afterDir) throw new Error('before 与 after 必须同为 DWG 文件或同为文件夹。')
       const layoutText = typeof args.layout === 'string' && args.layout.trim() ? args.layout.trim() : 'Model'
       const layout = layoutText.toLowerCase() === 'all' ? 'all' : layoutText
-      const tolerance = Number(args.tolerance ?? 0.001)
-      const detailLimit = Math.max(1, Math.min(500, Number(args.detailLimit ?? 50)))
+      // A negative/NaN tolerance used to turn every numeric field into a change;
+      // an invalid detailLimit used to produce NaN slices (empty lists).
+      let tolerance = 0.001
+      if (args.tolerance !== undefined) {
+        const value = Number(args.tolerance)
+        if (!Number.isFinite(value) || value < 0) throw new Error('tolerance 必须是 >= 0 的有限数字（坐标容差，单位 mm）。')
+        tolerance = value
+      }
+      let detailLimit = 50
+      if (args.detailLimit !== undefined) {
+        const value = Number(args.detailLimit)
+        if (!Number.isSafeInteger(value) || value < 1) throw new Error('detailLimit 必须是 1-500 的整数。')
+        detailLimit = Math.min(500, value)
+      }
       const wantMark = args.mark === true
       const stamp = timestampName()
       const reportName = typeof args.reportName === 'string' && args.reportName.trim() ? args.reportName.trim() : undefined
+      const featureWarnings = []
 
       if (!beforeDir) {
-        const comparison = await compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec)
+        const comparison = await compareDiffLayouts(beforePath, afterPath, layout, tolerance, detailLimit, exec, wantMark)
+        const markEntries = comparison.sections.map((section, index) => ({ section, analysis: comparison.analyses?.[index] ?? null }))
         const markedResult = wantMark
-          ? await generateDiffMarkedCopies(afterPath, comparison.sections, exec, stamp)
+          ? await generateDiffMarkedCopies(afterPath, markEntries, exec, stamp)
           : { marked: [], warnings: [] }
         const reportPath = args.report === true
           ? await writeDiffReport({ mode: comparison.mode, before: beforePath, after: afterPath, sections: comparison.sections, name: reportName }, exec, stamp)
           : undefined
+        const readTruncated = comparison.sections.some(section => section.readTruncated === true)
+        const detailTruncated = comparison.sections.some(section => section.detailTruncated === true)
+        if (readTruncated) {
+          featureWarnings.push('有布局的图元数超过 worker 的 20000 条扫描上限：比对只覆盖了前 20000 条，'
+            + '不能据此断定两版一致；请按需缩小布局范围或先用 cad_edit 清理无关图元。')
+        }
+        if (detailTruncated) {
+          featureWarnings.push(`明细列表按 detailLimit=${detailLimit} 截断（每类最多 ${detailLimit} 条）；summary 里的计数是完整数量。`)
+        }
+        const warnings = [...featureWarnings, ...markedResult.warnings]
         const base = {
           ok: true,
           before: { path: beforePath },
           after: { path: afterPath },
           availableLayouts: comparison.availableLayouts,
           marked: markedResult.marked,
-          ...(markedResult.warnings.length > 0 ? { warnings: markedResult.warnings } : {}),
+          detailLimit,
+          ...(warnings.length > 0 ? { warnings } : {}),
           ...(reportPath ? { reportPath } : {}),
         }
         if (comparison.mode === 'single') {
           const section = comparison.sections[0]
+          const noDiff = section.summary.added + section.summary.removed + section.summary.changed === 0
           return {
             ...base,
             mode: 'file',
             layout: section.layout,
-            before: { path: beforePath, entities: section.beforeEntities },
-            after: { path: afterPath, entities: section.afterEntities },
+            before: {
+              path: beforePath,
+              entities: section.beforeEntities,
+              reportedEntities: section.beforeReportedEntities,
+            },
+            after: {
+              path: afterPath,
+              entities: section.afterEntities,
+              reportedEntities: section.afterReportedEntities,
+            },
             summary: section.summary,
             added: section.added,
             removed: section.removed,
@@ -6994,8 +7750,12 @@ const tools = [
             textRemoved: section.textRemoved,
             textChanged: section.textChanged,
             truncated: section.truncated,
-            hint: section.summary.added + section.summary.removed + section.summary.changed === 0
-              ? '两版在该布局没有检测到差异（按句柄比较；如果是两份不同文件、句柄全变，会显示为大量新增/删除）。'
+            detailTruncated: section.detailTruncated,
+            readTruncated: section.readTruncated,
+            hint: noDiff
+              ? (section.truncated
+                ? '明细/扫描被截断，不能据此断定两版一致：前 20000 条图元或前 detailLimit 条明细里没有差异。'
+                : '两版在该布局没有检测到差异（按句柄比较；如果是两份不同文件、句柄全变，会显示为大量新增/删除）。')
               : '按句柄比较；保留原句柄的修改显示为 changed，复制出来的实体显示为 added。',
           }
         }
@@ -7010,15 +7770,25 @@ const tools = [
           mode: 'all-layouts',
           summary: aggregate,
           layouts: comparison.sections,
+          truncated: comparison.sections.some(section => section.truncated === true),
           hint: aggregate.added + aggregate.removed + aggregate.changed === 0
-            ? '两版所有布局都没有检测到差异。'
+            ? (readTruncated || detailTruncated
+              ? '所有布局的明细/扫描都被截断，不能据此断定两版一致。'
+              : '两版所有布局都没有检测到差异。')
             : '按布局分别对账；某侧缺少的布局会在该条目的 missingBefore/missingAfter 标出。',
         }
       }
 
-      // Directory mode: pair DWGs by relative path.
-      const beforeMap = collectDwgMap(beforePath)
-      const afterMap = collectDwgMap(afterPath)
+      // Directory mode: pair DWGs by relative path. A directory we cannot list
+      // is an error, not an empty pairing set.
+      const beforeErrors = []
+      const afterErrors = []
+      const beforeMap = collectDwgMap(beforePath, '', beforeErrors)
+      const afterMap = collectDwgMap(afterPath, '', afterErrors)
+      if (beforeErrors.length > 0 || afterErrors.length > 0) {
+        const detail = [...beforeErrors, ...afterErrors].map(item => `${item.dir}: ${item.error}`).join('；')
+        throw new Error(`无法读取对比目录（权限不足或目录已删除）：${detail}`)
+      }
       const keys = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort()
       const missingBefore = keys.filter(key => !beforeMap.has(key)).map(key => afterMap.get(key))
       const missingAfter = keys.filter(key => !afterMap.has(key)).map(key => beforeMap.get(key))
@@ -7032,7 +7802,7 @@ const tools = [
         const afterFile = afterMap.get(key)
         if (!beforeFile || !afterFile) continue
         try {
-          const comparison = await compareDiffLayouts(beforeFile, afterFile, layout, tolerance, detailLimit, exec)
+          const comparison = await compareDiffLayouts(beforeFile, afterFile, layout, tolerance, detailLimit, exec, wantMark)
           const sections = comparison.sections.map(section => ({ ...section, label: `${key} · ${section.layout}` }))
           allSections.push(...sections)
           const summary = sections.reduce((acc, section) => {
@@ -7041,9 +7811,14 @@ const tools = [
             }
             return acc
           }, { added: 0, removed: 0, changed: 0, textAdded: 0, textRemoved: 0, textChanged: 0 })
-          const pair = { key, before: beforeFile, after: afterFile, status: 'compared', summary }
+          const pairTruncated = sections.some(section => section.truncated === true)
+          const pair = { key, before: beforeFile, after: afterFile, status: 'compared', summary, truncated: pairTruncated }
+          if (pairTruncated) {
+            allWarnings.push(`文件「${key}」的比对被截断（超过 20000 条扫描上限或 detailLimit），不能据此断定一致。`)
+          }
           if (wantMark) {
-            const markResult = await generateDiffMarkedCopies(afterFile, sections, exec, stamp, key.replace(/[\\/]/g, '-'))
+            const markEntries = sections.map((section, index) => ({ section, analysis: comparison.analyses?.[index] ?? null }))
+            const markResult = await generateDiffMarkedCopies(afterFile, markEntries, exec, stamp, key.replace(/[\\/]/g, '-'))
             pair.marked = markResult.marked
             allMarked.push(...markResult.marked.map(item => ({ ...item, key })))
             allWarnings.push(...markResult.warnings)
@@ -7063,6 +7838,11 @@ const tools = [
       const reportPath = args.report !== false
         ? await writeDiffReport({ mode: 'directory', before: beforePath, after: afterPath, sections: allSections, missingBefore, missingAfter, name: reportName }, exec, stamp)
         : undefined
+      const directoryTruncated = pairs.some(pair => pair.truncated === true)
+      if (directoryTruncated) {
+        featureWarnings.push('有文件的图元数超过 worker 的 20000 条扫描上限：这些文件只比对了前 20000 条，不能据此断定一致。')
+      }
+      const warnings = [...featureWarnings, ...allWarnings]
       return {
         ok: true,
         mode: 'directory',
@@ -7072,9 +7852,11 @@ const tools = [
         missingBefore,
         missingAfter,
         totals,
+        truncated: directoryTruncated,
+        detailLimit,
         ...(reportPath ? { reportPath } : {}),
         marked: allMarked,
-        ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
         failures,
         hint: pairs.length === 0
           ? '两个目录里没有可配对的 DWG。'
@@ -7136,6 +7918,15 @@ const tools = [
         type: 'string',
         description: 'export 的打印比例，默认 1:1。',
       },
+      kind: {
+        type: 'string',
+        enum: ['deliverable', 'test'],
+        description: 'export 输出相对路径落到任务 交付/（默认）还是 中间/。',
+      },
+      drawing: {
+        type: 'string',
+        description: 'export 时要出图的已打开图纸名/路径（省略用当前活动图纸）。',
+      },
     },
     output,
     timeoutMs: 180000,
@@ -7144,21 +7935,38 @@ const tools = [
       if (args.action === 'export') {
         if (!args.layout) throw new Error('export 需要 layout')
         if (!args.path) throw new Error('export 需要 path')
-        const result = await callCad('file', {
+        // Resolve exactly like cad_file export_pdf: a relative path belongs to
+        // the current task folder, not to the Host process cwd.
+        const resolved = await resolveOutputPath(String(args.path).trim(), args.kind, exec)
+        const request = {
           action: 'export_pdf',
-          path: args.path,
+          path: resolved.absolutePath,
           layout: args.layout,
           paperSize: args.paperSize,
           plotArea: 'layout',
           scale: args.plotScale ?? '1:1',
-        }, exec)
-        return result
+        }
+        if (typeof args.drawing === 'string' && args.drawing.trim()) request.drawing = args.drawing.trim()
+        const result = await callCad('file', request, exec)
+        if (!resolved.routed) return result
+        return {
+          ...result,
+          path: result.path ?? resolved.absolutePath,
+          workspace: {
+            root: resolved.root,
+            task: resolved.task,
+            taskDir: resolved.taskDir,
+            folder: args.kind === 'test' ? '中间' : '交付',
+          },
+        }
       }
-      const paper = args.paper ?? 'A3'
+      // Only `create` needs a paper default. For `viewport` the worker must use
+      // the layout's real media size; injecting A3 here would override it.
+      const paper = args.paper ?? (args.action === 'create' ? 'A3' : undefined)
       const payload = {
         action: args.action,
-        paper,
-        landscape: args.action === 'create' && args.landscape === undefined ? paper !== 'A4' : args.landscape,
+        ...(paper ? { paper } : {}),
+        landscape: args.action === 'create' && args.landscape === undefined ? (paper ?? 'A3') !== 'A4' : args.landscape,
         scale: args.scale,
         bounds: args.bounds,
         margin: args.margin,
@@ -8143,15 +8951,7 @@ const tools = [
       const blocks = Array.isArray(raw.blocks) ? raw.blocks : []
       const tables = Array.isArray(raw.tables) ? raw.tables : []
       const stamp = timestampName()
-      const format = args.format === 'xlsx' ? 'xlsx' : 'csv'
-      const defaultExtension = format === 'xlsx' ? 'xlsx' : 'csv'
-      const requested = typeof args.name === 'string' && args.name.trim()
-        ? args.name.trim()
-        : `明细表-${stamp}.${defaultExtension}`
-      const lowerRequested = requested.toLowerCase()
-      const fileName = lowerRequested.endsWith('.csv') || lowerRequested.endsWith('.xlsx')
-        ? requested
-        : `${requested}.${defaultExtension}`
+      const { format, fileName } = resolveBomExportFormat(args.format, args.name, stamp)
       const output = await resolveOutputPath(fileName, 'deliverable', exec)
       mkdirSync(path.dirname(output.absolutePath), { recursive: true })
       const tagColumns = []
@@ -8486,7 +9286,9 @@ const tools = [
       const routable = ['open', 'save', 'save_as', 'export_pdf', 'export_dxf'].includes(String(args.action))
       let routed = null
       if (routable && typeof request.path === 'string' && request.path.trim()) {
-        const resolved = await resolveOutputPath(request.path.trim(), args.kind, exec)
+        // open reads an existing drawing and must NOT be redirected to the task
+        // output folder; save/export resolve relative names into 交付/中间.
+        const resolved = await resolveFileRequestPath(args.action, request.path, args.kind, exec)
         request.path = resolved.absolutePath
         if (resolved.routed) {
           routed = {
@@ -8534,7 +9336,8 @@ const tools = [
       const root = path.join(workspaceDir, outputRootName())
       if (args.action === 'begin') {
         const task = ensureTask(workspaceDir, args.task ? String(args.task) : await deriveTaskName(exec))
-        setPanelCurrentTask(task.task)
+        setPanelCurrentTask(task.task, workspaceDir)
+        recordPanelOperation('workspace', args, true, 0, { ok: true, task: task.task }, null, exec)
         return {
           action: 'begin',
           workspace: workspaceDir,
@@ -8782,7 +9585,9 @@ function selectedTools() {
 export function apply(ctx) {
   pluginCtx = ctx
   // A bundle re-enable can re-run apply() on the already imported module, so
-  // refresh the panel cache from disk here instead of relying on module load.
+  // reset the per-load runtime state (the warm worker is disabled on dispose and
+  // the drawing caches must not leak across reloads) and refresh the panel cache.
+  resetRuntimeStateForReload()
   panelState = loadPanelState()
   const environment = probeHostEnvironment()
   if (!environment.ok) {
@@ -8849,6 +9654,8 @@ export const __test = {
     childPid: daemon.child?.pid ?? null,
     disabled: daemon.disabled,
     pending: daemon.pending.size,
+    everResponded: daemon.everResponded,
+    exitHookInstalled: daemonExitHookInstalled,
   }),
   hardTimeouts: () => HARD_TIMEOUT_MS,
   opToolNames: () => OP_TOOL_NAME,
@@ -8868,6 +9675,53 @@ export const __test = {
   closeTempDrawing,
   panelRoutePaths: () => Object.values(PANEL_ROUTES),
   panelDiagnostics: () => panelDiagnosticsPayload(),
+  // P1 host regressions (offline tests)
+  buildPreviewMapping,
+  reviewEntityCounts,
+  findLayoutName,
+  analyzeDrawing,
+  analyzeDrawingDiff,
+  collectDiffMarkers,
+  diffSectionPayload,
+  computeExtents,
+  arcBoundingBox,
+  parseCsvText,
+  decodeCsvBuffer,
+  readCsvFileRows,
+  csvCell,
+  csvFormulaRisk,
+  assertBomInputExtension,
+  resolveBomExportFormat,
+  resolvePdfPreviewPage,
+  recordedWorkspaceDir,
+  panelTaskWorkspace,
+  panelTaskList,
+  panelReportTask,
+  panelReportDirectory,
+  panelTaskDeleteResponse,
+  resolveWorkspaceDir,
+  startActiveJob,
+  finishActiveJob,
+  panelActiveJob,
+  applyProgressFrame,
+  isFileInputAction,
+  resolveFileRequestPath,
+  toolModifiesDrawing,
+  shouldRollbackTransaction,
+  resetRuntimeStateForReload,
+  collectDwgMap,
+  alignBatchPlotResults,
+  resolveTitleOverride,
+  combineTitleOverrides,
+  cacheStats: () => ({
+    review: reviewRawCache.size,
+    query: queryResultCache.size,
+    preview: previewResultCache.size,
+  }),
+  cacheSeedForTest: (kind, key, entry) => {
+    const map = kind === 'review' ? reviewRawCache : kind === 'query' ? queryResultCache : previewResultCache
+    map.set(key, entry ?? { at: Date.now() })
+  },
   toolList: () => tools.map(tool => ({
     name: tool.name,
     description: tool.description,
