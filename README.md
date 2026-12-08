@@ -21,6 +21,7 @@
 > 读取图纸、体检问题、批量绘制与修改、1:1 出图、生成交付包、导出 BOM、套用 GB 国标图框——全部通过
 > DeepSeek Harness 里的自然语言对话和 37 个 `cad_*` 工具完成，无需手写 AutoLISP，也不用手动点 CAD 界面。
 > 本仓库**只包含这个插件**，不包含 DeepSeek Harness 本体；DSH 是运行它的宿主。
+> ⚠️ **独立第三方项目**：本项目与 **DeepSeek（深度求索）官方**、**Autodesk / AutoCAD 官方**均**没有任何隶属、合作、授权或背书关系**，详见文末「许可证与声明」。
 
 ---
 
@@ -173,6 +174,6 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 本项目采用 **MIT License**，可自由使用、修改、分发与商用（保留版权与许可声明即可），详见 [LICENSE](LICENSE)。
 
-- **AutoCAD、Autodesk 是 Autodesk, Inc. 的商标**；本项目与 Autodesk 无隶属关系，也未获得其背书。
-- 本项目与 DeepSeek 官方无隶属关系；DeepSeek Harness 是本插件的运行宿主。
-- 插件直接操作**真实图纸与 AutoCAD 进程**：请在受控环境使用、保持版本备份（`cad_snapshot`），重要交付前人工复核。使用风险自负。
+- **与官方无关（重要）**：本项目是独立维护的第三方开源项目，**与 DeepSeek（深度求索）官方没有任何隶属、合作、授权或背书关系**，也**与 Autodesk（AutoCAD 官方）没有任何隶属、合作、授权或背书关系**；未获得两家公司的赞助、认可或技术支持。
+- **商标归属**：AutoCAD、Autodesk 是 Autodesk, Inc. 的商标；DeepSeek、DeepSeek Harness 等名称归深度求索所有。文中出现仅用于说明兼容/运行环境，不代表关联、授权或背书。
+- **安全与风险**：插件直接操作**真实图纸与 AutoCAD 进程**，请在受控环境使用、保持版本备份（`cad_snapshot`），重要交付前人工复核；按 MIT 许可「按现状」提供，不提供任何担保，使用风险自负。
