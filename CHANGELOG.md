@@ -2,6 +2,14 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.38.3 英文 README 与仓库界面（文档）
+
+本版仍是纯文档/仓库配置补丁：v0.38.2 的功能与行为不变，新增英文入口与仓库协作界面。
+
+- **英文 README**：新增 `README.en.md`，完整翻译中文版 README（能力、工作原理、快速开始、面板、安全保护、已知限制、开发测试、版本与声明），声明本项目与 DeepSeek、Autodesk 官方无关；两份 README 在「为什么用它」上方互相提供「English | 中文」语言切换。发布包内包含 `README.en.md`。
+- **仓库界面**：新增 `.github/ISSUE_TEMPLATE/bug_report.yml`、`feature_request.yml` 与 `pull_request_template.md`；新增 `.github/social-preview.png`（GitHub 仓库 Settings 里手动上传后生效）；README 架构图改为 `<picture>`，深色模式自动改用深色截图。
+- **其他**：`docs/architecture.html` 与架构图同步 v0.38.3；README 版本标记与 `package.json` 一致（`npm test` 校验）。
+
 ## v0.38.2 README 安全声明（文档补丁）
 
 本版是纯文档补丁：v0.38.1 已发布的功能与行为不变，只更新 README 并重新打包含新 README 的发布附件。

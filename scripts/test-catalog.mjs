@@ -52,10 +52,24 @@ check('README documents every tool', toolNames.every(name => readme.includes(nam
 
 // ------------------------------------------------------------- docs layout
 const readmeLines = readme.split('\n').length
-check('README stays a concise entry point', readmeLines <= 180, true)
+// 180 was the monolingual limit; the language switcher added a couple of lines.
+check('README stays a concise entry point', readmeLines <= 190, true)
 check('README links the guide', readme.includes('docs/guide.md'), true)
 check('README links the limits', readme.includes('docs/limits.md'), true)
 check('README links the changelog', readme.includes('CHANGELOG.md'), true)
+// Bilingual entry points: both READMEs must switch to each other and the
+// English one must stay a faithful entry (tools, docs, safety disclaimer), so
+// the language switcher cannot rot into a dead link or a stale copy.
+const readmeEnPath = path.join(root, 'README.en.md')
+checkTrue('English README exists', existsSync(readmeEnPath))
+const readmeEn = existsSync(readmeEnPath) ? readFileSync(readmeEnPath, 'utf8') : ''
+checkTrue('READMEs link each other for language switching', readme.includes('README.en.md') && readmeEn.includes('README.md'))
+checkTrue('English README documents every tool', toolNames.every(name => readmeEn.includes(name)))
+checkTrue('English README links the guide, limits and changelog',
+  readmeEn.includes('docs/guide.md') && readmeEn.includes('docs/limits.md') && readmeEn.includes('CHANGELOG.md'))
+checkTrue('English README keeps the not-affiliated disclaimer',
+  readmeEn.includes('no affiliation') && readmeEn.includes('DeepSeek') && readmeEn.includes('Autodesk'))
+checkTrue('release package ships the English README', (packageJson.files ?? []).includes('README.en.md'))
 for (const relative of ['docs/guide.md', 'docs/limits.md', 'CHANGELOG.md']) {
   checkTrue(`docs exist: ${relative}`, existsSync(path.join(root, relative)))
 }
