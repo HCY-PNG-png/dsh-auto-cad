@@ -16,6 +16,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -23,6 +24,8 @@ import {
 import path from 'node:path'
 
 export const GB_TEMPLATE_NAMES = ['GB-A1.dwt', 'GB-A2.dwt', 'GB-A3.dwt', 'GB-A4.dwt']
+
+const GB_MANIFEST_VERSION = 1
 
 export const GB_TEMPLATE_SPECS = {
   'GB-A1.dwt': { paper: 'A1', width: 841, height: 594, marginOther: 10, orientation: 'landscape' },
@@ -64,16 +67,20 @@ function uniqueDirs(dirs) {
 }
 
 /**
- * Standard AutoCAD 2026 per-user template folders. The real location comes from
+ * Standard AutoCAD per-user template folders. The real location comes from
  * the profile registry when AutoCAD is available; this list is the fallback for
  * installing while AutoCAD is not running.
+ *
+ * The release directory is part of the physical layout (AutoCAD 2025 = R25.0,
+ * 2026 = R25.1); the old table mapped 2025 to R24.3, so its templates were
+ * never detected (audit low priority).
  */
 export function detectFilesystemTemplateDirs(env = process.env) {
   const dirs = []
   const roots = []
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue
-    for (const version of ['AutoCAD 2026\\R25.1', 'AutoCAD 2025\\R24.3']) {
+    for (const version of ['AutoCAD 2026\\R25.1', 'AutoCAD 2025\\R25.0']) {
       roots.push(path.join(base, 'Autodesk', version))
     }
   }
@@ -100,21 +107,97 @@ export function detectFilesystemTemplateDirs(env = process.env) {
   return uniqueDirs(dirs)
 }
 
-export function readGbManifest(manifestPath) {
-  try {
-    const data = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    if (!data || data.version !== 1 || !Array.isArray(data.installs)) {
-      return { version: 1, installs: [] }
-    }
-    return data
-  } catch {
-    return { version: 1, installs: [] }
+/** Normalise one install record; returns null (and warns) when it is unusable. */
+function normalizeInstallRecord(entry, warnings) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    warnings.push('清单中存在不是对象的安装记录，已忽略')
+    return null
   }
+  if (typeof entry.templateDir !== 'string' || !entry.templateDir.trim()) {
+    warnings.push('清单中存在缺少 templateDir 的安装记录，已忽略')
+    return null
+  }
+  const files = []
+  for (const item of Array.isArray(entry.files) ? entry.files : []) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      warnings.push(`清单中 ${entry.templateDir} 的文件记录不是对象，已忽略`)
+      continue
+    }
+    if (typeof item.path !== 'string' || !item.path.trim()) {
+      warnings.push(`清单中 ${entry.templateDir} 的文件记录缺少 path，已忽略`)
+      continue
+    }
+    if (typeof item.sha256 !== 'string') {
+      warnings.push(`清单中 ${item.path} 的文件记录缺少 sha256，已忽略`)
+      continue
+    }
+    files.push({
+      ...item,
+      name: typeof item.name === 'string' && item.name.trim() ? item.name : path.basename(item.path),
+    })
+  }
+  if (!Array.isArray(entry.files)) {
+    warnings.push(`清单中 ${entry.templateDir} 的 files 不是数组，已按无文件记录处理`)
+  }
+  if (files.length === 0) {
+    warnings.push(`清单中 ${entry.templateDir} 没有有效的文件记录，已忽略`)
+    return null
+  }
+  return { ...entry, templateDir: path.resolve(entry.templateDir), files }
 }
 
+/**
+ * Read the install manifest.
+ *
+ * Tolerates a UTF-8 BOM (older Windows editors/prompts could add one — a BOM
+ * used to make JSON.parse fail, which silently turned the manifest into an empty
+ * list and lost every install record on the next rewrite) and drops malformed
+ * entries with a warning instead of throwing a TypeError through the caller.
+ *
+ * @returns {{version:number, installs:object[], warnings:string[]}}
+ */
+export function readGbManifest(manifestPath) {
+  const warnings = []
+  const empty = () => ({ version: GB_MANIFEST_VERSION, installs: [], warnings })
+  if (!manifestPath) return empty()
+  let text
+  try {
+    text = readFileSync(manifestPath).toString('utf8').replace(/^\uFEFF/, '')
+  } catch {
+    return empty()
+  }
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (error) {
+    warnings.push(`GB 模板清单 ${manifestPath} 不是合法 JSON（${error.message}），本次按空清单处理`)
+    return empty()
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+    || data.version !== GB_MANIFEST_VERSION || !Array.isArray(data.installs)) {
+    warnings.push(`GB 模板清单 ${manifestPath} 结构不正确，本次按空清单处理`)
+    return empty()
+  }
+  const installs = []
+  for (const entry of data.installs) {
+    const record = normalizeInstallRecord(entry, warnings)
+    if (record) installs.push(record)
+  }
+  return { version: GB_MANIFEST_VERSION, installs, warnings }
+}
+
+/** Write the manifest atomically (temp file + rename) and never with a BOM. */
 function writeGbManifest(manifestPath, manifest) {
   mkdirSync(path.dirname(manifestPath), { recursive: true })
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  const payload = `${JSON.stringify({ version: GB_MANIFEST_VERSION, installs: manifest.installs }, null, 2)}\n`
+  const tempPath = `${manifestPath}.tmp-${process.pid}-${Date.now()}`
+  try {
+    writeFileSync(tempPath, payload, 'utf8')
+    renameSync(tempPath, manifestPath)
+  } catch (error) {
+    try { unlinkSync(tempPath) } catch { /* best effort */ }
+    throw error
+  }
 }
 
 function installRecord(manifest, dir) {
@@ -164,6 +247,7 @@ export function installGbTemplates(options = {}) {
       installed: [],
       skipped: [],
       errors: [`插件内缺少模板文件：${missingSource.join('、')}`],
+      warnings: [],
     }
   }
   const dirs = uniqueDirs(templateDirs)
@@ -171,6 +255,12 @@ export function installGbTemplates(options = {}) {
   const installed = []
   const skipped = []
   const errors = []
+  // Directories that were reached (mkdir/enumeration succeeded) in this run. Only
+  // their records may be pruned: a template dir that is currently unreachable
+  // (e.g. a network TemplatePath, or a version that is not installed) is simply
+  // not enumerated, so its install record has to survive for uninstall.
+  const processedDirs = new Set()
+  let manifestChanged = false
   for (const dir of dirs) {
     try {
       mkdirSync(dir, { recursive: true })
@@ -178,12 +268,17 @@ export function installGbTemplates(options = {}) {
       errors.push(`${dir}: ${error.message}`)
       continue
     }
+    processedDirs.add(pathKey(dir))
     const record = installRecord(manifest, dir)
+    let recordChanged = false
     for (const entry of entries) {
       const target = path.join(dir, entry.name)
       if (existsSync(target)) {
         const existing = record.files.find(item => pathKey(item.path) === pathKey(target))
-        if (existing && existing.sha256 === entry.sourceHash) existing.present = true
+        if (existing && existing.sha256 === entry.sourceHash && existing.present !== true) {
+          existing.present = true
+          recordChanged = true
+        }
         skipped.push({ name: entry.name, path: target, reason: 'already-exists' })
         continue
       }
@@ -204,18 +299,54 @@ export function installGbTemplates(options = {}) {
           })
         }
         installed.push({ name: entry.name, path: target, sha256 })
+        recordChanged = true
       } catch (error) {
         errors.push(`${entry.name} -> ${target}: ${error.message}`)
       }
     }
-    record.updatedAt = new Date().toISOString()
+    if (recordChanged) {
+      record.updatedAt = new Date().toISOString()
+      manifestChanged = true
+    }
   }
-  // Drop records that no longer exist on disk.
+  // Drop only records that this run actually re-checked and that no longer exist
+  // on disk; records for unprocessed/unreachable directories are kept untouched
+  // (audit low: a temporarily unreachable TemplatePath used to erase them).
   for (const record of manifest.installs) {
-    record.files = record.files.filter(item => existsSync(item.path))
+    if (!processedDirs.has(pathKey(record.templateDir))) continue
+    const kept = record.files.filter(item => existsSync(item.path))
+    if (kept.length !== record.files.length) {
+      record.files = kept
+      manifestChanged = true
+    }
   }
-  manifest.installs = manifest.installs.filter(record => record.files.length > 0)
-  if (installed.length > 0 || manifest.installs.length > 0) writeGbManifest(manifestPath, manifest)
+  const keptInstalls = manifest.installs.filter(record => record.files.length > 0)
+  if (keptInstalls.length !== manifest.installs.length) {
+    manifest.installs = keptInstalls
+    manifestChanged = true
+  }
+  if (manifestChanged) {
+    // Another host/session may have rewritten the manifest while this run was
+    // installing. Merge in records for directories this run did not enumerate so
+    // a concurrent install cannot lose them; records we did process win.
+    const latest = readGbManifest(manifestPath)
+    for (const record of latest.installs) {
+      if (processedDirs.has(pathKey(record.templateDir))) continue
+      if (manifest.installs.some(item => pathKey(item.templateDir) === pathKey(record.templateDir))) continue
+      manifest.installs.push(record)
+    }
+    writeGbManifest(manifestPath, manifest)
+  }
+  const warnings = [...manifest.warnings]
+  // Records for template dirs this run did not enumerate (unreachable network
+  // path, AutoCAD version not installed, ...) are kept and reported, not pruned.
+  const preserved = manifest.installs
+    .filter(record => !processedDirs.has(pathKey(record.templateDir)))
+    .map(record => record.templateDir)
+  for (const dir of dirs) {
+    if (processedDirs.has(pathKey(dir)) || !preserved.some(item => pathKey(item) === pathKey(dir))) continue
+    warnings.push(`模板目录 ${dir} 本次不可达，已保留其安装记录（解锁/挂载后重试即可）`)
+  }
   return {
     ok: errors.length === 0,
     sourceDir: source,
@@ -223,6 +354,8 @@ export function installGbTemplates(options = {}) {
     installed,
     skipped,
     errors,
+    warnings,
+    preserved,
     manifestPath,
     updatedAt: new Date().toISOString(),
   }
@@ -237,7 +370,7 @@ export function statusGbTemplates(options = {}) {
   } = options
   const source = templateSourceDir(packageDir, sourceDir)
   const entries = sourceEntries(source)
-  const manifest = manifestPath ? readGbManifest(manifestPath) : { installs: [] }
+  const manifest = manifestPath ? readGbManifest(manifestPath) : { version: GB_MANIFEST_VERSION, installs: [], warnings: [] }
   const dirs = uniqueDirs(templateDirs)
   const targets = []
   let installedCount = 0
@@ -278,6 +411,7 @@ export function statusGbTemplates(options = {}) {
     missingCount,
     manifestPath,
     manifest: manifest.installs,
+    warnings: manifest.warnings ?? [],
   }
 }
 
@@ -320,7 +454,7 @@ export function removeInstalledGbTemplates(options = {}) {
   } else {
     try { unlinkSync(manifestPath) } catch { /* already gone */ }
   }
-  return { removed, kept, manifestPath }
+  return { removed, kept, manifestPath, warnings: manifest.warnings ?? [] }
 }
 
 export function describeGbTemplate(file) {

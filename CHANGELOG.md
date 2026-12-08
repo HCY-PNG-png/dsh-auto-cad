@@ -2,6 +2,17 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.37.0 文档对齐与低优先收尾（审计 P3）
+
+本版处理审计剩余的低优先条目（94 条）与「文档不符」（39 条），行为限制见 `docs/limits.md` 的 v0.37.0 段落。
+
+- **文档与代码逐条对齐**：39 条「文档不符」全部核对——28 条确认 P0–P2 已修且文档正确、9 条修正文档（缩略图实际渲染活动图纸、xlsx 回写默认自动挑工作表、`save` 系列不另做快照、预览可能标记图纸已修改、标题栏「块属性优先+文字启发式」、快照覆盖全部改图工具、缩略图固定 `hd` 档、齿轮 101–120 齿与压力角说明等）、3 条登记为待修并如实标注（`cad_standard` 标注样式只查存在性、`cad_duplicate` 判重不含角度/旋转/Z、PDF merge/extract 不处理间接 `/OCProperties`）。
+- **worker 与辅助脚本（35 条低优先）**：`cad_status`/`cad_ping` 无图纸时返回 `connected:true`+`document:null`；`cad_query text` 的 `contains` 匹配可见文本并新增 `containsMatchesVisibleText`/`textIsRaw`；`refresh:true` 同时刷 worker dump 缓存；`cad_command` 先写变量 journal 再改变量；`export_pdf` 清理 10 分钟前临时副本；`cad_connect` 的 `visible:false` 生效、`timeoutSeconds` 5–180s；`cad_file clear` 部分失败不落盘；journal 原子写与损坏告警；陈旧 recover marker 只清不按键；`cad_frame` 负边距/内框不足报错；`Op-Diff` 校验打开文档；`cad_rename` 仅大小写不再跳过；`cad_fonts` mapping 归一化；`cad_hatch` 点模式固定模型空间并按 WCS 解释；`cad_standard apply` 清理多余大字体；`xref repair` 成功判定改为绝对路径；`cad-watchdog` 匹配收紧为「打印文案且已在处理」；`pdf-render` 增加 24 MP 像素上限自动降宽。
+- **宿主、面板与发版（43 条低优先）**：显式 `DSH_AUTO_CAD_SHELL` 不再弹 PowerShell 7 提示且非法值有诊断；任务名处理 Windows 保留名/slug 碰撞、`__proto__` 不再破坏历史；`DSH_AUTO_CAD_OUTPUT_DIR` 只接受单层相对目录名；工作区状态文件校验与原子写；布局批量出图只对 `paths` 传 `noCopy`；`cad_frame` 边距与标题栏内框校验；`cad_batch_attr` 属性值仅接受字符串/数字/布尔；`cad_snapshot` 只读 `list/prune` 不再创建任务目录；`cad_preview` rotation≠0 不返回 mapping；`cad_pdf split` 对空/非 PDF 报错；发版脚本 HTTP/凭据超时、`--remote` 别名、单远端 push 失败不再跳过其它 Release；面板取消状态按 job 绑定；`npm run test:all` 现在真正包含集成测试。
+- **解析器、零件与模板（13 条低优先）**：gb-templates 清单读 BOM、模板目录暂不可达时保留记录、AutoCAD 2025 目录映射修正；齿轮 101–120 齿/`pressureAngle`/`hubWidth` 返回 warning；轴承球数整数且不重叠校验；阶梯轴键槽与端部倒角校验；`requirePositive` 严格数字；`createTextPdfPage` 全量数字校验；`test-png-tools` 改用仓库内固定 fixture 不再静默跳过；`cad_part` 透传 parts 的 warnings。
+- **审计状态回填**：`审计/verified/*.json` 为每条确认问题补 `fixed/phase/commit`，`审计/gen-report.mjs` 生成「已修复/待修」视图（当前 **220 条已修复**：P0 8、P1 102、P2 51、P3 59；**27 条待修**，均为中优先遗留/性能长线项，已在报告里列明）。
+- **测试**：`test-host` 新增约 70 条、`test-catalog` 新增 2 条、`test-worker` 新增 7 组集成断言（refresh/dump、frame 校验、大小写改名、hatch 模型空间、无图纸 status 等）、`test-gb-templates`/`test-parts-*`/`test-png-tools`/`test-pdf-ops` 新增 20 余条；离线套件全绿，真实 AutoCAD 集成套件全绿。
+
 ## v0.36.0 健壮性、安全与资源修复（审计 P2）
 
 本版处理内部安全审计列出的 P2（输入契约 / 全局状态 / 安全面 / 资源上限）问题，行为变化详见 `docs/limits.md` 的 v0.36.0 段落。
@@ -91,7 +102,7 @@ v0.30/v0.31 两轮尝试 export_pdf 都卡在环境上。这轮先做了干净�
 
 ## v0.30 可靠性：备份 fail-closed、SECURELOAD 中断恢复
 
-- **备份 fail-closed**：20 处写操作（draw/edit/command/file save/clear/rename/clean/fonts/batch_attr/text/hatch/standard/bom 回写/xref/plot_style/frame/transaction 等）在备份失败时不再 `Warn` 后继续，而是抛出 `backup failed, write aborted`；`New-FileSnapshot` 对非法备份目录、创建目录失败改为抛错（去重/从未保存的图纸仍按“没有可备份的磁盘版本”返回 null）。Host 新增 `BACKUP_FAILED` 错误码。
+- **备份 fail-closed**：20 处写操作（draw/edit/command/file（clear/close discard）/rename/clean/fonts/batch_attr/text/hatch/standard/bom 回写与写表/xref/plot_style/frame/transaction 等）在备份失败时不再 `Warn` 后继续，而是抛出 `backup failed, write aborted`；`New-FileSnapshot` 对非法备份目录、创建目录失败改为抛错（去重/从未保存的图纸仍按“没有可备份的磁盘版本”返回 null）。Host 新增 `BACKUP_FAILED` 错误码。显式的 `file save`/`save_as`/`export_dxf` 属于保存/导出动作，不另做快照（AutoCAD 自己维护 `.bak`）。
 - **LISP SECURELOAD 中断恢复**：`cad_lisp` 在把 `SECURELOAD` 降为 0 前先把原值写入 `%TEMP%\dsh-cad-secureload.json`，成功读完结果后删除；超时分支先发 Esc 再报错，journal 留给下一次 `cad_*` 调用自动恢复（并给出 warning）；用户取消长调用也会写恢复标记，下一次调用尝试 Esc。
 - **集成测试**：坏备份目录时 `draw` 必须失败且图元数不变；正常 `lisp` 调用不能遗留 SECURELOAD journal。
 - **export_pdf 页面设置恢复暂缓**：本轮尝试恢复 media/比例/旋转/plotArea，但实测部分 AutoCAD 构建在恢复 `CanonicalMediaName`/`StandardScale` 时会挂起（出现打印作业进度对话框、后续调用报 `执行环境无效`）。为避免回归，回退到 v0.29 的恢复范围（打印设备 + BACKGROUNDPLOT），并把“export_pdf 会改当前布局打印设置、可能把图纸标记为已修改”记入已知限制；需要完全不动原图的出图请继续用 `cad_batch_plot`/`cad_package`（临时副本）。
@@ -157,7 +168,7 @@ v0.30/v0.31 两轮尝试 export_pdf 都卡在环境上。这轮先做了干净�
   ```powershell
   npm test                      # 离线：dsh-version/gb-templates/bom/pdf/png/parts/catalog/host/transport
   npm run test:integration      # 需要 AutoCAD；先设 DSH_AUTO_CAD_IT=1
-  npm run test:all              # 离线 + 集成
+  npm run test:all              # 离线 + 集成（自动设置 DSH_AUTO_CAD_IT=1；AutoCAD 不可达时整条命令失败，不再静默只跑离线）
   ```
 
   新增三个离线测试：`test-catalog` 校验工具目录、超时契约、README/locale/package 计数与重跑白名单一致；`test-host` 覆盖错误码分类、`runTool`/`findTool` 与重跑策略；`test-transport` 用假 worker 验证 daemon 复用、超时重置、取消与一次性进程回退。`DSH_AUTO_CAD_WORKER` 环境变量可指向别的 worker 脚本（测试/开发用）。

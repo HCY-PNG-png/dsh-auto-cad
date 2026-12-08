@@ -58,7 +58,7 @@
   `px = (x - origin[0]) * scale`，`py = (origin[1] - y) * scale`。`mappingBasis:"extents-fit"` 表示按“图形范围等比适配整图”计算。
 - **窗口预览**：`window=[x0,y0,x1,y1]`（图纸坐标 mm）只渲染局部；内部先出 extents 图，再按上面的映射裁切，返回裁切后的 `scale`/`origin`/`crop`。A2 图截主视图时无需先 `_.ZOOM` 改视图，也不会因此产生备份。`window` 仅支持 `rotation=0`。
 - 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切结果只会写回 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
-- 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置**：已保存的图纸预览后仍然是已保存状态（返回里的 `drawingModified:false`）。
+- 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置、也不保存图纸**；但 `-PLOT` 在个别 AutoCAD 构建上会把图纸标记为已修改，结果的 `drawingModified` 会如实返回（为 true 时给 warning，属环境行为，预览没有改你的图）。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
 - 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
 - 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字（`cad_status` 会返回当前打印设备的可用 media 列表）。
@@ -93,7 +93,7 @@
 | `layer-zero` | warning | 图元画在 0 层（对象线/中心线应在专用图层） |
 | `zero-length` / `zero-radius` | warning | 长度≈0 的线、半径≈0 的圆/弧 |
 | `tiny-entity` | warning | 线长/半径小于 `minSize`（默认 0.01 mm） |
-| `duplicate-entity` | warning | 类型、图层、几何完全重合的图元 |
+| `duplicate-entity` | warning | 类型、图层和主要几何字段都相同的图元（启发式，可能误报） |
 | `explicit-color` / `explicit-linetype` / `explicit-lineweight` | info | 图元单独覆盖了随层属性 |
 | `text-height` | warning | 文字高度小于 `minTextHeight`（默认 2.5 mm） |
 | `text-empty` | warning | 空文字/空多行文字（已去掉 MTEXT 格式码） |
@@ -106,7 +106,7 @@
 
 结果里的 `samples` 可直接作为 `cad_edit` 的 `handles` 修正；`summary` 还包含图元/图层计数、`byType`/`byLayer`、范围、文字最小高度、块属性统计。体检约 1–2 秒（747 个图元实测）。
 
-规则是启发式的：重复判定只认精确几何重合，可能把有意重叠的图元报出来；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
+规则是启发式的：重复判定按类型+图层+主要几何字段（圆弧暂不比较起止角、文字暂不比较旋转），不同圆弧、同位置不同旋转的文字或有意的重叠都可能被列出；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
 
 ## 出图（`cad_file export_pdf`）
 
@@ -291,7 +291,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
 - PDF 出图（`cad_pdf` / `cad_package` / `cad_batch_plot`）点开时在面板内直接看首页并可翻页（服务端用 Windows 自带 `Windows.Data.Pdf` 把页面渲染成 PNG，桌面壳不依赖浏览器 PDF 插件）；带封面/目录的 PDF 会标注「含封面/目录（N 页前置）」。
 - **刷新**：重新拉数据，按钮左侧显示「更新于 时:分:秒」，手动刷新成功后短暂显示「已刷新」；面板空闲时每 5 秒自动刷新一次，有长任务在跑时每 1 秒刷新（看进度）。
-- **当前图纸缩略图**：面板顶部显示当前 AutoCAD 活动图纸的 PNG 缩略图（后台用临时副本生成并缓存 5 分钟，不打开/保存你的图纸；图纸名和生成时间一并显示，生成中显示占位）。面板上没有任何出图/调用记录时（例如删掉最后一个任务之后），这一块整体隐藏，后台也不再为它生成缩略图；有记录后自动恢复。
+- **当前图纸缩略图**：面板顶部显示当前 AutoCAD 活动图纸的 PNG 缩略图（后台用与 `cad_preview` 同一套 `-PLOT` 逻辑渲染活动图纸并缓存 5 分钟，固定 `hd` 1280×1080 档；不切换、不保存图纸，个别构建可能把图纸标记为已修改）。图纸名和生成时间一并显示；生成中显示占位，生成失败时显示原因（仅支持模型空间，AutoCAD 未连接/图纸未保存时也会失败），可重试。面板上没有任何出图/调用记录时（例如删掉最后一个任务之后），这一块整体隐藏，后台也不再为它生成缩略图；有记录后自动恢复。
 - **导出操作报告**：点「导出操作报告」把最近 100 条操作和 40 条出图记录写成 Markdown，落到当前任务 `交付/操作报告-<时间>.md`，页面用 notice 显示保存路径。
 - **长任务进度**：`cad_batch_plot` 运行期间面板顶部出现进度卡片——进度条、`done/total`、百分比、当前图名、已用时间，旁边是「取消」按钮；取消在当前这张图出完后生效，已完成的 PDF 仍会裁切合并。
 - **重载插件**：第一次点会变成「确认重载？」，5 秒内再点一次才执行——它会短暂停用 `dsh-auto-cad`（正在执行的 CAD 调用会中断），随后停用再启用并自动刷新页面，用来让改过的 `client.js` 或脚本生效；如果页面没有自动刷新，按 `Ctrl+R` 手动刷新。
@@ -444,7 +444,7 @@ cad_standard {action:"apply", scale:"1:2"} # 标注尺寸按 1:2 放大
 - 图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色按 GB 习惯；CENTER/DASHED 线型会自动从 `acadiso.lin` 载入。
 - 标注样式 **GB**：文字/箭头 3.5mm、尺寸界线偏移 0、文字在尺寸线上方、颜色随层；`scale:"1:2"` 时所有尺寸×2。套用后 GB 成为当前标注样式。
 - 文字样式 **GB**（gbenor.shx + gbcbig.shx）、**SONG**（simsun.ttc），缺失才创建。
-- `check` 只读对比当前值与期望值；`apply` 逐项修复、自动备份、默认保存。**可重复执行（幂等）**，不会像交互式 DIMSTYLE 那样弹窗卡住。
+- `check` 只读对比图层/文字样式的当前值与期望值，并核对标注样式 GB 是否存在（标注样式的尺寸值暂不回读）；`apply` 逐项修复、自动备份、默认保存。**可重复执行（幂等）**，不会像交互式 DIMSTYLE 那样弹窗卡住。
 
 ### PDF 工具（`cad_pdf`）
 ```text
@@ -539,7 +539,7 @@ cad_bom {format:"xlsx", name:"明细表.xlsx", block:"TITLE_BLOCK"}
 ```
 - 生成真正的 `.xlsx`（无第三方依赖）：明细表一个 sheet，AutoCAD 表格每个一个 sheet；表头加粗、首行冻结、列宽按内容估算。
 - 句柄列强制按文本保存（避免 `3500` 这类十六进制句柄被当成数字）；数量等纯数字列仍是数值单元格。
-- 仍支持 CSV（默认）和按句柄/图号回写（回写读 CSV）。
+- 仍支持 CSV（默认）和按句柄/图号回写（回写读 CSV 或 XLSX）。
 
 ### 面板：当前任务 + 出图按任务分组（客户端）
 - 面板标题栏显示**当前任务**；「最近出图」在「全部」视图下按任务分组并显示每组条数，配合顶部任务筛选按钮可切到单个任务。
@@ -553,7 +553,7 @@ cad_bom {format:"xlsx", name:"明细表.xlsx", block:"TITLE_BLOCK"}
 cad_bom {action:"writeback", csv:"交付/明细表.xlsx", key:"DWGNO"}                # 预览
 cad_bom {action:"writeback", csv:"交付/明细表.xlsx", key:"DWGNO", dryRun:false}  # 写回
 ```
-- 可以直接写回 `cad_bom` 导出的 xlsx（或在 Excel 里改过的同一张表），读取第一个工作表；按「句柄」列或 `key` 指定属性匹配。
+- 可以直接写回 `cad_bom` 导出的 xlsx（或在 Excel 里改过的同一张表）：默认按表头识别得分自动挑工作表（返回 `inputMeta.sheet`/`sheetAuto`），可用 `sheet`/`sheetIndex` 强制指定；按「句柄」列或 `key` 指定属性匹配。
 - 数字/文本单元格都按文本处理；匹配不到的行标 `missing`；返回里会带 `inputFormat: "xlsx"`。
 - 不再需要先另存 CSV，适合「Excel 里改完明细表直接写回图纸」。
 
@@ -601,7 +601,7 @@ cad_plot_style {action:"apply", paths:["图纸/01.dwg","图纸/02.dwg"],
 
 ### 自动快照与元数据
 - 每个写操作前把当前 DWG 备份到当前任务的 `中间/备份/`，并在 `.dwg` 旁写一份 `.json`：源路径、图纸名、时间、触发工具（label）、源文件大小与 mtime、快照时是否有未保存修改。
-- 覆盖工具：`cad_edit`、`cad_command`、`cad_clean`、`cad_fonts`、`cad_batch_attr`、`cad_text`、`cad_bom` 回写、`cad_standard`、`cad_rename`、`cad_plot_style`、`cad_draw`、`cad_hatch`、`cad_frame`（含 `cad_symbol` 内部的 draw/hatch）。
+- 覆盖范围：**凡会改图的写操作**（非只读、非 dry-run）执行前都会自动快照，包括 `cad_edit`、`cad_command`、`cad_draw`、`cad_layer`（move）、`cad_dim`、`cad_text`、`cad_batch_attr`、`cad_clean`、`cad_fonts`（fix）、`cad_bom` 回写/写表、`cad_standard`、`cad_rename`、`cad_plot_style`、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_frame`、`cad_xref`、`cad_transaction begin`、`cad_file {clear}`/`{close discard:true}` 等；显式的 `save`/`save_as`/`export_dxf` 不做快照（AutoCAD 自己维护 `.bak`），`cad_lisp` 也无法预判是否改图、不做自动快照。
 - **去重**：同一份未保存状态只留一份快照（源文件大小与 mtime 未变时跳过），所以连续画图不会刷一堆相同的备份；保存后的下一次写操作会再拍一份。
 - 快照只包含**磁盘上最后一次保存**的版本；未保存的修改不在快照里（dirty 时会有 warning）。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭。
 - 旧版本留下的、没有 `.json` 的备份仍然会列出来（label 显示为 `legacy`），但恢复时要显式传 `target`。
@@ -665,3 +665,21 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - **临时文件**：加载时清理 `%TEMP%` 里超过 24 小时的 `dsh-cad-*`（`DSH_AUTO_CAD_NO_TEMP_CLEANUP=1` 可关闭）；PDF 预览缓存有数量/字节上限；`cad_package` 的 zip 有单文件/整包/条目数上限。
 
 > 完整行为限制见 [docs/limits.md](limits.md) 的 v0.36.0 段落。
+
+## v0.37 行为变化速查（P3 修复批次）
+
+- `cad_query`：`refresh:true` 连 worker 的 dump 缓存一起刷；`what:"text"` 的 `contains` 匹配可见文本（MTEXT 格式码剥离），结果带 `containsMatchesVisibleText`/`textIsRaw`。
+- `cad_status`/`cad_ping`：AutoCAD 已启动但没有打开图纸时返回 `connected:true` + `document:null`（status 带说明），不再误报未连接。
+- `cad_file clear`：`save:true` 且部分图元删不掉时不保存，返回 `partial`/`saveSkipped` 并 warning。
+- `cad_connect`：`timeoutSeconds` 5–180 秒（宿主看门狗同口径，默认 180s）；`visible:false` 对本次启动的实例生效；显式 `DSH_AUTO_CAD_SHELL` 不再弹 PowerShell 7 提示，非法值有诊断。
+- `cad_frame`：插入点必须 2 项、边距非负且不超图幅、标题栏内框宽 ≥180 mm，非法参数中文报错。
+- `cad_standard`：`apply` 清理多余大字体并在未收敛时 warning；`check` 对标注样式只查存在性。
+- `cad_fonts`：`mapping` 键做名称归一化，目标字体缺失写 `errors`。
+- `cad_hatch`：`point` 模式固定在模型空间创建（返回 `space:"Model"`），内部点按 WCS 解释。
+- `cad_rename`：仅大小写改名不再静默跳过；`cad_xref repair` 成功判定改为解析后的绝对路径。
+- `cad_part`：parts 的 warning 透出（齿轮 101–120 齿、`pressureAngle`/`hubWidth`）；轴承球数须整数且不重叠；阶梯轴键槽须在倒角以内；`requirePositive` 只接受数字/纯数字字符串。
+- `gb-templates`：清单读 BOM、目录暂不可达时保留记录、AutoCAD 2025 目录映射修正为 R25.0。
+- 中断恢复：陈旧 recover 标记只清不按键；`export_pdf`/worker 会清理 10 分钟前的临时残留；`pdf-render` 超过 24 MP 自动降宽并 WARN。
+- `npm run test:all` = 离线 + 集成（自动设置 `DSH_AUTO_CAD_IT=1`）。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.37.0 段落。

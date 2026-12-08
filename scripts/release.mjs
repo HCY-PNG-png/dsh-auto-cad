@@ -48,6 +48,23 @@ class UsageError extends Error {}
 const isDirectRun = Boolean(process.argv[1])
   && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
 
+// ------------------------------------------------------------- HTTP timeouts
+// Every API/upload call gets an explicit timeout: undici's defaults are ~300 s
+// per phase, so a hung connection used to block a release for minutes (audit
+// low #1). Uploads are allowed more time than metadata calls.
+const HTTP_TIMEOUT_MS = 30000
+const UPLOAD_TIMEOUT_MS = 120000
+
+/** fetch() with an explicit timeout signal, so no request can hang forever. */
+function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) }).catch((error) => {
+    if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new Error(`HTTP 请求超时（${Math.round(timeoutMs / 1000)} 秒）：${url}`)
+    }
+    throw error
+  })
+}
+
 /** Collect the version numbers advertised in README.md (badge + tagline + section). */
 function readmeVersionMarks() {
   if (!existsSync(readmePath)) return []
@@ -322,11 +339,18 @@ function cnbSlug(url) {
 
 function credentialToken(host) {
   try {
+    // `git credential fill` can open an interactive prompt (Git Credential
+    // Manager or a terminal password prompt), which blocks a scripted release
+    // forever. Disable prompts, bound the call, and degrade to "no token"
+    // instead of hanging (audit low #1).
     const output = execFileSync('git', ['credential', 'fill'], {
       cwd: root,
       input: `protocol=https\nhost=${host}\n\n`,
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 5000,
+      windowsHide: true,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
     })
     const password = /^password=(.*)$/m.exec(output)?.[1]
     return password ? password.trim() : ''
@@ -357,8 +381,13 @@ function cnbToken() {
 function detectTargets(remotes = listRemotes(), options = {}) {
   const remoteFilter = options.remote ?? FLAGS.remote
   const tokens = options.tokens ?? {}
+  // Filter the RAW remotes before deduplicating by repository: two remotes that
+  // point at the same repo are deduplicated to the first alias, so filtering the
+  // deduplicated list made `--remote=<second alias>` look like "not a GitHub/CNB
+  // remote" (audit low #2).
+  const candidates = remoteFilter ? remotes.filter(remote => remote.name === remoteFilter) : remotes
   const targets = []
-  for (const remote of remotes) {
+  for (const remote of candidates) {
     const github = githubSlug(remote.url)
     const cnb = cnbSlug(remote.url)
     if (github) {
@@ -400,11 +429,14 @@ function detectTargets(remotes = listRemotes(), options = {}) {
     unique.push(target)
   }
   if (remoteFilter) {
-    const filtered = unique.filter(target => target.remote === remoteFilter)
-    if (filtered.length === 0) {
-      throw new UsageError(`远程 ${remoteFilter} 不是 GitHub/CNB 仓库，或该远程不存在（可用：${unique.map(target => target.remote).join(', ') || '无'}）`)
+    if (unique.length === 0) {
+      const available = remotes
+        .filter(remote => githubSlug(remote.url) || cnbSlug(remote.url))
+        .map(remote => remote.name)
+        .join(', ') || '无'
+      throw new UsageError(`远程 ${remoteFilter} 不是 GitHub/CNB 仓库，或该远程不存在（可用：${available}）`)
     }
-    return filtered
+    return unique
   }
   if (unique.length === 0) throw new UsageError('没有检测到 GitHub 或 CNB 远程，先 git remote add ...')
   return unique
@@ -426,7 +458,7 @@ async function githubApi(token, url, { method = 'GET', body } = {}) {
     Authorization: `token ${token}`,
   }
   if (body) headers['Content-Type'] = 'application/json'
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
@@ -447,7 +479,7 @@ async function cnbApi(token, url, { method = 'GET', body } = {}) {
     Authorization: `Bearer ${token}`,
   }
   if (body) headers['Content-Type'] = 'application/json'
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
@@ -463,7 +495,7 @@ async function cnbApi(token, url, { method = 'GET', body } = {}) {
 
 /** Hash downloaded asset bytes so an upload can be verified end to end. */
 async function downloadSha256(url, headers) {
-  const response = await fetch(url, { headers, redirect: 'follow' })
+  const response = await fetchWithTimeout(url, { headers, redirect: 'follow' }, UPLOAD_TIMEOUT_MS)
   if (!response.ok) throw new Error(`下载校验失败（HTTP ${response.status}）`)
   const bytes = Buffer.from(await response.arrayBuffer())
   return { sha256: createHash('sha256').update(bytes).digest('hex').toUpperCase(), bytes: bytes.length }
@@ -482,7 +514,7 @@ async function uploadReleaseAsset(token, release, tarballPath, sha256) {
   const name = path.basename(tarballPath)
   const uploadUrl = `${String(release.upload_url).replace(/\{\?name,label\}$/, '')}?name=${encodeURIComponent(name)}`
   const body = readFileSync(tarballPath)
-  const response = await fetch(uploadUrl, {
+  const response = await fetchWithTimeout(uploadUrl, {
     method: 'POST',
     headers: {
       Authorization: `token ${token}`,
@@ -490,7 +522,7 @@ async function uploadReleaseAsset(token, release, tarballPath, sha256) {
       'Content-Type': 'application/gzip',
     },
     body,
-  })
+  }, UPLOAD_TIMEOUT_MS)
   const text = await response.text()
   if (!response.ok) {
     let detail = text.slice(0, 300)
@@ -535,13 +567,13 @@ async function uploadCnbReleaseAsset(token, apiBase, releaseId, tarballPath, sha
     method: 'POST',
     body: { asset_name: name, size: body.length, overwrite: true, ttl: 0 },
   })
-  const put = await fetch(info.upload_url, {
+  const put = await fetchWithTimeout(info.upload_url, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/octet-stream', 'User-Agent': 'dsh-auto-cad-release' },
     body,
-  })
+  }, UPLOAD_TIMEOUT_MS)
   if (!put.ok) throw new Error(`CNB 附件上传失败（HTTP ${put.status}）`)
-  const confirm = await fetch(info.verify_url, {
+  const confirm = await fetchWithTimeout(info.verify_url, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -1065,15 +1097,18 @@ async function main() {
         target.pushed = true
       } catch (error) {
         anyPushFailed = true
+        target.pushError = error.message
         log(`\n✖ 推送到 ${target.remote} 失败（本地提交和标签都已保留）：${error.message}`)
         log(`    git push -u ${target.remote} ${state.branch}`)
         log(`    git push ${target.remote} refs/tags/${tagName}`)
       }
     }
     if (anyPushFailed) {
-      log('\n修好网络/凭据后运行：node scripts/release.mjs --resume --yes')
+      // Keep going: targets that DID push still get their Release in this run.
+      // Returning here made one failing mirror suppress every Release, which
+      // contradicts README ("只影响它自己") (audit low #4).
+      log('\n部分远端推送失败：本轮只为推送成功的远端创建 Release；修好后运行：node scripts/release.mjs --resume --yes')
       process.exitCode = 1
-      return
     }
   } else {
     log('> 跳过推送（--no-push）。需要时手动：')
@@ -1114,8 +1149,13 @@ async function main() {
         continue
       }
       if (!target.pushed) {
-        target.note = 'Release 未创建：标签还没推送（--no-push）'
-        log('  跳过：标签尚未推送到远程（--no-push 是有意跳过，推送后可用 --resume --yes 补建）')
+        target.note = target.pushError
+          ? `Release 未创建：推送到该远端失败（${target.pushError}）`
+          : 'Release 未创建：标签还没推送（--no-push）'
+        log(`  跳过：${target.note}`)
+        // A failed push is a failure of THIS target only; count it so the summary
+        // never claims the run was fully successful.
+        if (target.pushError) failures.push(`${target.label}：${target.note}`)
         continue
       }
       if (!target.token) {

@@ -7,7 +7,7 @@
  * are not part of the shared entity schema.
  */
 
-import { arc, circle, cross, line, polar, LAYERS, optionalPositive, requirePositive } from './helpers.js'
+import { arc, circle, cross, line, polar, LAYERS, optionalPositiveInteger, requirePositive } from './helpers.js'
 
 const DEG = Math.PI / 180
 const BALL_RADIUS_RATIO = 0.16 // ball radius ≈ 0.16 (D - d) → ball diameter ≈ 0.32 (D - d)
@@ -100,15 +100,30 @@ export function buildBearing(params = {}) {
   const view = option(params.view, 'view', ['section', 'front'], 'section')
   if (outer <= bore) throw new Error(`外径 outer 必须大于内径 bore（收到 bore=${bore}，outer=${outer}）`)
 
-  // 钢球数：按节圆周长 / 球间距估算，夹到 6–12 个
+  // 钢球数：按节圆周长 / 球间距估算，夹到 6–12 个。显式 --balls 必须是整数
+  // （旧代码 Math.round 会把 3.6 静默改成 4，和「必须是 3–40 的整数」文案矛盾）。
   const estimate = Math.round((Math.PI * (bore + outer)) / 2 / (0.65 * (outer - bore)))
   const defaultBalls = Math.min(12, Math.max(6, estimate))
-  const ballCount = Math.round(optionalPositive(params.balls, 'balls（钢球数量）', defaultBalls))
+  const ballCount = optionalPositiveInteger(params.balls, 'balls（钢球数量）', defaultBalls)
   if (ballCount < 3 || ballCount > 40) {
     throw new Error(`balls（钢球数量）必须是 3–40 之间的整数，收到 ${JSON.stringify(params.balls)}`)
   }
 
   const ballDiameter = 2 * BALL_RADIUS_RATIO * (outer - bore)
+  // 端视钢球重叠校验（审计低优先）：相邻球心的弦长必须大于球径，否则钢球圆
+  // 互相穿插。节圆半径 (d+D)/4，弦长 ≈ 2π·节圆半径/球数。
+  if (view === 'front') {
+    const pitchRadius = (bore + outer) / 4
+    const ballPitch = (2 * Math.PI * pitchRadius) / ballCount
+    const requiredPitch = ballDiameter * 1.05
+    if (ballPitch < requiredPitch) {
+      throw new Error(
+        `balls（钢球数量 ${ballCount}）在节圆上会相互重叠：相邻球心间距约 ${ballPitch.toFixed(2)} mm，`
+        + `球径 ${ballDiameter.toFixed(2)} mm（需要大于 ${requiredPitch.toFixed(2)} mm）；`
+        + '请减少 balls，或增大内径/外径差',
+      )
+    }
+  }
   const entities =
     view === 'section'
       ? bearingSection({ bore, outer, width, ballDiameter })

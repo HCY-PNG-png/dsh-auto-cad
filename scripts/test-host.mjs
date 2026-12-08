@@ -6,6 +6,7 @@
  * policy lookups. Importing index.js only builds the tool catalog; `apply()` and
  * any CAD/PowerShell work stay untouched.
  */
+import { spawnSync } from 'node:child_process'
 import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import os from 'node:os'
@@ -1316,6 +1317,233 @@ try {
     check('A2(3): cad_query.limit maximum matches the worker clamp', limitSchema.maximum, 1000)
     check('A2(3): cad_query.limit minimum stays 1', limitSchema.minimum, 1)
     checkTrue('A2(3): cad_query.limit description documents the 1000-row cap', /1000/.test(String(limitSchema.description ?? '')) && /截断|truncated/.test(String(limitSchema.description ?? '')))
+  }
+
+  // ------------------------------------------------------ P3 audit lows (host)
+  // #8 multi-line MTEXT width: the widest line, not the sum of all lines.
+  {
+    check('P3 #8: multiline MTEXT width uses the widest line', __test.textBoundingBox({ x1: 0, y1: 0, height: 10, text: 'AB\\PABCD' })?.x1, 24)
+    check('P3 #8: a single line keeps its width', __test.textBoundingBox({ x1: 0, y1: 0, height: 10, text: 'AB' })?.x1, 12)
+    check('P3 #8: formatting-only lines are ignored', __test.textBoundingBox({ x1: 0, y1: 0, height: 10, text: '{\\fSimSun;}\\PAB' })?.x1, 12)
+  }
+
+  // #10 diff-marker cap is shared round-robin: removed/changed stay marked even
+  // when the added list alone exceeds the cap.
+  {
+    const mixed = __test.collectDiffMarkers({
+      complete: {
+        added: Array.from({ length: 400 }, (_, index) => ({ position: [index, 0] })),
+        removed: Array.from({ length: 5 }, (_, index) => ({ position: [index, 1] })),
+        changed: Array.from({ length: 5 }, (_, index) => ({ position: [index, 2] })),
+      },
+    })
+    check('P3 #10: marker hard cap stays 300', mixed.markers.length, 300)
+    check('P3 #10: removed entities are still marked', mixed.markers.filter(marker => marker.kind === 'removed').length, 5)
+    check('P3 #10: changed entities are still marked', mixed.markers.filter(marker => marker.kind === 'changed').length, 5)
+    check('P3 #10: the cap is reported', mixed.truncated, true)
+    const diffHtml = __test.buildDiffReportHtml({
+      title: '差异', before: 'a.dwg', after: 'b.dwg', mode: 'single', sections: [], warnings: ['布局「Model」的差异标记被上限截断'],
+    })
+    check('P3 #10: HTML report carries the marker truncation note', /提示/.test(diffHtml) && /差异标记被上限截断/.test(diffHtml), true)
+  }
+
+  // #12 cad_rename files: an explicit target extension is kept instead of being
+  // doubled, and custom --extensions keys are full-name matches.
+  {
+    const renameDir = tempWorkspace('dsh-cad-p3-rename-')
+    writeFileSync(path.join(renameDir, 'a.dwg'), 'x')
+    writeFileSync(path.join(renameDir, 'b.txt'), 'x')
+    const stemPlan = __test.buildFileRenamePlan({ directory: renameDir, mapping: { a: 'c.dxf' } }, renameDir)
+    check('P3 #12: stem mapping to a custom extension is kept', stemPlan.plans[0]?.toName, 'c.dxf')
+    const plainPlan = __test.buildFileRenamePlan({ directory: renameDir, mapping: { a: 'c' } }, renameDir)
+    check('P3 #12: a target without extension inherits the source one', plainPlan.plans[0]?.toName, 'c.dwg')
+    const customPlan = __test.buildFileRenamePlan({ directory: renameDir, mapping: { 'b.txt': 'd' }, extensions: ['txt'] }, renameDir)
+    check('P3 #12: custom extensions match as full-name keys', customPlan.plans[0]?.fromName, 'b.txt')
+    check('P3 #12: custom target inherits the custom extension', customPlan.plans[0]?.toName, 'd.txt')
+  }
+
+  // #22 cad_frame margins are validated at the host (negative / over-sheet /
+  // title-block width) before any worker call.
+  {
+    let validAccepted = true
+    try { __test.validateToolArgs('cad_frame', {}) } catch { validAccepted = false }
+    check('P3 #22: default margins are accepted', validAccepted, true)
+    checkThrows('P3 #22: negative margin is rejected', () => __test.validateToolArgs('cad_frame', { marginLeft: -5 }), /不能为负/)
+    checkThrows('P3 #22: margins larger than the sheet are rejected', () => __test.validateToolArgs('cad_frame', { paper: 'A4', landscape: true, marginLeft: 200, marginRight: 200 }), /边距超出/)
+    checkThrows('P3 #22: title block needs 180 mm inner width', () => __test.validateToolArgs('cad_frame', { paper: 'A4', marginLeft: 100, marginRight: 100 }), /180 mm/)
+    checkThrows('P3 #22: NaN margin is rejected', () => __test.validateToolArgs('cad_frame', { marginTop: 'x' }), /必须是有限数字/)
+  }
+
+  // #21 cad_connect timeout: schema range, host clamp and watchdog follow it.
+  {
+    const connectSchema = __test.toolSchemas().cad_connect.properties.timeoutSeconds
+    check('P3 #21: connect timeout schema minimum', connectSchema.minimum, 5)
+    check('P3 #21: connect timeout schema maximum', connectSchema.maximum, 180)
+    check('P3 #21: default connect wait is 180 s', __test.connectTimeoutSeconds(undefined), 180)
+    check('P3 #21: connect wait is clamped to the schema range', __test.connectTimeoutSeconds(9999), 180)
+    check('P3 #21: watchdog follows the requested connect wait', __test.resolveHardTimeout('connect', { timeoutSeconds: __test.connectTimeoutSeconds(undefined) }), 195000)
+    check('P3 #21: a shorter connect wait shortens the watchdog', __test.resolveHardTimeout('connect', { timeoutSeconds: 30 }), 45000)
+    checkThrows('P3 #21: out-of-range connect timeout is rejected', () => __test.validateToolArgs('cad_connect', { timeoutSeconds: 600 }), /必须在 5–180/)
+  }
+
+  // #25 cad_batch_attr values: only string/number/boolean reach the worker.
+  {
+    const normalized = __test.normalizeBatchAttrValues({ A: 'x', B: 2, C: false })
+    check('P3 #25: numeric value becomes text', normalized.B, '2')
+    check('P3 #25: boolean value becomes true/false text', normalized.C, 'false')
+    check('P3 #25: string value is untouched', normalized.A, 'x')
+    checkThrows('P3 #25: object value is rejected', () => __test.normalizeBatchAttrValues({ A: { x: 1 } }), /必须是字符串、数字或布尔/)
+    checkThrows('P3 #25: array value is rejected', () => __test.normalizeBatchAttrValues({ A: [1] }), /必须是字符串、数字或布尔/)
+    checkThrows('P3 #25: null value is rejected', () => __test.normalizeBatchAttrValues({ A: null }), /必须是字符串、数字或布尔/)
+  }
+
+  // #7 Windows device names and slug collisions must not corrupt task folders.
+  {
+    check('P3 #7: Windows device name is prefixed', __test.taskSlug('CON'), '_CON')
+    check('P3 #7: reserved device name keeps its extension', __test.taskSlug('LPT1.装配图'), '_LPT1.装配图')
+    check('P3 #7: the prefixed slug is idempotent', __test.taskSlug('_CON'), '_CON')
+    check('P3 #7: path separators are replaced', __test.taskSlug('a/b'), 'a_b')
+    const taskWs = tempWorkspace('dsh-cad-p3-tasks-')
+    const firstTask = __test.ensureTask(taskWs, 'a/b')
+    const secondTask = __test.ensureTask(taskWs, 'a_b')
+    check('P3 #7: colliding raw names get distinct folders', secondTask.task !== firstTask.task, true)
+    const taskState = __test.readWorkspaceState(firstTask.root)
+    check('P3 #7: the raw task name is recorded', taskState.tasks[firstTask.task].raw, 'a/b')
+    check('P3 #7: the same raw name reuses its folder', __test.ensureTask(taskWs, 'a/b').task, firstTask.task)
+    check('P3 #7: legacy entries without raw are kept', (() => {
+      const legacyWs = tempWorkspace('dsh-cad-p3-legacy-')
+      const legacyPaths = path.join(legacyWs, __test.outputRootName())
+      mkdirSync(path.join(legacyPaths, '任务', '交付'), { recursive: true })
+      writeFileSync(path.join(legacyPaths, '.dsh-cad-workspace.json'), JSON.stringify({ version: 1, current: '任务', tasks: { 任务: { dir: '任务' } } }), 'utf8')
+      return __test.ensureTask(legacyWs, '任务').task
+    })(), '任务')
+  }
+
+  // #3/#9 workspace state: corrupt JSON, task named "__proto__", atomic write.
+  {
+    const stateWs = tempWorkspace('dsh-cad-p3-state-')
+    const stateRoot = path.join(stateWs, __test.outputRootName())
+    mkdirSync(stateRoot, { recursive: true })
+    const statePath = path.join(stateRoot, '.dsh-cad-workspace.json')
+    writeFileSync(statePath, '42', 'utf8')
+    check('P3 #9: JSON scalar is not a workspace state', __test.readWorkspaceState(stateRoot), null)
+    writeFileSync(statePath, '[]', 'utf8')
+    check('P3 #9: JSON array is not a workspace state', __test.readWorkspaceState(stateRoot), null)
+    writeFileSync(statePath, '{broken', 'utf8')
+    check('P3 #9: corrupt JSON is not a workspace state', __test.readWorkspaceState(stateRoot), null)
+    const protoTasks = JSON.parse('{"__proto__":{"dir":"__proto__"}}')
+    __test.writeWorkspaceState(stateRoot, { current: '任务', tasks: protoTasks })
+    const written = JSON.parse(readFileSync(statePath, 'utf8'))
+    check('P3 #3: "__proto__" is written as a normal own task key', Object.prototype.hasOwnProperty.call(written.tasks, '__proto__'), true)
+    check('P3 #3: the prototype of the written task map is untouched', Object.getPrototypeOf(written.tasks) === Object.prototype, true)
+    const rereadState = __test.readWorkspaceState(stateRoot)
+    check('P3 #9: the written state round-trips', rereadState.current, '任务')
+    check('P3 #3: a task named "__proto__" is readable', Boolean(rereadState.tasks['__proto__']), true)
+    check('P3 #9: no temporary state file is left behind', readdirSync(stateRoot).filter(name => /\.tmp$/.test(name)).length, 0)
+  }
+
+  // #5/#11 DSH_AUTO_CAD_OUTPUT_DIR must be ONE relative folder name.
+  {
+    const envBefore = process.env.DSH_AUTO_CAD_OUTPUT_DIR
+    process.env.DSH_AUTO_CAD_OUTPUT_DIR = 'C:\\absolute\\dir'
+    check('P3 #5: absolute output root falls back to the default', __test.outputRootName(), 'CAD输出')
+    process.env.DSH_AUTO_CAD_OUTPUT_DIR = '../escape'
+    check('P3 #5: traversal output root falls back to the default', __test.outputRootName(), 'CAD输出')
+    process.env.DSH_AUTO_CAD_OUTPUT_DIR = '自定义输出'
+    check('P3 #5: a single relative folder name is accepted', __test.outputRootName(), '自定义输出')
+    if (envBefore === undefined) delete process.env.DSH_AUTO_CAD_OUTPUT_DIR
+    else process.env.DSH_AUTO_CAD_OUTPUT_DIR = envBefore
+  }
+
+  // #15 cad_pdf split of a non-PDF must be an error, not ok:true with no files.
+  {
+    const pdfDir = tempWorkspace('dsh-cad-p3-pdf-')
+    const notPdf = path.join(pdfDir, 'not-a.pdf')
+    writeFileSync(notPdf, 'hello, not a pdf', 'utf8')
+    const pdfTool = __test.findTool('cad_pdf')
+    let splitError = ''
+    try {
+      await pdfTool.execute({ action: 'split', path: notPdf, pages: '1' }, { workspaceDir: pdfDir })
+    } catch (error) {
+      splitError = String(error?.message ?? error)
+    }
+    check('P3 #15: splitting a non-PDF reports a clear error', /不是有效的 PDF/.test(splitError), true)
+  }
+
+  // #27 snapshot list/prune must not create folders or rewrite the state, and
+  // DSH_AUTO_CAD_NO_BACKUP must only block capture.
+  {
+    const snapshotWs = tempWorkspace('dsh-cad-p3-snapshot-')
+    const snapshotTool = __test.findTool('cad_snapshot')
+    const noBackupBefore = process.env.DSH_AUTO_CAD_NO_BACKUP
+    process.env.DSH_AUTO_CAD_NO_BACKUP = '1'
+    const emptyList = await snapshotTool.execute({ action: 'list' }, { workspaceDir: snapshotWs })
+    check('P3 #27: list works under NO_BACKUP', emptyList.ok, true)
+    check('P3 #27: list does not create the output root', existsSync(path.join(snapshotWs, __test.outputRootName())), false)
+    const snapshotTask = __test.ensureTask(snapshotWs, '任务')
+    const snapshotBackupDir = path.join(snapshotTask.testDir, '备份')
+    mkdirSync(snapshotBackupDir, { recursive: true })
+    writeFileSync(path.join(snapshotBackupDir, '图-20260101-000000.dwg'), 'dwg')
+    writeFileSync(path.join(snapshotBackupDir, '图-20260101-000000.json'), JSON.stringify({
+      drawing: '图', source: 'C:\\图.dwg', savedAt: '2026-01-01T00:00:00.000Z',
+    }), 'utf8')
+    const existingList = await snapshotTool.execute({ action: 'list' }, { workspaceDir: snapshotWs })
+    check('P3 #27: list reads existing snapshots under NO_BACKUP', existingList.count, 1)
+    const statePath = path.join(snapshotTask.root, '.dsh-cad-workspace.json')
+    const stateBeforeList = readFileSync(statePath, 'utf8')
+    await snapshotTool.execute({ action: 'list' }, { workspaceDir: snapshotWs })
+    check('P3 #27: list does not rewrite the workspace state', readFileSync(statePath, 'utf8'), stateBeforeList)
+    let captureError = ''
+    try {
+      await snapshotTool.execute({ action: 'capture' }, { workspaceDir: snapshotWs })
+    } catch (error) {
+      captureError = String(error?.message ?? error)
+    }
+    check('P3 #27: capture is still blocked by NO_BACKUP', /快照目录不可用/.test(captureError), true)
+    if (noBackupBefore === undefined) delete process.env.DSH_AUTO_CAD_NO_BACKUP
+    else process.env.DSH_AUTO_CAD_NO_BACKUP = noBackupBefore
+  }
+
+  // #2/#29 DSH_AUTO_CAD_SHELL: explicit 5.1 selection and bad overrides are
+  // diagnosed at load time (each case needs a fresh module instance).
+  {
+    const probeScript = 'import("./index.js").then(m => console.log(JSON.stringify(m.__test.shellInfo())))'
+    const probe = (override) => {
+      const result = spawnSync(process.execPath, ['-e', probeScript], {
+        cwd: path.resolve(import.meta.dirname, '..'),
+        env: { ...process.env, DSH_AUTO_CAD_SHELL: override, DSH_AUTO_CAD_NO_PWSH7_NOTICE: '1' },
+        encoding: 'utf8',
+      })
+      const line = String(result.stdout ?? '').trim().split(/\r?\n/).pop()
+      try { return JSON.parse(line) } catch { return null }
+    }
+    const explicitDesktop = probe('powershell')
+    check('P3 #29: explicit powershell is recorded as forced', explicitDesktop?.forced, true)
+    check('P3 #29: explicit powershell selects Windows PowerShell', explicitDesktop?.engine, 'windows-powershell')
+    const missingOverride = probe('C:\\no-such-folder\\pwsh.exe')
+    check('P3 #29: a nonexistent override is reported as rejected', missingOverride?.rejected?.reason, 'missing')
+    check('P3 #29: a nonexistent override falls back to a working shell', Boolean(missingOverride?.path), true)
+    const nonPowerShellOverride = probe(process.execPath)
+    check('P3 #29: a non-PowerShell executable is rejected', nonPowerShellOverride?.rejected?.reason, 'not-powershell')
+    if (process.platform === 'win32') {
+      const systemPowerShell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const customPath = probe(systemPowerShell)
+      check('P3 #29: a custom powershell.exe path is actually used', customPath?.path, systemPowerShell)
+      check('P3 #29: a custom powershell.exe path is recorded as forced', customPath?.forced, true)
+    }
+    // With an explicit shell choice the PowerShell 7 recommendation is silenced,
+    // even when pwsh is not installed on the machine (audit low #2).
+    const noticeProbe = spawnSync(process.execPath, ['-e',
+      'import("./index.js").then(m => console.log(JSON.stringify({ forced: m.__test.shellInfo().forced, notice: m.__test.shouldShowPwsh7Notice() })))',
+    ], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, DSH_AUTO_CAD_SHELL: 'powershell' },
+      encoding: 'utf8',
+    })
+    const noticeLine = String(noticeProbe.stdout ?? '').trim().split(/\r?\n/).pop()
+    let noticeInfo = null
+    try { noticeInfo = JSON.parse(noticeLine) } catch { noticeInfo = null }
+    check('P3 #2: an explicit 5.1 choice suppresses the pwsh7 notice', noticeInfo?.forced === true && noticeInfo?.notice === false, true)
   }
 } finally {
   for (const dir of tempWorkspaces) {

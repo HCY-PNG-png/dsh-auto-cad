@@ -108,30 +108,54 @@ function resolveShell() {
   if (override) {
     const lowered = override.toLowerCase()
     if (['pwsh', '7', 'core'].includes(lowered)) {
-      if (pwsh) return pwsh
+      if (pwsh) return { ...pwsh, forced: true }
+      // Explicit "use PowerShell 7" on a machine without it: report the rejected
+      // override instead of silently falling back to 5.1 (audit low #29).
+      rejectedShellOverride = { path: override, name: override, reason: 'pwsh-missing' }
     } else if (['powershell', '5.1', '5', 'desktop'].includes(lowered)) {
-      return windows
+      return { ...windows, forced: true }
     } else if (existsSync(override)) {
       const baseName = path.basename(override).toLowerCase()
       if (baseName.startsWith('pwsh')) {
-        return { engine: 'pwsh', label: 'PowerShell 7', path: override, pwshAvailable }
+        return { engine: 'pwsh', label: 'PowerShell 7', path: override, pwshAvailable, forced: true }
       }
-      if (baseName.startsWith('powershell')) return windows
+      if (baseName.startsWith('powershell')) {
+        // A custom powershell.exe path must actually be used (audit low #29); the
+        // old code replaced it with the standard System32 path.
+        return { engine: 'windows-powershell', label: 'Windows PowerShell 5.1', path: override, pwshAvailable, forced: true }
+      }
       // A bash.exe / sh.exe / node.exe path is not a PowerShell interpreter.
       // Keep the default so the plugin still works, and report the ignored value.
-      rejectedShellOverride = { path: override, name: path.basename(override) }
+      rejectedShellOverride = { path: override, name: path.basename(override), reason: 'not-powershell' }
+    } else {
+      // Nonexistent / misspelled override: used to fall back silently, so the
+      // user only saw a generic spawn failure (audit low #29).
+      rejectedShellOverride = { path: override, name: path.basename(override) || override, reason: 'missing' }
     }
   }
   return pwsh ?? windows
 }
 
+/** Chinese diagnostics for an ignored DSH_AUTO_CAD_SHELL override. */
+function shellOverrideWarning() {
+  const rejection = rejectedShellOverride
+  if (!rejection) return ''
+  if (rejection.reason === 'missing') {
+    return `DSH_AUTO_CAD_SHELL=${rejection.path} 不存在，已忽略；插件改用 ${powershellPath}。`
+      + '请检查路径是否拼错；Git Bash / WSL 不能直接执行 cad-worker.ps1。'
+  }
+  if (rejection.reason === 'pwsh-missing') {
+    return `DSH_AUTO_CAD_SHELL=${rejection.path} 要求 PowerShell 7，但本机没有找到 pwsh.exe；已忽略并改用 ${powershellPath}。`
+      + '可安装 PowerShell 7，或设置 DSH_AUTO_CAD_SHELL=powershell 强制使用 Windows PowerShell 5.1。'
+  }
+  return `DSH_AUTO_CAD_SHELL=${rejection.path} 不是 PowerShell；`
+    + `插件只支持 pwsh.exe / powershell.exe，已忽略 ${rejection.name} 并继续使用 ${powershellPath}。`
+    + 'Git Bash / WSL 不能直接执行 cad-worker.ps1。'
+}
+
 const shell = resolveShell()
 const powershellPath = shell.path
-if (rejectedShellOverride) {
-  console.warn(`[dsh-auto-cad] DSH_AUTO_CAD_SHELL=${rejectedShellOverride.path} 不是 PowerShell；`
-    + `插件只支持 pwsh.exe / powershell.exe，已忽略 ${rejectedShellOverride.name} 并继续使用 ${powershellPath}。`
-    + 'Git Bash / WSL 不能直接执行 cad-worker.ps1。')
-}
+if (rejectedShellOverride) console.warn(`[dsh-auto-cad] ${shellOverrideWarning()}`)
 
 /** Microsoft's official PowerShell-on-Windows installation page. */
 const PWSH7_DOWNLOAD_URL = 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows'
@@ -149,13 +173,15 @@ function readNoticeState() {
 /**
  * True when the machine only has Windows PowerShell 5.1 and the user has not
  * permanently dismissed the recommendation.
- * `DSH_AUTO_CAD_NO_PWSH7_NOTICE=1` silences it.
+ * `DSH_AUTO_CAD_NO_PWSH7_NOTICE=1` silences it, and so does an explicit
+ * `DSH_AUTO_CAD_SHELL` choice: a user who deliberately selected 5.1 must not be
+ * nagged about installing PowerShell 7 (audit low #2).
  * @returns whether the recommendation dialog should be shown.
  */
 function shouldShowPwsh7Notice() {
   if (process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE === '1') return false
   if (process.platform !== 'win32') return false
-  if (shell.engine !== 'windows-powershell' || shell.pwshAvailable) return false
+  if (shell.engine !== 'windows-powershell' || shell.forced === true || shell.pwshAvailable) return false
   if (!existsSync(powershellPath) || !existsSync(noticeScriptPath)) return false
   const state = readNoticeState()
   if (!state) return true
@@ -234,9 +260,26 @@ const DELIVERABLE_SUBDIR = '交付'
 const TEST_SUBDIR = '中间'
 
 /** Root folder name under the workspace; override with DSH_AUTO_CAD_OUTPUT_DIR. */
+let rejectedOutputRootOverride = null
 function outputRootName() {
   const configured = (process.env.DSH_AUTO_CAD_OUTPUT_DIR ?? '').trim()
-  return configured || 'CAD输出'
+  if (!configured) return 'CAD输出'
+  // The root must be ONE folder name inside the session workspace. An absolute
+  // path, a path separator or ".." used to be joined into the workspace and could
+  // escape it (audit low #5/#11); refuse it and keep working with the default.
+  const invalid = path.isAbsolute(configured)
+    || configured === '.' || configured === '..'
+    || /[\\/]/.test(configured)
+    || /[<>:"|?*\u0000-\u001f]/.test(configured)
+    || /[. ]$/.test(configured)
+  if (!invalid) return configured
+  if (rejectedOutputRootOverride !== configured) {
+    rejectedOutputRootOverride = configured
+    console.warn(`[dsh-auto-cad] DSH_AUTO_CAD_OUTPUT_DIR=${JSON.stringify(configured)} 不是合法的输出根目录名：`
+      + '必须是工作区内的单层文件夹名（不能是绝对路径，不能含路径分隔符、通配字符或结尾的点/空格）。'
+      + '已忽略该值并改用默认的「CAD输出」。')
+  }
+  return 'CAD输出'
 }
 
 /** Resolve the Session's working directory, falling back to the Host's cwd. */
@@ -265,15 +308,27 @@ function resolveWorkspaceDir(exec) {
   return process.cwd()
 }
 
-/** Make a task name safe to use as a Windows folder name. */
+// Windows device names cannot be used as a folder name at all: creating "CON"
+// silently creates a device handle instead of a directory. Prefix them so a task
+// named after such a word still gets a real folder (audit low #7).
+const WINDOWS_RESERVED_FOLDER_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+])
+
+/** Make a task name safe to use as a Windows folder name (idempotent). */
 function taskSlug(name) {
-  const cleaned = String(name ?? '')
+  let cleaned = String(name ?? '')
     .replace(/[\\/:*?"<>|]/g, '_')
     .replace(/[\u0000-\u001f]/g, '')
     .replace(/[.\s]+$/g, '')
     .trim()
     .slice(0, 60)
-  return cleaned || '任务'
+  if (!cleaned) return '任务'
+  const stem = cleaned.split('.')[0].toUpperCase()
+  if (WINDOWS_RESERVED_FOLDER_NAMES.has(stem)) cleaned = `_${cleaned}`
+  return cleaned
 }
 
 function workspacePaths(workspaceDir, taskName) {
@@ -293,13 +348,56 @@ function stateFilePath(root) {
   return path.join(root, WORKSPACE_STATE_FILE)
 }
 
+/** Fresh workspace state whose task map cannot be poisoned by "__proto__". */
+function emptyWorkspaceState() {
+  return { version: 1, current: null, tasks: Object.create(null) }
+}
+
+/**
+ * Normalized `tasks` map. A null-prototype object means a task literally named
+ * "__proto__" is stored as an own property instead of changing the prototype of
+ * the map (audit low #3); the copy also drops non-object task tables.
+ */
+function workspaceTasks(state) {
+  const tasks = Object.create(null)
+  const source = state && typeof state.tasks === 'object' && state.tasks !== null && !Array.isArray(state.tasks)
+    ? state.tasks
+    : null
+  if (source) {
+    for (const [key, value] of Object.entries(source)) tasks[key] = value
+  }
+  return tasks
+}
+
+/**
+ * Read the workspace state file. A valid JSON scalar/array is not a workspace
+ * state: returning it used to make ensureTask throw a TypeError or silently drop
+ * the task table (audit low #9). Corrupt/non-object content is reported as null.
+ */
 function readWorkspaceState(root) {
-  try { return JSON.parse(readFileSync(stateFilePath(root), 'utf8')) } catch { return null }
+  let parsed = null
+  try { parsed = JSON.parse(readFileSync(stateFilePath(root), 'utf8')) } catch { return null }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  return {
+    version: Number.isInteger(parsed.version) ? parsed.version : 1,
+    current: typeof parsed.current === 'string' && parsed.current ? parsed.current : null,
+    tasks: workspaceTasks(parsed),
+  }
 }
 
 function writeWorkspaceState(root, state) {
   mkdirSync(root, { recursive: true })
-  writeFileSync(stateFilePath(root), JSON.stringify(state, null, 2), 'utf8')
+  const payload = {
+    version: 1,
+    current: typeof state?.current === 'string' && state.current ? state.current : null,
+    tasks: workspaceTasks(state),
+  }
+  const target = stateFilePath(root)
+  // Atomic replace: a crash mid-write must not leave a truncated state file that
+  // the next read would treat as "no tasks" (audit low #9).
+  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.tmp`
+  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+  renameSync(temporary, target)
 }
 
 /**
@@ -307,23 +405,34 @@ function writeWorkspaceState(root, state) {
  * @returns the resolved paths plus whether the folder already existed.
  */
 function ensureTask(workspaceDir, taskName) {
-  const paths = workspacePaths(workspaceDir, taskName)
+  const rawName = String(taskName ?? '').trim() || '任务'
+  const base = workspacePaths(workspaceDir, rawName)
+  const state = readWorkspaceState(base.root) ?? emptyWorkspaceState()
+  // Two different names can collapse to the same folder name ("a/b" vs "a_b"):
+  // reuse an existing entry only when it was created from the same raw name,
+  // otherwise append -2/-3 so distinct tasks never silently share one folder
+  // (audit low #7). Legacy entries carry no `raw` and are kept as-is.
+  let slug = base.task
+  for (let index = 2; state.tasks[slug] && state.tasks[slug].raw !== undefined
+    && String(state.tasks[slug].raw) !== rawName; index += 1) {
+    slug = `${base.task}-${index}`
+  }
+  const paths = slug === base.task ? base : workspacePaths(workspaceDir, slug)
   const existed = existsSync(paths.taskDir)
   mkdirSync(paths.deliverableDir, { recursive: true })
   mkdirSync(paths.testDir, { recursive: true })
-  const state = readWorkspaceState(paths.root) ?? { version: 1, current: null, tasks: {} }
-  if (!state.tasks || typeof state.tasks !== 'object') state.tasks = {}
   const now = new Date().toISOString()
   const previous = state.tasks[paths.task]
   state.version = 1
   state.current = paths.task
   state.tasks[paths.task] = {
     dir: paths.task,
+    raw: rawName,
     createdAt: previous?.createdAt ?? now,
     updatedAt: now,
   }
   writeWorkspaceState(paths.root, state)
-  return { ...paths, workspace: workspaceDir, created: !existed }
+  return { ...paths, workspace: workspaceDir, created: !existed, taskName: rawName }
 }
 
 /** Count regular files in a folder; 0 when it does not exist. */
@@ -420,6 +529,29 @@ async function resolveBackupDir(exec) {
   return path.dirname(probe.absolutePath)
 }
 
+/**
+ * Backup folder of the CURRENT task resolved WITHOUT creating anything.
+ * `resolveBackupDir` goes through currentTask()/ensureTask(), which creates the
+ * task folder and rewrites the workspace state; read-only snapshot actions
+ * (list/prune/restore) must not have those side effects (audit low #27).
+ * @returns {string|null} the task's 中间/备份 folder, or null when there is no
+ *   existing current task folder.
+ */
+function resolveBackupDirReadOnly(exec) {
+  try {
+    const workspaceDir = resolveWorkspaceDir(exec)
+    const root = path.join(workspaceDir, outputRootName())
+    const state = readWorkspaceState(root)
+    const current = typeof state?.current === 'string' && state.current ? state.current : ''
+    if (!current) return null
+    const paths = workspacePaths(workspaceDir, current)
+    if (!existsSync(paths.taskDir)) return null
+    return path.join(paths.testDir, '备份')
+  } catch {
+    return null
+  }
+}
+
 /** Sidecar metadata path for a backup/snapshot .dwg file. */
 function snapshotSidecarPath(dwgPath) {
   return `${dwgPath.slice(0, dwgPath.length - path.extname(dwgPath).length)}.json`
@@ -490,15 +622,21 @@ function probeHostEnvironment() {
     issues.push({
       level: 'warning',
       code: 'shell-override',
-      message: `DSH_AUTO_CAD_SHELL=${rejectedShellOverride.path} 不是 PowerShell，已忽略；`
-        + '插件只支持 pwsh.exe 或 powershell.exe。Git Bash / WSL 不能直接执行 cad-worker.ps1。',
+      message: shellOverrideWarning(),
     })
   }
   const host = {
     platform: `${process.platform} ${process.arch}`,
     node: process.versions.node,
     dsh: DSH_CHECK,
-    powershell: { engine: shell.engine, label: shell.label, path: powershellPath, exists: false, pwshAvailable: shell.pwshAvailable },
+    powershell: {
+      engine: shell.engine,
+      label: shell.label,
+      path: powershellPath,
+      exists: false,
+      pwshAvailable: shell.pwshAvailable,
+      forced: shell.forced === true,
+    },
     worker: { path: workerPath, exists: false },
     temp: { dir: tmpdir(), writable: false },
   }
@@ -687,7 +825,24 @@ function resolveHardTimeout(op, args) {
       limit = ceiling === null ? Math.max(limit, wanted) : Math.min(Math.max(limit, wanted), ceiling)
     }
   }
+  if (op === 'connect') {
+    // cad_connect waits for AutoCAD to start/attach. The caller's timeoutSeconds
+    // must bound the host watchdog too: a request asking to wait longer than the
+    // 230 s ceiling was killed by the watchdog first (audit low #21).
+    const seconds = Number(args?.timeoutSeconds)
+    const clamped = Number.isFinite(seconds) && seconds > 0 ? Math.min(180, Math.max(5, seconds)) : 180
+    const wanted = clamped * 1000 + 15000
+    limit = ceiling === null ? wanted : Math.min(wanted, ceiling)
+  }
   return limit
+}
+
+/** Worker and host agree on one cad_connect wait: integer 5–180 s, default 180. */
+function connectTimeoutSeconds(value) {
+  if (value === undefined || value === null) return 180
+  const seconds = Number(value)
+  if (!Number.isFinite(seconds)) return 180
+  return Math.min(180, Math.max(5, Math.trunc(seconds)))
 }
 
 /**
@@ -893,6 +1048,13 @@ function stopDaemon() {
 function resetRuntimeStateForReload() {
   daemon.disabled = false
   invalidateDrawingCaches()
+  // Panel module-level state must not survive a reload either: the thumbnail may
+  // point at a stale cache file and PDF-preview renders started by the previous
+  // lifetime can keep a stale entry alive (audit low #28).
+  thumbState = null
+  thumbLastError = null
+  thumbLastAttempt = 0
+  pdfPreviewInflight.clear()
 }
 
 function ensureDaemon() {
@@ -2761,7 +2923,9 @@ function panelTaskCommands() {
       })
     }
   }
-  const result = {}
+  // Null-prototype map: a task literally named "__proto__" must become a normal
+  // own key instead of changing this object's prototype (audit low #3).
+  const result = Object.create(null)
   for (const [task, group] of byTask.entries()) {
     result[task] = [...group.values()]
       .sort((a, b) => b.count - a.count || String(b.at).localeCompare(String(a.at)))
@@ -3325,10 +3489,15 @@ async function panelPdfPreviewResponse(request) {
     if (!existsSync(plot.path)) return panelJson({ ok: false, error: 'file no longer exists', path: plot.path }, 404)
     if (!/\.pdf$/i.test(plot.path)) return panelJson({ ok: false, error: 'not a PDF plot' }, 400)
     const width = Math.max(320, Math.min(2400, Math.trunc(Number(url.searchParams.get('width')) || 1200)))
-    let pageCount = null
-    // Streamed page count: a 200 MB plot must not be read into memory just to
-    // answer "how many pages" before rendering one of them.
-    try { pageCount = readPdfPageCountFromFile(plot.path) } catch { pageCount = null }
+    // The plot record already carries the page count when it was produced; use it
+    // instead of touching the PDF on every preview request (audit low #6). Older
+    // records may not have it, so fall back to the streamed file scan.
+    let pageCount = Number.isFinite(Number(plot.pages)) && Number(plot.pages) > 0 ? Number(plot.pages) : null
+    if (pageCount === null) {
+      // Streamed page count: a 200 MB plot must not be read into memory just to
+      // answer "how many pages" before rendering one of them.
+      try { pageCount = readPdfPageCountFromFile(plot.path) } catch { pageCount = null }
+    }
     const pageState = resolvePdfPreviewPage(url.searchParams.get('page'), pageCount)
     if (pageState.status !== 0) {
       return panelJson({
@@ -3854,6 +4023,79 @@ function validateCadLayerArgs(args) {
   }
 }
 
+// Sheet size in mm (long edge × short edge), same table the worker uses for
+// cad_frame. Margins are paper millimetres, so the host can validate the inner
+// frame before a worker call is made.
+const GB_FRAME_PAPER_MM = {
+  A0: [1189, 841],
+  A1: [841, 594],
+  A2: [594, 420],
+  A3: [420, 297],
+  A4: [297, 210],
+}
+
+/**
+ * cad_frame margins: negative values (or margins larger than the sheet) used to
+ * draw the inner frame backwards or outside the paper, and the worker then
+ * blamed a "too narrow" paper. Refuse them with a Chinese error first, including
+ * the title-block width requirement (audit low #22).
+ */
+function validateCadFrameArgs(args) {
+  if (args.insertion !== undefined) assertExactPoint(args.insertion, 'cad_frame insertion', 2)
+  const paperName = args.paper ?? 'A3'
+  const size = GB_FRAME_PAPER_MM[paperName]
+  if (!size) {
+    throw invalidArgument(`cad_frame paper 必须是 A0、A1、A2、A3 或 A4（收到「${paperName}」）。`)
+  }
+  const landscape = args.landscape !== undefined ? args.landscape !== false : paperName !== 'A4'
+  const paperWidth = landscape ? size[0] : size[1]
+  const paperHeight = landscape ? size[1] : size[0]
+  const wideDefault = paperName === 'A0' || paperName === 'A1' ? 10 : 5
+  const margins = {
+    marginLeft: args.marginLeft === undefined ? 25 : args.marginLeft,
+    marginRight: args.marginRight === undefined ? wideDefault : args.marginRight,
+    marginTop: args.marginTop === undefined ? wideDefault : args.marginTop,
+    marginBottom: args.marginBottom === undefined ? wideDefault : args.marginBottom,
+  }
+  for (const [label, value] of Object.entries(margins)) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw invalidArgument(`cad_frame ${label} 必须是有限数字（mm，收到 ${describeValue(value)}）。`)
+    }
+    if (value < 0) {
+      throw invalidArgument(`cad_frame ${label} 不能为负（收到 ${value} mm）：负边距会让内框画到纸张外或上下颠倒。`)
+    }
+  }
+  const innerWidth = paperWidth - margins.marginLeft - margins.marginRight
+  const innerHeight = paperHeight - margins.marginTop - margins.marginBottom
+  if (!(innerWidth > 0) || !(innerHeight > 0)) {
+    throw invalidArgument(`cad_frame 边距超出 ${paperName} 图幅（${paperWidth}×${paperHeight} mm）：`
+      + `左右 ${margins.marginLeft}+${margins.marginRight} mm、上下 ${margins.marginTop}+${margins.marginBottom} mm，内框会为空或反向。`)
+  }
+  if (args.titleBlock !== false && innerWidth < 180) {
+    throw invalidArgument(`cad_frame 的标题栏至少需要 180 mm 内框宽度，当前只有 ${formatMillimeters(innerWidth)} mm：`
+      + '请减小左右边距，或改用更大的图幅。')
+  }
+}
+
+/**
+ * cad_batch_attr values: the worker turns every value into a LISP string, so a
+ * boolean/object used to be written as "True"/"System.Collections.Hashtable".
+ * Accept string/number/boolean and reject the rest (audit low #25).
+ */
+function normalizeBatchAttrValues(attributes) {
+  const result = {}
+  for (const [tag, value] of Object.entries(attributes ?? {})) {
+    if (typeof value === 'string') result[tag] = value
+    else if (typeof value === 'number' && Number.isFinite(value)) result[tag] = String(value)
+    else if (typeof value === 'boolean') result[tag] = value ? 'true' : 'false'
+    else {
+      throw invalidArgument(`cad_batch_attr attributes["${tag}"] 的值必须是字符串、数字或布尔（收到 ${describeValue(value)}）；`
+        + '对象、数组和 null 无法可靠写进块属性，请先转成文本。')
+    }
+  }
+  return result
+}
+
 function validatePositionalArrayArgs(name, args, label, key, count) {
   if (args[key] !== undefined) assertExactPoint(args[key], `${name} ${label ?? key}`, count)
 }
@@ -3864,6 +4106,12 @@ function validateToolArgs(name, args) {
     throw invalidArgument(`${name} 的参数必须是对象（收到 ${describeValue(args)}）。`)
   }
   switch (name) {
+    case 'cad_connect':
+      if (args.timeoutSeconds !== undefined) {
+        assertInteger(args.timeoutSeconds, 'cad_connect timeoutSeconds')
+        assertNumberRange(args.timeoutSeconds, 'cad_connect timeoutSeconds', 5, 180)
+      }
+      break
     case 'cad_query':
       validateCadQueryArgs(args)
       break
@@ -3921,7 +4169,7 @@ function validateToolArgs(name, args) {
       break
     }
     case 'cad_frame':
-      if (args.insertion !== undefined) assertExactPoint(args.insertion, 'cad_frame insertion', 2)
+      validateCadFrameArgs(args)
       break
     case 'cad_hatch':
       if (args.point !== undefined) assertExactPoint(args.point, 'cad_hatch point', 2)
@@ -4304,10 +4552,19 @@ function textBoundingBox(entity) {
   const y = Number(entity.y1)
   const height = Number(entity.height)
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(height) || height <= 0) return null
-  const plain = stripMTextFormatting(entity.text) || ''
+  // A multi-line MTEXT must be as wide as its WIDEST line, not as the sum of all
+  // lines: the sum made the overlap check believe wide, overlapping boxes on
+  // drawings with two or three text lines (audit low #8). Split before stripping
+  // because stripMTextFormatting drops `\P`.
+  const rawLines = String(entity.text ?? '').split(/\\P|\r?\n/i)
   let width = 0
-  for (const character of plain) {
-    width += (character.codePointAt(0) > 0x2E7F ? 1 : 0.6) * height
+  for (const rawLine of rawLines) {
+    const plain = stripMTextFormatting(rawLine) || ''
+    let lineWidth = 0
+    for (const character of plain) {
+      lineWidth += (character.codePointAt(0) > 0x2E7F ? 1 : 0.6) * height
+    }
+    if (lineWidth > width) width = lineWidth
   }
   if (width <= 0) return null
   // MTEXT/TEXT insertion is normally the lower-left corner; a small padding
@@ -4946,36 +5203,53 @@ function diffMarkerRadius(entity) {
  * Prefers the untruncated `complete` lists so `detailLimit` does not silently
  * hide markers; changed records use their saved reference point (a text-only or
  * single-axis change has no x1/y1 in `changes`).
+ *
+ * The three kinds share the total cap round-robin: the old code filled the cap
+ * with "added" first, so a drawing with many additions left every removal and
+ * change unmarked despite `markersTruncated` being reported (audit low #10).
  * @returns {{markers:Array, total:number, truncated:boolean, unplaced:number}}
  */
 function collectDiffMarkers(analysis, limit = 300) {
-  const markers = []
   const added = analysis?.complete?.added ?? analysis?.added ?? []
   const removed = analysis?.complete?.removed ?? analysis?.removed ?? []
   const changed = analysis?.complete?.changed ?? analysis?.changed ?? []
+  const groups = [
+    {
+      kind: 'added',
+      items: added.map(entity => ({ point: diffEntityPoint(entity), radius: diffMarkerRadius(entity) })),
+    },
+    {
+      kind: 'changed',
+      items: changed.map(record => ({
+        point: diffChangedRecordPoint(record),
+        radius: diffMarkerRadius({ radius: record.changes?.radius?.after ?? record.changes?.radius?.before }),
+      })),
+    },
+    {
+      kind: 'removed',
+      items: removed.map(entity => ({ point: diffEntityPoint(entity), radius: diffMarkerRadius(entity) })),
+    },
+  ]
   let unplaced = 0
-  const push = (point, radius, kind) => {
-    if (markers.length >= limit) return
-    markers.push({ x: point[0], y: point[1], r: radius, kind })
+  for (const group of groups) {
+    for (const item of group.items) {
+      if (!item.point) unplaced += 1
+    }
   }
-  for (const entity of added) {
-    const point = diffEntityPoint(entity)
-    if (!point) { unplaced += 1; continue }
-    push(point, diffMarkerRadius(entity), 'added')
-  }
-  for (const record of changed) {
-    if (markers.length >= limit) break
-    const point = diffChangedRecordPoint(record)
-    if (!point) { unplaced += 1; continue }
-    push(point, diffMarkerRadius({
-      radius: record.changes?.radius?.after ?? record.changes?.radius?.before,
-    }), 'changed')
-  }
-  for (const entity of removed) {
-    if (markers.length >= limit) break
-    const point = diffEntityPoint(entity)
-    if (!point) { unplaced += 1; continue }
-    push(point, diffMarkerRadius(entity), 'removed')
+  const placeable = groups.map(group => ({ kind: group.kind, items: group.items.filter(item => item.point) }))
+  const markers = []
+  // Round-robin added → changed → removed → added … so every non-empty kind gets
+  // a fair share of the cap instead of one kind consuming all of it.
+  for (let index = 0; markers.length < limit; index += 1) {
+    let progressed = false
+    for (const group of placeable) {
+      if (markers.length >= limit) break
+      const item = group.items[index]
+      if (!item) continue
+      markers.push({ x: item.point[0], y: item.point[1], r: item.radius, kind: group.kind })
+      progressed = true
+    }
+    if (!progressed) break
   }
   const total = added.length + changed.length + removed.length
   return { markers, total, truncated: total > markers.length + unplaced, unplaced }
@@ -5052,12 +5326,17 @@ function diffSectionHtml(section) {
   </section>`
 }
 
-function buildDiffReportHtml({ title, before, after, mode, sections, missingBefore = [], missingAfter = [], generatedAt = new Date() }) {
+function buildDiffReportHtml({ title, before, after, mode, sections, missingBefore = [], missingAfter = [], warnings = [], generatedAt = new Date() }) {
   const missing = (missingBefore.length > 0 || missingAfter.length > 0)
     ? `<section><h2>只在一边的文件</h2>`
       + `${missingBefore.length ? `<p class="del">仅旧版：${missingBefore.map(escapeHtml).join('、')}</p>` : ''}`
       + `${missingAfter.length ? `<p class="add">仅新版：${missingAfter.map(escapeHtml).join('、')}</p>` : ''}`
       + '<p class="dim">这些文件没有配对的另一版，未做差异比较。</p></section>'
+    : ''
+  // Mark/compare truncation notes belong in the report itself: a reader of the
+  // HTML must not assume an unmarked difference is absent (audit low #10).
+  const notes = warnings.length > 0
+    ? `<section><h2>提示</h2><ul>${warnings.map(item => `<li>${escapeHtml(item)}</li>`).join('')}</ul></section>`
     : ''
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <style>
@@ -5071,6 +5350,7 @@ ul{margin:4px 0 0;padding-left:22px}li{margin:2px 0}.dim{color:#6b7280}.meta{col
     + `旧版：${escapeHtml(before)}<br>新版：${escapeHtml(after)}</p>
 ${sections.map(diffSectionHtml).join('\n')}
 ${missing}
+${notes}
 </body></html>`
 }
 
@@ -5228,8 +5508,8 @@ function diffReportFileName(rawName, stamp) {
 }
 
 /** Write the HTML report into the task's 中间/ folder. */
-async function writeDiffReport({ mode, before, after, sections, missingBefore = [], missingAfter = [], name }, exec, stamp) {
-  const html = buildDiffReportHtml({ title: `图纸差异报告${name ? ` · ${name}` : ''}`, mode, before, after, sections, missingBefore, missingAfter })
+async function writeDiffReport({ mode, before, after, sections, missingBefore = [], missingAfter = [], warnings = [], name }, exec, stamp) {
+  const html = buildDiffReportHtml({ title: `图纸差异报告${name ? ` · ${name}` : ''}`, mode, before, after, sections, missingBefore, missingAfter, warnings })
   const fileName = diffReportFileName(name, stamp)
   const output = await resolveOutputPath(fileName, 'test', exec)
   // Defense in depth: even a sanitized name must land inside the current task's
@@ -5307,7 +5587,10 @@ function buildFileRenamePlan(args, workspace) {
   const mappingByFull = new Map()
   const mappingByStem = new Map()
   if (mapping) {
-    const knownExtensions = new Set(['.dwg', '.dxf', '.pdf'])
+    // A mapping key that names an extension of a SELECTED file type is a
+    // full-name key; everything else is a stem key. Custom --extensions values
+    // (e.g. ".txt") are selected types too (audit low #12).
+    const knownExtensions = new Set(['.dwg', '.dxf', '.pdf', ...extensions])
     for (const [from, to] of Object.entries(mapping)) {
       const key = String(from)
       const keyExtension = path.extname(key).toLowerCase()
@@ -5329,24 +5612,22 @@ function buildFileRenamePlan(args, workspace) {
     const extension = path.extname(file.name)
     const stem = path.basename(file.name, extension)
     let nextName = null
-    let fromHasExtension = false
     if (mapping) {
       const fromFull = mappingByFull.get(file.name.toLowerCase())
       const fromStem = mappingByStem.get(stem.toLowerCase())
       if (fromFull !== undefined) {
         matchedMappingKeys.add(file.name.toLowerCase())
         nextName = fromFull
-        fromHasExtension = true
       } else if (fromStem !== undefined) {
         matchedMappingKeys.add(stem.toLowerCase())
         nextName = fromStem
       }
       if (nextName === null) continue
-      if (fromHasExtension) {
-        if (!path.extname(nextName)) nextName += extension
-      } else if (!nextName.toLowerCase().endsWith(extension.toLowerCase())) {
-        nextName += extension
-      }
+      // Both branches use the same rule: a target with no extension inherits the
+      // source extension; a target that already carries one is kept as-is. The
+      // old stem branch appended the source extension when the target did not END
+      // with it, turning "a" → "b.dxf" into "b.dxf.dwg" (audit low #12).
+      if (!path.extname(nextName)) nextName += extension
     } else {
       if (find && !stem.includes(find)) continue
       const replaced = find ? stem.split(find).join(replace) : stem
@@ -5872,6 +6153,12 @@ async function runPdfTool(args, exec) {
   if (action === 'extract' || action === 'split') {
     const { target: sourcePath, buffer } = readSource(args.path)
     const pageCount = readPdfPageCount(buffer)
+    // A non-PDF (or a 0-page file) has no /Type /Page objects, so the old code
+    // reached `ok:true` with an empty file list for split; refuse it explicitly
+    // (audit low #15).
+    if (!Number.isFinite(pageCount) || pageCount < 1) {
+      throw new Error(`不是有效的 PDF（没有页面）：${sourcePath}。请确认文件是 PDF；损坏或空 PDF 请重新出图。`)
+    }
     const groups = parsePageGroups(args.pages, pageCount)
     const base = path.basename(sourcePath, path.extname(sourcePath))
     if (action === 'extract') {
@@ -6418,7 +6705,10 @@ async function runPackage(args, exec) {
     '== 输出清单 ==',
     pdf?.path ? `- 合并 PDF：${path.basename(pdf.path)}（${pdf.pages ?? '?'} 页，${pdf.bytes ?? 0} 字节）` : '- 合并 PDF：未生成',
     pdf?.cover ? `- 封面/目录：已生成（前置 ${pdf.cover.frontPages} 页，目录 ${pdf.cover.tocEntries} 条）` : null,
-    pdf?.stamp ? `- 水印/页码：${pdf.stamp.watermark ? `水印「${pdf.stamp.watermark}」` : ''}${pdf.stamp.watermark && pdf.stamp.pageNumbers ? ' + ' : ''}${pdf.stamp.pageNumbers ? '页码' : ''}` : null,
+    // The watermark row must not claim non-Latin-1 text was written as-is: the
+    // PDF font only supports Latin-1, so the manifest carries the same warning
+    // as the tool result instead of silently showing the requested text (#16).
+    pdf?.stamp ? `- 水印/页码：${pdf.stamp.watermark ? `水印「${pdf.stamp.watermark}」` : ''}${pdf.stamp.watermark && pdf.stamp.pageNumbers ? ' + ' : ''}${pdf.stamp.pageNumbers ? '页码' : ''}${pdf.stampWarning ? `（注意：${pdf.stampWarning}）` : ''}` : null,
     nativeCopy ? `- DWG：${dwgDirName}/（原始版本副本）` : `- DWG ${version}：${dwgDirName}/`,
     wantDxf ? '- DXF：DXF/' : '- DXF：未生成',
     '',
@@ -6732,6 +7022,7 @@ async function runLayoutBatchPlot(args, exec) {
   const buffers = []
   const failures = []
   const inventory = []
+  const modifiedWarnings = []
   const job = startActiveJob('batch_plot_layouts', Math.max(1, paths.length + drawings.length), '布局批量出图')
   let cancelled = false
   try {
@@ -6793,11 +7084,19 @@ async function runLayoutBatchPlot(args, exec) {
               scale,
               plotArea: 'layout',
               drawing: source.kind === 'path' ? undefined : source.target,
-              // This loop already plots a temporary copy of the drawing, so the
-              // worker must not open a second copy for every layout page.
-              noCopy: true,
+              // A `paths` source is already an opened temporary copy, so the
+              // worker must not open a second copy for every layout page. A
+              // `drawings` source is the user's own open drawing: leave the copy
+              // decision to the worker so a saved drawing is plotted from a copy
+              // instead of being marked modified in place (audit low #18).
+              ...(source.kind === 'path' ? { noCopy: true } : {}),
             }, exec)
             if (!existsSync(pdfPath)) throw new Error('export_pdf reported success but no PDF was written')
+            if (source.kind === 'drawing' && plotted.drawingModified === true) {
+              // The worker plotted the open drawing in place (it had unsaved
+              // changes); surface that as a warning rather than hiding it.
+              modifiedWarnings.push(`「${source.label} - ${layoutName}」出图后图纸被标记为已修改（AutoCAD -PLOT 行为）；如需保持未修改状态，请先保存图纸再出图。`)
+            }
             const buffer = readFileSync(pdfPath)
             let pageSizeMm = null
             try {
@@ -6874,7 +7173,9 @@ async function runLayoutBatchPlot(args, exec) {
       })),
       layouts: inventory,
       failures,
-      ...(ignoredWarnings.length > 0 ? { warnings: ignoredWarnings } : {}),
+      ...(ignoredWarnings.length > 0 || modifiedWarnings.length > 0
+        ? { warnings: [...ignoredWarnings, ...modifiedWarnings] }
+        : {}),
       workspace: { outputDir: workingDir, deliverableDir },
       elapsedMs: Date.now() - started,
     })
@@ -7688,6 +7989,8 @@ const tools = [
       },
       timeoutSeconds: {
         type: 'integer',
+        minimum: 5,
+        maximum: 180,
         description: '启动等待上限，默认 180 秒。',
       },
     },
@@ -7701,7 +8004,9 @@ const tools = [
         recover: args.recover === true,
         acadPath: assertAcadExecutablePath(args.acadPath),
         visible: args.visible,
-        timeoutSeconds: args.timeoutSeconds,
+        // Normalized once so the worker wait and the host watchdog use the same
+        // limit (audit low #21).
+        timeoutSeconds: connectTimeoutSeconds(args.timeoutSeconds),
       }, exec)
       // The template probe is another worker call; keep it inside the tool's
       // total budget instead of timing out after a successful connect (#99).
@@ -8110,7 +8415,11 @@ const tools = [
         drawing: args.drawing,
         ...(refresh ? { refresh: true } : {}),
       }, exec)
-      const mapping = buildPreviewMapping(value)
+      // `scale`/`origin` come from the "fit extents" pixel model, which is only
+      // valid for an UNROTATED preview: rotation=90/270 swaps the image axes and
+      // 180 flips them, so exposing the mapping there misplaced every measured
+      // coordinate (audit low #20). window cropping needs the same model.
+      const mapping = rotation === 0 ? buildPreviewMapping(value) : null
       if (!window) {
         return finish({
           ...value,
@@ -8125,6 +8434,9 @@ const tools = [
             }
             : {}),
         })
+      }
+      if (!mapping && rotation !== 0) {
+        throw new Error(`window 裁切只支持 rotation=0 的预览（当前 rotation=${rotation}）；请去掉 window 或把 rotation 设为 0。`)
       }
       if (!mapping) {
         throw new Error('worker 没有返回预览 extents，无法按 window 裁切；请先重载插件（新版 worker 必须返回 extents）后重试。')
@@ -9139,7 +9451,14 @@ const tools = [
           ? await generateDiffMarkedCopies(afterPath, markEntries, exec, stamp)
           : { marked: [], warnings: [] }
         const reportPath = args.report === true
-          ? await writeDiffReport({ mode: comparison.mode, before: beforePath, after: afterPath, sections: comparison.sections, name: reportName }, exec, stamp)
+          ? await writeDiffReport({
+            mode: comparison.mode,
+            before: beforePath,
+            after: afterPath,
+            sections: comparison.sections,
+            warnings: markedResult.warnings,
+            name: reportName,
+          }, exec, stamp)
           : undefined
         const readTruncated = comparison.sections.some(section => section.readTruncated === true)
         const detailTruncated = comparison.sections.some(section => section.detailTruncated === true)
@@ -9272,7 +9591,16 @@ const tools = [
         return acc
       }, { added: 0, removed: 0, changed: 0, textAdded: 0, textRemoved: 0, textChanged: 0 })
       const reportPath = args.report !== false
-        ? await writeDiffReport({ mode: 'directory', before: beforePath, after: afterPath, sections: allSections, missingBefore, missingAfter, name: reportName }, exec, stamp)
+        ? await writeDiffReport({
+          mode: 'directory',
+          before: beforePath,
+          after: afterPath,
+          sections: allSections,
+          missingBefore,
+          missingAfter,
+          warnings: allWarnings,
+          name: reportName,
+        }, exec, stamp)
         : undefined
       const directoryTruncated = pairs.some(pair => pair.truncated === true)
       if (directoryTruncated) {
@@ -9789,6 +10117,12 @@ const tools = [
       const scaleFactor = Number.isFinite(args.scale) ? Number(args.scale) : 1
       if (scaleFactor < 0.01 || scaleFactor > 100) throw new Error('scale 必须在 0.01-100 之间。')
       const built = await buildPart(type, params)
+      // Parts builders report simplifications (e.g. 101–120 teeth drawn without
+      // tooth profile) through `warnings`; the tool must pass them through so the
+      // documented warning behaviour is real (P3 cross-task with parts/).
+      const builderWarnings = Array.isArray(built.warnings)
+        ? built.warnings.filter(item => typeof item === 'string' && item.trim())
+        : []
       if (built.entities.length > 3000) {
         throw new Error(`图元过多（${built.entities.length}），请减少齿数/圈数等参数。`)
       }
@@ -9817,7 +10151,10 @@ const tools = [
         localBounds: localBox ? { width: round3(localBox.width), height: round3(localBox.height) } : null,
         backup: draw.backup ?? null,
       }
-      if (failed.length > 0) value.warnings = [`有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`]
+      const warnings = []
+      if (failed.length > 0) warnings.push(`有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`)
+      warnings.push(...builderWarnings)
+      if (warnings.length > 0) value.warnings = warnings
       return value
     },
   },
@@ -10021,12 +10358,15 @@ const tools = [
         throw new Error('attributes 必须是 {属性tag: 新值} 对象。')
       }
       if (Object.keys(args.attributes).length === 0) throw new Error('attributes 至少需要一个属性。')
+      // Normalize before the worker sees them: PowerShell would happily stringify
+      // an object or a boolean into the title block (audit low #25).
+      const attributes = normalizeBatchAttrValues(args.attributes)
       const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
       return callCad('batch_attr', {
         paths,
         drawings,
         block: args.block,
-        attributes: args.attributes,
+        attributes,
         dryRun,
         backupDir,
       }, exec)
@@ -10925,14 +11265,21 @@ const tools = [
       if (!['list', 'restore', 'prune', 'capture'].includes(action)) {
         throw new Error('action 必须是 list、restore、prune 或 capture。')
       }
-      const dir = await resolveBackupDir(exec)
-      if (!dir) throw new Error('快照目录不可用：DSH_AUTO_CAD_NO_BACKUP=1 已关闭备份/快照。')
       if (action === 'capture') {
+        // capture is the one action that needs backups enabled: it writes a new
+        // snapshot into a (possibly new) backup folder.
+        const captureDir = await resolveBackupDir(exec)
+        if (!captureDir) throw new Error('快照目录不可用：DSH_AUTO_CAD_NO_BACKUP=1 已关闭备份/快照。')
         const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'manual'
-        return callCad('snapshot_capture', { backupDir: dir, label }, exec)
+        return callCad('snapshot_capture', { backupDir: captureDir, label }, exec)
       }
+      // list/prune/restore only need the EXISTING task folder: resolving it must
+      // not create directories or rewrite the workspace state (audit low #27),
+      // and NO_BACKUP=1 only disables new snapshots, not reading old ones.
+      let dir = resolveBackupDirReadOnly(exec)
+      const backupDisabled = process.env.DSH_AUTO_CAD_NO_BACKUP === '1'
       if (action === 'list') {
-        const records = listSnapshotRecords(dir)
+        const records = dir ? listSnapshotRecords(dir) : []
         const groups = new Map()
         for (const record of records) {
           const key = snapshotGroupKey(record)
@@ -10962,11 +11309,23 @@ const tools = [
           drawings,
           snapshots: records.map(({ mtimeMs, ...record }) => record),
           hint: records.length === 0
-            ? '当前任务还没有快照；先做一次写操作（如 cad_edit）或调用 cad_snapshot {action:"capture"}。'
+            ? (dir
+              ? '当前任务还没有快照；先做一次写操作（如 cad_edit）或调用 cad_snapshot {action:"capture"}。'
+              : '没有找到当前任务的快照目录（还没有建立任务）；先调用 cad_workspace begin 建立任务，或直接传 snapshot 的完整路径。')
             : 'restore 默认只预览，确认后用 dryRun:false 执行。',
         }
       }
       if (action === 'restore') {
+        if (!dir) {
+          // An explicit absolute snapshot path is enough even when the workspace
+          // task folder is gone or NO_BACKUP is set.
+          const rawSnapshot = typeof args.snapshot === 'string' ? args.snapshot.trim() : ''
+          if (rawSnapshot && path.isAbsolute(rawSnapshot)) dir = path.dirname(rawSnapshot)
+          else {
+            throw new Error('没有找到当前任务的快照目录（还没有任务快照，或 DSH_AUTO_CAD_NO_BACKUP=1 关闭了备份）；'
+              + '也可以直接传 snapshot 的完整路径。')
+          }
+        }
         const snapshotPath = resolveSnapshotPath(args.snapshot, dir)
         const record = readSnapshotRecord(snapshotPath)
         if (!record) throw new Error(`无法读取快照：${snapshotPath}`)
@@ -10997,10 +11356,16 @@ const tools = [
             hint: '默认只预览：dryRun:false 会先备份当前文件、关闭已打开的该图纸（未保存修改会丢失）、覆盖后重新打开。',
           }
         }
-        return callCad('snapshot_restore', { snapshot: snapshotPath, target, backupDir: dir }, exec)
+        // NO_BACKUP runs keep the worker's own fallback (pre-restore safety copy
+        // in the snapshot folder) instead of creating a new backup folder.
+        return callCad('snapshot_restore', {
+          snapshot: snapshotPath,
+          target,
+          ...(backupDisabled ? {} : { backupDir: dir }),
+        }, exec)
       }
       const keep = Math.max(0, Math.min(200, Number.isFinite(Number(args.keep)) ? Math.trunc(Number(args.keep)) : 20))
-      const records = listSnapshotRecords(dir)
+      const records = dir ? listSnapshotRecords(dir) : []
       const groups = new Map()
       for (const record of records) {
         const key = snapshotGroupKey(record)
@@ -11269,6 +11634,7 @@ export const __test = {
   panelDiagnostics: () => panelDiagnosticsPayload(),
   // P1 host regressions (offline tests)
   buildPreviewMapping,
+  buildDiffReportHtml,
   reviewEntityCounts,
   findLayoutName,
   analyzeDrawing,
@@ -11402,6 +11768,30 @@ export const __test = {
     const map = kind === 'review' ? reviewRawCache : kind === 'query' ? queryResultCache : previewResultCache
     map.set(key, entry ?? { at: Date.now() })
   },
+  // P3 audit lows: shell override, workspace state/task names, text geometry,
+  // diff marker quota, file rename, batch attribute values, snapshot read-only
+  // resolution and connect timeout rules.
+  shellInfo: () => ({
+    engine: shell.engine,
+    label: shell.label,
+    path: shell.path,
+    forced: shell.forced === true,
+    pwshAvailable: shell.pwshAvailable,
+    rejected: rejectedShellOverride,
+  }),
+  shellOverrideWarning,
+  shouldShowPwsh7Notice,
+  outputRootName,
+  taskSlug,
+  ensureTask,
+  readWorkspaceState,
+  writeWorkspaceState,
+  textBoundingBox,
+  buildFileRenamePlan,
+  normalizeBatchAttrValues,
+  resolveBackupDirReadOnly,
+  connectTimeoutSeconds,
+  gbFramePaperSizes: () => ({ ...GB_FRAME_PAPER_MM }),
   toolList: () => tools.map(tool => ({
     name: tool.name,
     description: tool.description,

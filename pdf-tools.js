@@ -60,9 +60,9 @@ function assertPdfNumber(value, label = 'PDF 数值') {
   return number
 }
 
-/** Format a number for a PDF array without exponent notation. */
-function pdfNumber(value) {
-  const number = assertPdfNumber(value)
+/** Format a number for a PDF array/operator without exponent notation. */
+function pdfNumber(value, label = 'PDF 数值') {
+  const number = assertPdfNumber(value, label)
   const fixed = number.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')
   return fixed === '-0' ? '0' : fixed
 }
@@ -211,7 +211,7 @@ export function cropPdf(buffer, { widthMm, heightMm, marginMm = 0 }) {
     if (!page) continue
     const pageBox = inheritedPdfBox(page.dict, 'MediaBox', source.objects) ?? firstBox
     const target = cropBoxFor(pageBox)
-    page.dict = setMediaBox(page.dict, `[${target.box.map(pdfNumber).join(' ')}]`)
+    page.dict = setMediaBox(page.dict, `[${target.box.map((value) => pdfNumber(value)).join(' ')}]`)
   }
   const output = serializePdf(source.objects, { rootId: source.rootId, infoId: source.infoId })
   return {
@@ -1899,20 +1899,37 @@ export function createTextPdfPage(items, { widthPt = 595.28, heightPt = 841.89 }
     throw new Error(`PDF 页面宽高必须是正数，收到 ${pageWidth} x ${pageHeight} pt`)
   }
   const operations = []
+  // Every number in the content stream/MediaBox goes through pdfNumber: a raw
+  // `toFixed` on NaN/Infinity/1e21 wrote `NaN` or `1e+21 Tf`, which are invalid
+  // PDF tokens (audit low: createTextPdfPage validated only widthPt/heightPt).
+  const pdfColor = (value, label) => {
+    if (value === undefined || value === null) return '0.100 0.120 0.160'
+    if (!Array.isArray(value) || value.length !== 3) {
+      throw new Error(`${label} 必须是 [r,g,b] 三个数字，收到 ${JSON.stringify(value)}`)
+    }
+    return value.map((component, index) => pdfNumber(component, `${label}[${index}]`)).join(' ')
+  }
   for (const item of items ?? []) {
-    const color = Array.isArray(item.rgb) ? item.rgb.map(value => Number(value).toFixed(3)).join(' ') : '0.100 0.120 0.160'
+    const color = pdfColor(item.rgb, 'PDF 颜色 rgb')
     if (item.type === 'rule') {
-      operations.push(`q ${color} RG ${Number(item.width ?? 1).toFixed(2)} w ${Number(item.x1).toFixed(2)} ${Number(item.y1).toFixed(2)} m ${Number(item.x2).toFixed(2)} ${Number(item.y2).toFixed(2)} l S Q`)
+      operations.push(
+        `q ${color} RG ${pdfNumber(item.width ?? 1, 'PDF 线条宽度 width')} w`
+        + ` ${pdfNumber(item.x1, 'PDF 线条坐标 x1')} ${pdfNumber(item.y1, 'PDF 线条坐标 y1')} m`
+        + ` ${pdfNumber(item.x2, 'PDF 线条坐标 x2')} ${pdfNumber(item.y2, 'PDF 线条坐标 y2')} l S Q`,
+      )
       continue
     }
     const text = String(item.text ?? '')
     if (!text) continue
-    const size = Number(item.size ?? 14)
-    const width = measurePdfTextWidth(text, size)
-    let x = Number(item.x ?? 0)
+    const size = pdfNumber(item.size ?? 14, 'PDF 文字字号 size')
+    const width = measurePdfTextWidth(text, Number(size))
+    let x = pdfNumber(item.x ?? 0, 'PDF 文字坐标 x')
     if (item.align === 'center') x -= width / 2
     else if (item.align === 'right') x -= width
-    operations.push(`q ${color} rg BT /DSH1 ${size.toFixed(2)} Tf 1 0 0 1 ${x.toFixed(2)} ${Number(item.y ?? 0).toFixed(2)} Tm <${pdfUtf16BeHex(text)}> Tj ET Q`)
+    operations.push(
+      `q ${color} rg BT /DSH1 ${size} Tf 1 0 0 1 ${pdfNumber(x, 'PDF 文字坐标 x')}`
+      + ` ${pdfNumber(item.y ?? 0, 'PDF 文字坐标 y')} Tm <${pdfUtf16BeHex(text)}> Tj ET Q`,
+    )
   }
   const content = Buffer.from(operations.join('\n'), 'latin1')
   const objects = [

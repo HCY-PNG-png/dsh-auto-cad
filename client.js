@@ -413,7 +413,10 @@ window.__ModuleLoader__.load({
       const [reloading, setReloading] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [confirming, setConfirming] = React.useState(false)
-      const [cancelling, setCancelling] = React.useState(false)
+      // Which job id the in-flight cancel request was sent for. Binding the state
+      // to the job id (instead of one boolean) means a job that ends or switches
+      // cannot leave "取消中…" disabling the NEXT job's cancel button (audit #5).
+      const [cancellingJobId, setCancellingJobId] = React.useState(null)
       const [exporting, setExporting] = React.useState(false)
       const [diagnosing, setDiagnosing] = React.useState(false)
       // The id of the operation whose rerun request is in flight (null when
@@ -436,6 +439,9 @@ window.__ModuleLoader__.load({
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
       const activeJobId = data?.activeJob?.id ?? null
+      // The cancel button is pending only while the cancellation belongs to the
+      // job the host is currently reporting; a new job re-enables it immediately.
+      const cancelPending = cancellingJobId !== null && cancellingJobId === activeJobId
 
       const load = React.useCallback(async (isManual) => {
         if (loadInFlight.current) return
@@ -497,11 +503,11 @@ window.__ModuleLoader__.load({
       }, [load, activeJobId])
 
       // A pending cancel only applies to the job it was sent for: once the host
-      // stops reporting that job, re-arm the button for a future one and drop a
-      // "cancel requested" banner that would otherwise outlive its job.
+      // stops reporting that job, drop a "cancel requested" banner that would
+      // otherwise outlive its job. `cancelPending` already re-arms the button
+      // when the job id changes, so this effect only owns the banner text.
       React.useEffect(() => {
         if (activeJobId) return
-        setCancelling(false)
         setNotice(current => (current === CANCEL_REQUESTED_NOTICE ? '' : current))
       }, [activeJobId])
 
@@ -511,9 +517,11 @@ window.__ModuleLoader__.load({
       }, [])
 
       const cancelJob = React.useCallback(async () => {
-        // Disable the button before the request so a double click cannot queue
-        // two cancels; the host would only write the flag once anyway.
-        setCancelling(true)
+        // Remember WHICH job this cancel belongs to: if it ends (or another job
+        // starts) before the response, the button must not stay disabled for the
+        // next job (audit #5).
+        const jobId = activeJobId
+        setCancellingJobId(jobId)
         try {
           const response = await panelFetch(CANCEL_ENDPOINT, {
             method: 'POST',
@@ -526,10 +534,10 @@ window.__ModuleLoader__.load({
           // and the next poll decides when the job has actually stopped.
           setNotice(CANCEL_REQUESTED_NOTICE)
         } catch (cancelError) {
-          setCancelling(false)
+          setCancellingJobId(null)
           setNotice(`取消失败：${cancelError?.message || '未知错误'}`)
         }
-      }, [])
+      }, [activeJobId])
 
       // Export the operation log as a Markdown report. The host owns the output
       // path and the operation count; the panel only relays what it returns.
@@ -779,7 +787,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask }
     }
 
     function RefreshIcon({ spinning }) {

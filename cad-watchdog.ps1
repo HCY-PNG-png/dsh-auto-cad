@@ -24,10 +24,16 @@ try {
 }
 
 # Build localized phrases from code points so this script stays ASCII-only.
+# A dialog is only dismissed when its text mentions BOTH a print/publish job and
+# that it is being processed. Matching a processing phrase alone used to dismiss
+# unrelated prompts the user was reading (for example an "already processing"
+# message without any print/publish wording).
 $cjkAlreadyProcessing = [string]([char]0x5DF2 + [char]0x7ECF + [char]0x5728 + [char]0x5904 + [char]0x7406)
 $cjkProcessing = [string]([char]0x6B63 + [char]0x5728 + [char]0x5904 + [char]0x7406)
-$cjkPrintJob = [string]([char]0x6253 + [char]0x5370 + [char]0x4F5C + [char]0x4E1A)
-$dialogPattern = '(?i)already\s+processing|print\s+job|' + [regex]::Escape($cjkAlreadyProcessing) + '|' + [regex]::Escape($cjkProcessing) + '|' + [regex]::Escape($cjkPrintJob)
+$cjkPrint = [string]([char]0x6253 + [char]0x5370)
+$cjkPublish = [string]([char]0x53D1 + [char]0x5E03)
+$printPattern = '(?i)print|plot|publish|' + [regex]::Escape($cjkPrint) + '|' + [regex]::Escape($cjkPublish)
+$busyPattern = '(?i)already\s+processing|' + [regex]::Escape($cjkAlreadyProcessing) + '|' + [regex]::Escape($cjkProcessing)
 $cjkOk = [string]([char]0x786E + [char]0x5B9A)
 $cjkYes = [string]([char]0x662F)
 $okPattern = '(?i)^(ok|' + [regex]::Escape($cjkOk) + '|' + [regex]::Escape($cjkYes) + ')$'
@@ -64,7 +70,9 @@ function Test-Once {
             }
             $joined = $texts -join ' '
             if ($DebugWindows) { Write-Host ("pid=$processId class=$className text=$joined") }
-            if ($joined -notmatch $dialogPattern) { continue }
+            # Both parts are required: a print/publish word and a processing word.
+            if ($joined -notmatch $printPattern) { continue }
+            if ($joined -notmatch $busyPattern) { continue }
             $clicked = $false
             foreach ($element in $actionable) {
                 try {

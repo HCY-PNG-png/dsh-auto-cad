@@ -883,6 +883,30 @@ test('PDF numbers in the exponent range are rejected instead of written as 1e+30
   assert.doesNotMatch(normal.toString('latin1'), /e[+-]\d/)
 })
 
+test('createTextPdfPage validates every written number instead of emitting NaN/1e+21 tokens', () => {
+  // 审计低优先：以前只校验 widthPt/heightPt，条目级的 size/x/y/rgb/rule 坐标
+  // 直接 toFixed，NaN/Infinity/1e30 会写成非法 PDF token。
+  assert.throws(() => createTextPdfPage([{ text: 'X', size: Number.NaN }]), /字号|无效/)
+  assert.throws(() => createTextPdfPage([{ text: 'X', x: 1e30 }]), /坐标|无效/)
+  assert.throws(() => createTextPdfPage([{ text: 'X', y: Number.POSITIVE_INFINITY }]), /坐标|无效/)
+  assert.throws(() => createTextPdfPage([{ text: 'X', rgb: [0, Number.NaN, 0] }]), /颜色|无效/)
+  assert.throws(() => createTextPdfPage([{ text: 'X', rgb: 'red' }]), /颜色/)
+  assert.throws(
+    () => createTextPdfPage([{ type: 'rule', x1: 0, y1: 0, x2: 1e30, y2: 1 }]),
+    /坐标|无效/,
+  )
+  assert.throws(() => createTextPdfPage([{ type: 'rule', y2: 1 }]), /坐标|无效/)
+  // 合法条目仍生成普通十进制 token（没有 NaN/科学计数法）。
+  const page = createTextPdfPage([
+    { text: 'OK', size: 12, x: 10.5, y: 20, align: 'center', rgb: [0.1, 0.2, 0.3] },
+    { type: 'rule', x1: 0, y1: 5, x2: 100, y2: 5, width: 0.5, rgb: [0.6, 0.6, 0.6] },
+  ])
+  assertValidPdf(page)
+  assert.doesNotMatch(page.toString('latin1'), /NaN/)
+  assert.doesNotMatch(page.toString('latin1'), /e[+-]\d/)
+  assert.match(page.toString('latin1'), /\/MediaBox \[0 0 595\.28 841\.89\]/)
+})
+
 try {
   rmSync(PAGE_COUNT_TMP, { recursive: true, force: true })
 } catch {

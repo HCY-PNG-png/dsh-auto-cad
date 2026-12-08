@@ -79,7 +79,13 @@ child.stdout.on('data', chunk => {
     clearTimeout(item.timer)
     pending.delete(payload.id)
     if (payload.ok === true) item.resolve(payload.data ?? {})
-    else item.reject(new Error(payload.error || 'worker returned ok=false'))
+    else {
+      // Keep the worker's source line/statement in the assertion message: a bare
+      // "cannot call a method on a null-valued expression" is useless when the
+      // integration test fails in a background run.
+      const where = payload.line ? ` [worker line ${payload.line}: ${String(payload.statement ?? '').trim()}]` : ''
+      item.reject(new Error((payload.error || 'worker returned ok=false') + where))
+    }
   }
 })
 
@@ -150,6 +156,16 @@ async function main() {
   assert(lineEntity && Array.isArray(lineEntity.start) && Array.isArray(lineEntity.end), 'line geometry missing from the dump path')
   const secondRead = await request('query', { what: 'entities', limit: 10 })
   assert(secondRead.dump && secondRead.dump.hit === true, 'second entity query should hit the entity dump cache')
+  // P3: refresh=true must bypass the WORKER's dump cache too (the host keeps a
+  // separate result cache); a later request without refresh reuses the rebuild.
+  const refreshedEntities = await request('query', { what: 'entities', limit: 10, refresh: true })
+  assert(refreshedEntities.dump && refreshedEntities.dump.hit === false, `refresh=true did not bypass the worker dump cache: ${JSON.stringify(refreshedEntities.dump)}`)
+  const refreshedText = await request('query', { what: 'text', contains: 'WORKER', refresh: true })
+  assert(refreshedText.dump && refreshedText.dump.hit === false, `refresh=true did not bypass the dump cache for text: ${JSON.stringify(refreshedText.dump)}`)
+  const refreshedCount = await request('query', { what: 'count', refresh: true })
+  assert(refreshedCount.dump && refreshedCount.dump.hit === false, `refresh=true did not bypass the dump cache for count: ${JSON.stringify(refreshedCount.dump)}`)
+  const cachedAgain = await request('query', { what: 'count' })
+  assert(cachedAgain.dump && cachedAgain.dump.hit === true, `a request without refresh should reuse the rebuilt cache: ${JSON.stringify(cachedAgain.dump)}`)
   const filtered = await request('query', { what: 'entities', type: 'line' })
   assert(filtered.entities.length >= 1 && filtered.entities.every(entity => entity.type === 'AcDbLine'), 'entity type filter did not return only lines')
   const textHit = await request('query', { what: 'text', contains: 'WORKER' })
@@ -451,6 +467,79 @@ async function main() {
   assert(typeof secureLoadBefore.result === 'string', 'lisp SECURELOAD probe returned no result')
   assert(!existsSync(secureLoadJournal), 'normal lisp call left a SECURELOAD journal behind')
 
+  console.log('3o. cad_frame validates margins before drawing anything (P3)')
+  let negativeMarginError = ''
+  try {
+    await request('frame', { paper: 'A3', marginLeft: -5 })
+  } catch (error) {
+    negativeMarginError = String(error?.message ?? error)
+  }
+  assert(/marginLeft must not be negative/i.test(negativeMarginError), `negative margin was not rejected: "${negativeMarginError}"`)
+  let titleBlockMarginError = ''
+  try {
+    await request('frame', { paper: 'A3', marginLeft: 200, marginRight: 60 })
+  } catch (error) {
+    titleBlockMarginError = String(error?.message ?? error)
+  }
+  assert(/inner width/i.test(titleBlockMarginError), `title-block width check did not run: "${titleBlockMarginError}"`)
+  let oversizeMarginError = ''
+  try {
+    await request('frame', { paper: 'A4', marginLeft: 200, marginRight: 200 })
+  } catch (error) {
+    oversizeMarginError = String(error?.message ?? error)
+  }
+  assert(/exceed/i.test(oversizeMarginError), `margins wider than the sheet were not rejected: "${oversizeMarginError}"`)
+
+  console.log('3p. cad_rename plans case-only renames instead of silently skipping them (P3)')
+  await request('layer', { action: 'create', layers: [{ name: 'P3CASE' }], dryRun: false })
+  const casePlan = await request('rename', { target: 'layers', mapping: { P3CASE: 'p3case' }, dryRun: true })
+  const casePlanEntry = Array.isArray(casePlan.plans) ? casePlan.plans.find(plan => plan.from === 'P3CASE') : null
+  assert(casePlanEntry && casePlanEntry.status === 'ok', `case-only rename was not planned: ${JSON.stringify(casePlan.plans)}`)
+  assert(/case/i.test(String(casePlanEntry.detail ?? '')), `case-only plan detail is unclear: ${casePlanEntry.detail}`)
+  const caseApplied = await request('rename', { target: 'layers', mapping: { P3CASE: 'p3case' }, dryRun: false })
+  const caseAppliedEntry = Array.isArray(caseApplied.applied) ? caseApplied.applied.find(entry => entry.from === 'P3CASE') : null
+  assert(caseAppliedEntry, `case-only rename reported no result: ${JSON.stringify(caseApplied)}`)
+  if (caseAppliedEntry.ok !== true) {
+    console.log(`   (note: AutoCAD refused the case-only layer rename on this build: ${caseAppliedEntry.error})`)
+  }
+
+  console.log('3q. cad_hatch point mode always hatches model space and restores the paper layout (P3)')
+  const hatchRect = await request('draw', {
+    entities: [{ type: 'polyline', points: [[300, 300], [360, 300], [360, 360], [300, 360]], closed: true, layer: 'THIN' }],
+  })
+  assert(
+    hatchRect.created && hatchRect.created.length === 1,
+    `hatch boundary polyline was not created: ${JSON.stringify(hatchRect.failed ?? hatchRect).slice(0, 300)}`,
+  )
+  await request('lisp', {
+    code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "TEST-A2-LANDSCAPE")) "OK")',
+  })
+  const paperBeforeHatch = await request('status', {})
+  assert(
+    String(paperBeforeHatch.document?.activeLayout ?? '') === 'TEST-A2-LANDSCAPE',
+    `setup: active layout is ${paperBeforeHatch.document?.activeLayout}`,
+  )
+  const paperHatch = await request('hatch', { point: [330, 330], layer: 'HATCH', solid: true }, 60000)
+  assert(paperHatch.mode === 'point', `point hatch reported mode=${paperHatch.mode}`)
+  assert(paperHatch.space === 'Model', `point hatch reported space=${paperHatch.space}`)
+  const paperAfterHatch = await request('status', {})
+  assert(
+    String(paperAfterHatch.document?.activeLayout ?? '') === 'TEST-A2-LANDSCAPE',
+    `point hatch did not restore the paper layout (now ${paperAfterHatch.document?.activeLayout})`,
+  )
+  const hatchLookup = await request('query', { what: 'entities', limit: 500 })
+  const hatchEntity = (hatchLookup.entities ?? []).find(entity => entity.type === 'AcDbHatch')
+  assert(hatchEntity, 'point hatch created outside model space (no AcDbHatch in the model-space dump)')
+  const hatchCleanupHandles = [hatchRect.created[0].handle]
+  if (hatchEntity && !hatchCleanupHandles.includes(hatchEntity.handle)) hatchCleanupHandles.push(hatchEntity.handle)
+  if (paperHatch.handles && paperHatch.handles.length > 0 && !hatchCleanupHandles.includes(paperHatch.handles[0])) {
+    hatchCleanupHandles.push(paperHatch.handles[0])
+  }
+  await request('edit', { action: 'delete', handles: hatchCleanupHandles })
+  await request('lisp', {
+    code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "Model")) (setvar "TILEMODE" 1) "OK")',
+  })
+
   console.log('4. transaction begin/rollback/commit')
   const beforeTx = (await request('query', { what: 'count' })).total
   await request('transaction', { action: 'begin' })
@@ -558,6 +647,23 @@ async function main() {
 
   console.log('7. close temporary drawing')
   await request('file', { action: 'close', discard: true })
+
+  console.log('7b. cad_status/cad_ping answer with no drawing open (P3)')
+  // Close whatever is still open so the no-document path is really exercised
+  // (AutoCAD may keep a drawing after the close above).
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const snapshot = await request('status', {})
+    if (!snapshot.document) break
+    try { await request('file', { action: 'close', discard: true }, 60000) } catch { break }
+  }
+  const noDocStatus = await request('status', {})
+  assert(noDocStatus.connected === true, `status with no drawing open reported connected=${JSON.stringify(noDocStatus.connected)}`)
+  assert(noDocStatus.document === null, `status with no drawing open reported a document: ${JSON.stringify(noDocStatus.document)}`)
+  assert(/no drawing is open/i.test(String(noDocStatus.note ?? '')), `status note missing: ${JSON.stringify(noDocStatus.note)}`)
+  const noDocPing = await request('ping', {})
+  assert(noDocPing.connected === true, 'ping with no drawing open did not report connected')
+  assert(noDocPing.document === null, `ping with no drawing open reported a document: ${JSON.stringify(noDocPing.document)}`)
+
   console.log('ALL WORKER INTEGRATION TESTS PASSED')
 }
 
@@ -567,7 +673,14 @@ try {
   console.error(`WORKER TEST FAILED: ${error.message}`)
   if (stderr.trim()) console.error(stderr.trim().slice(-4000))
   process.exitCode = 1
-  try { await request('file', { action: 'close', discard: true }, 15000) } catch { }
+  // Only ever close the drawing this run created. Asking the worker to close
+  // the *active* document on failure could discard a user drawing that happened
+  // to be active (the plugin's close-without-path targets ActiveDocument).
+  try {
+    const snapshot = await request('file', { action: 'list' }, 15000)
+    const own = (snapshot.documents ?? []).find(doc => String(doc.path ?? '').toLowerCase() === tempDwg.toLowerCase())
+    if (own) await request('file', { action: 'close', path: own.path, discard: true }, 15000)
+  } catch { }
 } finally {
   try { child.stdin.end() } catch { }
   try { child.kill() } catch { }

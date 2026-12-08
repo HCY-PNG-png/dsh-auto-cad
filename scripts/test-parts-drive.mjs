@@ -97,11 +97,48 @@ await test('齿轮：label=true 写出参数文字', () => {
   assert.ok(texts.some((value) => /m=2\s+z=20/.test(value)), `文字 ${JSON.stringify(texts)} 应含 m=2 z=20`)
 })
 
+await test('齿轮：z>100 不画齿形、压力角/轮毂宽度参数返回 warnings 提示（审计低优先）', async () => {
+  const big = buildGear({ teeth: 110 })
+  assert.equal(big.meta.teethDrawn, false)
+  assert.ok(Array.isArray(big.warnings), 'warnings 应为数组')
+  assert.ok(
+    big.warnings.some((warning) => /100/.test(warning) && /齿形/.test(warning)),
+    `z=110 的 warnings 应说明不画齿形，实际 ${JSON.stringify(big.warnings)}`,
+  )
+
+  const explicit = buildGear({ module: 2, teeth: 20, pressureAngle: 25, hubWidth: 40 })
+  assert.ok(
+    explicit.warnings.some((warning) => /pressureAngle|压力角/.test(warning)),
+    `显式压力角应提示未参与几何，实际 ${JSON.stringify(explicit.warnings)}`,
+  )
+  assert.ok(
+    explicit.warnings.some((warning) => /hubWidth|轮毂宽度/.test(warning)),
+    `显式轮毂宽度应提示未参与几何，实际 ${JSON.stringify(explicit.warnings)}`,
+  )
+  // meta 紧挨着回显值标明「未参与几何」，避免看起来像已生效。
+  assert.equal(explicit.meta.pressureAngle, 25)
+  assert.equal(explicit.meta.pressureAngleApplied, false)
+  assert.equal(explicit.meta.hubWidth, 40)
+  assert.equal(explicit.meta.hubWidthApplied, false)
+
+  // 默认参数（z=20、缺省压力角/轮毂宽度）不产生任何 warning。
+  assert.deepEqual(buildGear().warnings, [])
+
+  // buildPart 必须把 builder 的 warnings 透传出去。
+  const { buildPart } = await import('../parts/index.js')
+  const viaParts = await buildPart('gear', { teeth: 110 })
+  assert.ok(Array.isArray(viaParts.warnings) && viaParts.warnings.length > 0, 'buildPart 应透传 warnings')
+})
+
 await test('齿轮：非法参数抛中文错误', () => {
   assertChineseError(() => buildGear({ teeth: 0 }), 'teeth=0')
   assertChineseError(() => buildGear({ teeth: 121 }), 'teeth=121')
+  assertChineseError(() => buildGear({ teeth: [20] }), 'teeth=[20]')
+  assertChineseError(() => buildGear({ teeth: true }), 'teeth=true')
   assertChineseError(() => buildGear({ module: -1 }), 'module=-1')
   assertChineseError(() => buildGear({ bore: 0 }), 'bore=0')
+  // 数字字符串仍兼容（JSON/模型输出里常见），并按数字参与几何。
+  assert.equal(buildGear({ teeth: '20' }).meta.teeth, 20)
   // 审计 #103：轮毂直径必须大于轴孔、且不大于齿根圆。
   assertChineseError(() => buildGear({ module: 2, teeth: 20, hubDiameter: 8 }), 'hubDiameter<bore')
   assertChineseError(() => buildGear({ module: 2, teeth: 20, hubDiameter: 100 }), 'hubDiameter>齿根圆')
@@ -236,6 +273,33 @@ await test('阶梯轴：keyways 增加 THIN 图元，默认居中、可指定 of
       && Math.abs(entity.start[0] - 5) < 1e-6 && Math.abs(entity.start[1] - 7) < 1e-6
       && Math.abs(entity.end[0] - 15) < 1e-6 && Math.abs(entity.end[1] - 7) < 1e-6),
     '指定 offset 后键槽应从段内 5 mm 处开始',
+  )
+})
+
+await test('阶梯轴：键槽必须落在端部倒角之外的有效区间（默认按有效区间居中）', () => {
+  const single = [{ diameter: 20, length: 30 }]
+  assertChineseError(
+    () => buildShaft({ segments: single, keyways: [{ segment: 1, length: 10, depth: 3, offset: 0 }] }),
+    '键槽从端部倒角区开始',
+  )
+  assertChineseError(
+    () => buildShaft({ segments: single, keyways: [{ segment: 1, length: 10, depth: 3, offset: 22 }] }),
+    '键槽越过右端倒角区',
+  )
+  // chamfer=1 → 段内有效区间 [1,29]；长 10 的键槽默认在有效区间居中 → x 10–20。
+  const centered = buildShaft({ segments: single, keyways: [{ segment: 1, length: 10, depth: 3 }] })
+  assert.ok(
+    entitiesOfType(centered.entities, 'line').some((entity) => entity.layer === LAYERS.thin
+      && Math.abs(entity.start[0] - 10) < 1e-6 && Math.abs(entity.end[0] - 20) < 1e-6
+      && Math.abs(entity.start[1] - 7) < 1e-6 && Math.abs(entity.end[1] - 7) < 1e-6),
+    '默认键槽应在倒角后的有效区间内居中（槽底 x=10–20、y=7）',
+  )
+  // chamfer=0 时端面就是有效起点，offset=0 合法。
+  const noChamfer = buildShaft({ segments: single, chamfer: 0, keyways: [{ segment: 1, length: 10, depth: 3, offset: 0 }] })
+  assert.ok(
+    entitiesOfType(noChamfer.entities, 'line').some((entity) => entity.layer === LAYERS.thin
+      && Math.abs(entity.start[0]) < 1e-6 && Math.abs(entity.end[0] - 10) < 1e-6),
+    '倒角为 0 时键槽可从端面开始（x=0–10）',
   )
 })
 

@@ -325,12 +325,45 @@ test('cropPng slices the requested rectangle pixel-exactly', () => {
   assert.throws(() => cropPng(png, { x: '2', y: 0, width: 2, height: 2 }), /must be an integer/)
 })
 
-// -------------------------------------------------------- 6. real samples
+// -------------------------------------------------------- 6. real-size images
 
-const SAMPLES = [
-  { path: 'C:\\Users\\胡\\AppData\\Local\\Temp\\dsh-spike-preview.png', label: 'dsh-spike-preview.png' },
-  { path: 'C:\\Users\\胡\\AppData\\Local\\Temp\\dsh-spike-map\\calib.png', label: 'dsh-spike-map/calib.png' },
-]
+// The deterministic 1920x1080 fixture below replaces the old "real AutoCAD
+// preview" cases, which hardcoded the author's %TEMP% paths and silently passed
+// whenever those files were missing. A real preview PNG can still be checked by
+// pointing DSH_AUTO_CAD_PNG_SAMPLE at it (opt-in, fail-fast if the path is bad).
+
+/** White sheet with frame/grid lines — a stand-in for an AutoCAD preview PNG. */
+function drawingPixels(width, height) {
+  const data = Buffer.alloc(width * height * 3, 0xff)
+  const paint = (x, y, value) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return
+    const offset = (y * width + x) * 3
+    data[offset] = value
+    data[offset + 1] = value
+    data[offset + 2] = value
+  }
+  // Sheet frame (2 px thick).
+  for (let x = 0; x < width; x += 1) {
+    for (const y of [0, 1, height - 2, height - 1]) paint(x, y, 0)
+  }
+  for (let y = 0; y < height; y += 1) {
+    for (const x of [0, 1, width - 2, width - 1]) paint(x, y, 0)
+  }
+  // Drawing grid, thick enough to leave plenty of non-white pixels.
+  for (let y = 120; y < height; y += 120) {
+    for (let x = 0; x < width; x += 1) {
+      paint(x, y, 40)
+      paint(x, y + 1, 40)
+    }
+  }
+  for (let x = 120; x < width; x += 120) {
+    for (let y = 0; y < height; y += 1) {
+      paint(x, y, 40)
+      paint(x + 1, y, 40)
+    }
+  }
+  return data
+}
 
 function countNonWhite(data) {
   let count = 0
@@ -340,45 +373,51 @@ function countNonWhite(data) {
   return count
 }
 
-test('real AutoCAD preview PNG decodes at 1920x1080 and crops', () => {
-  const sample = SAMPLES[0]
-  if (!existsSync(sample.path)) {
-    console.log(`    skipped: ${sample.label} not found`)
+test('1920x1080 AutoCAD-preview-size PNG decodes and crops pixel-exactly', () => {
+  const width = 1920
+  const height = 1080
+  const pixels = drawingPixels(width, height)
+  // Hand-built chunks + per-row filters (the independent kit), not encodePng().
+  const raw = filterScanlines(pixels, width, height, 3, [0, 1, 2, 3, 4])
+  const png = makePng({ width, height, colorType: 2, raw })
+  assert.deepEqual(readPngInfo(png), { width, height, bitDepth: 8, colorType: 2, interlace: 0 })
+
+  const started = performance.now()
+  const decoded = decodePng(png)
+  const decodeMs = performance.now() - started
+  assert.equal(decoded.data.length, 1920 * 1080 * 3)
+  assertBytes(decoded.data, pixels, '1920x1080 round-trip')
+  const nonWhite = countNonWhite(decoded.data)
+  console.log(`    synthetic 1920x1080: ${png.length} bytes, decode ${decodeMs.toFixed(0)} ms, non-white pixels ${nonWhite}`)
+  assert.ok(nonWhite > 1000, `fixture has drawing content (non-white pixels ${nonWhite} > 1000)`)
+  assert.ok(decodeMs < 5000, `decode ${decodeMs.toFixed(0)} ms < 5000 ms`)
+
+  const cropped = cropPng(png, { x: 100, y: 100, width: 640, height: 480 })
+  assert.deepEqual(readPngInfo(cropped), { width: 640, height: 480, bitDepth: 8, colorType: 2, interlace: 0 })
+  const cropDecoded = decodePng(cropped)
+  assertBytes(cropDecoded.data, cropOf(decoded.data, 1920, 100, 100, 640, 480), 'preview-size crop pixels')
+})
+
+test('real AutoCAD preview PNG (opt-in via DSH_AUTO_CAD_PNG_SAMPLE)', () => {
+  const samplePath = process.env.DSH_AUTO_CAD_PNG_SAMPLE
+  if (!samplePath) {
+    console.log('    skipped: DSH_AUTO_CAD_PNG_SAMPLE not set (real AutoCAD preview sample is opt-in)')
     return
   }
-  const buffer = readFileSync(sample.path)
+  // Explicitly configured sample: a missing/broken file must fail the suite.
+  assert.ok(existsSync(samplePath), `DSH_AUTO_CAD_PNG_SAMPLE 指向的文件不存在：${samplePath}`)
+  const buffer = readFileSync(samplePath)
   const info = readPngInfo(buffer)
-  assert.deepEqual(info, { width: 1920, height: 1080, bitDepth: 8, colorType: 2, interlace: 0 })
-
+  assert.ok(info.width > 0 && info.height > 0, `sample dimensions ${info.width}x${info.height}`)
   const started = performance.now()
   const decoded = decodePng(buffer)
   const decodeMs = performance.now() - started
-  assert.equal(decoded.data.length, 1920 * 1080 * 3)
-  const nonWhite = countNonWhite(decoded.data)
-  console.log(`    ${sample.label}: ${buffer.length} bytes, decode ${decodeMs.toFixed(0)} ms, non-white pixels ${nonWhite}`)
-  assert.ok(nonWhite > 1000, `sample has drawing content (non-white pixels ${nonWhite} > 1000)`)
-
-  const cropped = cropPng(buffer, { x: 100, y: 100, width: 640, height: 480 })
-  assert.deepEqual(readPngInfo(cropped), { width: 640, height: 480, bitDepth: 8, colorType: 2, interlace: 0 })
-  const cropDecoded = decodePng(cropped)
-  assertBytes(cropDecoded.data, cropOf(decoded.data, 1920, 100, 100, 640, 480), 'real sample crop pixels')
-})
-
-test('second AutoCAD calibration sample decodes', () => {
-  const sample = SAMPLES[1]
-  if (!existsSync(sample.path)) {
-    console.log(`    skipped: ${sample.label} not found`)
-    return
-  }
-  const buffer = readFileSync(sample.path)
-  const info = readPngInfo(buffer)
-  assert.equal(info.width, 1920)
-  assert.equal(info.height, 1080)
-  assert.equal(info.bitDepth, 8)
-  assert.equal(info.interlace, 0)
-  const decoded = decodePng(buffer)
   assert.equal(decoded.data.length, info.width * info.height * 3)
-  console.log(`    ${sample.label}: ${buffer.length} bytes, non-white pixels ${countNonWhite(decoded.data)}`)
+  console.log(`    ${samplePath}: ${info.width}x${info.height}, ${buffer.length} bytes, decode ${decodeMs.toFixed(0)} ms`)
+  const cropWidth = Math.min(640, info.width)
+  const cropHeight = Math.min(480, info.height)
+  const cropped = cropPng(buffer, { x: 0, y: 0, width: cropWidth, height: cropHeight })
+  assert.deepEqual(readPngInfo(cropped), { width: cropWidth, height: cropHeight, bitDepth: 8, colorType: 2, interlace: 0 })
 })
 
 // ---------------------------------------------------- 7. malformed input

@@ -389,6 +389,20 @@ test('bearing 非法参数报中文错误', () => {
   expectChinese('bearing view 非法', () => buildBearing({ view: 'top' }), /view/)
 })
 
+test('bearing balls 必须是整数，端视钢球不得重叠（审计低优先）', () => {
+  // 3.6 旧代码会被 Math.round 静默改成 4，与「必须是整数」的文案矛盾。
+  expectChinese('balls=3.6', () => buildBearing({ balls: 3.6, view: 'front' }), /整数/)
+  expectChinese('balls=[9]', () => buildBearing({ balls: [9], view: 'front' }), /数字/)
+  // 20×47：节圆半径 16.75、球径 8.64；13 个球时相邻弧长 8.10 < 球径×1.05=9.07。
+  expectChinese('balls=13 重叠', () => buildBearing({ balls: 13, view: 'front' }), /重叠/)
+  const eleven = buildBearing({ balls: 11, view: 'front' })
+  checkPart('bearing-11', eleven)
+  assert.equal(eleven.meta.ballCount, 11)
+  assert.equal(countType(eleven.entities, 'circle'), 3 + 11, '11 个钢球仍可均匀布置')
+  // 剖面视图只画一个钢球，不受球组重叠校验影响。
+  assert.equal(buildBearing({ balls: 13 }).meta.ballCount, 13)
+})
+
 // ------------------------------------------------------------------ spring
 
 test('spring 默认侧视', () => {
@@ -513,6 +527,20 @@ test('所有 builder 都只使用允许的图元类型与图层', () => {
       assert.ok(!Object.hasOwn(entity, 'hatch'), `${name}[${index}]: 不应出现填充`)
     }
   }
+})
+
+test('helpers 数值参数只接受 number 或数字字符串（审计低优先）', () => {
+  // 旧实现 Number(true)===1、Number([10])===10，会画出 M1/M10 而不是报错。
+  expectChinese('diameter=true', () => buildNut({ diameter: true }), /数字/)
+  expectChinese('diameter=[10]', () => buildNut({ diameter: [10] }), /数字/)
+  expectChinese('diameter={}', () => buildNut({ diameter: {} }), /数字/)
+  expectChinese('thickness=true', () => buildWasher({ thickness: true }), /数字/)
+  // JSON/模型输出里常见的数字字符串仍然兼容。
+  const nut = buildNut({ diameter: '10' })
+  assert.equal(nut.meta.diameter, 10)
+  const pin = buildPin({ diameter: '6', length: '30' })
+  assert.equal(pin.meta.diameter, 6)
+  assert.equal(pin.meta.length, 30)
 })
 
 const total = passed + failures.length

@@ -244,13 +244,34 @@ export function assertEntities(entities, name) {
   return true
 }
 
+// Numeric strings come straight from JSON/model output, so `"10"` stays
+// accepted; anything else (boolean, array, object, "abc") is rejected instead
+// of being silently coerced (`Number(true)===1`, `Number([10])===10`).
+const NUMERIC_STRING = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/
+
+/**
+ * Strict number coercion: numbers are returned as-is (range/finiteness is the
+ * caller's job, so its Chinese error keeps the expected 正数/整数 wording);
+ * numeric strings are parsed; booleans, arrays and objects are rejected instead
+ * of being silently coerced (`Number(true)===1`, `Number([10])===10`).
+ */
+export function toStrictNumber(value, name) {
+  if (typeof value === 'number') return value
+  if (typeof value === 'string' && NUMERIC_STRING.test(value)) {
+    const number = Number(value)
+    if (!Number.isFinite(number)) throw new Error(`${name} 必须是有限数字，收到 ${JSON.stringify(value)}`)
+    return number
+  }
+  throw new Error(`${name} 必须是数字（number 或数字字符串），收到 ${JSON.stringify(value)}`)
+}
+
 /** Parameter validation helper: positive number with a Chinese error. */
 export function requirePositive(value, name, fallback) {
   if (value === undefined || value === null || value === '') {
     if (fallback !== undefined) return fallback
     throw new Error(`${name} 必填（正数，单位 mm）`)
   }
-  const number = Number(value)
+  const number = toStrictNumber(value, name)
   if (!Number.isFinite(number) || number <= 0) throw new Error(`${name} 必须是正数（单位 mm），收到 ${JSON.stringify(value)}`)
   return number
 }
@@ -258,7 +279,16 @@ export function requirePositive(value, name, fallback) {
 /** Optional positive number: fallback when absent. */
 export function optionalPositive(value, name, fallback) {
   if (value === undefined || value === null || value === '') return fallback
-  const number = Number(value)
+  const number = toStrictNumber(value, name)
   if (!Number.isFinite(number) || number <= 0) throw new Error(`${name} 必须是正数（单位 mm），收到 ${JSON.stringify(value)}`)
+  return number
+}
+
+/** Optional positive integer (e.g. ball/teeth counts): fallback when absent. */
+export function optionalPositiveInteger(value, name, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const number = toStrictNumber(value, name)
+  if (!Number.isInteger(number)) throw new Error(`${name} 必须是整数，收到 ${JSON.stringify(value)}`)
+  if (number <= 0) throw new Error(`${name} 必须是正数，收到 ${JSON.stringify(value)}`)
   return number
 }

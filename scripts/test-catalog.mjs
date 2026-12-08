@@ -92,6 +92,19 @@ checkTrue('release helper tells a failed ls-remote apart from a missing tag', re
 checkTrue('release helper rejects an empty --remote=', releaseScript.includes('remoteGiven') && releaseScript.includes('--remote 需要一个远端名'))
 checkTrue('release helper restores package.json when git commit fails', releaseScript.includes('restoreVersionFiles') && releaseScript.includes('git commit 失败'))
 checkTrue('release helper cleans up the npm pack temp directory', releaseScript.includes('rmSync') && releaseScript.includes('--keep-tarball'))
+// P3 lows: bounded HTTP calls, non-interactive credential lookup, and a deduped
+// remote alias still selectable through --remote.
+checkTrue('release helper bounds HTTP requests with an explicit timeout', releaseScript.includes('fetchWithTimeout') && releaseScript.includes('AbortSignal.timeout'))
+checkTrue('release helper disables interactive credential prompts', releaseScript.includes('GIT_TERMINAL_PROMPT') && releaseScript.includes('GCM_INTERACTIVE'))
+checkTrue('release helper still releases remotes that pushed when another fails', releaseScript.includes('部分远端推送失败'))
+const { __test: releaseInternals } = await import('../scripts/release.mjs')
+const duplicateRemotes = [
+  { name: 'origin', url: 'https://github.com/example/dsh-auto-cad.git' },
+  { name: 'mirror', url: 'https://github.com/example/dsh-auto-cad.git' },
+]
+const mirrorTarget = releaseInternals.detectTargets(duplicateRemotes, { remote: 'mirror', tokens: { github: 'test-token' } })
+check('P3 release: --remote can select the deduplicated alias', mirrorTarget.length, 1)
+check('P3 release: --remote keeps the requested alias', mirrorTarget[0]?.remote, 'mirror')
 
 // README 的静态 version 徽章与首屏版本号不会自己更新，所以发版脚本升版本时
 // 必须一起改；这里既验证同步实现存在，也保证仓库当前 README 与 package.json 一致。
@@ -218,6 +231,7 @@ checkTrue('timeline rerun buttons are locked during a long job', clientSource.in
 checkTrue('plot images retry once before the failure placeholder', clientSource.includes('IMAGE_RETRY_LIMIT') && clientSource.includes('预览加载失败'))
 checkTrue('current drawing thumbnail reports load failures', clientSource.includes('缩略图加载失败') && clientSource.includes('THUMB_GENERATING_TIMEOUT_MS'))
 checkTrue('panel polling skips while a request is in flight or hidden', clientSource.includes('loadInFlight') && clientSource.includes('visibilityState'))
+checkTrue('cancel pending state is bound to the job id', clientSource.includes('cancellingJobId') && clientSource.includes('cancelling: cancelPending'))
 
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')

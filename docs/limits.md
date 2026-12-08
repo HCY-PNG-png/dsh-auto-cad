@@ -6,7 +6,7 @@
 - 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒。整图读取（`cad_query entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`）走 LISP dump 缓存，不再逐图元 COM 扫描：修改图纸后第一次调用会先 dump（1495 图元约 0.2–0.8 秒，取决于 COM 唤醒），之后复用同一缓存。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
 - 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`dump.lsp`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
 - `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
-- `cad_preview` 是只读的（`-PLOT` 且不保存页面设置），但依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、无打印边距”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
+- `cad_preview` 不保存图纸、不写回页面设置，但仍走命令行 `-PLOT`：个别 AutoCAD 构建会因此把图纸标记为已修改，结果的 `drawingModified` 会如实返回（为 true 时给 warning），属环境行为、预览本身不改图。预览依赖本机 `PublishToWeb PNG.pc3` 的媒体名；换机器若报“没有生成 PNG”，用 `size` 换档或 `media` 指定本机名称（`cad_status.plot.media` 可先查）。`scale/origin` 按“图形范围等比适配整图、含居中留白偏移”的实测模型计算，返回值会带 `mappingBasis`；`window` 只支持 `rotation=0`。
 - `cad_inspect` 的规则是启发式的，可能误报（例如故意重合的线、`0`/`Defpoints` 空图层）；`review.lsp` 必须和 `cad-worker.ps1` 同目录，移动插件时要一起带走。
 - `cad_edit` 的 `filter` 从 v0.28 起基于整图 LISP dump 缓存筛选（不再逐图元 COM 读属性），大图明显变快；但仍建议优先用 `cad_query`/`cad_inspect` 拿句柄后按 `handles` 编辑，`filter` 默认上限 500。
 - `cad_undo` 只作用于当前图纸的撤销栈；被 `cad_edit` 合并的那一次调用算一步。
@@ -24,23 +24,23 @@
 - `cad_fonts` 依赖本机支持路径与 Windows 字体注册表；`fix` 只改文字样式的字体引用，不嵌入字体、不改已有文字内容，自动回退字体可能改变字形观感；样式被多少图元引用按 TEXT/MTEXT/ATTRIB 等实体统计，块定义内部的文字不计入。
 - `cad_batch_attr` 只处理模型空间的块属性；多个候选块必须显式传 `block`；同一文件里的同名块实例会写成相同的值；已打开且有未保存修改的文件会被连同那些修改一起保存（有 warning）。
 - `cad_hatch` 只处理模型空间；内部点边界由 AutoCAD 自动识别（孤岛检测按当前 HPISLANDDETECTION 设置），边界模式只接受一个闭合实体；图案/比例/角度直接写在填充实体上，之后可用 `cad_edit` 再调。
-- `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线），轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
+- `cad_part` 是 GB **简化画法**：齿轮齿形是每齿 3 段直线近似（不是渐开线）；齿数 6–120，其中 101–120 齿太密，只画分度圆/齿顶圆/齿根圆、不画齿形（返回 `meta.teethDrawn:false` 并 warning）；`pressureAngle`/`hubWidth` 只校验并记录在 `meta` 里，端视图不体现（显式传这两个参数时会 warning）。轴承剖面没有剖面线（需要时用 `cad_hatch` 在边界内补），标准件按经验比例近似、不带公差/表面粗糙度/技术要求；`label` 文字依赖当前文字样式的中文字形（裸新图默认 txt.shx 会显示 ?），旋转后文字自动保持水平。
 - `cad_xref` 的 bind/repair 依赖 AutoCAD `-XREF` 命令提示序列，不同语言/版本若改变提示会失败（实现会超时按 Esc 恢复并报错，不会卡死）；bind 遇到符号冲突时 AutoCAD 可能把块改名（如 `name$0$xxx`）；`pack` 会覆盖目标目录里的同名参照文件。
 - `cad_bench` 的耗时随机器与 AutoCAD 负载波动；`entityDumpMs` 是整图 LISP dump（含首次 COM 唤醒），`query100/query500/queryCount` 是缓存命中后的读取，`scanSampleMs` 仍保留逐图元 COM 采样作对照；基准只读、不保存图纸。
-- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑，只支持模型空间（纸布局会报既有错误），首次生成约 4–8 秒（A2 默认 4K 档）、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
+- 面板缩略图用 `cad_preview` 同一套 `-PLOT` 逻辑渲染**当前活动图纸**（不切换、不保存图纸；与预览一样，个别构建可能把图纸标记为已修改），固定 `hd`（1280×1080）档、只支持模型空间（纸布局会失败并在面板显示原因），首次生成约 4–8 秒、缓存 5 分钟；「导出操作报告」写到当前任务 `交付/操作报告-<时间>.md`，只含最近 100 条操作和 40 条出图。
 - `cad_draw` 从 v0.20 起支持纸空间布局（直接写布局 Block，不切活动布局）；若某构建取不到 Block，会回退到「切布局」路径，此时 AutoCAD 可能给首次激活的布局自动补默认视口。
 - `cad_query` 的 `bbox:true`/`window` 现在用一次 LISP `vla-getboundingbox` 批量取包围盒（不再逐实体 COM），大图也明显变快；`what:"bbox"` 一次最多 500 个句柄。`what:"text"` 从整图 dump 过滤，深翻页仍从头扫描匹配项，只给 `truncated`/`nextOffset`，不返回 total。`entities` 的 `truncated` 在未截断时现在显式返回 `false`（v0.28 之前该字段只在截断时出现）；`LWPOLYLINE` 的 `vertexCount` 修正为真实顶点数。
 - `cad_query`/`cad_edit filter`/`cad_layer move`/`cad_dim list` 依赖 worker 内的整图 dump 缓存（最多 4 张图、10 分钟）：同一图纸未修改时复用；插件写操作会主动清缓存，外部手动改图靠图纸指纹判断（DBMOD 是“已修改”标志而不是计数器，所以极端情况下已置位后的小改动可能等 TTL/重载才失效）。缓存只存在常驻 worker 进程内，worker 重启后失效。`dump.lsp` 必须和 `cad-worker.ps1` 同一目录，移动插件时要一起带走。
-- `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；用 `overlapChecks:false` 关闭。info 提示默认折叠，`verbose:true` 才返回。
+- `cad_inspect` 的文字压线/圆重叠是近似检测：文字宽度按字高估算，可能误报/漏报；重复图元按类型+图层+主要几何字段判定（圆弧暂不比较起止角、文字暂不比较旋转），不同圆弧/同位置不同旋转的文字也可能被列为重复；用 `overlapChecks:false` 关闭重叠检测。info 提示默认折叠，`verbose:true` 才返回。
 - `cad_lisp` 的 `acadMs` 是 LISP 内 `MILLISECS` 壁钟差（1 ms 分辨率），极短代码可能显示 0–16 ms（含 load 文件开销）；`file` 模式只接受 `.lsp`/`.lisp`。
 - `cad_command` 的只读白名单只覆盖常见只读命令；命令串里混入修改类命令时仍按修改类备份。只读判定按每个元素内的**每一行**独立进行（v0.34.1 起），用 `\r`/`\n` 拼接或同一行串联的修改命令不会再被误判为只读而跳过备份。`(load ...)` 表达式会被预检直接拒绝（请用 `cad_lisp`）。
 - `cad_batch_plot` 的 `previewPng` 只支持模型空间批量；`layouts` 模式会忽略并 warning；开启后每张多约 3–6 秒。
-- AutoCAD 弹「已经在处理作业」时，v0.20 会在“导出 PDF + PNG 预览”路径改同步打印并尝试 Esc+Enter 清理消息框；若是用户手动同时发起打印，仍可能需人工点一次「确定」。
+- AutoCAD 弹「已经在处理作业」时，插件会尝试 Esc+Enter 清理打印/发布作业消息框；若是用户手动同时发起打印，仍可能需人工点一次「确定」，或调用 `cad_connect {recover:true}` 解卡。
 - `cad_symbol` 是简化画法（按 GB 比例近似），生成普通图元而不是块；箭头和基准三角形的实心填充依赖 `cad_hatch`，填充失败会在 `warnings` 里说明。形位公差符号是用线段/圆近似画的（避免依赖 GD&T 字体），不是标准符号字形；中心孔标记是简化标注，正式交付仍建议核对 GB/T 4459.5 的写法；`centerHole` 默认说明文字是中文，裸新图的默认文字样式（txt.shx）没有中文字形会显示成“???”，请先套 `cad_standard` 的 GB/SONG 文字样式。
 - `cad_text` 只处理模型空间，不处理标注文字、ATTDEF 和块定义内部的文字；MTEXT 按存储原文匹配（含格式码）；跨图纸按文件保存，已打开且有未保存修改的文件会一起保存（有 warning）。
 - `cad_bom` 只导出模型空间的带属性块和 AutoCAD 表格；用普通线和文字拼出来的“表格”不会被识别（可先用 `cad_rename`/`cad_text` 或做成带属性块）。CSV 单元格里的换行会被 XML 化成一格，需在 Excel 里再排版。
-- `cad_standard` 只改图层/线型/标注/文字样式，不会把已有图元从 0 层挪走；`apply` 后 GB 会成为当前标注样式；线型载入依赖本机 `acadiso.lin`/`acad.lin`；HIDDEN 图层里用 `DASHED`，若图纸要求其它虚线线型需自行调整。
-- `cad_pdf` 只支持经典 xref 表的 PDF（AutoCAD“DWG To PDF”和本插件生成的都满足）；加密 PDF、扫描件式异常结构可能报错；`extract` 会复制页面共享资源，单页文件可能比源文件还大；不处理表单域、数字签名和 PDF/A 要求。
+- `cad_standard` 只改图层/线型/标注/文字样式，不会把已有图元从 0 层挪走；`apply` 后 GB 会成为当前标注样式；线型载入依赖本机 `acadiso.lin`/`acad.lin`；HIDDEN 图层里用 `DASHED`，若图纸要求其它虚线线型需自行调整。`check` 目前对标注样式只核对是否存在，不比较 `DIMTXT`/`DIMASZ` 等实际值（尺寸/箭头被改坏时可能仍显示 ok，属已知待修项）。
+- `cad_pdf` 只支持经典 xref 表的 PDF（AutoCAD“DWG To PDF”和本插件生成的都满足）；**加密 PDF 会明确报「不支持」**（请先另存为未加密 PDF），扫描件式异常结构可能报错；`extract` 会复制页面共享资源，单页文件可能比源文件还大；不处理表单域、数字签名和 PDF/A 要求。
 - `cad_package` 逐张打开副本做转换/字体检查，张数多时较慢（每张转换约 2–5 秒，PDF 出图每张约 4–6 秒）；PDF 复用 `cad_batch_plot` 的“模型空间 1:1 + 裁白边”逻辑，图纸空间布局不会自动出图；生成的 zip 用 store/deflate 标准格式，不加密。
 - `cad_batch_plot` 的 `layouts` 只出图纸空间布局（Model 仍用原来的模型模式）；布局需要有页面设置/图纸尺寸（`cad_layout` 建的布局自带 A0–A4），空布局会按 AutoCAD 默认图纸出空白页；布局模式按布局页面 1:1 出图，不做白边裁切。
 - `cad_bom` 的 `writeback` 要求 CSV 带「句柄」列且来自同一张图纸；块被删除/重建后句柄失效，会在结果里标 `missing`；只写已有属性，不会新建 tag。
@@ -51,7 +51,7 @@
 - `cad_bom` 的 `xlsx` 是基础格式：不支持合并单元格、公式、条件格式和图片，复杂排版请到 Excel 里再做；单元格逐个写入，几万行的大表文件会偏大。
 - `cad_package` 从 v0.11 起**默认给合并 PDF 加封面和目录**；不想要时传 `cover:false`。目录靠合并 PDF 的书签生成，若 PDF 生成失败则只有 DWG/DXF/清单。
 - 面板的「当前任务」来自最近一次 `cad_workspace begin` 或操作记录；改 `client.js` 后需要刷新页面才能看到分组界面。
-- `cad_bom` 的 xlsx **回写只读第一个工作表**，不支持老式 `.xls`；合并单元格按左上首个单元格读取；xlsx 导出仍是基础格式（无公式/图片）。
+- `cad_bom` 的 xlsx **回写默认自动挑工作表**：不传 `sheet`/`sheetIndex` 时按表头识别得分选最像明细表的那张（返回 `inputMeta.sheet`/`sheetAuto`），可用 `sheet`/`sheetIndex` 强制指定；不支持老式 `.xls`；合并单元格按左上首个单元格读取；xlsx 导出仍是基础格式（无公式/图片）。
 - `cad_package` 的 `watermark` 只支持 Latin-1 字符；页码/水印会叠加到最终 PDF 的所有页（含封面和目录页）。
 - 面板内嵌 PDF 预览由宿主调用 Windows 自带的 `Windows.Data.Pdf`（通过 Windows PowerShell 5.1）把页面渲染成 PNG：首次打开某页约 0.5–1.5 秒，之后按文件修改时间缓存；渲染结果是图片，**不能选中文字/搜索**；文件被移动或损坏时显示「渲染失败」，可改用下载。仅 Windows 10/11（含 PowerShell 5.1）可用，`powershell.exe` 被禁用时 PDF 卡片退回下载。
 - 面板缩略图：PNG 直接显示；PDF 显示服务端渲染的首页，`cad_batch_plot` / `export_pdf` 的 PDF 也可以点开翻页。`?download=1` 仍走 attachment；桌面端不提供新窗口。
@@ -60,7 +60,7 @@
 - `cad_snapshot` 的快照是磁盘上最后一次保存的版本：未保存修改进不了快照；`restore` 会关闭已打开的目标图纸并丢弃其未保存修改（有 warning）；打开中的目标可能留下两份内容相同的 `restore-before`；旧版无 `.json` 的备份需要显式 `target` 才能恢复；`prune` 只清理当前任务的 `中间/备份`。
 - `cad_batch_plot` 的进度与取消只在面板（Web GUI）里可见/可点；取消在“当前这张图完成后”生效，不是强杀 AutoCAD 打印任务；一次性 worker 模式没有进度帧。
 - `cad_bom` 的 xlsx 解析只支持 OOXML（`.xlsx/.xlsm`），不支持老式 `.xls`、ZIP64、加密工作簿、公式计算（只取缓存值）、日期/百分比格式转换；表头识别是启发式，识别错时用 `headerRow`/`sheet` 强制指定；`fillMerged` 会把纵向合并的文件值复制到每一行。
-- `cad_batch_plot` / `cad_package` 的图名自动读取只认带属性的 INSERT 块；标题栏是线+文字时读不到，请用 `titles`/`titleMap` 显式映射。`titleMap` 的键按文件名或去扩展名匹配（大小写不敏感），同名不同目录时请用数组 `titles`。
+- `cad_batch_plot` / `cad_package` 的图名自动读取：先看带属性的 INSERT 块（TITLE/图样名称/DWGNO 等标题类标签，Model 与纸布局都扫，按标签权重打分、低于最低分的候选不采用），读不到再回退 TEXT/MTEXT 的“线+文字标题栏”启发式（v0.35.0 起）；两者都是启发式，可能读错或读不到，此时回退 `titles`/`titleMap` 或文件名，交付前可用 `cad_title` 抽查。`titleTag` 指定但没匹配到属性时会回退文字启发式并 warning。`titleMap` 的键按文件名或去扩展名匹配（大小写不敏感），同名不同目录时请用数组 `titles`。
 - 面板「常用命令」重跑只对 v0.21 之后记录的操作生效（旧记录没有参数快照）；白名单外的工具不出现按钮/接口返回 409；单次参数快照上限 12KB，超限不可重跑；有长任务进行中时重跑被拒绝。
 - 面板「最近出图」会在每次刷新时自动剔除文件已不存在的记录（任务/临时目录清理后不再留破图）；图片加载失败时卡片显示「文件已删除」占位，不再出现损坏图标。
 - 面板删除任务不可撤销：默认只清面板历史，选「连同输出文件删除」会递归删除 `CAD输出/<任务>/`（删除前会校验路径在输出根目录内）；正在运行的长任务期间禁止删除。删除后若任务仍是工作区当前任务会清空当前任务标记。
@@ -68,7 +68,7 @@
 - 国标模板只包含 A1–A4（不含 A0/加长幅面），标题栏为通用 GB 格式；如果目标目录中已有同名 `GB-A*.dwt`，插件会跳过而不覆盖。卸载提示只在“插件目录已被删除”时触发；如果先停用插件、之后再移除 bundle，可能不会再弹提示（模板会保留，可在 `%LOCALAPPDATA%\dsh-auto-cad\gb-templates-installed.json` 查看插件安装记录并手动清理）。
 - 面板客户端改动（任务重跑 UI）后需要刷新页面（`Ctrl+R` 或「重载插件」）才能看到。
 
-- **备份是 fail-closed 的**：任何写操作在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。v0.34.1 起更严格：读不到图纸路径、或图纸路径存在但源文件不在磁盘上（网络盘断开、长路径权限不足等）也会直接 `BACKUP_FAILED` 中止，而不是静默跳过备份。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
+- **备份是 fail-closed 的**：会改图的写操作（`cad_edit`、`cad_command`、`cad_draw`、`cad_layer move`、`cad_dim`、`cad_text`、`cad_batch_attr`、`cad_clean`、`cad_fonts`、`cad_bom` 回写/写表、`cad_standard`、`cad_rename`、`cad_plot_style`、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_frame`、`cad_xref`、`cad_transaction begin`、`cad_file clear`/`close discard` 等）在备份失败时会直接中止（错误码 `BACKUP_FAILED`），不会在没有备份的情况下改图；从未保存过的图纸没有磁盘备份可做，此时依赖 AutoCAD 自身撤销栈。显式的 `cad_file save`/`save_as`/`export_dxf` 属于保存/导出动作，不另做快照（AutoCAD 自己维护 `.bak`）；`cad_lisp` 执行任意代码、无法预判是否改图，也不做自动快照。v0.34.1 起更严格：读不到图纸路径、或图纸路径存在但源文件不在磁盘上（网络盘断开、长路径权限不足等）也会直接 `BACKUP_FAILED` 中止，而不是静默跳过备份。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭备份（此时风险自担）。
 - **LISP 中断后的 SECURELOAD**：`cad_lisp` 执行期间会把 `SECURELOAD` 临时设为 0；若被 Esc/超时/取消打断，下一次 `cad_*` 调用会按 `%TEMP%\dsh-cad-secureload-<会话tag>.json` 恢复原值并给出 warning（tag 每进程固定，避免多开 DSH 时互相覆盖）。极少数死循环 LISP 仍可能让 AutoCAD 停在忙状态，此时需要手动结束 AutoCAD（journal 会保留，重启后首次调用可恢复）。
 - **`cad_file export_pdf` 与未保存修改**：命令行的 `-PLOT` 会把图纸标记为已修改（`Saved` 只读、无法恢复；页面设置本身不会被写入），所以插件对「已保存且未修改」的图纸在临时副本上出图：副本同目录优先（保留相对外部参照），其次 `%TEMP%`，出图后关闭并删除，原图完全不动。有未保存修改或从未保存的图纸只能就地出图，出图后仍是「已修改」状态；结果的 `drawingModified` / `temporaryCopy` / `sourceUntouched` 字段会说明走了哪条路径。
 - **打印设备与对话框**：`export_pdf` 默认设备 `DWG To PDF.pc3`；换成非文件类绘图仪时命令行提示序列会不同，插件会报「停在哪个提示」并自动按 Esc，不会把 AutoCAD 卡在提示符上。以前 COM `PlotToFile` 在部分 AutoCAD 2026 安装上会卡在「打印作业进度」对话框（PDF 已生成但命令不返回），现在不再使用该路径；万一仍看到打印对话框，点「取消作业」或用 `cad_connect {recover:true}`。
@@ -113,3 +113,22 @@
 - **PNG / XLSX 上限**：PNG 解码按 IHDR 期望尺寸限制解压输出（超出即「疑似压缩炸弹」），像素上限 64M（decode/encode/crop 都校验）；xlsx 的 zip 中央目录越界、条目越界、重复条目名都会报错（此前重复条目静默取后者）。
 - **零件参数**：`cad_part {type:"key"}` 要求 `length ≥ height`；`gear` 要求 `hubDiameter > bore` 且 `hubDiameter ≤ 齿根圆直径`，键槽深度超过 `(轮毂-轴孔)/2` 时自动收紧并在 `meta.keywayRequestedDepth`/`keywayDepthClamped` 标注；`spring` 要求 `wire < meanDiameter` 且 `freeLength > 簧丝×(turns+2×endTurns)`。
 - **发版脚本与 CI**：`npm pack` 在 TEMP/用户名含空格时可正常发版（cmd 引号修复）；Release 说明在 CHANGELOG 段落缺失时能正确回退到 git log；新增离线回归 `scripts/test-release.mjs`。CI 增加 PowerShell 5.1 与 7 双 AST 解析、worker/LISP 的 ASCII-only 与 `gb-uninstall-prompt.ps1` 的 BOM 门禁，以及 `workflow_dispatch` 的 `integration` 开关（默认关闭，需要自带 AutoCAD 的 runner）。
+
+## v0.37.0 新增/变化的行为限制（P3 修复批次）
+
+- **`cad_query` 的 `refresh` 与文字匹配**：`refresh:true` 现在同时绕过宿主缓存与 worker 内的整图 dump 缓存（工具描述「强制重新查询」成立）；`what:"text"` 的 `contains` 改为匹配**可见文本**（MTEXT 的格式码先剥离），返回 `containsMatchesVisibleText`/`textIsRaw` 说明口径。深翻页仍从头扫描匹配项。
+- **`cad_status` / `cad_ping` 的未打开图纸状态**：AutoCAD 已启动但一张图纸都没打开时返回 `connected:true`、`document:null`（status 带 `note` 与 warning），不再等约 15 秒后报「未连接」。
+- **`cad_file clear`**：`save:true` 且部分图元删不掉时**不保存**，结果带 `partial:true`/`saveSkipped` 并给 warning（避免把半清空的图纸写盘）。
+- **`cad_connect`**：`timeoutSeconds` 限制 5–180 秒，宿主看门狗按同一时限（默认 180s，不再固定 230s）；`visible:false` 对**本次启动**的实例真正生效（已有实例只在 `visible:true` 时强制显示）。显式的 `DSH_AUTO_CAD_SHELL` 选择不再弹 PowerShell 7 提示；指向不存在的路径/非 PowerShell 可执行文件会回退并给出诊断（`host.powershell.forced/reason`）。
+- **`cad_frame`**：`insertion` 必须恰好 2 项；边距必须有限且非负，左右/上下之和不得超图幅；`titleBlock:true` 时内框宽至少 180 mm（否则中文报错），不会再画出纸外或内框颠倒。
+- **`cad_standard`**：`apply` 会清除文字样式的多余大字体（`applied` 项新增 `oldBig/expectedBig`），未收敛时给具体项 warning；`check` 对**标注样式**只核对存在性（DIMTXT/DIMASZ 等被改坏不会报错），图层颜色比较考虑关闭状态（负颜色索引）。
+- **`cad_fonts`**：`mapping` 的键按「原串/文件名/去扩展名+扩展名」归一化匹配；映射目标字体不存在时写进 `errors`，不再静默回退。
+- **`cad_hatch`**：`point` 模式无论当前活动布局是什么，都切到模型空间创建填充（结束后恢复原布局），内部点按 WCS→UCS 转换，返回 `space:"Model"`；`entmod` 失败会回滚并报错。
+- **`cad_rename`**：仅大小写不同的改名不再被判为 `same` 静默跳过；AutoCAD 拒绝时经临时名重试。
+- **`cad_xref repair`**：成功判定改为「解析后的绝对路径一致」，AutoCAD 规范化存储形式（斜杠/大小写）只给 warning，不再把成功记成 failure。
+- **`cad_part`**：parts 构建器的 warning 会透传给 `warnings`（齿轮 101–120 齿不画齿形、`pressureAngle`/`hubWidth` 只记录等）；`bearing` 的 `balls` 必须是整数且钢球不重叠（过大时自动降球数并 warning）；`shaft` 的键槽必须落在端部倒角以内的有效区间（否则中文报错/自动夹取）；`requirePositive` 只接受数字或纯数字字符串（布尔/数组/对象报错）。
+- **`gb-templates`**：清单读取会剥离 UTF-8 BOM；模板目录暂时不可达（如网络盘）时保留清单记录不再剪掉；AutoCAD 2025 的模板目录映射修正为 `R25.0`（2026 为 `R25.1`）。
+- **中断恢复的陈旧标记**：recover marker 超过 10 分钟、或 AutoCAD 进程在标记之后才启动时，下一次调用**只清标记不再盲按 Esc/Enter**（提示用 `cad_connect {recover:true}` 手动解卡）；`export_pdf` 每次导出会清理 10 分钟前的 `%TEMP%\dsh-cad-export-*`，临时副本删不掉时 warning 给路径；worker 启动时清理超过 10 分钟的 `dsh-cad-dump-/review-*.txt` 与 `dsh-cad-lisp-*`。
+- **`pdf-render`**：按页面尺寸估算渲染高度，超过 24 MP 像素上限时自动降宽并输出 `WARN`（宿主 30 秒超时仍是最终兜底）。
+- **插件配置**：`DSH_AUTO_CAD_OUTPUT_DIR` 只接受单层相对目录名（绝对路径/`..`/通配字符会中文告警并回退 `CAD输出`）；任务名会处理 Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）并在 slug 碰撞时加 `-2/-3`，不再静默合并不同任务；`__proto__` 之类的任务名不再破坏面板历史。
+- **`npm run test:all`**：现在等于「离线 + 集成」（自动设置 `DSH_AUTO_CAD_IT=1`，AutoCAD 不可达时整条命令失败），不再静默只跑离线。

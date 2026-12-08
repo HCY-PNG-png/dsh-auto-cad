@@ -598,7 +598,14 @@ function Connect-Acad {
         $app = Start-AcadApp -ProgId $effectiveProgId -AcadPath $AcadPath -TimeoutMs $TimeoutMs
         $started = $true
     }
-    if ($Visible) { try { $app.Visible = $true } catch { } }
+    # The visible flag is honored in both directions for an instance this call
+    # started; an already running instance is only forced visible when asked, so
+    # connecting never hides a window the user is working in.
+    if ($started) {
+        try { $app.Visible = [bool]$Visible } catch { }
+    } elseif ($Visible) {
+        try { $app.Visible = $true } catch { }
+    }
     $doc = $null
     if ([int](Com { $app.Documents.Count }).Value -eq 0) { $doc = New-AcadDocument -App $app }
     else { $doc = Get-AcadDocument -App $app }
@@ -842,6 +849,14 @@ function Read-Journal {
     if (-not $readPath) { return $null }
     try {
         $journal = Get-Content -LiteralPath $readPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $journal -or $null -eq $journal.vars) {
+            # A damaged record means "a variable was changed and cannot be
+            # restored". Removing it stops every later call from replaying it,
+            # but the warning must stay visible.
+            Warn ('the pending system-variable journal has no variables and was removed: ' + $readPath)
+            Remove-StateFile $readPath
+            return $null
+        }
         $script:JournalLoadedPath = $readPath
         return $journal
     } catch {
@@ -863,7 +878,18 @@ function Write-Journal {
         savedAt      = (Get-Date).ToString('o')
         vars         = $Vars
     }
-    $payload | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $script:JournalPath -Encoding UTF8
+    # Write to a temporary file and move it into place: a watchdog kill in the
+    # middle of Set-Content used to leave a truncated journal that could never be
+    # restored. A failed journal write throws, which aborts the caller BEFORE any
+    # variable is changed (fail-closed).
+    $tempPath = $script:JournalPath + '.tmp'
+    try {
+        $payload | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tempPath -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tempPath -Destination $script:JournalPath -Force -ErrorAction Stop
+    } catch {
+        try { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue } catch { }
+        throw ('could not write the system-variable journal (' + $script:JournalPath + '): ' + $_.Exception.Message)
+    }
 }
 
 function Clear-Journal {
@@ -1069,6 +1095,51 @@ function Clear-RecoverMarker {
     Remove-StateFile $script:RecoverMarkerPath
 }
 
+function Get-StaleRecoverMarkerReason {
+    # A marker only describes the AutoCAD instance that was running when the call
+    # was killed. After an AutoCAD restart (or when the marker is older than ten
+    # minutes) it no longer proves that today's prompt belongs to that call, and
+    # blind Esc presses would land in a fresh session and could cancel the user's
+    # own command. Returns '' when the marker is still trustworthy.
+    param($App)
+    $files = @(Get-RecoverMarkerFiles)
+    if ($files.Count -eq 0) { return '' }
+    $newest = $null
+    foreach ($file in $files) {
+        if ($null -eq $newest -or $file.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc) { $newest = $file }
+    }
+    if ($null -eq $newest) { return '' }
+    $recordedAt = $null
+    try {
+        $record = Get-Content -LiteralPath $newest.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+        $atText = ''
+        try { $atText = [string]$record.at } catch { $atText = '' }
+        if ($atText) {
+            $parsed = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($atText, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+                $recordedAt = $parsed.UtcDateTime
+            }
+        }
+    } catch { $recordedAt = $null }
+    if ($null -eq $recordedAt) {
+        if ($newest.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-10)) {
+            return 'the recover marker is older than 10 minutes and carries no readable timestamp'
+        }
+        return ''
+    }
+    $ageMinutes = ([DateTime]::UtcNow - $recordedAt).TotalMinutes
+    if ($ageMinutes -gt 10) { return ('the recover marker is ' + [int]$ageMinutes + ' minutes old') }
+    $processInfo = Get-AcadAutomationProcess -App $App
+    $startedAt = $null
+    if ($null -ne $processInfo.Proc) {
+        try { $startedAt = $processInfo.Proc.StartTime.ToUniversalTime() } catch { $startedAt = $null }
+    }
+    if ($null -ne $startedAt -and $startedAt -gt $recordedAt.AddSeconds(5)) {
+        return ('AutoCAD was restarted after the marker was written (process started ' + $startedAt.ToString('o') + ', marker written ' + $recordedAt.ToString('o') + ')')
+    }
+    return ''
+}
+
 function Invoke-AutoRecovery {
     param($App)
     if (-not (Test-RecoverMarker)) { return $null }
@@ -1077,6 +1148,20 @@ function Invoke-AutoRecovery {
     if ($null -ne $state -and [int]$state -eq 0) {
         Clear-RecoverMarker
         return [ordered]@{ attempted = $false; recovered = $true; note = 'AutoCAD was already idle; recover marker cleared.' }
+    }
+    # A marker written by a previous AutoCAD session must not make this call
+    # press Esc into a fresh session (see Get-StaleRecoverMarkerReason). Checked
+    # after the cheap idle probe so a healthy instance pays no extra cost.
+    $staleReason = Get-StaleRecoverMarkerReason -App $App
+    if ($staleReason) {
+        Clear-RecoverMarker
+        Warn ('a stale recover marker was cleared without pressing any key: ' + $staleReason + '. If AutoCAD is really waiting at a prompt, call cad_connect with recover=true.')
+        return [ordered]@{
+            attempted = $false
+            recovered = $true
+            stale     = $true
+            note      = ('stale recover marker cleared without pressing keys: ' + $staleReason)
+        }
     }
     # Esc clears a command prompt; Enter is only added for a real modal dialog
     # (the helper detects the #32770 dialog class itself).
@@ -1437,6 +1522,13 @@ function Restore-SecureLoadJournal {
     try {
         $record = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
         $value = [int]$record.value
+        # SECURELOAD only accepts 0..2; a tampered/corrupt record must not be
+        # echoed into SetVariable, and it must not be retried forever either.
+        if ($value -lt 0 -or $value -gt 2) {
+            Warn ('the pending SECURELOAD journal holds an invalid value (' + $value + ') and was removed without changing SECURELOAD: ' + $journal)
+            Remove-StateFile $journal
+            return
+        }
         $doc = $null
         try { $doc = $App.ActiveDocument } catch { $doc = $null }
         if ($null -eq $doc) { return }
@@ -1496,7 +1588,12 @@ function Invoke-LispCode {
         $currentSecureLoad = [int](Com -TimeoutMs 3000 -Block { $Document.GetVariable('SECURELOAD') }).Value
         $journalRecord = [ordered]@{ value = $currentSecureLoad; at = (Get-Date).ToUniversalTime().ToString('o') }
         [System.IO.File]::WriteAllText($script:SecureLoadJournalPath, (ConvertTo-Json $journalRecord -Compress), $script:Utf8)
-    } catch { }
+    } catch {
+        # The call still lowers SECURELOAD (the LISP restores it on the normal
+        # path), but an interruption would leave it at 0 with no record. Say so
+        # instead of hiding the gap behind an empty catch.
+        Warn ('could not journal SECURELOAD before lowering it; if this call is interrupted SECURELOAD may stay 0: ' + $_.Exception.Message)
+    }
 
     try {
         $null = Com -TimeoutMs 5000 -Block { $Document.SendCommand($expression + [string][char]13) }
@@ -2507,11 +2604,23 @@ function Get-HandlesBoundingBoxes {
 # ----------------------------------------------------------------- operations
 
 function Op-Ping($app) {
-    return [ordered]@{
+    $data = [ordered]@{
         connected  = $true
         appVersion = [string](Com { $app.Version }).Value
-        document   = [string](Com { $app.ActiveDocument.Name }).Value
+        document   = $null
     }
+    # AutoCAD can be running with no drawing open; the old direct probe threw
+    # from this line and made a healthy instance look unreachable. Reading
+    # ActiveDocument can also yield an empty name instead of throwing, so the
+    # document count decides whether a drawing is really open (the integration
+    # test asserts document === null in that case).
+    $documentName = ''
+    try { $documentName = [string](Com { $app.ActiveDocument.Name }).Value } catch { $documentName = '' }
+    $documentCount = 0
+    try { $documentCount = [int](Com { $app.Documents.Count }).Value } catch { $documentCount = 0 }
+    if ($documentName -and $documentCount -gt 0) { $data.document = $documentName }
+    $data.documentCount = $documentCount
+    return $data
 }
 
 function Op-Environment {
@@ -2639,7 +2748,6 @@ function Op-Environment {
 }
 
 function Op-Status($app) {
-    $doc = Get-AcadDocument -App $app
     $data = [ordered]@{}
     $data.connected = $true
     $data.appVersion = [string](Com { $app.Version }).Value
@@ -2648,6 +2756,22 @@ function Op-Status($app) {
     $data.processes = @(Get-Process -Name acad -ErrorAction SilentlyContinue | ForEach-Object {
             [ordered]@{ id = $_.Id; title = $_.MainWindowTitle }
         })
+    # A running AutoCAD with no drawing open is connected, not offline: the old
+    # code waited 15 s inside Get-AcadDocument and then failed the whole call.
+    # Only a confirmed zero takes the early path; an unreadable count falls back
+    # to the old Get-AcadDocument behaviour (which retries COM errors).
+    $documentCount = -1
+    try { $documentCount = [int](Com { $app.Documents.Count }).Value } catch { $documentCount = -1 }
+    if ($documentCount -eq 0) {
+        $data.document = $null
+        $data.documents = @()
+        $data.variables = [ordered]@{}
+        $data.plot = [ordered]@{ config = ''; media = @() }
+        $data.note = 'AutoCAD is connected but no drawing is open'
+        Warn 'AutoCAD is running but has no drawing open: status reports connected=true with document=null. Run cad_file action=new (or open a drawing) before using the drawing tools.'
+        return $data
+    }
+    $doc = Get-AcadDocument -App $app
     $document = [ordered]@{}
     $document.name = [string](Com { $doc.Name }).Value
     $document.path = [string](Com { $doc.FullName }).Value
@@ -2787,9 +2911,27 @@ function Op-TemplateDir($app) {
     }
 }
 
+function Remove-MTextFormatCodes([string]$Text) {
+    # MTEXT stores formatting codes in the raw text (\fFont|...;, \H2.5x;,
+    # \P line breaks, {} groups). A contains search must not see them: font names
+    # produced false hits, and a code in the middle produced false misses.
+    if (-not $Text) { return '' }
+    $clean = [regex]::Replace($Text, '\\[A-Za-z][^;]*;', '')
+    $clean = $clean -replace '\\P', ' ' -replace '\\~', ' '
+    return $clean
+}
+
 function Op-Query($app, $a) {
     $doc = Get-AcadDocument -App $app
     $what = ([string]$a.what).ToLowerInvariant()
+    # refresh=true bypasses the worker's own entity-dump cache (the host keeps a
+    # separate result cache). Without this a dump could keep describing a drawing
+    # changed by an external editor or by a raw cad_lisp call.
+    $forceRefresh = $false
+    if ($null -ne $a.refresh) {
+        $refreshValue = ConvertTo-BoolStrict -Value $a.refresh -Label 'refresh'
+        if ($null -ne $refreshValue) { $forceRefresh = [bool]$refreshValue }
+    }
     $data = [ordered]@{ what = $what }
     switch ($what) {
         'layers' {
@@ -2870,7 +3012,7 @@ function Op-Query($app, $a) {
         }
         'text' {
             $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
-            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName -Refresh:$forceRefresh
             $rows = $dump.Rows
             $needle = ([string]$a.contains).ToLowerInvariant()
             $limit = 50
@@ -2891,7 +3033,12 @@ function Op-Query($app, $a) {
                 # the one consumer that wants them (title blocks, part lists).
                 if ($type -ne 'TEXT' -and $type -ne 'MTEXT' -and $type -ne 'ATTDEF' -and $type -ne 'ATTRIB') { continue }
                 $text = [string]$row[15]
-                if ($needle -and -not $text.ToLowerInvariant().Contains($needle)) { continue }
+                if ($needle) {
+                    # MTEXT formatting codes are stripped for the comparison only;
+                    # the returned row keeps the stored raw text.
+                    $matchText = Remove-MTextFormatCodes $text
+                    if (-not $matchText.ToLowerInvariant().Contains($needle)) { continue }
+                }
                 $matched += 1
                 if ($matched -le $offset) { continue }
                 if ($hits.Count -ge $limit) { $truncated = $true; break }
@@ -2906,6 +3053,10 @@ function Op-Query($app, $a) {
             }
             $data.matches = $hits
             $data.count = $hits.Count
+            # contains is matched against the visible text (MTEXT formatting codes
+            # stripped), while the text field returns the stored raw value.
+            $data.containsMatchesVisibleText = $true
+            $data.textIsRaw = $true
             $data.offset = $offset
             $data.limit = $limit
             $data.truncated = $truncated
@@ -2915,7 +3066,7 @@ function Op-Query($app, $a) {
         'entities' {
             $queryClock = [System.Diagnostics.Stopwatch]::StartNew()
             $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
-            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName -Refresh:$forceRefresh
             $dumpMs = [int]$queryClock.ElapsedMilliseconds
             $rows = $dump.Rows
             $attributeCount = 0
@@ -3100,7 +3251,7 @@ function Op-Query($app, $a) {
         }
         'count' {
             $layoutName = Resolve-EntityDumpLayout -Document $doc -Layout $a.layout
-            $dump = Get-EntityDump -Document $doc -Layout $layoutName
+            $dump = Get-EntityDump -Document $doc -Layout $layoutName -Refresh:$forceRefresh
             $rows = $dump.Rows
             $attributeCount = 0
             try { $attributeCount = [int]$dump.AttributeCount } catch { $attributeCount = 0 }
@@ -3304,23 +3455,28 @@ function Op-Command($app, $a) {
         }
 
         if ($a.variables) {
+            # Two passes on purpose: read every original value and journal them
+            # BEFORE the first SetVariable. The old single pass changed a variable
+            # right after reading it, so a watcher kill in the middle of the loop
+            # left already-changed variables with no restore record.
             $pending = [ordered]@{}
+            $updates = [ordered]@{}
             foreach ($p in $a.variables.PSObject.Properties) {
                 try {
                     $oldValue = (Com -TimeoutMs 4000 -Block { $doc.GetVariable($p.Name) }).Value
                     $restore[$p.Name] = $oldValue
                     $pending[$p.Name] = $oldValue
-                    $null = $doc.SetVariable($p.Name, $p.Value)
+                    $updates[$p.Name] = $p.Value
                 } catch { Warn ("variable $($p.Name): " + $_.Exception.Message) }
             }
-            # Journal before changing anything: if the host watchdog kills this
-            # process mid-command the finally block never runs, and the next call
-            # restores these values from the journal instead.
             if ($pending.Count -gt 0) {
                 $journalName = [string]$doc.Name
                 $journalFull = ''
                 try { $journalFull = [string](Com -TimeoutMs 4000 -Block { $doc.FullName }).Value } catch { $journalFull = '' }
                 Write-Journal -DocumentName $journalName -DocumentFullName $journalFull -Vars $pending
+            }
+            foreach ($name in $updates.Keys) {
+                try { $null = $doc.SetVariable($name, $updates[$name]) } catch { Warn ("variable $($name): " + $_.Exception.Message) }
             }
         }
 
@@ -3560,6 +3716,16 @@ function Op-File($app, $a) {
                 foreach ($stale in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-plot-*.pdf' -File -ErrorAction SilentlyContinue)) {
                     if ($stale.LastWriteTime -lt (Get-Date).AddMinutes(-10)) { Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction SilentlyContinue }
                     if ($staleSw.ElapsedMilliseconds -gt 800) { break }
+                }
+            } catch { }
+            # A killed worker can leave the temporary drawing copy behind; sweep
+            # the folders this plugin created in %TEMP% (older than 10 minutes) on
+            # every export so aborted exports cannot grow without bound.
+            $copySweepSw = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                foreach ($staleDir in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-export-*' -Directory -ErrorAction SilentlyContinue)) {
+                    if ($staleDir.LastWriteTime -lt (Get-Date).AddMinutes(-10)) { Remove-Item -LiteralPath $staleDir.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+                    if ($copySweepSw.ElapsedMilliseconds -gt 800) { break }
                 }
             } catch { }
             $wantPreviewPng = $false
@@ -3887,6 +4053,11 @@ function Op-File($app, $a) {
                         while ($closeSw.ElapsedMilliseconds -lt 8000 -and (Test-Path -LiteralPath $copyPath)) {
                             try { Remove-Item -LiteralPath $copyPath -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 250 }
                         }
+                        if (Test-Path -LiteralPath $copyPath) {
+                            # Name the leftover file: it may sit next to the user's
+                            # own drawings and is safe to delete manually.
+                            Warn ('could not remove the temporary plot copy ' + $copyPath + '; it is safe to delete it manually')
+                        }
                     }
                     if ($copyIsTempDir -and $copyDir -and (Test-Path -LiteralPath $copyDir)) {
                         try { Remove-Item -LiteralPath $copyDir -Recurse -Force -ErrorAction Stop }
@@ -4033,17 +4204,41 @@ function Op-File($app, $a) {
 
             if ($targetPath) {
                 $wanted = [System.IO.Path]::GetFullPath($targetPath)
-                $dc = [int](Com { $app.Documents.Count }).Value
-                for ($i = 0; $i -lt $dc; $i++) {
-                    $candidate = (Com { $app.Documents.Item($i) }).Value
-                    $candidatePath = [string](Com { $candidate.FullName }).Value
-                    $candidateName = [string](Com { $candidate.Name }).Value
-                    if (($candidatePath -and $candidatePath.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) -or $candidateName -eq $targetPath) {
-                        $result = & $closeOne $candidate $candidateName
-                        return [ordered]@{ action = 'close'; name = $candidateName; path = $candidatePath; discarded = $discard; backup = $result.backup }
+                # AutoCAD can need a moment to publish a document that another op
+                # just opened (the Documents collection is briefly inconsistent
+                # right after Open/activate, which showed up as an intermittent
+                # "no open drawing matches" failure in the integration test), so
+                # retry briefly and list the open drawings in the error.
+                $found = $null
+                $foundName = ''
+                $foundPath = ''
+                $openPaths = @()
+                for ($attempt = 0; $attempt -lt 10 -and $null -eq $found; $attempt++) {
+                    $openPaths = @()
+                    $dc = [int](Com { $app.Documents.Count }).Value
+                    for ($i = 0; $i -lt $dc; $i++) {
+                        $candidate = (Com { $app.Documents.Item($i) }).Value
+                        $candidatePath = ''
+                        try { $candidatePath = [string](Com { $candidate.FullName }).Value } catch { $candidatePath = '' }
+                        $candidateName = ''
+                        try { $candidateName = [string](Com { $candidate.Name }).Value } catch { $candidateName = '' }
+                        if ($candidatePath) { $openPaths += $candidatePath }
+                        if (($candidatePath -and $candidatePath.Equals($wanted, [System.StringComparison]::OrdinalIgnoreCase)) -or ($candidateName -and $candidateName -eq $targetPath)) {
+                            $found = $candidate
+                            $foundName = $candidateName
+                            $foundPath = $candidatePath
+                            break
+                        }
                     }
+                    if ($null -eq $found) { Start-Sleep -Milliseconds 200 }
                 }
-                throw "no open drawing matches '$targetPath' (use cad_file action=list to see the open drawings)"
+                if ($null -ne $found) {
+                    $result = & $closeOne $found $foundName
+                    return [ordered]@{ action = 'close'; name = $foundName; path = $foundPath; discarded = $discard; backup = $result.backup }
+                }
+                $openText = 'none'
+                if ($openPaths.Count -gt 0) { $openText = ($openPaths -join '; ') }
+                throw "no open drawing matches '$targetPath' after retrying for 2 s (open drawings: $openText). Use cad_file action=list to see the open drawings."
             }
 
             if ($closeAll) {
@@ -4125,7 +4320,14 @@ function Op-File($app, $a) {
                 $remaining = 0
                 try { $remaining = [int](Com { $space.Count }).Value } catch { }
                 $saved = $false
-                if ($save) {
+                $partial = ($failed -gt 0)
+                $saveSkipped = ''
+                if ($save -and $partial) {
+                    # A half-cleared drawing must never be written to disk: report
+                    # the surviving entities instead of a save that looks complete.
+                    $saveSkipped = ('save skipped: ' + $failed + ' entit(y/ies) could not be deleted, so the file on disk was left unchanged (partial clear)')
+                    Warn ('clear: ' + $saveSkipped)
+                } elseif ($save) {
                     $full = ''
                     try { $full = [string](Com { $doc.FullName }).Value } catch { }
                     if (-not $full -or -not (Test-Path -LiteralPath $full)) {
@@ -4136,13 +4338,15 @@ function Op-File($app, $a) {
                     }
                 }
                 return [ordered]@{
-                    action    = 'clear'
-                    layout    = $layoutName
-                    erased    = $erased
-                    failed    = $failed
-                    remaining = $remaining
-                    saved     = $saved
-                    backup    = $backup
+                    action      = 'clear'
+                    layout      = $layoutName
+                    erased      = $erased
+                    failed      = $failed
+                    remaining   = $remaining
+                    partial     = $partial
+                    saved       = $saved
+                    saveSkipped = $saveSkipped
+                    backup      = $backup
                 }
             } finally {
                 if ($null -ne $previousLayout) {
@@ -5393,7 +5597,20 @@ function Open-DocumentByPath {
         }
         Start-Sleep -Milliseconds 200
     }
-    if ($null -eq $doc) { $doc = Get-AcadDocument -App $App }
+    if ($null -eq $doc) {
+        # Never fall back to "whatever document happens to be active": callers
+        # plot/save/close the returned document, so the old fallback handed them
+        # the user's own drawing after a timeout. The active document is only
+        # accepted when it really is the file this helper was asked to open.
+        $fallback = $null
+        try { $fallback = $App.ActiveDocument } catch { $fallback = $null }
+        $fallbackPath = ''
+        if ($null -ne $fallback) { try { $fallbackPath = [string](Com { $fallback.FullName }).Value } catch { $fallbackPath = '' } }
+        if ($null -eq $fallback -or -not $fallbackPath -or -not $fallbackPath.Equals($full, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw ("AutoCAD did not open '" + $full + "' within " + [int]($TimeoutMs / 1000) + " s (a dialog may be open or the file is in use); the currently active drawing was NOT used instead")
+        }
+        $doc = $fallback
+    }
     return [pscustomobject]@{ Document = $doc; Opened = $true }
 }
 
@@ -7384,6 +7601,27 @@ function Op-Frame {
     if ($null -ne $a.marginRight) { $marginRight = ConvertTo-NumberStrict -Value $a.marginRight -Label 'marginRight' }
     if ($null -ne $a.marginTop) { $marginTop = ConvertTo-NumberStrict -Value $a.marginTop -Label 'marginTop' }
     if ($null -ne $a.marginBottom) { $marginBottom = ConvertTo-NumberStrict -Value $a.marginBottom -Label 'marginBottom' }
+    # Margins are validated before any line is generated: a negative margin used
+    # to flip the inner rectangle inside out, and margins wider than the sheet
+    # drew the frame outside the paper (or reported a misleading "too narrow").
+    foreach ($marginEntry in @(
+            [ordered]@{ name = 'marginLeft'; value = $marginLeft }
+            [ordered]@{ name = 'marginRight'; value = $marginRight }
+            [ordered]@{ name = 'marginTop'; value = $marginTop }
+            [ordered]@{ name = 'marginBottom'; value = $marginBottom }
+        )) {
+        if ($marginEntry.value -lt 0) { throw ($marginEntry.name + ' must not be negative (got ' + $marginEntry.value + ')') }
+    }
+    $innerWidthMm = $paperWidth - $marginLeft - $marginRight
+    $innerHeightMm = $paperHeight - $marginTop - $marginBottom
+    if ($innerWidthMm -le 0 -or $innerHeightMm -le 0) {
+        throw ('the margins exceed the ' + $paperKey + ' sheet: the inner frame would be ' + [math]::Round($innerWidthMm, 3) + ' x ' + [math]::Round($innerHeightMm, 3) + ' mm; reduce the margins')
+    }
+    $titleBlock = $true
+    if ($null -ne $a.titleBlock) { $titleBlock = ConvertTo-BoolStrict -Value $a.titleBlock -Label 'titleBlock' }
+    if ($titleBlock -and $innerWidthMm -lt 180) {
+        throw ('the margins leave only ' + [math]::Round($innerWidthMm, 3) + ' mm of inner width on the ' + $paperKey + ' sheet while a 180 mm title block is requested; marginLeft + marginRight must stay below ' + [math]::Round($paperWidth - 180, 3) + ' mm')
+    }
 
     $labels = [ordered]@{
         title = 'TITLE'; drawingNo = 'DWG NO.'; designer = 'DESIGN'; date = 'DATE'
@@ -7428,8 +7666,6 @@ function Op-Frame {
     & $addLine $innerRight $innerTop $innerLeft $innerTop 50
     & $addLine $innerLeft $innerTop $innerLeft $innerBottom 50
 
-    $titleBlock = $true
-    if ($null -ne $a.titleBlock) { $titleBlock = ConvertTo-BoolStrict -Value $a.titleBlock -Label 'titleBlock' }
     if ($titleBlock) {
         $blockWidth = 180.0
         $blockHeight = 56.0
@@ -7753,6 +7989,14 @@ function Op-Diff {
             Copy-Item -LiteralPath $item.path -Destination $copyPath -Force
             $opened = Open-DocumentByPath -App $App -Path $copyPath
             $doc = $opened.Document
+            # Only the temporary copy may be reviewed here: any other document
+            # (for example the active drawing after an open timeout) would compare
+            # two revisions of an unrelated file.
+            $openedPath = ''
+            try { $openedPath = [string](Com { $doc.FullName }).Value } catch { $openedPath = '' }
+            if (-not $openedPath -or -not $openedPath.Equals($copyPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ("could not open the temporary diff copy '" + $copyPath + "' (AutoCAD returned '" + $openedPath + "'); the comparison was aborted")
+            }
             $null = Com { $App.ActiveDocument = $doc }
             $null = Wait-ModelSpace -Document $doc -TimeoutMs 5000
             $docs[$item.key] = $doc
@@ -8454,7 +8698,16 @@ function Op-Rename {
         elseif ($property -eq 'Layers' -and $from -eq '0') { $status = 'invalid'; $detail = 'layer 0 cannot be renamed' }
         elseif (-not $to) { $status = 'invalid'; $detail = 'new name is empty' }
         elseif ($to -match $invalidPattern) { $status = 'invalid'; $detail = 'new name contains an AutoCAD-invalid character' }
-        elseif ($to -ieq $from) { $status = 'same'; $detail = 'unchanged' }
+        elseif ($to -ceq $from) { $status = 'same'; $detail = 'unchanged' }
+        elseif ($to -ieq $from) {
+            # Only the letter case differs. The old -ieq comparison reported this
+            # as 'same' and silently skipped the rename; AutoCAD decides whether
+            # the case-only rename works, with a temporary-name detour in the LISP
+            # below when the direct rename is refused.
+            $status = 'ok'
+            $detail = 'only the letter case changes'
+            $null = $targetSet.Add($to)
+        }
         elseif (-not $targetSet.Add($to)) { $status = 'duplicate-target'; $detail = 'another plan already uses this new name' }
         elseif ($sourceSet.Contains($to)) { $status = 'target-exists'; $detail = 'an object with the new name already exists (swaps/chains are not supported)' }
         $plans.Add([ordered]@{ from = $from; to = $to; status = $status; detail = $detail })
@@ -8483,7 +8736,11 @@ function Op-Rename {
             $pairText = ($validPairs | ForEach-Object {
                 $fromEscaped = ([string]$_.from).Replace('\', '\\').Replace('"', '\"')
                 $toEscaped = ([string]$_.to).Replace('\', '\\').Replace('"', '\"')
-                '(list "' + $fromEscaped + '" "' + $toEscaped + '")'
+                # Third element marks a case-only rename: the LISP retries it
+                # through a temporary name when AutoCAD refuses the direct rename.
+                $caseOnly = 'nil'
+                if ([string]$_.detail -eq 'only the letter case changes') { $caseOnly = 'T' }
+                '(list "' + $fromEscaped + '" "' + $toEscaped + '" ' + $caseOnly + ')'
             }) -join ' '
             $code = @"
 (progn
@@ -8496,6 +8753,14 @@ function Op-Rename {
       (setq *dsh-res* (strcat *dsh-res* (car *dsh-p*) "\tmissing\n"))
       (progn
         (setq *dsh-rr* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (cadr *dsh-p*))))
+        (if (and (vl-catch-all-error-p *dsh-rr*) (caddr *dsh-p*))
+          (progn
+            ;; Case-only rename refused because the old name is still taken;
+            ;; rename to a temporary name first, then to the requested case.
+            (setq *dsh-tmp* (strcat (car *dsh-p*) "_dsh_case_tmp"))
+            (setq *dsh-rt* (vl-catch-all-apply 'vla-put-name (list *dsh-it* *dsh-tmp*)))
+            (if (not (vl-catch-all-error-p *dsh-rt*))
+              (setq *dsh-rr* (vl-catch-all-apply 'vla-put-name (list *dsh-it* (cadr *dsh-p*)))))))
         (setq *dsh-res* (strcat *dsh-res* (car *dsh-p*) "\t"
           (if (vl-catch-all-error-p *dsh-rr*) (strcat "ERR " (vl-catch-all-error-message *dsh-rr*)) "ok") "\n")))))
   *dsh-res*)
@@ -8960,6 +9225,38 @@ function Get-FontKind {
     return 'unknown'
 }
 
+function Find-MappedFontReplacement {
+    param($Map, [string]$FontFile)
+    # Mapping keys are user supplied: "hztxt.shx", "HZTXT", "fonts/hztxt.shx" all
+    # name the same font file. The old code compared the key with the stored
+    # FontFile string only, so a differently written key was silently ignored.
+    if ($null -eq $Map -or $Map.Count -eq 0) { return $null }
+    $raw = ''
+    if ($null -ne $FontFile) { $raw = ([string]$FontFile).Trim() }
+    if (-not $raw) { return $null }
+    $variants = New-Object System.Collections.Generic.List[string]
+    $variants.Add($raw.ToLowerInvariant())
+    $base = [System.IO.Path]::GetFileName($raw)
+    if ($base) {
+        $lowerBase = $base.ToLowerInvariant()
+        if (-not $variants.Contains($lowerBase)) { $variants.Add($lowerBase) }
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($base)
+        if ($stem) {
+            $lowerStem = $stem.ToLowerInvariant()
+            foreach ($candidate in @($lowerStem, ($lowerStem + '.shx'), ($lowerStem + '.ttf'), ($lowerStem + '.ttc'), ($lowerStem + '.otf'))) {
+                if (-not $variants.Contains($candidate)) { $variants.Add($candidate) }
+            }
+        }
+    }
+    foreach ($variant in $variants) {
+        if ($Map.ContainsKey($variant)) {
+            $value = [string]$Map[$variant]
+            if ($value.Trim()) { return $value.Trim() }
+        }
+    }
+    return $null
+}
+
 function Op-Fonts {
     param($App, $a)
     $doc = Get-AcadDocument -App $App
@@ -9066,21 +9363,33 @@ function Op-Fonts {
             $fontMissing = -not (Find-FontPath -FontFile $fontFile -Search $search)
             $bigMissing = $bigFont.Trim() -and (-not (Find-FontPath -FontFile $bigFont -Search $search))
             $newFont = $null
+            $fontFromMapping = $false
             if ($fontMissing) {
-                $key = $fontFile.ToLowerInvariant()
-                if ($userMap.ContainsKey($key)) { $newFont = [string]$userMap[$key] }
+                $mappedFont = Find-MappedFontReplacement -Map $userMap -FontFile $fontFile
+                if ($mappedFont) { $fontFromMapping = $true; $newFont = $mappedFont }
                 elseif ([string]$entry.fontKind -eq 'ttf') { $newFont = $fallbackTtf }
                 else { $newFont = $fallbackShx }
-                if (-not $newFont) {
+                if ($newFont -and $fontFromMapping -and -not (Find-FontPath -FontFile $newFont -Search $search)) {
+                    # An explicit mapping that names a font this machine does not
+                    # have is reported instead of silently replaced by a fallback.
+                    $errors.Add([ordered]@{ style = [string]$entry.name; file = $fontFile; reason = ('the mapped replacement font is not installed: ' + $newFont) })
+                    $newFont = $null
+                }
+                if (-not $newFont -and -not $fontFromMapping) {
                     $errors.Add([ordered]@{ style = [string]$entry.name; file = $fontFile; reason = 'no replacement font file is installed' })
                 }
             }
             $newBig = $null
+            $bigFromMapping = $false
             if ($bigMissing) {
-                $key = $bigFont.ToLowerInvariant()
-                if ($userMap.ContainsKey($key)) { $newBig = [string]$userMap[$key] }
+                $mappedBig = Find-MappedFontReplacement -Map $userMap -FontFile $bigFont
+                if ($mappedBig) { $bigFromMapping = $true; $newBig = $mappedBig }
                 else { $newBig = $fallbackBig }
-                if (-not $newBig) {
+                if ($newBig -and $bigFromMapping -and -not (Find-FontPath -FontFile $newBig -Search $search)) {
+                    $errors.Add([ordered]@{ style = [string]$entry.name; file = $bigFont; reason = ('the mapped replacement big font is not installed: ' + $newBig) })
+                    $newBig = $null
+                }
+                if (-not $newBig -and -not $bigFromMapping) {
                     $errors.Add([ordered]@{ style = [string]$entry.name; file = $bigFont; reason = 'no replacement big font file is installed' })
                 }
             }
@@ -9734,6 +10043,22 @@ function Op-Hatch {
   (setq *dsh-h-oldscl* (getvar "HPSCALE"))
   (setq *dsh-h-oldang* (getvar "HPANG"))
   (setq *dsh-h-oldassoc* (getvar "HPASSOC"))
+  ;; The internal point arrives in WCS while -HATCH interprets its point in the
+  ;; current UCS, and with a paper layout active the hatch would land on the
+  ;; sheet instead of model space. Switch to model space for this command,
+  ;; translate the point and restore the previous tab afterwards.
+  (setq *dsh-h-oldtile* (getvar "TILEMODE"))
+  (setq *dsh-h-oldlay* (vla-get-activelayout *dsh-h-doc*))
+  (setq *dsh-h-spaceok* T)
+  (if (/= 1 *dsh-h-oldtile*)
+    (progn
+      (setq *dsh-h-sw* (vl-catch-all-apply (quote (lambda () (setvar "TILEMODE" 1)))))
+      (if (vl-catch-all-error-p *dsh-h-sw*)
+        (setq *dsh-h-spaceok* nil)
+        (progn
+          (setq *dsh-h-sw* (vl-catch-all-apply (quote (lambda () (vla-put-activelayout *dsh-h-doc* (vla-item (vla-get-layouts *dsh-h-doc*) "Model"))))))
+          (if (vl-catch-all-error-p *dsh-h-sw*) (setq *dsh-h-spaceok* nil))))))
+  (setq *dsh-h-pt* (trans (list __PX__ __PY__ 0.0) 0 1))
   (setq *dsh-h-seen* "|")
   (setq *dsh-h-ss0* (ssget "_X" (quote ((0 . "HATCH")))))
   (if *dsh-h-ss0*
@@ -9748,11 +10073,17 @@ function Op-Hatch {
   (setvar "HPSCALE" __SCALE__)
   (setvar "HPANG" __ANGLE__)
   (setvar "HPASSOC" 1)
-  (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (command "_.-HATCH" (list __PX__ __PY__ 0.0) "")))))
+  (if *dsh-h-spaceok*
+    (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (command "_.-HATCH" *dsh-h-pt* "")))))
+    (setq *dsh-h-r* (vl-catch-all-apply (quote (lambda () (error "could not switch AutoCAD to model space for the internal hatch point"))))))
   (setvar "HPNAME" *dsh-h-oldname*)
   (setvar "HPSCALE" *dsh-h-oldscl*)
   (setvar "HPANG" *dsh-h-oldang*)
   (setvar "HPASSOC" *dsh-h-oldassoc*)
+  (if (/= 1 *dsh-h-oldtile*)
+    (progn
+      (vl-catch-all-apply (quote (lambda () (vla-put-activelayout *dsh-h-doc* *dsh-h-oldlay*))))
+      (vl-catch-all-apply (quote (lambda () (setvar "TILEMODE" *dsh-h-oldtile*))))))
   (setq *dsh-h-out* "" *dsh-h-news* nil *dsh-h-modok* T)
   (setq *dsh-h-ss1* (ssget "_X" (quote ((0 . "HATCH")))))
   (if *dsh-h-ss1*
@@ -9900,6 +10231,9 @@ function Op-Hatch {
     try { $modelCount = [int](Com { $doc.ModelSpace.Count }).Value } catch { }
     return [ordered]@{
         mode            = $mode
+        # Both hatch modes create model-space hatches only; point mode switches
+        # to the Model tab for its single -HATCH command and restores it.
+        space           = 'Model'
         pattern         = $pattern
         solid           = $solid
         scale           = $scale
@@ -10746,10 +11080,24 @@ function Op-Standard {
                 } elseif ($currentFont -ine $expectedFont) {
                     try { $style.FontFile = $expectedFont } catch { $errors.Add('font: ' + $_.Exception.Message) }
                 }
-                if ($spec.bigFont -and $currentBig -ine [string]$spec.bigFont) {
-                    try { $style.BigFontFile = [string]$spec.bigFont } catch { $errors.Add('bigFont: ' + $_.Exception.Message) }
+                if ($spec.bigFont) {
+                    if ($currentBig -ine [string]$spec.bigFont) {
+                        try { $style.BigFontFile = [string]$spec.bigFont } catch { $errors.Add('bigFont: ' + $_.Exception.Message) }
+                    }
+                } elseif ($currentBig) {
+                    # The expected big font is empty, so a leftover big font has to
+                    # be cleared: without this, check reports a mismatch forever and
+                    # apply can never fix it (not idempotent).
+                    try { $style.BigFontFile = '' } catch { $errors.Add('bigFont: ' + $_.Exception.Message) }
                 }
-                $applied.Add([ordered]@{ kind = 'textstyle'; name = $spec.name; created = $created; errors = $errors.ToArray() })
+                $applied.Add([ordered]@{
+                        kind           = 'textstyle'
+                        name           = $spec.name
+                        created        = $created
+                        oldBig         = $currentBig
+                        expectedBig    = [string]$spec.bigFont
+                        errors         = $errors.ToArray()
+                    })
             } catch {
                 $applied.Add([ordered]@{ kind = 'textstyle'; name = $spec.name; created = $created; errors = @($_.Exception.Message) })
             }
@@ -10776,6 +11124,15 @@ function Op-Standard {
     $dimResult = $finalState.dimStyle
     $textStyleResults = $finalState.textStyles
     $overall = $finalState.overallOk
+    if ($action -eq 'apply' -and -not $overall) {
+        # A repeated apply must converge; when it does not, name the remaining
+        # mismatches instead of only returning overallOk=false.
+        $unconverged = @()
+        foreach ($layer in @($layerResults)) { if (-not $layer.ok) { $unconverged += ('layer ' + $layer.name) } }
+        if (-not $dimResult.ok) { $unconverged += ('dimstyle ' + $dimResult.name) }
+        foreach ($style in @($textStyleResults)) { if (-not $style.ok) { $unconverged += ('textstyle ' + $style.name) } }
+        Warn ('cad_standard apply did not converge on: ' + ($unconverged -join ', ') + '. The remaining values may be locked by a read-only object or rejected by this AutoCAD build; the check list above shows the mismatches.')
+    }
     return [ordered]@{
         action      = $action
         scale       = $scaleText
@@ -11429,10 +11786,25 @@ function Op-Xref {
             try {
                 $null = Invoke-XrefRepair -Document $doc -Name $name -NewPath $newPath
                 $stored = & $currentXrefPath $name
-                $want = $newPath.Replace('/', '\').ToLowerInvariant()
-                $got = ([string]$stored).Replace('/', '\').ToLowerInvariant()
-                if ($null -ne $stored -and $got -ne $want) {
-                    throw ('AutoCAD reported success but the stored path is still ' + [string]$stored)
+                # AutoCAD may store the path in its own normalized form (absolute,
+                # backslashes, relative or a different case). Compare the resolved
+                # absolute paths instead of the raw strings, and keep a textual
+                # difference as a warning only.
+                $baseDir = ''
+                if ($docPath) { try { $baseDir = [System.IO.Path]::GetDirectoryName([string]$docPath) } catch { $baseDir = '' } }
+                $wantAbs = $newPath
+                if (-not [System.IO.Path]::IsPathRooted($wantAbs) -and $baseDir) { $wantAbs = Join-Path $baseDir $wantAbs }
+                try { $wantAbs = [System.IO.Path]::GetFullPath($wantAbs) } catch { $wantAbs = $newPath }
+                $storedAbs = [string]$stored
+                if ($storedAbs) {
+                    if (-not [System.IO.Path]::IsPathRooted($storedAbs) -and $baseDir) { $storedAbs = Join-Path $baseDir $storedAbs }
+                    try { $storedAbs = [System.IO.Path]::GetFullPath($storedAbs) } catch { $storedAbs = [string]$stored }
+                }
+                if ($null -ne $stored -and -not $storedAbs.Equals($wantAbs, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw ('AutoCAD reported success but the stored path still points at ' + [string]$stored + ' instead of ' + $wantAbs)
+                }
+                if ($null -ne $stored -and -not ([string]$stored).Replace('/', '\').Equals($newPath.Replace('/', '\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Warn ('the xref path was stored in a normalized form: requested ' + $newPath + ', stored ' + [string]$stored)
                 }
                 $resolution = Resolve-XrefPath -Document $doc -Path $newPath -Detailed
                 $repaired.Add([ordered]@{
@@ -11807,9 +12179,10 @@ function Invoke-CadRequest {
             $script:AutoRecovered = $true
             if ($recovery.attempted) {
                 Warn 'an earlier call was aborted while AutoCAD was busy; pressed Esc automatically and recovered (CMDACTIVE=0).'
-            } else {
+            } elseif (-not $recovery.stale) {
                 Warn 'recover marker cleared: AutoCAD was already idle.'
             }
+            # A stale marker was already reported (with its reason) by Invoke-AutoRecovery.
         }
     }
     # A previous aborted call may have left system variables changed.
@@ -11931,6 +12304,32 @@ function Invoke-CadRequest {
         Exit-AcadLock
     }
 }
+
+# ------------------------------------------------------------ temp hygiene
+# A worker killed by the host watchdog never reaches its cleanup code, so entity
+# dumps, review scans and LISP scratch folders from an aborted call can stay in
+# %TEMP%. Sweep the ones older than ten minutes once per worker start.
+function Clear-StaleTempFiles {
+    $removed = 0
+    $staleBefore = (Get-Date).AddMinutes(-10)
+    try {
+        $files = @()
+        $files += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-dump-*.txt' -File -ErrorAction SilentlyContinue)
+        $files += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-review-*.txt' -File -ErrorAction SilentlyContinue)
+        foreach ($file in $files) {
+            if ($file.LastWriteTime -ge $staleBefore) { continue }
+            try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop; $removed += 1 } catch { }
+        }
+    } catch { }
+    try {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-lisp-*' -Directory -ErrorAction SilentlyContinue)) {
+            if ($dir.LastWriteTime -ge $staleBefore) { continue }
+            try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop; $removed += 1 } catch { }
+        }
+    } catch { }
+    return $removed
+}
+$null = Clear-StaleTempFiles
 
 if ($Server) {
     $serverIn = [Console]::OpenStandardInput()

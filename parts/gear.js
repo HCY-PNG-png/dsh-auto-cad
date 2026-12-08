@@ -20,6 +20,7 @@ import {
   polar,
   requirePositive,
   text,
+  toStrictNumber,
 } from './helpers.js'
 
 const TEETH_MIN = 6
@@ -87,11 +88,13 @@ export function buildGear(params = {}) {
   const moduleValue = requirePositive(params.module, '模数 module', 2)
   const rawTeeth = params.teeth === undefined || params.teeth === null || params.teeth === ''
     ? 20
-    : Number(params.teeth)
+    : toStrictNumber(params.teeth, '齿数 teeth')
   if (!Number.isInteger(rawTeeth) || rawTeeth < TEETH_MIN || rawTeeth > TEETH_MAX) {
     throw new Error(`齿数 teeth 必须是 ${TEETH_MIN}–${TEETH_MAX} 的整数，收到 ${JSON.stringify(params.teeth)}`)
   }
+  const pressureAngleProvided = params.pressureAngle !== undefined && params.pressureAngle !== null && params.pressureAngle !== ''
   const pressureAngle = optionalPositive(params.pressureAngle, '压力角 pressureAngle', 20)
+  const hubWidthProvided = params.hubWidth !== undefined && params.hubWidth !== null && params.hubWidth !== ''
   const bore = requirePositive(params.bore, '轴孔直径 bore', 10)
 
   const pitchDiameter = moduleValue * rawTeeth
@@ -170,12 +173,31 @@ export function buildGear(params = {}) {
 
   assertEntities(entities, 'gear')
 
+  // Disclose parameters/limits that the simplified drawing cannot reflect
+  // (audit low: z=101–120 used to drop the tooth form silently; pressureAngle /
+  // hubWidth were accepted and echoed but never drawn).
+  const warnings = []
+  if (!teethDrawn) {
+    warnings.push(
+      `齿数 z=${rawTeeth} 超过简化齿形绘制上限 ${TEETH_DRAW_LIMIT}：只画分度圆/齿顶圆/齿根圆，不画齿形（meta.teethDrawn=false）`,
+    )
+  }
+  if (pressureAngleProvided) {
+    warnings.push(`pressureAngle=${pressureAngle}° 只记录在 meta 中：简化齿形按固定齿顶/齿根比例绘制，不体现压力角`)
+  }
+  if (hubWidthProvided) {
+    warnings.push(`hubWidth=${hubWidth} mm 只记录在 meta 中：端视图不画轮毂宽度`)
+  }
+
   return {
     entities,
+    warnings,
     meta: {
       teeth: rawTeeth,
       module: moduleValue,
       pressureAngle,
+      pressureAngleApplied: false,
+      hubWidthApplied: false,
       pitchDiameter: round(pitchDiameter),
       addendumDiameter: round(addendumDiameter),
       dedendumDiameter: round(dedendumDiameter),

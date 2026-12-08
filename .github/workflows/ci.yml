@@ -49,9 +49,9 @@ jobs:
           }
       - name: Offline tests
         run: npm test
-      # The release helper is driven by scripts/test-release.mjs (pure/injected
-      # helpers only, no git/npm/network); run it explicitly until it is part of
-      # the test:offline chain in package.json.
+      # The release helper is covered by scripts/test-release.mjs (pure/injected
+      # helpers only, no git/npm/network). It is part of `npm test`; run it
+      # explicitly as well so a release-helper regression is named in the log.
       - name: Release helper unit tests
         run: node scripts/test-release.mjs
 

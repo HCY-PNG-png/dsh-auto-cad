@@ -9,7 +9,7 @@
  *    台阶竖线画相邻两段半径差（直径相同的相邻段不画）。
  */
 
-import { LAYERS, assertEntities, line, requirePositive, text } from './helpers.js'
+import { LAYERS, assertEntities, line, requirePositive, text, toStrictNumber } from './helpers.js'
 
 const MAX_SEGMENTS = 20
 const CENTER_OVERHANG = 5 // 中心线两端在轴身外各伸出的长度
@@ -38,7 +38,7 @@ function normalizeSegments(raw) {
 /** 倒角参数：缺省 1，0 表示不画，负数/非数报错。 */
 function normalizeChamfer(value) {
   if (value === undefined || value === null || value === '') return 1
-  const chamfer = Number(value)
+  const chamfer = toStrictNumber(value, '倒角 chamfer')
   if (!Number.isFinite(chamfer) || chamfer < 0) {
     throw new Error(`倒角 chamfer 必须是非负数（单位 mm），收到 ${JSON.stringify(value)}`)
   }
@@ -56,8 +56,11 @@ function clampChamfer(chamfer, diameter, length) {
 /**
  * 校验并规范化键槽数组：
  * [{segment:1 起段号, length, depth, offset?}]，offset 缺省时在段内居中。
+ *
+ * `effectiveBounds` 是每段扣除端部 45° 倒角后的有效起止（相对该段起点）：键槽
+ * 必须完整落在有效区间内，否则 THIN 线条会悬在倒角/端面之外（审计低优先）。
  */
-function normalizeKeyways(raw, segments) {
+function normalizeKeyways(raw, segments, effectiveBounds) {
   if (raw === undefined || raw === null) return []
   if (!Array.isArray(raw)) {
     throw new Error('键槽 keyways 必须是数组，例如 [{segment:1,length:20,depth:4}]')
@@ -65,27 +68,44 @@ function normalizeKeyways(raw, segments) {
   return raw.map((keyway, index) => {
     const name = `第 ${index + 1} 个键槽`
     if (!keyway || typeof keyway !== 'object') throw new Error(`${name} 缺少 segment/length/depth`)
-    const segmentNo = Number(keyway.segment)
+    const segmentNo = toStrictNumber(keyway.segment, `${name} 的 segment`)
     if (!Number.isInteger(segmentNo) || segmentNo < 1 || segmentNo > segments.length) {
       throw new Error(`${name} 的 segment 必须是 1–${segments.length} 的整数，收到 ${JSON.stringify(keyway.segment)}`)
     }
     const target = segments[segmentNo - 1]
+    const bounds = effectiveBounds[segmentNo - 1]
+    const usableLength = bounds.end - bounds.start
     const length = requirePositive(keyway.length, `${name} 长度 length`)
     const depth = requirePositive(keyway.depth, `${name} 深度 depth`)
     if (depth >= target.diameter / 2) {
       throw new Error(`${name} 深度 depth 必须小于该段轴半径 ${round(target.diameter / 2)} mm`)
     }
-    if (length > target.length) {
-      throw new Error(`${name} 长度 length 超过第 ${segmentNo} 段长度 ${target.length} mm`)
+    if (length > usableLength + 1e-9) {
+      throw new Error(
+        `${name} 长度 length ${round(length)} mm 超过第 ${segmentNo} 段有效长度 ${round(usableLength)} mm`
+        + '（段内已扣除端部 45° 倒角，键槽不能画在倒角/端面之外）',
+      )
     }
     const offset = keyway.offset === undefined || keyway.offset === null
-      ? (target.length - length) / 2
-      : Number(keyway.offset)
-    if (!Number.isFinite(offset) || offset < 0) {
+      ? bounds.start + (usableLength - length) / 2
+      : toStrictNumber(keyway.offset, `${name} 起点偏移 offset`)
+    if (!Number.isFinite(offset)) {
+      throw new Error(`${name} 起点偏移 offset 必须是有限数字，收到 ${JSON.stringify(keyway.offset)}`)
+    }
+    if (offset < 0) {
       throw new Error(`${name} 起点偏移 offset 必须是非负数（单位 mm），收到 ${JSON.stringify(keyway.offset)}`)
     }
-    if (offset + length > target.length + 1e-9) {
-      throw new Error(`${name} 起点偏移 + 长度超出第 ${segmentNo} 段长度 ${target.length} mm`)
+    if (offset < bounds.start - 1e-9) {
+      throw new Error(
+        `${name} 起点偏移 offset 落在第 ${segmentNo} 段端部倒角区：段内有效起点 ${round(bounds.start)} mm，`
+        + `收到 ${JSON.stringify(keyway.offset)}`,
+      )
+    }
+    if (offset + length > bounds.end + 1e-9) {
+      throw new Error(
+        `${name} 起点偏移 + 长度超出第 ${segmentNo} 段段内有效终点 ${round(bounds.end)} mm`
+        + '（段内已扣除端部 45° 倒角，键槽不能画在倒角/端面之外）',
+      )
     }
     return { segmentNo, length, depth, offset }
   })
@@ -118,7 +138,13 @@ export function buildShaft(params = {}) {
 
   const leftChamfer = clampChamfer(chamfer, segments[0].diameter, lengths[0])
   const rightChamfer = clampChamfer(chamfer, segments[lastIndex].diameter, lengths[lastIndex])
-  const keyways = normalizeKeyways(params.keyways, segments)
+  // 每段扣掉端部倒角后的有效起止（相对该段起点），键槽必须落在这里面
+  // （默认 offset 也按它居中）。
+  const effectiveBounds = segments.map((segment, index) => ({
+    start: index === 0 ? leftChamfer : 0,
+    end: segment.length - (index === lastIndex ? rightChamfer : 0),
+  }))
+  const keyways = normalizeKeyways(params.keyways, segments, effectiveBounds)
 
   // --- 几何 ---
   const entities = []
