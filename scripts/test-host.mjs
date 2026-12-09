@@ -3799,6 +3799,12 @@ try {
     check('A2 变更摘要: a nested call is not measured twice', __test.panelDeltaSampling('edit', {}, { panelDeltaActive: true }), false)
     check('A2 变更摘要: an undefined exec is measurable', __test.panelDeltaSampling('edit', {}, undefined), true)
     check('A2 变更摘要: the exec flag is usable for nesting', __test.panelDeltaSampling('edit', {}, { panelDeltaActive: false }), true)
+    // A call routed to a background drawing is never sampled: the probes would
+    // need two more document switches on the worker's flakiest path.
+    for (const [op, args] of [['edit', { action: 'delete', drawing: 'B.dwg' }], ['draw', { drawing: ' B.dwg ' }], ['clean', { drawing: 'B.dwg', dryRun: false }], ['snapshot_restore', { drawing: 'B.dwg', snapshot: 'a.dwg' }]]) {
+      check(`A2 变更摘要: a routed ${op} is not measured`, __test.panelDeltaSampling(op, args, exec), false)
+    }
+    check('A2 变更摘要: an empty drawing argument is not routed', __test.panelDeltaSampling('edit', { drawing: '   ' }, exec), true)
 
     // ---- Env escape hatch (large drawings can opt out).
     const previousNoDelta = process.env.DSH_AUTO_CAD_NO_PANEL_DELTA

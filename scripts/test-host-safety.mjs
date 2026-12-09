@@ -159,14 +159,8 @@ function Handle-Request($req) {
       $fixture.calls = [int]$fixture.calls + 1
       Save-CountFixture $countPath $fixture
       if ($fixture.failAfter -and $fixture.calls -ge 2) { return [ordered]@{ ok = $false; error = 'simulated counts failure' } }
-      $routed = [string]$a.drawing
-      if ($routed) {
-        $data.name = $routed
-        $data.path = 'C:\fake\' + $routed
-      } else {
-        $data.name = [string]$fixture.name
-        $data.path = [string]$fixture.path
-      }
+      $data.name = [string]$fixture.name
+      $data.path = [string]$fixture.path
       $data.counts = [ordered]@{
         entities = [int]$fixture.entities
         text = [int]$fixture.text
@@ -888,15 +882,14 @@ try {
     check('A2 变更摘要: a dry run keeps no delta', latestOperation().delta, undefined)
     check('A2 变更摘要: a dry run leaves the drawing untouched', JSON.parse(readFileSync(countFixturePath, 'utf8')).entities, 100)
 
-    // A routed write probes the routed drawing on both sides, so the numbers stay
-    // comparable even when the active drawing is another one.
+    // A routed write (args.drawing) is never sampled: the worker's document-switch
+    // path is its flakiest, and two more switches per call are not worth a delta.
     writeFixture()
     clearLog()
-    await runTool('cad_edit', { drawing: 'B.dwg', action: 'delete', handles: ['A2'] })
-    const routedProbes = deltaRequests()
-    check('A2 变更摘要: a routed write probes twice', routedProbes.length, 2)
-    check('A2 变更摘要: both probes name the routed drawing', routedProbes.every(item => item.args?.drawing === 'B.dwg'), true)
-    check('A2 变更摘要: a routed write records a delta', latestOperation().delta?.change?.entities, -1)
+    const routedResult = await runTool('cad_edit', { drawing: 'B.dwg', action: 'delete', handles: ['A2'] })
+    check('A2 变更摘要: a routed write still succeeds', routedResult.ok, true)
+    check('A2 变更摘要: a routed write sends no probe', deltaRequests().length, 0)
+    check('A2 变更摘要: a routed write keeps no delta', latestOperation().delta, undefined)
 
     // A probe failure (worker busy, no drawing, a LISP error) must never fail the
     // write itself, and must not be retried. When the before probe fails there is

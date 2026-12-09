@@ -1158,7 +1158,7 @@ checkTrue('invalidateDrawingCaches is callable', typeof __test.invalidateDrawing
 // selection-set filters), never on cad_diff and never as a new worker op or panel
 // route, so the route table and the dispatch table stay unchanged.
 checkTrue('host samples a drawing summary around write calls',
-  source.includes('function panelDeltaSampling') && source.includes('readPanelDeltaSummary(args, exec)') && source.includes('buildPanelDelta(before'))
+  source.includes('function panelDeltaSampling') && source.includes('readPanelDeltaSummary(exec)') && source.includes('buildPanelDelta(before'))
 checkTrue('the summary rides on the read-only fingerprint op',
   source.includes("callCadSilent('fingerprint', {") && source.includes('counts: true') && source.includes('PANEL_DELTA_READ_TIMEOUT_MS'))
 check('only the A2 sampler asks for fingerprint counts', (source.match(/counts: true/g) ?? []).length, 1)
@@ -1177,6 +1177,7 @@ checkTrue('large drawings can switch the summary off', source.includes("process.
 checkTrue('the measured write ops are an explicit allowlist',
   source.includes('const PANEL_DELTA_OPS = new Set([') && source.includes('const PANEL_DELTA_ACTION_RULES = {'))
 checkTrue('a document swap never produces a delta', source.includes('if (before.key !== after.key) return null'))
+checkTrue('a routed write is never sampled', source.includes('const routed = typeof args?.drawing === \'string\'') && source.includes('if (routed) return false'))
 checkTrue('panel renders the change summary chips',
   clientSource.includes('function deltaChips') && clientSource.includes('cadp-delta') && clientSource.includes('cadp-delta-zero'))
 checkTrue('the change summary stays neutral, never red/green',

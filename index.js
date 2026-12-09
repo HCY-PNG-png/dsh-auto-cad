@@ -1413,10 +1413,10 @@ async function callCad(op, args, exec, hardTimeoutMs) {
   const sampleDelta = panelDeltaSampling(op, args, exec)
   if (sampleDelta) enterPanelDeltaSampling(exec)
   try {
-    const before = sampleDelta ? await readPanelDeltaSummary(args, exec) : null
+    const before = sampleDelta ? await readPanelDeltaSummary(exec) : null
     try {
       const value = await runCadCall(op, args, exec, hardTimeoutMs, started)
-      const delta = before ? buildPanelDelta(before, await readPanelDeltaSummary(args, exec)) : null
+      const delta = before ? buildPanelDelta(before, await readPanelDeltaSummary(exec)) : null
       recordPanelOperation(op, args, true, Date.now() - started, value, null, exec, delta)
       return value
     } catch (failure) {
@@ -3671,12 +3671,18 @@ const PANEL_DELTA_OPS = new Set([
  * Deliberately excluded: plot/package/batch_plot/preview (they do not change the
  * model), `rename` (names do not move any counter), `file` (it can swap the
  * active drawing, so before and after would describe different documents) and
- * every read-only op. Routed calls (`args.drawing`) ARE sampled: both probes are
- * routed to the same drawing, so the numbers stay comparable.
+ * every read-only op.
+ * Calls routed to a background drawing (`args.drawing`) are excluded too: the
+ * probes would have to switch documents twice more per call on a path that is
+ * already the worker's flakiest (the same rotate/activate sequence that
+ * occasionally reports "no open drawing matches"), and a wrong delta is worse
+ * than no delta.
  */
 function panelDeltaSampling(op, args, exec) {
   if (process.env.DSH_AUTO_CAD_NO_PANEL_DELTA === '1') return false
   if (typeof op !== 'string' || !PANEL_DELTA_OPS.has(op)) return false
+  const routed = typeof args?.drawing === 'string' ? args.drawing.trim() : ''
+  if (routed) return false
   if (args?.dryRun === true) return false
   if (exec?.suppressPanelRecord === true) return false
   if (exec?.readOnlyProbe === true) return false
@@ -3723,14 +3729,13 @@ function panelDeltaSnapshot(value) {
   return { key: `${name}|${drawingPath}`, counts }
 }
 
-/** Read one drawing summary; a failure here must never fail the CAD call. */
-async function readPanelDeltaSummary(args, exec) {
+/**
+ * Read one drawing summary (the active drawing — routed calls are never sampled).
+ * A failure here must never fail the CAD call.
+ */
+async function readPanelDeltaSummary(exec) {
   try {
-    const drawing = typeof args?.drawing === 'string' ? args.drawing.trim() : ''
-    const value = await callCadSilent('fingerprint', {
-      counts: true,
-      ...(drawing ? { drawing } : {}),
-    }, exec, PANEL_DELTA_READ_TIMEOUT_MS)
+    const value = await callCadSilent('fingerprint', { counts: true }, exec, PANEL_DELTA_READ_TIMEOUT_MS)
     return panelDeltaSnapshot(value)
   } catch {
     return null

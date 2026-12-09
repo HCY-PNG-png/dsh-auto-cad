@@ -366,7 +366,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **四个计数器（图纸级）**：`图元`（所有空间合计，含纸布局）、`文字`（TEXT/MTEXT/ATTDEF，块属性 ATTRIB 不计）、`图层`、`块`（**块引用**即 INSERT 实例数，不是块定义数）。写操作**前后各读一次**，只显示**有变化**的计数器；前后都没动时显示一个弱化的「无变化」（改颜色、移动、改文字内容、改图层属性这类编辑本来就不改计数），从没测量的行（读操作、失败行）不显示 chip。
 - **怎么采**：复用**只读**的 `fingerprint` op 加 `counts:true`——一次 LISP 过程用原生选择集过滤数出四个值（不是 `cad_diff` 那样按句柄全量对比，也不是 `query count` 那条逐图元 dump 路径）。实测 5.33 万图元图纸：三条选择集计数 63 ms、单次探测约 0.18 s、一个写操作合计多约 0.36 s；几千图元的常规图纸每次写操作多约 0.15–0.3 s。设 `DSH_AUTO_CAD_NO_PANEL_DELTA=1` 可整体关闭（关闭后只是时间线不再有 Δ）。
 - **谁说**：显式白名单——`cad_draw`/`cad_frame`/`cad_hatch`/`cad_edit`/`cad_clean`/`cad_text`/`cad_batch_attr`/`cad_undo`/`cad_command`/`cad_lisp`/`cad_bom` 回写与写表/`cad_layer` 的 create|update|move/`cad_dim` 的非 list 动作/`cad_standard apply`/`cad_fonts {fix:true}`/`cad_xref` 的 bind|repair|pack/`cad_snapshot restore`/`cad_transaction rollback`。读操作、`dryRun` 预演、`cad_rename`（改名不动计数）、`cad_file`（可能换掉活动图纸）、`cad_pdf`/`cad_package`/`cad_batch_plot`（不改模型）以及交付体检的内部探测都不采样。
-- **降级规则**：摘要读不到（AutoCAD 忙、停在对话框、LISP 报错、没打开图纸）只是这一行没有 Δ，**不会让写操作失败**；只有成功调用才记 Δ；两次探测之间活动图纸变了（打开了另一个文档/LISP 切了文档）时**不显示 Δ**，不会写成「这张图少了 5000 个图元」。跨图纸写（`drawing` 参数路由到后台图纸）时两次探测都路由到同一张目标图，数字仍可比。
+- **降级规则**：摘要读不到（AutoCAD 忙、停在对话框、LISP 报错、没打开图纸）只是这一行没有 Δ，**不会让写操作失败**；只有成功调用才记 Δ；两次探测之间活动图纸变了（打开了另一个文档/LISP 切了文档）时**不显示 Δ**，不会写成「这张图少了 5000 个图元」。按 `drawing` 参数**路由到后台图纸**的写操作**不采样**（不给 Δ）：那类调用本来就要切活动文档，再叠加两次路由探测会放大 worker 既有的路由抖动，宁可没有数字也不冒险。
 - **不污染其它视图**：探测走宿主内部的静默通道（`callCadSilent`），不写操作时间线、不进调用统计、也不清空查询缓存；`/panel` 下发前会重新校验 `delta` 形状，畸形记录直接丢弃，payload 里不含任何路径。改 `index.js` 或 `cad-worker.ps1` 要重载插件，改 `client.js` 刷新页面即可。
 
 ## 批量重命名（`cad_rename`）
