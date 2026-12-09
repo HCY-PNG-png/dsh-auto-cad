@@ -217,17 +217,17 @@ check('compareVersions orders versions', __test.compareVersions([0, 36, 0], [0, 
 // A failed `git commit` must restore the bumped package.json from the index and
 // the working tree, otherwise the next run is blocked by a dirty tree.
 const restoreCalls = []
-__test.restoreVersionFiles(false, (...args) => { restoreCalls.push(args.join(' ')) })
+__test.restoreVersionFiles({ runGit: (...args) => { restoreCalls.push(args.join(' ')) } })
 check('rollback resets the staged package.json bump', restoreCalls[0], 'reset -q HEAD -- package.json')
 check('rollback restores the package.json working copy', restoreCalls[1], 'checkout -- package.json')
 check('rollback touches only package.json by default', restoreCalls.length, 2)
 
 const restoreReadmeCalls = []
-__test.restoreVersionFiles(true, (...args) => { restoreReadmeCalls.push(args.join(' ')) })
+__test.restoreVersionFiles({ readmeChanged: true, runGit: (...args) => { restoreReadmeCalls.push(args.join(' ')) } })
 check('rollback also restores README.md when it was synced', restoreReadmeCalls.join('|'), 'reset -q HEAD -- package.json|checkout -- package.json|reset -q HEAD -- README.md|checkout -- README.md')
 let rollbackQuiet = true
 try {
-  __test.restoreVersionFiles(true, () => { throw new Error('index.lock exists') })
+  __test.restoreVersionFiles({ readmeChanged: true, runGit: () => { throw new Error('index.lock exists') } })
 } catch {
   rollbackQuiet = false
 }
@@ -236,7 +236,11 @@ checkTrue('rollback is best effort when git itself fails', rollbackQuiet)
 // A release that also synced docs/architecture.html must roll that file back too
 // (P4.1: the appendix page carries version markers like README).
 const restoreArchCalls = []
-__test.restoreVersionFiles(true, (...args) => { restoreArchCalls.push(args.join(' ')) }, true)
+__test.restoreVersionFiles({
+  readmeChanged: true,
+  architectureChanged: true,
+  runGit: (...args) => { restoreArchCalls.push(args.join(' ')) },
+})
 check(
   'rollback also restores the architecture appendix when it was synced',
   restoreArchCalls.join('|'),

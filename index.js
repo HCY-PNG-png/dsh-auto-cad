@@ -8307,6 +8307,68 @@ function normalizePreviewTarget(rawPath) {
   return /\.png$/i.test(text) ? text : `${text}.png`
 }
 
+// --------------------------------------------------- plot style verdict (P5)
+// `cad_plot_style apply` used to fail as an exception as soon as one requested
+// Save() failed: the worker threw away the per-drawing results and a batch lost
+// the outcome of every drawing that did work. The worker now always answers with
+// the full result plus a `saveErrors` list, and this pure helper adds the verdict
+// the tool promises:
+//   - a worker that predates the top-level `saved` field is derived from files[];
+//   - `save:false` is intentional memory-only work and says so;
+//   - a requested save that did not land becomes a warning + actionable hint
+//     instead of silence (a typo/rejection must never look like success).
+// A warning the worker already emitted is detected by its wording (the worker is
+// ASCII-only, the host text is Chinese) so nothing is reported twice.
+const PLOT_STYLE_MEMORY_ONLY_RE = /内存|memory only/i
+const PLOT_STYLE_SAVE_FAILED_RE = /保存失败|saving .+ failed|could not save|failed to save/i
+
+function annotatePlotStyleResult(raw, options = {}) {
+  const value = raw && typeof raw === 'object' ? raw : {}
+  const action = String(options.action ?? value.action ?? '').trim().toLowerCase()
+  const dryRun = options.dryRun === true || value.dryRun === true
+  const files = Array.isArray(value.files) ? value.files : []
+  // Additive fallback (P4 H2): a worker that predates the `saved` field still
+  // reports it per file, so the tool always answers "did this really land on
+  // disk?" — the apply default for the active drawing is memory-only.
+  if (typeof value.saved !== 'boolean') {
+    value.saved = files.length > 0 && files.every(file => file?.saved === true)
+  }
+  if (action !== 'apply' || dryRun) return value
+  const warnings = Array.isArray(value.warnings)
+    ? value.warnings.filter(item => typeof item === 'string' && item.trim())
+    : []
+  const saveErrors = Array.isArray(value.saveErrors) ? value.saveErrors : []
+  // The worker reports a failed requested save both in saveErrors and as
+  // failures[stage=save]; accept either so an older result still classifies.
+  const saveFailures = saveErrors.length > 0
+    ? saveErrors
+    : (Array.isArray(value.failures) ? value.failures : [])
+      .filter(item => String(item?.stage ?? '') === 'save')
+  const alreadySaid = regex => warnings.some(text => regex.test(text))
+  if (value.saved === false && value.save === false) {
+    // Documented memory-only mode: never an error, but the caller must know the
+    // settings disappear when the drawing closes.
+    if (!alreadySaid(PLOT_STYLE_MEMORY_ONLY_RE)) {
+      warnings.push('save=false：打印样式只改了当前图纸的内存副本，关闭图纸或丢弃修改后会丢失；需要落盘请传 save:true 重新执行。')
+    }
+  } else if (value.saved === false) {
+    const targets = saveFailures.map(item => String(item?.target ?? '').trim()).filter(Boolean)
+    const where = targets.length > 0 ? `（${targets.join('；')}）` : ''
+    // One persistence notice is enough: an English worker warning ("saving ...
+    // failed" / "stay in memory only") already told the same story.
+    if (!alreadySaid(PLOT_STYLE_SAVE_FAILED_RE) && !alreadySaid(PLOT_STYLE_MEMORY_ONLY_RE)) {
+      warnings.push(saveFailures.length > 0
+        ? `请求保存但打印样式存盘失败${where}：改动只在内存里，关闭图纸或丢弃修改后会丢失。`
+        : `打印样式已改但图纸仍未存盘${where}：改动只在内存里，关闭图纸或丢弃修改后会丢失。`)
+    }
+    value.hint = saveFailures.length > 0
+      ? '先解决存盘问题（磁盘空间、只读文件、被其它程序占用的图纸）后重试，或传 save=false 只改内存并自行用 cad_file 保存；其它图纸的结果见 files/failures。'
+      : '图纸可能还没有保存过：先用 cad_file {action:"save_as"} 指定路径保存，再传 save:true 重试；其它图纸的结果见 files/failures。'
+  }
+  if (warnings.length > 0) value.warnings = warnings
+  return value
+}
+
 const tools = [
   {
     name: 'cad_connect',
@@ -11000,25 +11062,10 @@ const tools = [
       if (typeof args.save === 'boolean') request.save = args.save
       if (backupDir) request.backupDir = backupDir
       const value = await callCad('plot_style', request, exec)
-      // Additive fallback (P4 H2): a worker that predates the `saved` field still
-      // reports it per file, so the tool always answers "did this really land on
-      // disk?" — the apply default for the active drawing is memory-only.
-      if (action === 'apply' && dryRun !== true && typeof value.saved !== 'boolean') {
-        const files = Array.isArray(value.files) ? value.files : []
-        value.saved = files.length > 0 && files.every(file => file?.saved === true)
-      }
-      // Say it explicitly when save was not requested for the active drawing
-      // (the worker also warns; this host-side wording covers a worker that only
-      // reports files[].saved). No duplicate warning when either side already has
-      // a memory-only notice.
-      if (action === 'apply' && dryRun !== true && value.saved === false && value.save === false) {
-        const warnings = Array.isArray(value.warnings) ? value.warnings : []
-        if (!warnings.some(text => /内存|memory/i.test(String(text)))) {
-          warnings.push('save=false：打印样式只改了当前图纸的内存副本，关闭图纸或丢弃修改后会丢失；需要落盘请传 save:true 重新执行。')
-        }
-        value.warnings = warnings
-      }
-      return value
+      // The worker always answers now (a failed requested save used to throw and
+      // discard files/failures/leftOpen). `saved`/`saveErrors` are passed through
+      // untouched; this adds the host-side memory-only / save-failed verdict.
+      return annotatePlotStyleResult(value, { action, dryRun })
     },
   },
   {
@@ -12010,6 +12057,8 @@ export const __test = {
   daemonTimeoutMessage,
   bomWritebackFailures,
   bomRowsWritten,
+  // P5: plot-style save verdict (old-worker fallback, memory-only, save failed).
+  annotatePlotStyleResult,
   toolExecutionActive,
   // P1 host regressions (offline tests)
   buildPreviewMapping,
@@ -12163,8 +12212,9 @@ export const __test = {
   shouldShowPwsh7Notice,
   pwsh7NoticeDecision,
   // Appendix-document consistency checks (test-catalog): the counts advertised on
-  // docs/architecture.html must match the live catalog / route table.
-  panelRoutes: () => Object.keys(PANEL_ROUTES),
+  // docs/architecture.html must match the live catalog / route table. The route
+  // table is exposed once through panelRoutePaths() (test-host also registers
+  // those paths), so there is no second key-only copy to drift from it.
   outputRootName,
   taskSlug,
   ensureTask,

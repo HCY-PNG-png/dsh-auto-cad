@@ -707,3 +707,13 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - 附录 `docs/architecture.html` 的版本与工具数/路由数由离线测试自动校验。
 
 > 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.1 段落。
+
+## v0.38.4 行为变化速查（P5 收尾）
+
+- `cad_plot_style apply`：请求保存但没落盘时不再整条报错，而是返回 `saved:false` + 顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并保留 `files`/`leftOpen`/逐布局结果；宿主补中文 `hint`（`save=false` 与「请求保存但失败」的 hint 不同），worker 已用英文 warning 说明的场景按措辞去重、不再重复中文 warning。批量里其它图纸的结果不再丢失。
+- `cad_batch_attr` / `cad_text`：属性值或替换文本里含 `__OUT__` 这类字面量时**原样写入**（旧实现会把值里的 `__OUT__` 改写成行文件路径）。
+- `cad_batch_attr` / `cad_text` 的扫描/应用 LISP：中途出错统一返回 `ERR <消息>`，并保证行文件被关闭（不再有半截行文件或残留句柄；`close` 失败也按错误返回）。
+- `cad_batch_attr` / `cad_bom`：图纸里存在「没有任何属性的块实例」时不再整批失败（以前空属性 safearray 会让扫描报 `无效索引`）；这类实例按「没有属性」跳过（`cad_batch_attr` 扫描记 `EMPTY` 行），明细表照常输出。
+- `npm test` 新增静态护栏：worker 的 23 个 LISP here-string 模板（单引号 18 个 + 双引号 5 个）必须括号平衡且 ASCII-only，并校验用户数据槽位（2 个模板各 1 个 `__PAYLOAD__`）、行文件模板数量与「属性 safearray 转换都在 `vl-catch-all-apply` 内」；`docs/architecture.html` 里提到的源码文件（不限 `<code>` 包裹）必须存在。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.4 段落。

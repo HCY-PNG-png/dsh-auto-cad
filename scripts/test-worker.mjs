@@ -111,6 +111,35 @@ function assert(condition, message) {
   if (!condition) throw new Error(message)
 }
 
+/**
+ * Guard for LISP sources the integration test concatenates itself: a missing
+ * parenthesis is reported here with the source label instead of surfacing as
+ * AutoCAD's "mal-formed list" error, which says nothing about which fixture
+ * broke. Only used for fixture code, not for anything the worker generates.
+ */
+function assertLispBalanced(label, code) {
+  let depth = 0
+  let minimum = 0
+  let inString = false
+  for (let index = 0; index < code.length; index += 1) {
+    const char = code[index]
+    if (inString) {
+      if (char === '\\') { index += 1; continue }
+      if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') { inString = true; continue }
+    if (char === '(') depth += 1
+    else if (char === ')') {
+      depth -= 1
+      if (depth < minimum) minimum = depth
+    }
+  }
+  assert(depth === 0 && minimum === 0, `${label} LISP source is not parenthesised (depth ${depth}, min ${minimum})`)
+  assert(!inString, `${label} LISP source ends inside a string literal`)
+  return code
+}
+
 async function main() {
   console.log('1. connect/start AutoCAD')
   await request('connect', { start: true, visible: true }, 240000)
@@ -661,11 +690,11 @@ async function main() {
   } catch (error) {
     cleanSeedText = `LISP-ERROR: ${error.message}`
   }
-  // Get-SpaceEntityCount returns {model, paper}; older workers returned a number.
-  const entityCount = value => Number(value && typeof value === 'object' ? value.model : value)
   assert(cleanSeedText.startsWith('OK:'), `clean fixture failed: ${cleanSeedText.slice(0, 200)}`)
   const emptyTextCreated = Number(cleanSeedText.slice(3)) >= 1
+  const cleanDryBefore = Number((await request('query', { what: 'count' })).total)
   const cleanDry = await request('clean', { steps: ['duplicates', 'zero', 'text'], dryRun: true })
+  const cleanDryAfter = Number((await request('query', { what: 'count' })).total)
   const cleanDryRemoved = cleanDry.removed ?? {}
   assert(Number(cleanDryRemoved.duplicates ?? 0) >= 1, `clean dryRun found no duplicate: ${JSON.stringify(cleanDryRemoved)}`)
   assert(Number(cleanDryRemoved.zeroLength ?? 0) >= 1, `clean dryRun found no zero-length line: ${JSON.stringify(cleanDryRemoved)}`)
@@ -674,21 +703,23 @@ async function main() {
   } else {
     console.log('   (note: the empty TEXT fixture was not created on this build; empty-text count unchecked)')
   }
-  const cleanDryBefore = entityCount(cleanDry.entitiesBefore)
-  const cleanDryAfter = entityCount(cleanDry.entitiesAfter)
+  // The count is measured through cad_query (dump path) instead of the clean
+  // result's entitiesBefore/entitiesAfter: those are one COM ModelSpace.Count read
+  // taken right after the LISP scan, and a failed read comes back as 0 (the worker
+  // swallows the error), which used to look like "the dry run wiped the drawing".
   assert(cleanDryBefore === cleanDryAfter, `clean dryRun changed the entity count: ${cleanDryBefore} -> ${cleanDryAfter}`)
+  const cleanRunBefore = Number((await request('query', { what: 'count' })).total)
   const cleanRun = await request('clean', { steps: ['duplicates', 'zero', 'text'], dryRun: false, save: false })
+  const cleanRunAfter = Number((await request('query', { what: 'count' })).total)
   assert(
     Number(cleanRun.removed?.duplicates ?? 0) >= 1 && Number(cleanRun.removed?.zeroLength ?? 0) >= 1
       && (!emptyTextCreated || Number(cleanRun.removed?.emptyText ?? 0) >= 1),
     `clean did not remove all three kinds: ${JSON.stringify(cleanRun.removed)}`,
   )
   const expectedCleanRemovals = emptyTextCreated ? 3 : 2
-  const cleanBefore = entityCount(cleanRun.entitiesBefore)
-  const cleanAfter = entityCount(cleanRun.entitiesAfter)
   assert(
-    cleanAfter <= cleanBefore - expectedCleanRemovals,
-    `clean removed ${cleanBefore - cleanAfter} entities, expected at least ${expectedCleanRemovals}`,
+    cleanRunAfter <= cleanRunBefore - expectedCleanRemovals,
+    `clean removed ${cleanRunBefore - cleanRunAfter} entities, expected at least ${expectedCleanRemovals}`,
   )
   // Deleting must not shift a selection-set index onto another entity: exactly
   // one of the two identical lines survives and unrelated entities are untouched.
@@ -699,6 +730,43 @@ async function main() {
   assert(
     (cleanedEntities.entities ?? []).some(entity => String(entity.type) === 'AcDbText' && String(entity.text ?? '') === 'WORKER TEST'),
     'clean deleted an unrelated TEXT entity',
+  )
+
+  console.log('3s2. cad_clean only treats fully identical LWPOLYLINEs as duplicates (P5)')
+  // The duplicate key for a polyline is the joined vertex/bulge list; two closed
+  // polylines that differ in one vertex (or one bulge) must never collapse.
+  const polyCleanDrawn = await request('draw', {
+    entities: [
+      { type: 'polyline', points: [[600, 0], [640, 0], [640, 40], [600, 40]], closed: true, layer: 'THIN' },
+      { type: 'polyline', points: [[600, 0], [640, 0], [640, 40], [600, 40]], closed: true, layer: 'THIN' },
+      { type: 'polyline', points: [[600, 0], [640, 0], [640, 40], [610, 40]], closed: true, layer: 'THIN' },
+    ],
+  })
+  assert(
+    polyCleanDrawn.created && polyCleanDrawn.created.length === 3,
+    `polyline fixtures were not created: ${JSON.stringify(polyCleanDrawn.failed ?? polyCleanDrawn).slice(0, 400)}`,
+  )
+  const polyCleanHandles = polyCleanDrawn.created.map(item => String(item.handle))
+  const polyCleanDry = await request('clean', { steps: ['duplicates'], dryRun: true })
+  assert(
+    Number(polyCleanDry.removed?.duplicates ?? 0) >= 1,
+    `clean dryRun found no duplicate LWPOLYLINE: ${JSON.stringify(polyCleanDry.removed ?? {})}`,
+  )
+  const polyCleanRun = await request('clean', { steps: ['duplicates'], dryRun: false, save: false })
+  assert(
+    Number(polyCleanRun.removed?.duplicates ?? 0) >= 1,
+    `clean did not remove the duplicate LWPOLYLINE: ${JSON.stringify(polyCleanRun.removed ?? {})}`,
+  )
+  const polyAfterClean = await request('query', { what: 'entities', type: 'polyline', limit: 200 })
+  const polyAfterHandles = new Set((polyAfterClean.entities ?? []).map(entity => String(entity.handle)))
+  const identicalPolysLeft = polyCleanHandles.slice(0, 2).filter(handle => polyAfterHandles.has(handle))
+  assert(
+    identicalPolysLeft.length === 1,
+    `clean kept ${identicalPolysLeft.length} of the two identical polylines, expected exactly 1`,
+  )
+  assert(
+    polyAfterHandles.has(polyCleanHandles[2]),
+    'clean deleted the polyline whose vertices differ (duplicate key is not distinguishing vertices)',
   )
 
   console.log('3t. cad_standard measures the real dimension style values (P4 W12)')
@@ -713,10 +781,19 @@ async function main() {
   )
   let dimStyleBroken = false
   try {
+    // The fixture verifies its own effect: entmod can report success while the
+    // table record keeps the old value (and a missing 140 pair would make the
+    // subst a no-op). That used to turn "check notices a broken DIMTXT" into a
+    // nondeterministic failure whose empty mismatches list looks like a product
+    // regression; verify the record reads back 1.0 before asserting on it.
     const broken = await request('lisp', {
-      code: '(progn (setq d (tblobjname "DIMSTYLE" "GB")) (if d (progn (setq e (entget d)) (setq e (subst (cons 140 1.0) (assoc 140 e) e)) (if (entmod e) (progn (entupd d) "OK") "ENTMOD-FAILED")) "NO-GB-STYLE"))',
+      code: '(progn (setq d (tblobjname "DIMSTYLE" "GB")) (if d (progn (setq e (entget d)) (if (null (assoc 140 e)) "NO-140" (progn (setq e (subst (cons 140 1.0) (assoc 140 e) e)) (if (entmod e) (progn (entupd d) (strcat "OK:" (rtos (cdr (assoc 140 (entget d))) 2 6))) "ENTMOD-FAILED")))) "NO-GB-STYLE"))',
     })
-    dimStyleBroken = String(broken.result ?? '') === 'OK'
+    const brokenResult = String(broken.result ?? '')
+    dimStyleBroken = brokenResult.startsWith('OK:') && Math.abs(Number(brokenResult.slice(3)) - 1.0) <= 1e-6
+    if (!dimStyleBroken) {
+      console.log(`   (skipped: could not break the GB DIMTXT deterministically: ${brokenResult})`)
+    }
   } catch (error) {
     console.log(`   (note: could not modify the DIMSTYLE table entry: ${error.message})`)
   }
@@ -857,6 +934,173 @@ async function main() {
   const xrefList = await request('xref', { action: 'list' })
   assert(Array.isArray(xrefList.xrefs), `xref list returned no xrefs array: ${JSON.stringify(xrefList).slice(0, 300)}`)
   assert(xrefList.count === 0, `the test drawing should have no xrefs, got ${xrefList.count}`)
+  // The support-path branch (list resolvedVia='support-path') needs a reference
+  // file placed inside an AutoCAD support search path BEFORE the reference is
+  // created; repair/pack need an attached xref fixture that this suite does not
+  // build (the -XREF command prompt sequence differs per language/build). Moving
+  // fixture files into the real support paths is not something an integration
+  // test may do, so those scenarios stay on the manual smoke checklist instead of
+  // pretending to be covered here.
+  console.log('   (skipped: support-path list needs a DWG inside an AutoCAD support path; repair/pack need an attached xref fixture; see the manual smoke checklist)')
+
+  console.log('3z. cad_batch_attr scans and writes attributes back (P5, first IPC coverage)')
+  // First integration coverage of cad_batch_attr at all, and the direct check for
+  // the P5 LISP generator refactor: a value that is literally "__OUT__" must reach
+  // the drawing verbatim. The old generator replaced the placeholders after the
+  // user value was inserted, so "__OUT__" was rewritten into the row-file path.
+  const batchAttrValue = '__OUT__ __PAIRS__ __PAYLOAD__'
+  let batchAttrSeed = ''
+  const batchAttrSeedCode = '(progn'
+        + ' (setq *dsh-p5-ok* T)'
+        // entmake adds to the *current* space: pin the Model layout so an earlier
+        // step that left a paper layout active cannot put the fixture in paper
+        // space (cad_batch_attr only scans model space).
+        + ' (setq *dsh-p5-d* (vla-get-activedocument (vlax-get-acad-object)))'
+        + ' (setq *dsh-p5-lay* (vla-item (vla-get-layouts *dsh-p5-d*) "Model"))'
+        + ' (vla-put-activelayout *dsh-p5-d* *dsh-p5-lay*)'
+        // vla-put-mspace rejects :vlax-true on AutoCAD 2026 ("invalid mode");
+        // setting TILEMODE is the documented way to enter model space.
+        + ' (setvar "TILEMODE" 1)'
+        + ' (if (null (entmake (list (quote (0 . "BLOCK")) (quote (8 . "0")) (quote (2 . "P5ATTRBLK")) (quote (70 . 2)) (quote (10 0.0 0.0 0.0))))) (setq *dsh-p5-ok* nil))'
+        + ' (if (null (entmake (list (quote (0 . "ATTDEF")) (quote (8 . "0")) (quote (10 0.0 0.0 0.0)) (quote (40 . 3.0)) (quote (1 . "OLD")) (quote (2 . "P5TAG")) (quote (3 . "P5TAG")) (quote (70 . 0))))) (setq *dsh-p5-ok* nil))'
+        + ' (if (null (entmake (list (quote (0 . "ENDBLK")) (quote (8 . "0"))))) (setq *dsh-p5-ok* nil))'
+        + ' (if (null (entmake (list (quote (0 . "INSERT")) (quote (8 . "0")) (quote (66 . 1)) (quote (2 . "P5ATTRBLK")) (quote (10 300.0 -200.0 0.0))))) (setq *dsh-p5-ok* nil))'
+        + ' (if (null (entmake (list (quote (0 . "ATTRIB")) (quote (8 . "0")) (quote (10 300.0 -200.0 0.0)) (quote (40 . 3.0)) (quote (1 . "OLD")) (quote (2 . "P5TAG")) (quote (70 . 0))))) (setq *dsh-p5-ok* nil))'
+        + ' (if (null (entmake (list (quote (0 . "SEQEND")) (quote (8 . "0"))))) (setq *dsh-p5-ok* nil))'
+        // entmake returns nil instead of raising on an invalid group code / build
+        // difference, so every step is checked here: otherwise a rejected fixture
+        // would surface later as a misleading "batch_attr did not find the block".
+        + ' (if (not *dsh-p5-ok*)'
+        + '   "FAIL:entmake"'
+        + '   (progn'
+        + '     (setq *dsh-p5-ss* (ssget "_X" (quote ((0 . "INSERT") (2 . "P5ATTRBLK")))))'
+        + '     (if (or (null *dsh-p5-ss*) (/= 1 (sslength *dsh-p5-ss*)))'
+        + '       "FAIL:insert"'
+        + '       (progn'
+        + '         (setq *dsh-p5-o* (vlax-ename->vla-object (ssname *dsh-p5-ss* 0)))'
+        + '         (setq *dsh-p5-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-p5-o*)))'
+        + '         (if (vl-catch-all-error-p *dsh-p5-at*)'
+        + '           "FAIL:attributes"'
+        + '           (progn'
+        + '             (setq *dsh-p5-l* (vl-catch-all-apply (quote vlax-safearray->list) (list (vlax-variant-value *dsh-p5-at*))))'
+        + '             (if (or (vl-catch-all-error-p *dsh-p5-l*) (null *dsh-p5-l*)) "FAIL:attributes" "OK"))))))))'
+  try {
+    const seed = await request('lisp', {
+      code: assertLispBalanced('batch_attr fixture', batchAttrSeedCode),
+    }, 60000)
+    batchAttrSeed = String(seed.result ?? '')
+  } catch (error) {
+    batchAttrSeed = `LISP-ERROR: ${error.message}`
+  }
+  if (!batchAttrSeed.includes('OK')) {
+    console.log(`   (skipped: the attribute fixture could not be created on this build: ${batchAttrSeed.slice(0, 300)})`)
+  } else {
+    const attrScan = await request('batch_attr', {
+      paths: [tempDwg],
+      attributes: { P5TAG: 'FIRST' },
+      dryRun: true,
+    }, 180000)
+    const attrScanFile = (attrScan.files ?? [])[0] ?? {}
+    assert(
+      (attrScanFile.candidateBlocks ?? []).includes('P5ATTRBLK'),
+      `batch_attr dryRun did not find the fixture block: ${JSON.stringify(attrScan).slice(0, 500)}`,
+    )
+    const scannedChange = (attrScanFile.changes ?? []).find(item => String(item.tag).toUpperCase() === 'P5TAG')
+    assert(scannedChange, `batch_attr dryRun did not report the P5TAG change: ${JSON.stringify(attrScanFile.changes ?? []).slice(0, 300)}`)
+    assert(String(scannedChange.old) === 'OLD', `batch_attr dryRun read the old P5TAG value as ${JSON.stringify(scannedChange.old)}`)
+    const attrApplied = await request('batch_attr', {
+      paths: [tempDwg],
+      attributes: { P5TAG: batchAttrValue },
+      dryRun: false,
+    }, 180000)
+    const attrAppliedFile = (attrApplied.files ?? [])[0] ?? {}
+    const appliedRow = (attrAppliedFile.applied ?? []).find(item => String(item.tag).toUpperCase() === 'P5TAG')
+    assert(appliedRow && appliedRow.ok === true, `batch_attr write-back failed: ${JSON.stringify(attrApplied).slice(0, 500)}`)
+    const attrReadBack = await request('query', { what: 'text', contains: '__OUT__' })
+    const readBackRow = (attrReadBack.matches ?? []).find(row => String(row.text ?? '') === batchAttrValue)
+    assert(
+      readBackRow,
+      `batch_attr replaced placeholders inside the user value: ${JSON.stringify(attrReadBack.matches ?? []).slice(0, 500)}`,
+    )
+    // This step also fixed a pre-existing bug: every attribute-less INSERT made
+    // the attribute/BOM scans abort with "invalid index" (an empty safearray
+    // passed to vlax-safearray->list). The drawing holds both kinds of INSERT
+    // now, so a BOM extract must still return data instead of failing.
+    const bomAfterAttr = await request('bom', {}, 120000)
+    assert(Array.isArray(bomAfterAttr.blocks), `BOM extract returned no blocks array: ${JSON.stringify(bomAfterAttr).slice(0, 400)}`)
+    assert(
+      bomAfterAttr.blocks.length >= 1,
+      `BOM extract broke on an attribute-less INSERT (empty safearray): ${JSON.stringify(bomAfterAttr).slice(0, 400)}`,
+    )
+  }
+
+  console.log('3z2. cad_plot_style save=false reports a memory-only change (P5)')
+  // A requested save that failed used to throw in the worker and hide the
+  // per-drawing result. With save=false the call must always answer saved=false
+  // plus a memory-only warning while files[] stays visible.
+  const plotCatalog = await request('plot_style', { action: 'list' })
+  const plotBefore = await request('plot_style', { action: 'check', layouts: ['Model'] })
+  const plotBeforeFile = (plotBefore.files ?? [])[0] ?? {}
+  const plotBeforeLayout = (plotBeforeFile.layouts ?? [])[0] ?? {}
+  const currentPlotStyle = String(plotBeforeLayout.style ?? '')
+  const currentPlotMedia = String(plotBeforeLayout.canonicalMediaName ?? '')
+  const ctbStyles = (plotCatalog.styles?.ctb ?? []).map(String)
+  const stbStyles = (plotCatalog.styles?.stb ?? []).map(String)
+  const sameKindStyles = currentPlotStyle.toLowerCase().endsWith('.stb') ? stbStyles : ctbStyles
+  // Try the styles that match the drawing's plot style mode first, then "none";
+  // some builds reject every style table change (PSTYLEMODE mismatch).
+  const styleCandidates = [
+    ...sameKindStyles.filter(name => name.toLowerCase() !== currentPlotStyle.toLowerCase()),
+    ...(currentPlotStyle ? ['none'] : []),
+  ]
+  let memoryOnlyPlot = null
+  let plotChangeKind = ''
+  let lastPlotAttempt = null
+  for (const candidate of styleCandidates) {
+    const applied = await request('plot_style', { action: 'apply', style: candidate, layouts: ['Model'], save: false }, 180000)
+    lastPlotAttempt = applied
+    if ((applied.files ?? [])[0]?.changed === true) {
+      memoryOnlyPlot = applied
+      plotChangeKind = `style ${candidate}`
+      break
+    }
+  }
+  if (!memoryOnlyPlot) {
+    for (const paper of ['A4', 'A3', 'A2']) {
+      const applied = await request('plot_style', { action: 'apply', paper, layouts: ['Model'], save: false }, 180000)
+      lastPlotAttempt = applied
+      if ((applied.files ?? [])[0]?.changed === true) {
+        memoryOnlyPlot = applied
+        plotChangeKind = `paper ${paper}`
+        break
+      }
+    }
+  }
+  if (!memoryOnlyPlot) {
+    // Print what the worker actually answered: a silent skip cannot be told
+    // apart from a regression in the changed/saved computation otherwise.
+    console.log('   (skipped: this build accepted no plot style table or sheet change)')
+    console.log(`   (last attempt: ${JSON.stringify((lastPlotAttempt?.files ?? [])[0] ?? lastPlotAttempt ?? {}).slice(0, 500)})`)
+  } else {
+    assert(memoryOnlyPlot.save === false, `plot_style reported save=${JSON.stringify(memoryOnlyPlot.save)} for a save=false call (${plotChangeKind})`)
+    assert(memoryOnlyPlot.saved === false, `plot_style reported saved=${JSON.stringify(memoryOnlyPlot.saved)} for a memory-only change (${plotChangeKind})`)
+    assert((memoryOnlyPlot.files ?? [])[0]?.saved === false, `plot_style per-file saved was not false (${plotChangeKind})`)
+    const plotWarnings = (memoryOnlyPlot.warnings ?? []).join(' | ')
+    assert(
+      /内存|memory/i.test(plotWarnings),
+      `plot_style save=false did not warn that the change is memory-only (${plotChangeKind}): ${plotWarnings.slice(0, 400)}`,
+    )
+    // Put the original page setup back in memory so later steps see it unchanged.
+    try {
+      await request('plot_style', {
+        action: 'apply',
+        style: currentPlotStyle || 'none',
+        paper: currentPlotMedia || 'A4',
+        layouts: ['Model'],
+        save: false,
+      }, 180000)
+    } catch { /* best-effort restore of a throwaway drawing */ }
+  }
 
   console.log('4. transaction begin/rollback/commit')
   const beforeTx = (await request('query', { what: 'count' })).total

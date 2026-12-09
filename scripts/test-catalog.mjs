@@ -296,7 +296,7 @@ check('architecture version markers all exist', archVersions.length >= 4, true)
 check('every architecture version marker matches package.json', archVersions.every(version => version === packageJson.version), true)
 check('every architecture tool count matches the catalog', toolClaims.length >= 3 && toolClaims.every(value => value === tools.length), true)
 check('every architecture core count matches the core toolset', coreClaims.length >= 2 && coreClaims.every(value => value === coreNames.length), true)
-check('every architecture panel route count matches the route table', routeClaims.length >= 3 && routeClaims.every(value => value === __test.panelRoutes().length), true)
+check('every architecture panel route count matches the route table', routeClaims.length >= 3 && routeClaims.every(value => value === __test.panelRoutePaths().length), true)
 // Worker ops come from the dispatch switch itself (each case is
 // `'op' { $data = Op-Handler`); the looser regex tolerates reformatting and the
 // handler cross-check catches a case that was miscounted (P4.1 review M4).
@@ -311,16 +311,31 @@ check('every dispatched worker op has a handler function', missingHandlers.join(
 check('every architecture worker op count matches the dispatch table', opClaims.length >= 2 && opClaims.every(value => value === workerOpNames.length), true)
 // Every source file the page names must still exist: a renamed or removed file
 // in the map is exactly the "appendix drifted" failure this gate targets.
-const archFileRefs = [...new Set([...architecture.matchAll(/<code>([A-Za-z0-9_./-]+\.(?:js|mjs|ps1|lsp))<\/code>/g)].map(match => match[1]))]
+// The page writes file names in several ways (`<code>`, `<span>`, `<b>` or plain
+// text), so the scan is not limited to the `<code>` wrapper: a redesign that
+// dropped the wrapper used to leave the old check silently passing with 0 refs.
+// URL fragments are skipped so a future link such as ".../blob/main/index.js"
+// is not mistaken for a repository-relative path.
+const archRefPattern = /(?<![A-Za-z0-9_./-])([A-Za-z0-9_./-]+\.(?:js|mjs|ps1|lsp))(?![A-Za-z0-9_./-])/g
+const archFileRefs = [...new Set(
+  [...architecture.matchAll(archRefPattern)]
+    .filter(match => !match[1].startsWith('//') && architecture.slice(Math.max(0, match.index - 3), match.index) !== '://')
+    .map(match => match[1]),
+)]
 checkTrue('architecture names the main entry points', architecture.includes('index.js') && architecture.includes('cad-worker.ps1'))
 check('architecture lists several source files', archFileRefs.length >= 3, true)
+// `<code>`-wrapped refs are still counted separately so the documented shape of
+// the page is asserted even if future edits move the names into other tags.
+const archCodeRefs = [...new Set([...architecture.matchAll(/<code>([A-Za-z0-9_./-]+\.(?:js|mjs|ps1|lsp))<\/code>/g)].map(match => match[1]))]
+check('architecture keeps several code-wrapped source files', archCodeRefs.length >= 3, true)
 const missingArchFiles = archFileRefs.filter(ref => !existsSync(path.join(root, ref)))
 check('architecture only names files that exist', missingArchFiles.join(','), '')
 // Wiring guards for the release helper: syncing a version file without staging
 // it would leave the change behind after a successful release.
 checkTrue('release helper syncs the architecture appendix', releaseScript.includes('syncArchitectureVersion') && releaseScript.includes('architectureUpdated'))
 checkTrue('release helper stages the architecture appendix when synced', releaseScript.includes("if (architectureUpdated) staged.push('docs/architecture.html')"))
-checkTrue('release helper rolls the architecture appendix back on failure', releaseScript.includes('restoreVersionFiles(readmeUpdated, git, architectureUpdated)'))
+checkTrue('release helper rolls the architecture appendix back on failure', releaseScript.includes('architectureChanged: architectureUpdated'))
+checkTrue('release helper restores every attempted file when the bump itself fails', releaseScript.includes('readmeChanged: readmeUpdated || readmeAttempted'))
 checkTrue('the release loop counts skipped Releases through the helper', releaseScript.includes('skippedReleaseFailure(target)'))
 
 // ------------------------------------------------- export_pdf plot engine
@@ -343,6 +358,102 @@ const hostReadOnly = __test.readOnlyOps().sort()
 check('host and worker read-only op lists match', workerReadOnly.join(','), hostReadOnly.join(','))
 checkTrue('write ops are not in the read-only lists', !hostReadOnly.includes('draw') && !hostReadOnly.includes('edit'))
 checkTrue('invalidateDrawingCaches is callable', typeof __test.invalidateDrawingCaches === 'function')
+
+// -------------------------------------------------- generated LISP templates
+// The worker builds its LISP from here-string templates that only run inside
+// AutoCAD (integration test), so a stray parenthesis would ship silently and
+// only fail on a user's machine. Every template that starts with an opening
+// parenthesis must stay balanced (ignoring string literals and `;` comments)
+// and ASCII-only: the worker is loaded by Windows PowerShell 5.1 and AutoCAD
+// reads the generated source as ANSI text.
+//
+// Both here-string flavors are scanned. The single-quoted ones (`@'...'@`) carry
+// the row-file generators; the double-quoted ones (`@"..."@`) carry the -PLOT
+// command wrappers and the viewport/rename LISP that interpolate PowerShell
+// variables. A guard that only saw `@'` left five real LISP templates unchecked.
+const workerTextNormalized = workerText.replace(/\r\n/g, '\n')
+const hereStringBlocks = [
+  ...[...workerTextNormalized.matchAll(/@'\n([\s\S]*?)\n'@/g)].map(match => ({ flavor: "''", text: match[1] })),
+  ...[...workerTextNormalized.matchAll(/@"\n([\s\S]*?)\n"@/g)].map(match => ({ flavor: '"', text: match[1] })),
+]
+const lispTemplates = hereStringBlocks.filter(block => block.text.trimStart().startsWith('('))
+// Exact counts, not ">= N": a new LISP template must be noticed by whoever adds
+// it (and a template that stops looking like LISP must not slip out silently).
+check('worker single-quoted LISP templates were found',
+  lispTemplates.filter(block => block.flavor === "''").length, 18)
+check('worker double-quoted LISP templates were found',
+  lispTemplates.filter(block => block.flavor === '"').length, 5)
+check('worker LISP template total is unchanged', lispTemplates.length, 23)
+
+function lispParenBalance(text) {
+  let depth = 0
+  let minimum = 0
+  let inString = false
+  let inComment = false
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]
+    if (inComment) {
+      if (char === '\n') inComment = false
+      continue
+    }
+    if (inString) {
+      // AutoLISP string literals escape with a backslash only before " and \.
+      if (char === '\\') { index += 1; continue }
+      if (char === '"') inString = false
+      continue
+    }
+    if (char === ';') { inComment = true; continue }
+    if (char === '"') { inString = true; continue }
+    if (char === '(') depth += 1
+    else if (char === ')') {
+      depth -= 1
+      if (depth < minimum) minimum = depth
+    }
+  }
+  return { depth, minimum }
+}
+const unbalancedTemplates = lispTemplates
+  .map((block, index) => {
+    const balance = lispParenBalance(block.text)
+    const head = (block.text.split('\n').find(line => line.trim()) ?? '').trim().slice(0, 40)
+    return { index, head, flavor: block.flavor, ...balance }
+  })
+  .filter(item => item.depth !== 0 || item.minimum !== 0)
+check('every worker LISP template is paren-balanced',
+  unbalancedTemplates.map(item => `${item.index}${item.flavor}:${item.depth}/${item.minimum}:${item.head}`).join(' '), '')
+checkTrue('every worker LISP template is ASCII-only',
+  lispTemplates.every(block => [...block.text].every(char => char.charCodeAt(0) < 128)))
+// The two apply templates carry caller data through a single __PAYLOAD__ slot
+// that Expand-LispTemplate expands in the same single pass as the fixed
+// placeholders. A template that loses the slot (or that still uses the old
+// __PAIRS__/__OPS__ insertion points) would generate a tool that reports success
+// while changing nothing, so the shape is asserted here.
+const payloadTemplates = lispTemplates.filter(block => block.text.includes('__PAYLOAD__'))
+check('exactly two LISP templates carry caller data', payloadTemplates.length, 2)
+check('each caller-data template has exactly one payload slot',
+  payloadTemplates.every(block => (block.text.match(/__PAYLOAD__/g) ?? []).length === 1), true)
+checkTrue('the pre-P5 user-data placeholders are gone',
+  lispTemplates.every(block => !block.text.includes('__PAIRS__') && !block.text.includes('__OPS__')))
+// Exactly the four row-file generators write a %TEMP% row file.
+check('exactly four LISP templates write a row file',
+  lispTemplates.filter(block => block.text.includes('__OUT__')).length, 4)
+// Block attributes come back as a variant holding a safearray. For an INSERT
+// with no attributes that safearray is EMPTY and vlax-safearray->list raises
+// "invalid index" (AutoCAD 2026), which used to abort the whole batch_attr/BOM
+// scan as soon as one block instance had no attributes. Every attribute
+// conversion must therefore sit inside vl-catch-all-apply.
+const unguardedAttributeConversions = lispTemplates
+  .filter(block => {
+    const pattern = /\(vlax-safearray->list \(vlax-variant-value/g
+    let match
+    while ((match = pattern.exec(block.text)) !== null) {
+      const before = block.text.slice(Math.max(0, match.index - 140), match.index)
+      if (!before.includes('vl-catch-all-apply')) return true
+    }
+    return false
+  })
+  .map(block => (block.text.split('\n').find(line => line.trim()) ?? '').trim().slice(0, 40))
+check('attribute safearray conversions are guarded', unguardedAttributeConversions.join(' | '), '')
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

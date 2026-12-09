@@ -159,3 +159,13 @@
 - **`cad_xref` 的解析顺序**：先做本地存在性检查，只有本地解析不到的参照才批量调用 findfile（支持文件搜索路径）；支持路径命中时优先采用图纸存储的原始拼写。行为与安全约束不变（UNC/网络路径不探测、不复制）。`repair` 的目标路径若只能靠「文件名」在支持路径里命中（该文件名不被任何本地已解析参照贡献），现在会报未解析——修复命令本身已执行，只是结果标记更保守。
 - **`cad_clean` 的重复键**：多段线的顶点、凸度、宽度描述改为收集后两两归并拼接（单条多段线内不再 O(n²) 复制），重复判定结果不变。
 - **附录文档**：`docs/architecture.html` 的版本与关键数字（工具数、core 子集、面板路由数、worker op 数）由 `test-catalog` 自动校验，数字或版本漂移会让离线测试失败。
+
+## v0.38.4 新增/变化的行为限制（P5 收尾）
+
+- **`cad_plot_style apply` 的保存失败**：不再整条报错。请求保存但没落盘时，worker 返回 `saved:false` + 新增顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并**保留** `files`、`leftOpen`、逐布局结果与 `closed`——批量里其它图纸的结果不会丢。宿主 `cad_plot_style` 会补中文 `hint`（`save=false` 与「请求保存但失败」的 hint 不同）；worker 已经用英文 warning 说明过的场景，宿主按措辞去重、不再重复中文 warning（旧 worker 或没有 warning 时才会补中文 warning）；`saved=false` 但图纸从未保存过时提示先用 `cad_file save_as` 指定路径。`list`/`check` 结果结构不变（只增字段）。注意：`saved=false` 意味着**改动没有落盘**，关闭或丢弃图纸前请自行保存。
+- **`cad_batch_attr` / `cad_text` 的值里的占位符字面量**：属性值或替换文本若本身包含 `__OUT__` 这类字面量，现在会**原样写入**。旧实现先把用户值插进模板、之后仍然替换 `__OUT__`，所以值里的 `__OUT__` 会被改写成行文件路径；现在所有占位符（含用户数据槽位与块名）在**同一次扫描**里替换，插入值不会被再次改写。行格式（INS/ATTR/EMPTY/DRY/SET/6 列）与结果字段不变。
+- **LISP 中途出错时的返回**：`cad_batch_attr` / `cad_text` 的扫描/应用 LISP 现在用 `vl-catch-all-apply` 兜住，并**无条件关闭**行文件，再返回 `ERR <消息>`。因此中途出错得到的是明确的 LISP 错误文本（与原有错误语义一致），而不是「结果文件缺失」类现象或残留的文件句柄；`close` 本身失败也按错误返回（不会把截断的行文件当成成功）。被看门狗杀掉时残留的临时行文件仍由 `Clear-StaleTempFiles` 清理。
+- **发版脚本（不影响运行时）**：`scripts/release.mjs` 升版本阶段中途失败（写 `package.json` 之后 `README.md`/`docs/architecture.html` 同步抛错）现在也会回滚；`restoreVersionFiles` 改用 options 对象，避免位置参数错序。
+- **`cad_xref repair` 的支持路径命中口径**：保持 v0.38.1 的保守行为（目标路径只靠「文件名」在支持路径里命中、且该文件名不被任何本地已解析参照贡献时，结果报未解析），本版不改。
+- **无属性块实例（`cad_batch_attr` / `cad_bom`）**：块实例没有任何属性时，AutoCAD 返回空 safearray，`vlax-safearray->list` 会抛 `无效索引`——此前这会让整个属性扫描/明细表扫描失败（`cad_batch_attr` 此前从未被集成测试覆盖，缺陷长期存在）。现在按「没有属性」处理：`cad_batch_attr` 扫描为该实例记 `EMPTY` 行、写回跳过它，`cad_bom extract/writeback` 跳过该实例，不再中断整批。
+- **测试护栏**：`npm test` 现在会校验 worker 里所有 LISP here-string 模板（单引号 18 个 + 双引号 5 个，共 23 个）的括号平衡与 ASCII-only、用户数据槽位（恰好 2 个模板各 1 个 `__PAYLOAD__`）与行文件模板数量、所有「属性 safearray → list」转换都在 `vl-catch-all-apply` 内，以及架构页里所有源码文件名引用（不限于 `<code>` 包裹）都存在。

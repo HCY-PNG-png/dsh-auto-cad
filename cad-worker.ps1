@@ -7510,12 +7510,16 @@ function Op-PlotStyle {
     if ($files.Count -eq 0 -and $failures.Count -gt 0) {
         throw ('plot style ' + $action + ' did not touch any drawing. ' + ([string]$failures[0].error))
     }
-    # A requested save that did not land is a tool error: the caller must not get
-    # changed:true and believe the settings are stored.
+    # A requested save that did not land used to throw here, which threw away the
+    # per-file results, the failure list and leftOpen: in a batch the caller lost
+    # the outcome of every drawing that DID work. Report it structurally instead
+    # (saved=false + saveErrors + failures[stage=save]) and let the host add the
+    # actionable Chinese warning/hint. The one-drawing-had-nothing-to-do case
+    # above still throws, so a typo never looks like success.
     if ($saveErrors.Count -gt 0) {
         $saveTargets = @()
         foreach ($entry in $saveErrors) { $saveTargets += [string]$entry.target }
-        throw ('plot style ' + $action + ' changed the layouts but could not save: ' + ($saveTargets -join '; ') + ' (' + [string]$saveErrors[0].error + '). The changes are in memory only; fix the save problem (disk space, read-only file, another program holding the drawing) and retry, or pass save=false and save manually.')
+        Warn ('plot style ' + $action + ' changed the layouts but could not save: ' + ($saveTargets -join '; ') + '. The changes are in memory only; fix the save problem (disk space, read-only file, another program holding the drawing) and retry, or pass save=false and save manually.')
     }
     $savedResult = $true
     if ($action -eq 'apply' -and -not $dryRun) {
@@ -7525,18 +7529,21 @@ function Op-PlotStyle {
     }
 
     return [ordered]@{
-        action    = $action
-        style     = $styleValue
-        files     = $files
-        styles    = $stylesPayload
-        failures  = $failures
-        closed    = $closed
-        leftOpen  = $leftOpen
+        action     = $action
+        style      = $styleValue
+        files      = $files
+        styles     = $stylesPayload
+        failures   = $failures
+        # P5: requested saves that did not land, separately from failures so the
+        # host can say "saved nothing / partially saved" without parsing text.
+        saveErrors = $saveErrors
+        closed     = $closed
+        leftOpen   = $leftOpen
         # P4 W8 contract: whether every changed layout was written to disk.
-        saved     = $savedResult
-        dryRun    = $dryRun
-        save      = $save
-        elapsedMs = [int]$clock.ElapsedMilliseconds
+        saved      = $savedResult
+        dryRun     = $dryRun
+        save       = $save
+        elapsedMs  = [int]$clock.ElapsedMilliseconds
     }
 }
 
@@ -9394,6 +9401,36 @@ function Format-LispOutputPath([string]$Path) {
     return (Format-LispString (([string]$Path).Replace('\', '/')))
 }
 
+# Expand the __NAME__ placeholders of a generated LISP template in ONE pass, so a
+# value inserted here is never scanned again by a later replacement. That is what
+# keeps caller data (an attribute value, a replacement text, even a pathological
+# block definition name) that happens to contain the literal "__OUT__" from being
+# rewritten into the row-file path: the original generators inserted the caller
+# data first and then kept replacing "__OUT__"/"__BLOCK__"/... over the whole
+# string. `BLOCKEF` is listed before `BLOCK` so the longer placeholder wins.
+function Expand-LispTemplate {
+    param([string]$Template, [hashtable]$Values)
+    if (-not $Template) { return $Template }
+    $matches = [regex]::Matches($Template, '__(OUT|DRY|BLOCKEF|BLOCK|PAYLOAD)__')
+    if ($matches.Count -eq 0) {
+        throw 'internal error: the generated LISP template has no __PLACEHOLDER__ to expand (refusing to send it to AutoCAD)'
+    }
+    $builder = New-Object System.Text.StringBuilder
+    $position = 0
+    foreach ($match in $matches) {
+        [void]$builder.Append($Template.Substring($position, $match.Index - $position))
+        $name = $match.Groups[1].Value
+        if ($Values.ContainsKey($name)) {
+            [void]$builder.Append([string]$Values[$name])
+        } else {
+            throw ('internal error: the generated LISP template uses __' + $name + '__ but no value was supplied')
+        }
+        $position = $match.Index + $match.Length
+    }
+    [void]$builder.Append($Template.Substring($position))
+    return $builder.ToString()
+}
+
 function Get-CleanLispCode {
     param([bool]$DryRun, [bool]$Duplicates, [bool]$Zero, [bool]$Text)
     $code = @'
@@ -10193,47 +10230,74 @@ function Get-BatchAttrScanCode {
     $code = @'
 (progn
   (defun dsh-ba-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
-  (setq *dsh-bs-d* (vla-get-activedocument (vlax-get-acad-object)))
-  (setq *dsh-bs-f* (open __OUT__ "w"))
-  (if (null *dsh-bs-f*)
-    "ERR cannot open the attribute row output file"
-    (progn
-      (setq *dsh-bs-cnt* 0)
-      (setq *dsh-bs-ss* (ssget "_X" (quote ((0 . "INSERT") (410 . "Model")))))
-      (setq *dsh-bs-i* 0)
-      (setq *dsh-bs-n* (if *dsh-bs-ss* (sslength *dsh-bs-ss*) 0))
-      (while (< *dsh-bs-i* *dsh-bs-n*)
-        (setq *dsh-bs-e* (ssname *dsh-bs-ss* *dsh-bs-i*))
-        (setq *dsh-bs-o* (vlax-ename->vla-object *dsh-bs-e*))
-        (setq *dsh-bs-bn* (vla-get-name *dsh-bs-o*))
-        (setq *dsh-bs-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-bs-o*)))
-        (if (vl-catch-all-error-p *dsh-bs-en*) (setq *dsh-bs-en* *dsh-bs-bn*))
-        (setq *dsh-bs-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-bs-o*)))
-        (if (not (vl-catch-all-error-p *dsh-bs-at*))
-          (progn
-            (setq *dsh-bs-l* (vlax-safearray->list (vlax-variant-value *dsh-bs-at*)))
-            (if (and *dsh-bs-l* (> (length *dsh-bs-l*) 0))
-              (progn
-                (write-line (strcat "INS" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en*) *dsh-bs-f*)
-                (setq *dsh-bs-cnt* (1+ *dsh-bs-cnt*))
-                (foreach *dsh-bs-a* *dsh-bs-l*
-                  (write-line (strcat "ATTR" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en* (chr 9) (vla-get-tagstring *dsh-bs-a*) (chr 9) (dsh-ba-esc (vla-get-textstring *dsh-bs-a*))) *dsh-bs-f*)
+  (defun dsh-bs-run ()
+    (setq *dsh-bs-d* (vla-get-activedocument (vlax-get-acad-object)))
+    (setq *dsh-bs-f* (open __OUT__ "w"))
+    (if (null *dsh-bs-f*)
+      "ERR cannot open the attribute row output file"
+      (progn
+        (setq *dsh-bs-cnt* 0)
+        (setq *dsh-bs-ss* (ssget "_X" (quote ((0 . "INSERT") (410 . "Model")))))
+        (setq *dsh-bs-i* 0)
+        (setq *dsh-bs-n* (if *dsh-bs-ss* (sslength *dsh-bs-ss*) 0))
+        (while (< *dsh-bs-i* *dsh-bs-n*)
+          (setq *dsh-bs-e* (ssname *dsh-bs-ss* *dsh-bs-i*))
+          (setq *dsh-bs-o* (vlax-ename->vla-object *dsh-bs-e*))
+          (setq *dsh-bs-bn* (vla-get-name *dsh-bs-o*))
+          (setq *dsh-bs-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-bs-o*)))
+          (if (vl-catch-all-error-p *dsh-bs-en*) (setq *dsh-bs-en* *dsh-bs-bn*))
+          (setq *dsh-bs-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-bs-o*)))
+          (if (not (vl-catch-all-error-p *dsh-bs-at*))
+            (progn
+              ;; An INSERT without attributes returns an EMPTY safearray, and
+              ;; (vlax-safearray->list ...) raises "invalid index" on it: treat
+              ;; that as "no attributes" (the EMPTY row branch) instead of
+              ;; aborting the whole scan because one block has no attributes.
+              (setq *dsh-bs-l* (vl-catch-all-apply (quote (lambda () (vlax-safearray->list (vlax-variant-value *dsh-bs-at*))))))
+              (if (vl-catch-all-error-p *dsh-bs-l*) (setq *dsh-bs-l* nil))
+              (if (and *dsh-bs-l* (> (length *dsh-bs-l*) 0))
+                (progn
+                  (write-line (strcat "INS" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en*) *dsh-bs-f*)
+                  (setq *dsh-bs-cnt* (1+ *dsh-bs-cnt*))
+                  (foreach *dsh-bs-a* *dsh-bs-l*
+                    (write-line (strcat "ATTR" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en* (chr 9) (vla-get-tagstring *dsh-bs-a*) (chr 9) (dsh-ba-esc (vla-get-textstring *dsh-bs-a*))) *dsh-bs-f*)
+                    (setq *dsh-bs-cnt* (1+ *dsh-bs-cnt*))
+                  )
+                )
+                (progn
+                  (write-line (strcat "EMPTY" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en*) *dsh-bs-f*)
                   (setq *dsh-bs-cnt* (1+ *dsh-bs-cnt*))
                 )
               )
-              (progn
-                (write-line (strcat "EMPTY" (chr 9) *dsh-bs-bn* (chr 9) *dsh-bs-en*) *dsh-bs-f*)
-                (setq *dsh-bs-cnt* (1+ *dsh-bs-cnt*))
-              )
             )
           )
+          (setq *dsh-bs-i* (1+ *dsh-bs-i*))
         )
-        (setq *dsh-bs-i* (1+ *dsh-bs-i*))
-      )
-      (close *dsh-bs-f*)
-      (strcat "OK " (itoa *dsh-bs-cnt*)))))
+        (strcat "OK " (itoa *dsh-bs-cnt*)))))
+  ;; P5: the body runs through vl-catch-all-apply and the row file is closed on
+  ;; every path. A mid-scan error used to skip (close ...) and leak the file
+  ;; handle; the caller now gets a plain "ERR <msg>" string instead. A failed
+  ;; close is reported as an error too: the bare (close ...) used to fail loudly,
+  ;; and a swallowed close error would hand PowerShell a truncated row file that
+  ;; looks like a successful scan.
+  (setq *dsh-bs-f* nil)
+  (setq *dsh-bs-c* nil)
+  (setq *dsh-bs-result* (vl-catch-all-apply (quote dsh-bs-run) (list)))
+  (if (vl-catch-all-error-p *dsh-bs-result*)
+    (progn
+      (setq *dsh-bs-msg* (vl-catch-all-error-message *dsh-bs-result*))
+      (setq *dsh-bs-result* (strcat "ERR " (if *dsh-bs-msg* *dsh-bs-msg* "unknown LISP error")))))
+  (if *dsh-bs-f*
+    (progn
+      (setq *dsh-bs-c* (vl-catch-all-apply (quote close) (list *dsh-bs-f*)))
+      (setq *dsh-bs-f* nil)))
+  (if (vl-catch-all-error-p *dsh-bs-c*)
+    (progn
+      (setq *dsh-bs-cm* (vl-catch-all-error-message *dsh-bs-c*))
+      (setq *dsh-bs-result* (strcat "ERR closing the row file failed: " (if *dsh-bs-cm* *dsh-bs-cm* "unknown LISP error")))))
+  *dsh-bs-result*)
 '@
-    $code = $code.Replace('__OUT__', $outLiteral)
+    $code = Expand-LispTemplate -Template $code -Values @{ OUT = $outLiteral }
     return $code
 }
 
@@ -10243,49 +10307,57 @@ function Get-BatchAttrApplyCode {
     foreach ($pair in $Pairs) {
         $pairText += ('(cons ' + (Format-LispString ([string]$pair.tag)) + ' ' + (Format-LispString ([string]$pair.value)) + ')')
     }
+    # One list form built here and spliced in last: an attribute value that is
+    # literally "__OUT__" or "nil" must survive the placeholder pass untouched.
+    $pairPayload = '(list ' + ($pairText -join ' ') + ')'
     $effectiveName = $BlockEffectiveName
     if (-not $effectiveName) { $effectiveName = $BlockName }
     $outLiteral = Format-LispOutputPath $OutPath
     $code = @'
 (progn
   (defun dsh-ba-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
-  (setq *dsh-ba-d* (vla-get-activedocument (vlax-get-acad-object)))
-  (setq *dsh-ba-dry* __DRY__)
-  (setq *dsh-ba-map* (list __PAIRS__))
-  (setq *dsh-ba-inst* 0 *dsh-ba-chg* 0)
-  (setq *dsh-ba-f* (open __OUT__ "w"))
-  (if (null *dsh-ba-f*)
-    "ERR cannot open the attribute result file"
-    (progn
-      (setq *dsh-ba-ss* (ssget "_X" (quote ((0 . "INSERT") (410 . "Model")))))
-      (setq *dsh-ba-i* 0)
-      (setq *dsh-ba-n* (if *dsh-ba-ss* (sslength *dsh-ba-ss*) 0))
-      (while (< *dsh-ba-i* *dsh-ba-n*)
-        (setq *dsh-ba-e* (ssname *dsh-ba-ss* *dsh-ba-i*))
-        (setq *dsh-ba-o* (vlax-ename->vla-object *dsh-ba-e*))
-        (setq *dsh-ba-bn* (vla-get-name *dsh-ba-o*))
-        (setq *dsh-ba-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-ba-o*)))
-        (if (vl-catch-all-error-p *dsh-ba-en*) (setq *dsh-ba-en* *dsh-ba-bn*))
-        (if (or (= (strcase *dsh-ba-bn*) __BLOCK__) (= (strcase *dsh-ba-en*) __BLOCKEF__))
-          (progn
-            (setq *dsh-ba-inst* (1+ *dsh-ba-inst*))
-            (setq *dsh-ba-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-ba-o*)))
-            (if (not (vl-catch-all-error-p *dsh-ba-at*))
-              (progn
-                (setq *dsh-ba-l* (vlax-safearray->list (vlax-variant-value *dsh-ba-at*)))
-                (foreach *dsh-ba-a* *dsh-ba-l*
-                  (setq *dsh-ba-tag* (strcase (vla-get-tagstring *dsh-ba-a*)))
-                  (setq *dsh-ba-pair* (assoc *dsh-ba-tag* *dsh-ba-map*))
-                  (if *dsh-ba-pair*
-                    (progn
-                      (setq *dsh-ba-old* (vla-get-textstring *dsh-ba-a*))
-                      (setq *dsh-ba-new* (cdr *dsh-ba-pair*))
-                      (if *dsh-ba-dry*
-                        (write-line (strcat "DRY" (chr 9) *dsh-ba-bn* (chr 9) (vla-get-tagstring *dsh-ba-a*) (chr 9) (dsh-ba-esc *dsh-ba-old*) (chr 9) (dsh-ba-esc *dsh-ba-new*)) *dsh-ba-f*)
-                        (progn
-                          (setq *dsh-ba-r* (vl-catch-all-apply (quote vla-put-textstring) (list *dsh-ba-a* *dsh-ba-new*)))
-                          (setq *dsh-ba-chg* (1+ *dsh-ba-chg*))
-                          (write-line (strcat "SET" (chr 9) *dsh-ba-bn* (chr 9) (vla-get-tagstring *dsh-ba-a*) (chr 9) (dsh-ba-esc *dsh-ba-old*) (chr 9) (dsh-ba-esc *dsh-ba-new*) (chr 9) (if (vl-catch-all-error-p *dsh-ba-r*) "ERR" "ok")) *dsh-ba-f*)
+  (defun dsh-ba-run ()
+    (setq *dsh-ba-d* (vla-get-activedocument (vlax-get-acad-object)))
+    (setq *dsh-ba-dry* __DRY__)
+    (setq *dsh-ba-map* __PAYLOAD__)
+    (setq *dsh-ba-inst* 0 *dsh-ba-chg* 0)
+    (setq *dsh-ba-f* (open __OUT__ "w"))
+    (if (null *dsh-ba-f*)
+      "ERR cannot open the attribute result file"
+      (progn
+        (setq *dsh-ba-ss* (ssget "_X" (quote ((0 . "INSERT") (410 . "Model")))))
+        (setq *dsh-ba-i* 0)
+        (setq *dsh-ba-n* (if *dsh-ba-ss* (sslength *dsh-ba-ss*) 0))
+        (while (< *dsh-ba-i* *dsh-ba-n*)
+          (setq *dsh-ba-e* (ssname *dsh-ba-ss* *dsh-ba-i*))
+          (setq *dsh-ba-o* (vlax-ename->vla-object *dsh-ba-e*))
+          (setq *dsh-ba-bn* (vla-get-name *dsh-ba-o*))
+          (setq *dsh-ba-en* (vl-catch-all-apply (quote vla-get-effectivename) (list *dsh-ba-o*)))
+          (if (vl-catch-all-error-p *dsh-ba-en*) (setq *dsh-ba-en* *dsh-ba-bn*))
+          (if (or (= (strcase *dsh-ba-bn*) __BLOCK__) (= (strcase *dsh-ba-en*) __BLOCKEF__))
+            (progn
+              (setq *dsh-ba-inst* (1+ *dsh-ba-inst*))
+              (setq *dsh-ba-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-ba-o*)))
+              (if (not (vl-catch-all-error-p *dsh-ba-at*))
+                (progn
+                  ;; Empty safearray for an INSERT without attributes: see the
+                  ;; scan generator. It must not abort the update loop.
+                  (setq *dsh-ba-l* (vl-catch-all-apply (quote (lambda () (vlax-safearray->list (vlax-variant-value *dsh-ba-at*))))))
+                  (if (vl-catch-all-error-p *dsh-ba-l*) (setq *dsh-ba-l* nil))
+                  (foreach *dsh-ba-a* *dsh-ba-l*
+                    (setq *dsh-ba-tag* (strcase (vla-get-tagstring *dsh-ba-a*)))
+                    (setq *dsh-ba-pair* (assoc *dsh-ba-tag* *dsh-ba-map*))
+                    (if *dsh-ba-pair*
+                      (progn
+                        (setq *dsh-ba-old* (vla-get-textstring *dsh-ba-a*))
+                        (setq *dsh-ba-new* (cdr *dsh-ba-pair*))
+                        (if *dsh-ba-dry*
+                          (write-line (strcat "DRY" (chr 9) *dsh-ba-bn* (chr 9) (vla-get-tagstring *dsh-ba-a*) (chr 9) (dsh-ba-esc *dsh-ba-old*) (chr 9) (dsh-ba-esc *dsh-ba-new*)) *dsh-ba-f*)
+                          (progn
+                            (setq *dsh-ba-r* (vl-catch-all-apply (quote vla-put-textstring) (list *dsh-ba-a* *dsh-ba-new*)))
+                            (setq *dsh-ba-chg* (1+ *dsh-ba-chg*))
+                            (write-line (strcat "SET" (chr 9) *dsh-ba-bn* (chr 9) (vla-get-tagstring *dsh-ba-a*) (chr 9) (dsh-ba-esc *dsh-ba-old*) (chr 9) (dsh-ba-esc *dsh-ba-new*) (chr 9) (if (vl-catch-all-error-p *dsh-ba-r*) "ERR" "ok")) *dsh-ba-f*)
+                          )
                         )
                       )
                     )
@@ -10294,17 +10366,45 @@ function Get-BatchAttrApplyCode {
               )
             )
           )
+          (setq *dsh-ba-i* (1+ *dsh-ba-i*))
         )
-        (setq *dsh-ba-i* (1+ *dsh-ba-i*))
-      )
-      (close *dsh-ba-f*)
-      (strcat "instances=" (itoa *dsh-ba-inst*) " changes=" (itoa *dsh-ba-chg*)))))
+        (strcat "instances=" (itoa *dsh-ba-inst*) " changes=" (itoa *dsh-ba-chg*)))))
+  ;; P5: close the result file on every path (a mid-loop error used to leave it
+  ;; open) and turn a LISP error into the same "ERR <msg>" string the caller
+  ;; already understands instead of losing the row file PowerShell reads next.
+  ;; A failed close stays an error: the bare (close ...) used to fail loudly and
+  ;; a swallowed error would report a clean update backed by a truncated file.
+  (setq *dsh-ba-f* nil)
+  (setq *dsh-ba-c* nil)
+  (setq *dsh-ba-result* (vl-catch-all-apply (quote dsh-ba-run) (list)))
+  (if (vl-catch-all-error-p *dsh-ba-result*)
+    (progn
+      (setq *dsh-ba-msg* (vl-catch-all-error-message *dsh-ba-result*))
+      (setq *dsh-ba-result* (strcat "ERR " (if *dsh-ba-msg* *dsh-ba-msg* "unknown LISP error")))))
+  (if *dsh-ba-f*
+    (progn
+      (setq *dsh-ba-c* (vl-catch-all-apply (quote close) (list *dsh-ba-f*)))
+      (setq *dsh-ba-f* nil)))
+  (if (vl-catch-all-error-p *dsh-ba-c*)
+    (progn
+      (setq *dsh-ba-cm* (vl-catch-all-error-message *dsh-ba-c*))
+      (setq *dsh-ba-result* (strcat "ERR closing the result file failed: " (if *dsh-ba-cm* *dsh-ba-cm* "unknown LISP error")))))
+  *dsh-ba-result*)
 '@
-    $code = $code.Replace('__DRY__', $(if ($DryRun) { 'T' } else { 'nil' }))
-    $code = $code.Replace('__BLOCK__', (Format-LispString $BlockName.ToUpperInvariant()))
-    $code = $code.Replace('__BLOCKEF__', (Format-LispString $effectiveName.ToUpperInvariant()))
-    $code = $code.Replace('__PAIRS__', ($pairText -join ' '))
-    $code = $code.Replace('__OUT__', $outLiteral)
+    # One single-pass expansion for the fixed placeholders AND the caller data, so
+    # nothing that was inserted (a pair value, a block name) is scanned again by
+    # another replacement pass. See Expand-LispTemplate.
+    $payloadPlaceholders = ([regex]::Matches($code, '__PAYLOAD__')).Count
+    if ($payloadPlaceholders -ne 1) {
+        throw ('internal error: the attribute LISP template has ' + $payloadPlaceholders + ' __PAYLOAD__ placeholders (expected exactly 1)')
+    }
+    $code = Expand-LispTemplate -Template $code -Values @{
+        OUT     = $outLiteral
+        DRY     = $(if ($DryRun) { 'T' } else { 'nil' })
+        BLOCK   = (Format-LispString $BlockName.ToUpperInvariant())
+        BLOCKEF = (Format-LispString $effectiveName.ToUpperInvariant())
+        PAYLOAD = $pairPayload
+    }
     return $code
 }
 
@@ -10937,67 +11037,86 @@ function Get-TextScanCode {
     $code = @'
 (progn
   (defun dsh-t-esc (s) (vl-string-translate (strcat (chr 9) (chr 10) (chr 13)) "   " s))
-  (setq *dsh-t-d* (vla-get-activedocument (vlax-get-acad-object)))
-  (setq *dsh-t-f* (open __OUT__ "w"))
-  (if (null *dsh-t-f*)
-    "ERR cannot open the text row output file"
+  (defun dsh-ts-run ()
+    (setq *dsh-t-d* (vla-get-activedocument (vlax-get-acad-object)))
+    (setq *dsh-t-f* (open __OUT__ "w"))
+    (if (null *dsh-t-f*)
+      "ERR cannot open the text row output file"
+      (progn
+        (setq *dsh-t-cnt* 0)
+        (setq *dsh-t-ss* (ssget "_X" (quote ((410 . "Model")))))
+        (setq *dsh-t-i* 0)
+        (setq *dsh-t-n* (if *dsh-t-ss* (sslength *dsh-t-ss*) 0))
+        (while (< *dsh-t-i* *dsh-t-n*)
+          (setq *dsh-t-e* (ssname *dsh-t-ss* *dsh-t-i*))
+          (setq *dsh-t-ed* (entget *dsh-t-e*))
+          (setq *dsh-t-typ* (cdr (assoc 0 *dsh-t-ed*)))
+          (if (member *dsh-t-typ* (quote ("TEXT" "MTEXT" "ATTRIB")))
+            (progn
+              (setq *dsh-t-val* (cdr (assoc 1 *dsh-t-ed*)))
+              (if (null *dsh-t-val*) (setq *dsh-t-val* ""))
+              (setq *dsh-t-h* (cdr (assoc 40 *dsh-t-ed*)))
+              (setq *dsh-t-sty* (cdr (assoc 7 *dsh-t-ed*)))
+              (write-line (strcat
+                (cdr (assoc 5 *dsh-t-ed*)) (chr 9) *dsh-t-typ* (chr 9) (cdr (assoc 8 *dsh-t-ed*)) (chr 9)
+                (if *dsh-t-h* (rtos *dsh-t-h* 2 4) "") (chr 9)
+                (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") (chr 9)
+                (dsh-t-esc *dsh-t-val*)) *dsh-t-f*)
+              (setq *dsh-t-cnt* (1+ *dsh-t-cnt*))))
+          (setq *dsh-t-i* (1+ *dsh-t-i*)))
+        ;; Attribute values are sub-entities of an INSERT and are never returned by
+        ;; ssget, so walk each INSERT's entnext chain and append them with the same six
+        ;; columns as TEXT/MTEXT rows (handle type layer height style text). The first
+        ;; loop cannot see sub-entities, so no row is emitted twice.
+        (setq *dsh-t-i* 0)
+        (while (< *dsh-t-i* *dsh-t-n*)
+          (setq *dsh-t-e* (ssname *dsh-t-ss* *dsh-t-i*))
+          (setq *dsh-t-ed* (entget *dsh-t-e*))
+          (if (and *dsh-t-ed*
+                   (= (cdr (assoc 0 *dsh-t-ed*)) "INSERT")
+                   (assoc 66 *dsh-t-ed*)
+                   (= 1 (cdr (assoc 66 *dsh-t-ed*))))
+            (progn
+              (setq *dsh-t-at* (entnext *dsh-t-e*))
+              (while (and *dsh-t-at*
+                          (setq *dsh-t-aed* (entget *dsh-t-at*))
+                          (/= (cdr (assoc 0 *dsh-t-aed*)) "SEQEND"))
+                (if (= (cdr (assoc 0 *dsh-t-aed*)) "ATTRIB")
+                  (progn
+                    (setq *dsh-t-val* (cdr (assoc 1 *dsh-t-aed*)))
+                    (if (null *dsh-t-val*) (setq *dsh-t-val* ""))
+                    (setq *dsh-t-h* (cdr (assoc 40 *dsh-t-aed*)))
+                    (setq *dsh-t-sty* (cdr (assoc 7 *dsh-t-aed*)))
+                    (write-line (strcat
+                      (cdr (assoc 5 *dsh-t-aed*)) (chr 9) "ATTRIB" (chr 9) (cdr (assoc 8 *dsh-t-aed*)) (chr 9)
+                      (if *dsh-t-h* (rtos *dsh-t-h* 2 4) "") (chr 9)
+                      (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") (chr 9)
+                      (dsh-t-esc *dsh-t-val*)) *dsh-t-f*)
+                    (setq *dsh-t-cnt* (1+ *dsh-t-cnt*))))
+                (setq *dsh-t-at* (entnext *dsh-t-at*)))))
+          (setq *dsh-t-i* (1+ *dsh-t-i*)))
+        (strcat "OK " (itoa *dsh-t-cnt*)))))
+  ;; P5: run the body through vl-catch-all-apply and close the row file on every
+  ;; path (a mid-scan error used to skip (close ...)). A failed close is an error:
+  ;; it used to fail loudly and a swallowed error would hide a truncated file.
+  (setq *dsh-t-f* nil)
+  (setq *dsh-ts-c* nil)
+  (setq *dsh-ts-result* (vl-catch-all-apply (quote dsh-ts-run) (list)))
+  (if (vl-catch-all-error-p *dsh-ts-result*)
     (progn
-      (setq *dsh-t-cnt* 0)
-      (setq *dsh-t-ss* (ssget "_X" (quote ((410 . "Model")))))
-      (setq *dsh-t-i* 0)
-      (setq *dsh-t-n* (if *dsh-t-ss* (sslength *dsh-t-ss*) 0))
-      (while (< *dsh-t-i* *dsh-t-n*)
-        (setq *dsh-t-e* (ssname *dsh-t-ss* *dsh-t-i*))
-        (setq *dsh-t-ed* (entget *dsh-t-e*))
-        (setq *dsh-t-typ* (cdr (assoc 0 *dsh-t-ed*)))
-        (if (member *dsh-t-typ* (quote ("TEXT" "MTEXT" "ATTRIB")))
-          (progn
-            (setq *dsh-t-val* (cdr (assoc 1 *dsh-t-ed*)))
-            (if (null *dsh-t-val*) (setq *dsh-t-val* ""))
-            (setq *dsh-t-h* (cdr (assoc 40 *dsh-t-ed*)))
-            (setq *dsh-t-sty* (cdr (assoc 7 *dsh-t-ed*)))
-            (write-line (strcat
-              (cdr (assoc 5 *dsh-t-ed*)) (chr 9) *dsh-t-typ* (chr 9) (cdr (assoc 8 *dsh-t-ed*)) (chr 9)
-              (if *dsh-t-h* (rtos *dsh-t-h* 2 4) "") (chr 9)
-              (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") (chr 9)
-              (dsh-t-esc *dsh-t-val*)) *dsh-t-f*)
-            (setq *dsh-t-cnt* (1+ *dsh-t-cnt*))))
-        (setq *dsh-t-i* (1+ *dsh-t-i*)))
-      ;; Attribute values are sub-entities of an INSERT and are never returned by
-      ;; ssget, so walk each INSERT's entnext chain and append them with the same six
-      ;; columns as TEXT/MTEXT rows (handle type layer height style text). The first
-      ;; loop cannot see sub-entities, so no row is emitted twice.
-      (setq *dsh-t-i* 0)
-      (while (< *dsh-t-i* *dsh-t-n*)
-        (setq *dsh-t-e* (ssname *dsh-t-ss* *dsh-t-i*))
-        (setq *dsh-t-ed* (entget *dsh-t-e*))
-        (if (and *dsh-t-ed*
-                 (= (cdr (assoc 0 *dsh-t-ed*)) "INSERT")
-                 (assoc 66 *dsh-t-ed*)
-                 (= 1 (cdr (assoc 66 *dsh-t-ed*))))
-          (progn
-            (setq *dsh-t-at* (entnext *dsh-t-e*))
-            (while (and *dsh-t-at*
-                        (setq *dsh-t-aed* (entget *dsh-t-at*))
-                        (/= (cdr (assoc 0 *dsh-t-aed*)) "SEQEND"))
-              (if (= (cdr (assoc 0 *dsh-t-aed*)) "ATTRIB")
-                (progn
-                  (setq *dsh-t-val* (cdr (assoc 1 *dsh-t-aed*)))
-                  (if (null *dsh-t-val*) (setq *dsh-t-val* ""))
-                  (setq *dsh-t-h* (cdr (assoc 40 *dsh-t-aed*)))
-                  (setq *dsh-t-sty* (cdr (assoc 7 *dsh-t-aed*)))
-                  (write-line (strcat
-                    (cdr (assoc 5 *dsh-t-aed*)) (chr 9) "ATTRIB" (chr 9) (cdr (assoc 8 *dsh-t-aed*)) (chr 9)
-                    (if *dsh-t-h* (rtos *dsh-t-h* 2 4) "") (chr 9)
-                    (if *dsh-t-sty* (vl-princ-to-string *dsh-t-sty*) "") (chr 9)
-                    (dsh-t-esc *dsh-t-val*)) *dsh-t-f*)
-                  (setq *dsh-t-cnt* (1+ *dsh-t-cnt*))))
-              (setq *dsh-t-at* (entnext *dsh-t-at*)))))
-        (setq *dsh-t-i* (1+ *dsh-t-i*)))
-      (close *dsh-t-f*)
-      (strcat "OK " (itoa *dsh-t-cnt*)))))
+      (setq *dsh-ts-msg* (vl-catch-all-error-message *dsh-ts-result*))
+      (setq *dsh-ts-result* (strcat "ERR " (if *dsh-ts-msg* *dsh-ts-msg* "unknown LISP error")))))
+  (if *dsh-t-f*
+    (progn
+      (setq *dsh-ts-c* (vl-catch-all-apply (quote close) (list *dsh-t-f*)))
+      (setq *dsh-t-f* nil)))
+  (if (vl-catch-all-error-p *dsh-ts-c*)
+    (progn
+      (setq *dsh-ts-cm* (vl-catch-all-error-message *dsh-ts-c*))
+      (setq *dsh-ts-result* (strcat "ERR closing the row file failed: " (if *dsh-ts-cm* *dsh-ts-cm* "unknown LISP error")))))
+  *dsh-ts-result*)
 '@
-    $code = $code.Replace('__OUT__', $outLiteral)
+    $code = Expand-LispTemplate -Template $code -Values @{ OUT = $outLiteral }
     return $code
 }
 
@@ -11014,35 +11133,65 @@ function Get-TextApplyCode {
         if ($null -ne $op.style) { $styleLiteral = Format-LispString ([string]$op.style) }
         $items += ('(list ' + (Format-LispString ([string]$op.handle)) + ' ' + $textLiteral + ' ' + $heightLiteral + ' ' + $styleLiteral + ')')
     }
+    # Spliced in last: a replacement text that is literally "__OUT__" must be
+    # written verbatim, not rewritten into the row-file path.
+    $opsPayload = '(list ' + ($items -join ' ') + ')'
     $outLiteral = Format-LispOutputPath $OutPath
     $code = @'
 (progn
-  (setq *dsh-t-ops* (list __OPS__))
-  (setq *dsh-t-f* (open __OUT__ "w"))
-  (if (null *dsh-t-f*)
-    "ERR cannot open the text result file"
+  (defun dsh-ta-run ()
+    (setq *dsh-t-ops* __PAYLOAD__)
+    (setq *dsh-t-f* (open __OUT__ "w"))
+    (if (null *dsh-t-f*)
+      "ERR cannot open the text result file"
+      (progn
+        (setq *dsh-t-cnt* 0)
+        (foreach *dsh-t-p* *dsh-t-ops*
+          (setq *dsh-t-e* (handent (car *dsh-t-p*)))
+          (if (null *dsh-t-e*)
+            (write-line (strcat (car *dsh-t-p*) (chr 9) "missing") *dsh-t-f*)
+            (progn
+              (setq *dsh-t-o* (vlax-ename->vla-object *dsh-t-e*))
+              (setq *dsh-t-ok* T)
+              (if (nth 1 *dsh-t-p*)
+                (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-textstring) (list *dsh-t-o* (nth 1 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
+              (if (nth 2 *dsh-t-p*)
+                (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-height) (list *dsh-t-o* (nth 2 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
+              (if (nth 3 *dsh-t-p*)
+                (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-stylename) (list *dsh-t-o* (nth 3 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
+              (write-line (strcat (car *dsh-t-p*) (chr 9) (if *dsh-t-ok* "ok" "ERR")) *dsh-t-f*)))
+          (setq *dsh-t-cnt* (1+ *dsh-t-cnt*)))
+        (strcat "OK " (itoa *dsh-t-cnt*)))))
+  ;; P5: close the result file on every path, and report a LISP error as the
+  ;; "ERR <msg>" string the caller already turns into a tool error. A failed
+  ;; close is an error too, so a truncated row file is never reported as success.
+  (setq *dsh-t-f* nil)
+  (setq *dsh-ta-c* nil)
+  (setq *dsh-ta-result* (vl-catch-all-apply (quote dsh-ta-run) (list)))
+  (if (vl-catch-all-error-p *dsh-ta-result*)
     (progn
-      (setq *dsh-t-cnt* 0)
-      (foreach *dsh-t-p* *dsh-t-ops*
-        (setq *dsh-t-e* (handent (car *dsh-t-p*)))
-        (if (null *dsh-t-e*)
-          (write-line (strcat (car *dsh-t-p*) (chr 9) "missing") *dsh-t-f*)
-          (progn
-            (setq *dsh-t-o* (vlax-ename->vla-object *dsh-t-e*))
-            (setq *dsh-t-ok* T)
-            (if (nth 1 *dsh-t-p*)
-              (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-textstring) (list *dsh-t-o* (nth 1 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
-            (if (nth 2 *dsh-t-p*)
-              (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-height) (list *dsh-t-o* (nth 2 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
-            (if (nth 3 *dsh-t-p*)
-              (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-stylename) (list *dsh-t-o* (nth 3 *dsh-t-p*)))) (setq *dsh-t-ok* nil)))
-            (write-line (strcat (car *dsh-t-p*) (chr 9) (if *dsh-t-ok* "ok" "ERR")) *dsh-t-f*)))
-        (setq *dsh-t-cnt* (1+ *dsh-t-cnt*)))
-      (close *dsh-t-f*)
-      (strcat "OK " (itoa *dsh-t-cnt*)))))
+      (setq *dsh-ta-msg* (vl-catch-all-error-message *dsh-ta-result*))
+      (setq *dsh-ta-result* (strcat "ERR " (if *dsh-ta-msg* *dsh-ta-msg* "unknown LISP error")))))
+  (if *dsh-t-f*
+    (progn
+      (setq *dsh-ta-c* (vl-catch-all-apply (quote close) (list *dsh-t-f*)))
+      (setq *dsh-t-f* nil)))
+  (if (vl-catch-all-error-p *dsh-ta-c*)
+    (progn
+      (setq *dsh-ta-cm* (vl-catch-all-error-message *dsh-ta-c*))
+      (setq *dsh-ta-result* (strcat "ERR closing the result file failed: " (if *dsh-ta-cm* *dsh-ta-cm* "unknown LISP error")))))
+  *dsh-ta-result*)
 '@
-    $code = $code.Replace('__OPS__', ($items -join ' '))
-    $code = $code.Replace('__OUT__', $outLiteral)
+    # One single-pass expansion for the path AND the caller data: a replacement
+    # text that literally contains "__OUT__" must not be rewritten into a path.
+    $payloadPlaceholders = ([regex]::Matches($code, '__PAYLOAD__')).Count
+    if ($payloadPlaceholders -ne 1) {
+        throw ('internal error: the text LISP template has ' + $payloadPlaceholders + ' __PAYLOAD__ placeholders (expected exactly 1)')
+    }
+    $code = Expand-LispTemplate -Template $code -Values @{
+        OUT     = $outLiteral
+        PAYLOAD = $opsPayload
+    }
     return $code
 }
 
@@ -11419,7 +11568,10 @@ function Get-BomScanCode {
     (setq *dsh-b-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-b-o*)))
     (if (not (vl-catch-all-error-p *dsh-b-at*))
       (progn
-        (setq *dsh-b-l* (vlax-safearray->list (vlax-variant-value *dsh-b-at*)))
+        ;; Empty safearray for an INSERT without attributes: (vlax-safearray->list
+        ;; ...) would raise "invalid index" and fail the whole BOM scan.
+        (setq *dsh-b-l* (vl-catch-all-apply (quote (lambda () (vlax-safearray->list (vlax-variant-value *dsh-b-at*))))))
+        (if (vl-catch-all-error-p *dsh-b-l*) (setq *dsh-b-l* nil))
         (foreach *dsh-b-a* *dsh-b-l*
           (setq *dsh-b-out* (strcat *dsh-b-out* "B\t" *dsh-b-bn* "\t" (cdr (assoc 5 (entget *dsh-b-e*))) "\t" (vla-get-tagstring *dsh-b-a*) "\t" (dsh-b-esc (vla-get-textstring *dsh-b-a*)) "\n"))
         )
@@ -12271,11 +12423,17 @@ function Op-BomApply {
             (progn
               (setq *dsh-bw-at* (vl-catch-all-apply (quote vla-getattributes) (list *dsh-bw-o*)))
               (if (not (vl-catch-all-error-p *dsh-bw-at*))
-                (foreach *dsh-bw-att* (vlax-safearray->list (vlax-variant-value *dsh-bw-at*))
-                  (if (and (null *dsh-bw-e*)
-                           (= (strcase (vla-get-tagstring *dsh-bw-att*)) (strcase (nth 2 *dsh-bw-row*)))
-                           (= (vla-get-textstring *dsh-bw-att*) (nth 3 *dsh-bw-row*)))
-                    (setq *dsh-bw-e* *dsh-bw-ei*))))))
+                (progn
+                  ;; An INSERT without attributes returns an EMPTY safearray and
+                  ;; (vlax-safearray->list ...) raises "invalid index": it simply
+                  ;; cannot match the row, so skip it instead of failing the batch.
+                  (setq *dsh-bw-al* (vl-catch-all-apply (quote (lambda () (vlax-safearray->list (vlax-variant-value *dsh-bw-at*))))))
+                  (if (vl-catch-all-error-p *dsh-bw-al*) (setq *dsh-bw-al* nil))
+                  (foreach *dsh-bw-att* *dsh-bw-al*
+                    (if (and (null *dsh-bw-e*)
+                             (= (strcase (vla-get-tagstring *dsh-bw-att*)) (strcase (nth 2 *dsh-bw-row*)))
+                             (= (vla-get-textstring *dsh-bw-att*) (nth 3 *dsh-bw-row*)))
+                      (setq *dsh-bw-e* *dsh-bw-ei*)))))))
           (setq *dsh-bw-i* (1+ *dsh-bw-i*)))
         (if (null *dsh-bw-e*)
           (setq *dsh-bw-st* "missing")
@@ -12289,7 +12447,10 @@ function Op-BomApply {
         (if (vl-catch-all-error-p *dsh-bw-at*)
           (setq *dsh-bw-out* (strcat *dsh-bw-out* (itoa *dsh-bw-idx*) "\t" *dsh-bw-hd* "\tnot-block\t" *dsh-bw-bn* "\t0\t\n"))
           (progn
-            (setq *dsh-bw-l* (vlax-safearray->list (vlax-variant-value *dsh-bw-at*)))
+            (setq *dsh-bw-l* (vl-catch-all-apply (quote (lambda () (vlax-safearray->list (vlax-variant-value *dsh-bw-at*))))))
+            ;; Empty safearray (block instance without attributes): nothing to
+            ;; write for this row, which is reported through the missing tags.
+            (if (vl-catch-all-error-p *dsh-bw-l*) (setq *dsh-bw-l* nil))
             (setq *dsh-bw-chg* 0 *dsh-bw-miss* "" *dsh-bw-wf* 0)
             (foreach *dsh-bw-pair* (nth 5 *dsh-bw-row*)
               (setq *dsh-bw-found* nil)

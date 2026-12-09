@@ -1794,6 +1794,82 @@ try {
     } finally {
       panelState.operations.splice(0, panelState.operations.length, ...savedOperations)
     }
+
+    // ---------------------------------------------------------------- P5
+    // cad_plot_style must never hide a failed requested save. The worker stops
+    // throwing (it answers with saved=false + saveErrors + every per-drawing
+    // result) and the host turns that into a Chinese warning + actionable hint.
+    // A worker that predates the top-level `saved` field must still classify.
+    const legacyPlot = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, dryRun: false, files: [{ saved: true }, { saved: false }],
+    }, { action: 'apply', dryRun: false })
+    check('P5 plot: an old worker derives saved=false from files[]', legacyPlot.saved, false)
+    checkTrue('P5 plot: an old worker save gap still warns', /没有落盘|未存盘|存盘失败/.test((legacyPlot.warnings ?? []).join('')))
+    checkTrue('P5 plot: the hint is actionable', /cad_file|save=true|save=false/.test(String(legacyPlot.hint)))
+
+    const allSaved = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: true, dryRun: false, files: [{ saved: true }],
+    }, { action: 'apply' })
+    check('P5 plot: everything saved keeps saved=true', allSaved.saved, true)
+    check('P5 plot: a clean save adds no warning', (allSaved.warnings ?? []).length, 0)
+    check('P5 plot: a clean save adds no hint', allSaved.hint, undefined)
+
+    const memoryOnly = __test.annotatePlotStyleResult({
+      action: 'apply', save: false, saved: false, dryRun: false, files: [{ saved: false }],
+    }, { action: 'apply' })
+    checkTrue('P5 plot: save=false is called out as memory only', /内存/.test((memoryOnly.warnings ?? []).join('')))
+    check('P5 plot: save=false adds no save-failure hint', memoryOnly.hint, undefined)
+
+    const workerWarned = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: false, dryRun: false, files: [{ saved: false }],
+      saveErrors: [{ target: 'C:\\a.dwg', error: 'saving failed: disk full' }],
+      warnings: ['saving C:\\a.dwg failed: disk full'],
+    }, { action: 'apply' })
+    check('P5 plot: a worker save warning is not duplicated', workerWarned.warnings.length, 1)
+    checkTrue('P5 plot: a deduplicated save failure still gets a hint', /磁盘空间|只读|占用/.test(String(workerWarned.hint)))
+
+    const workerMemory = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: false, dryRun: false, files: [{ saved: false }],
+      warnings: ['the drawing has never been saved, so the plot style settings stay in memory only'],
+    }, { action: 'apply' })
+    check('P5 plot: a worker memory-only warning is not duplicated', workerMemory.warnings.length, 1)
+    check('P5 plot: a skipped save is not reported as a save failure',
+      /存盘失败/.test((workerMemory.warnings ?? []).join('')), false)
+
+    const withSaveErrors = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: false, dryRun: false, files: [{ saved: false }],
+      saveErrors: [{ target: 'C:\\a.dwg', error: 'saving failed: disk full' }],
+      failures: [{ target: 'C:\\a.dwg', stage: 'save', error: 'saving failed: disk full' }],
+      leftOpen: [{ name: 'a.dwg' }],
+    }, { action: 'apply' })
+    checkTrue('P5 plot: saveErrors produce a save-failure warning', /存盘失败/.test((withSaveErrors.warnings ?? []).join('')))
+    checkTrue('P5 plot: the warning names the target', /a\.dwg/.test((withSaveErrors.warnings ?? []).join('')))
+    check('P5 plot: saveErrors survive on the result', withSaveErrors.saveErrors.length, 1)
+    check('P5 plot: leftOpen is kept when a save fails', withSaveErrors.leftOpen.length, 1)
+
+    const failuresOnlyPlot = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: false, dryRun: false, files: [{ saved: false }],
+      failures: [{ target: 'C:\\b.dwg', stage: 'save', error: 'saving failed' }],
+    }, { action: 'apply' })
+    checkTrue('P5 plot: failures[stage=save] classifies without saveErrors',
+      /存盘失败/.test((failuresOnlyPlot.warnings ?? []).join('')))
+
+    const dryPlot = __test.annotatePlotStyleResult({
+      action: 'apply', saved: false, dryRun: true, files: [{ saved: false }],
+    }, { action: 'apply', dryRun: true })
+    check('P5 plot: a dry run never warns about saving', (dryPlot.warnings ?? []).length, 0)
+    check('P5 plot: a dry run adds no hint', dryPlot.hint, undefined)
+    const listPlot = __test.annotatePlotStyleResult({ action: 'list', saved: false, files: [] }, { action: 'list' })
+    check('P5 plot: list results are untouched', listPlot.saved, false)
+    check('P5 plot: list results gain no hint', listPlot.hint, undefined)
+    check('P5 plot: list results gain no warnings', listPlot.warnings, undefined)
+    // An explicit top-level verdict wins over the per-file derivation (a worker
+    // may legitimately report saved=true while one file was already clean).
+    const explicitSaved = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: true, dryRun: false, files: [{ saved: false }],
+    }, { action: 'apply' })
+    check('P5 plot: an explicit saved=true is not overwritten by files[]', explicitSaved.saved, true)
+    check('P5 plot: an explicit saved=true adds no warning', (explicitSaved.warnings ?? []).length, 0)
   }
 } finally {
   for (const dir of tempWorkspaces) {

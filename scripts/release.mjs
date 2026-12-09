@@ -1032,8 +1032,13 @@ async function publishCnbRelease(target, context) {
  * staged copy has to be reset before the working tree can be restored.
  * `runGit` is injectable so scripts/test-release.mjs can assert the rollback
  * sequence without a git repository or real commits.
+ *
+ * Options object on purpose: the previous positional signature
+ * `(readmeChanged, runGit, architectureChanged)` made a call that forgot the
+ * second argument read like "restore README and the appendix" while actually
+ * swapping the git runner for a boolean.
  */
-function restoreVersionFiles(readmeChanged = false, runGit = git, architectureChanged = false) {
+function restoreVersionFiles({ readmeChanged = false, architectureChanged = false, runGit = git } = {}) {
   const files = ['package.json']
   if (readmeChanged) files.push('README.md')
   if (architectureChanged) files.push('docs/architecture.html')
@@ -1069,18 +1074,36 @@ async function main() {
   let readmeUpdated = false
   let architectureUpdated = false
   if (!FLAGS.resume && !FLAGS.current) {
-    log(`\n> 更新 package.json：${state.currentText} → ${state.targetText}`)
-    const packageText = readFileSync(packagePath, 'utf8')
-    const updated = packageText.replace(/("version"\s*:\s*")[^"]+(")/, `$1${state.targetText}$2`)
-    if (updated === packageText) fail('package.json 里找不到 version 字段，无法更新')
-    writeFileSync(packagePath, updated)
-    versionBumped = true
-    log(`> 更新 README.md 版本号 → v${state.targetText}`)
-    readmeUpdated = syncReadmeVersion(state.targetText)
-    log(`> 更新 docs/architecture.html 版本号 → v${state.targetText}`)
-    architectureUpdated = syncArchitectureVersion(state.targetText)
-    if (architectureUpdated) {
-      log('  ⚠ docs/architecture-*.png 是静态截图，版本号变化后需要重新渲染（以 docs/architecture.html 为准）')
+    // A failure half-way through the bump must not leave a bumped but never
+    // released version behind: package.json is written before README.md and the
+    // architecture page are synced, so a throw in either sync used to escape the
+    // rollback entirely (it was only wired to the later test/commit failures).
+    let readmeAttempted = false
+    let architectureAttempted = false
+    try {
+      log(`\n> 更新 package.json：${state.currentText} → ${state.targetText}`)
+      const packageText = readFileSync(packagePath, 'utf8')
+      const updated = packageText.replace(/("version"\s*:\s*")[^"]+(")/, `$1${state.targetText}$2`)
+      if (updated === packageText) fail('package.json 里找不到 version 字段，无法更新')
+      writeFileSync(packagePath, updated)
+      versionBumped = true
+      log(`> 更新 README.md 版本号 → v${state.targetText}`)
+      readmeAttempted = true
+      readmeUpdated = syncReadmeVersion(state.targetText)
+      log(`> 更新 docs/architecture.html 版本号 → v${state.targetText}`)
+      architectureAttempted = true
+      architectureUpdated = syncArchitectureVersion(state.targetText)
+      if (architectureUpdated) {
+        log('  ⚠ docs/architecture-*.png 是静态截图，版本号变化后需要重新渲染（以 docs/architecture.html 为准）')
+      }
+    } catch (error) {
+      // Restore every file whose write was attempted: a writeFileSync that threw
+      // may still have truncated/partly written the target.
+      restoreVersionFiles({
+        readmeChanged: readmeUpdated || readmeAttempted,
+        architectureChanged: architectureUpdated || architectureAttempted,
+      })
+      fail(`版本号更新失败，已还原${versionBumped ? ' package.json' : ''}${readmeAttempted ? '、README.md' : ''}${architectureAttempted ? '、docs/architecture.html' : ''}：${error.message}`)
     }
   } else if (FLAGS.current) {
     log(`\n> --current：发布已提交的版本 ${state.currentText}，跳过版本改动与提交`)
@@ -1093,7 +1116,7 @@ async function main() {
     try {
       npmRun(['test'], { stdio: 'inherit' })
     } catch (error) {
-      if (versionBumped) restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+      if (versionBumped) restoreVersionFiles({ readmeChanged: readmeUpdated, architectureChanged: architectureUpdated })
       fail(`离线测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
     }
     if (FLAGS.integration) {
@@ -1101,7 +1124,7 @@ async function main() {
       try {
         npmRun(['run', 'test:integration'], { stdio: 'inherit', env: { DSH_AUTO_CAD_IT: '1' } })
       } catch (error) {
-        if (versionBumped) restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+        if (versionBumped) restoreVersionFiles({ readmeChanged: readmeUpdated, architectureChanged: architectureUpdated })
         fail(`集成测试失败${versionBumped ? '，已还原 package.json' : ''}${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
       }
     }
@@ -1121,7 +1144,7 @@ async function main() {
       // bumped package.json in the working tree and the index; restore both so
       // the next run is not blocked by a dirty tree with a version that was
       // never released.
-      restoreVersionFiles(readmeUpdated, git, architectureUpdated)
+      restoreVersionFiles({ readmeChanged: readmeUpdated, architectureChanged: architectureUpdated })
       fail(`git commit 失败，已还原 package.json${readmeUpdated ? ' 与 README.md' : ''}${architectureUpdated ? ' 与 docs/architecture.html' : ''}：${error.message}`)
     }
   }

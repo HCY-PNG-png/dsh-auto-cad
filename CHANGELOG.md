@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.38.4 保存失败结构化返回与 LISP 生成器健壮性（P5）
+
+本版处理审计收尾遗留的两项主线与第一轮集成覆盖缺口，行为变化见 `docs/limits.md` 的 v0.38.4 段落。
+
+- **`cad_plot_style` 保存失败不再整条报错（结构化返回）**：worker 此前在任一图纸 Save 失败时直接 `throw`，调用方只拿到一条错误字符串——`files`、`failures`、`leftOpen` 与逐布局结果全部丢失，批量里其它图纸的结果也看不到。现在 worker 不抛错：返回 `saved=false` + 新增顶层 `saveErrors`（`{target,error}`）+ `failures[{stage:'save'}]`，同时保留 `files`/`leftOpen`/逐布局结果，并 `Warn` 一条可操作提示；「一张图都没碰到」仍按错误抛出，图纸名写错不会伪装成成功。宿主 `cad_plot_style` 新增纯函数 `annotatePlotStyleResult`：透出 `saved`/`saveErrors`，`save=false`（主动只改内存）与「请求保存但没落盘」给不同的中文提示——worker 已有英文 warning 时按措辞去重、只补 `hint`，旧 worker 或无 warning 时才补中文 `warning`；没有顶层 `saved` 的旧 worker 仍由 `files[].saved` 推导。`list`/`check` 结果结构不变（只增字段）。
+- **4 个 LISP 行文件生成器重构**：`Get-BatchAttrScanCode`、`Get-BatchAttrApplyCode`、`Get-TextScanCode`、`Get-TextApplyCode` 的主体包进本地 `defun` + `vl-catch-all-apply`，**无条件 `close`** 行文件后返回结果或 `ERR <msg>`——LISP 中途出错不再泄漏文件句柄/临时行文件，也不会留下半截结果让 PowerShell 读到一半；`close` 本身失败同样按错误返回（旧的裸 `close` 会报错，若被吞掉就会把截断的行文件当成成功）。占位符替换改为**单次扫描**（新增 `Expand-LispTemplate`）：`__OUT__`/`__DRY__`/`__BLOCK__`/`__BLOCKEF__` 与用户数据（原 `__PAIRS__`/`__OPS__`，现统一成 `__PAYLOAD__` 槽位）在同一次 pass 里替换，插入值不会被再次扫描，因此属性值/替换文本/块名里恰好含 `__OUT__` 这类字面量时会被**原样写入**，不再被改写成行文件路径。行格式（INS/ATTR/EMPTY/DRY/SET/6 列）与 PowerShell 侧错误语义不变。
+- **测试**：`test-host` 新增 24 条 `annotatePlotStyleResult` 断言（旧 worker 推导、`save=false` 内存提示、保存失败 warning+hint、warning 去重、显式 `saved` 优先、dryRun/list 不动）；`test-catalog` 新增静态护栏——worker 里 23 个 LISP here-string 模板（18 个单引号 + 5 个双引号）必须括号平衡（忽略字符串与 `;` 注释）且 ASCII-only，模板数量按精确值断言（新增模板必须一并更新，避免漏检）；并断言「带用户数据的模板恰好 2 个、每个恰好 1 个 `__PAYLOAD__` 槽位」「写行文件的模板恰好 4 个」「旧 `__PAIRS__`/`__OPS__` 占位符已消失」。架构页的源码文件引用校验不再依赖 `<code>` 包裹（`<span>`/`<b>`/明文里的文件名同样校验且必须存在，URL 片段不会被误判）。集成套件（需真实 AutoCAD，一次性运行）首次覆盖 `cad_batch_attr`（entmake 块定义 + INSERT + ATTRIB，fixture 逐步自校验并在失败时打印跳过原因 → `dryRun` 扫描 → 真实写回，并断言值里的 `__OUT__`/`__PAIRS__` 原样读回）、新增 `cad_clean` 的 LWPOLYLINE 判重用例（两条完全相同的删掉 1 条、仅顶点不同的那条不被误删）、`cad_plot_style {save:false}` 的 `saved===false` + memory-only warning 断言，并在 `cad_xref` 打印支持路径场景的跳过原因；另把 `3t`（`cad_standard` 实测标注样式）的「破坏 DIMTXT」夹具改为**自校验**——`entmod` 可能报告成功但表记录未变（或记录里没有 140 组码时 `subst` 是空操作），此前会让这条断言偶发失败、看起来像产品回归，现在夹具读回确认破坏生效后才断言、否则打印跳过原因。
+- **复审遗留 low**：`scripts/release.mjs` 版本号更新中途失败（`writeFileSync`/`syncReadmeVersion` 抛错）现在也会回滚，不再只在测试/提交失败时回滚；`restoreVersionFiles` 参数改为 options 对象（避免 `(readmeChanged, runGit, architectureChanged)` 位置错序读成相反含义）；移除 `index.js` 与 `panelRoutePaths()` 重复的 `__test.panelRoutes()`；`cad_xref repair` 的支持路径命中口径保持更保守的现状（`docs/limits.md` 已写明）。
+- **集成测试发现并修复的既有缺陷（无属性块实例）**：`cad_batch_attr` 的扫描/写回、`cad_bom extract`、`cad_bom writeback` 的按值匹配与写回，在遇到**没有任何属性的块实例**时会整批失败——AutoCAD 对空属性返回**空 safearray**，`(vlax-safearray->list ...)` 对空数组抛 `无效索引`，LISP 扫描直接中断。`cad_batch_attr` 此前从未进入集成覆盖，所以这个缺陷一直没被发现（也是本版新增 `3z` 用例第一次跑就暴露的）。现在这 5 处属性转换统一包进 `vl-catch-all-apply`：无属性实例按「没有属性」处理（`cad_batch_attr` 扫描写 `EMPTY` 行，`cad_bom` 跳过该实例），不再中断整批。`test-catalog` 增加静态断言：所有「属性 safearray → list」转换必须位于 `vl-catch-all-apply` 内（防止回归）；集成用例在属性写回后追加一次 `cad_bom extract`，确认图纸里同时存在有/无属性实例时 BOM 仍能出结果。
+
 ## v0.38.3 英文 README 与仓库界面（文档）
 
 本版仍是纯文档/仓库配置补丁：v0.38.2 的功能与行为不变，新增英文入口与仓库协作界面。
