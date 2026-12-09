@@ -176,7 +176,7 @@
 - **`save=false` 与 `hint` 的口径**：v0.38.4 段落曾写成「`save=false` 与『请求保存但没落盘』给不同的 `hint`」，实际 `hint` 只在「请求保存但没落盘」时设置（并区分「存盘失败」与「图纸从未保存过」）；`save=false` **不设 `hint`**，它的提示来自 worker 的英文 memory-only warning（中文 warning 按措辞去重后通常不再出现）。`docs/limits.md`、`docs/guide.md` 与 `CHANGELOG` 已改为与 `annotatePlotStyleResult` 一致。
 - **测试护栏收紧（不影响运行时）**：`npm test` 的「属性 safearray 转换必须在 `vl-catch-all-apply` 内」改为精确统计「转换表达式」与「完整 guarded 形状」数量并要求相等（不再用字符窗口启发式），并新增 worker here-string 块总数断言（25）；集成夹具的 3z 成功判断改为严格 `OK`、`assertLispBalanced` 支持 `;` 注释。
 
-## v0.39.0 新增/变化的行为限制（A1 面板快照回滚）
+## v0.39.0 新增/变化的行为限制（A1 面板快照回滚 + C2 环境健康条）
 
 - **面板回滚只处理当前任务**：面板「版本快照」区块只列**当前任务**（面板历史里记录的任务名 + 工作区）的 `中间/备份/`；同一任务在多个工作区里都有记录时列表只给提示（`GET /panel` 返回 200 + 空列表 + `hint`，不读任何目录），POST 回滚则 409 `PANEL_WORKSPACE_UNKNOWN`。没有记录的当前任务时也不回退到「工作区当前任务/进程 cwd」，避免列到别的项目；面板历史里没有当前任务记录时默认不显示该区块（若面板标题已有工作区任务，则显示「面板历史还没有记录当前任务」的引导）。
 - **页面输入**：`snapshot` 只接受**文件名**（不能带目录/盘符/`..`）；`target` **不接受**（回滚目标固定为快照元数据里记录的源图纸，页面不能改）。`restorable`/`canRestore` 与路由用同一判定：`source` 必须是**绝对 `.dwg` 路径**；`.json` 缺失、`source` 缺失、相对路径或非 `.dwg` 都返回 409 `SNAPSHOT_NO_TARGET`（行内按钮禁用并说明），仍需让 AI 用 `cad_snapshot {action:"restore", snapshot:"<完整路径>", target:"<DWG 路径>"}` 指定目标。
@@ -185,3 +185,4 @@
 - **互斥**：有长任务（`activeJob`）、有工具正在执行（`snapshots.toolActive`；面板靠轮询感知，最长约 5 秒窗口内点击会收到 409）、或已经有另一次回滚在进行时，回滚返回 409；回滚期间重跑、删除任务返回 409，「重载插件」也会先检查并拒绝（避免在关闭/覆盖/重开图纸中途杀掉 worker），面板对应按钮在本标签页内禁用。
 - **重跑**：`cad_snapshot` 只有 `{action:"list"}` 可重跑；面板回滚记录（worker op 无 `action` 字段）不再被标记为可重跑，不会出现点了必报错的 ↻。同一类「worker-op 记录用工具级策略判断」的既有问题一并收紧：`cad_bom` 必须显式 `action:"extract"`，`cad_batch_plot` 必须有 `paths`/`drawings`，`cad_diff` 必须有 `before`/`after`，`layouts`/`diff_mark`/`bom_apply`/`bom_table` 的内部 op 记录不再出现 ↻。
 - **列表上限**：面板每次返回最近 60 份快照（分组统计的是全部份数）；更多的用 `cad_snapshot {action:"list"}` 查看。`/panel` 轮询时快照目录扫描按目录 mtime + 5 秒 TTL 缓存，新建/删除快照与回滚后立即失效；并发恢复仍以 `中间/备份/` 的实际文件为准。
+- **面板环境健康条（C2）**：`/panel` 的 `health` 是提示性缓存，不是实时探测——AutoCAD 侧来自后台 `ping`（约 20 秒缓存，失败 30 秒重试；有长任务/工具执行/回滚时跳过刷新），所以断开/重连在面板上最多滞后约 30 秒；探测本身不写操作时间线、不阻塞面板，也不替代 `cad_status`/导出诊断。`DWG To PDF.pc3` 按当前用户/机器的 Autodesk 配置目录做**有界扫描**（结果缓存 5 分钟）：AutoCAD 装在非标准位置、或出图改用其它 `plotConfig` 时可能误报，按提示改 `plotConfig` 即可。GB 模板按 `gbTemplatesSummary()` 的记录路径做**实时存在性检查**（删掉模板会立刻变黄/红），插件只补装、不覆盖同名文件，重载插件会自动补装。健康条颜色规则：红=存在阻断项（AutoCAD 不可用/DSH 版本不匹配/打印驱动缺失/全部 GB 模板缺失），黄=可用但需注意（AutoCAD 没打开图纸、部分模板缺失、常驻 worker 停用），灰=还没探测完成。

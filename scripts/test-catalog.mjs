@@ -259,6 +259,15 @@ checkTrue('snapshot rollback previews before applying', clientSource.includes('r
 checkTrue('snapshot rollback is disabled during long jobs and deletes', clientSource.includes('有长任务进行中，暂不能回滚快照') && clientSource.includes('正在删除任务，暂不能回滚快照'))
 checkTrue('snapshot rollback blocks while a multi-step tool runs', clientSource.includes('snapshots.toolActive === true') && source.includes('toolActive'))
 checkTrue('snapshot rollback is mutually exclusive with rerun and delete', clientSource.includes('snapshotRestoreBusy') && clientSource.includes('snapshotBusyLabel') && clientSource.includes('暂不能重跑'))
+// C2 environment health: payload field, background-cached probe and the client bar.
+checkTrue('host builds the panel health payload', source.includes('health: panelHealthPayload()') && source.includes('function buildPanelHealth'))
+checkTrue('host caches the AutoCAD health probe in the background', source.includes('maybeRefreshHealth') && source.includes('HEALTH_AUTOCAD_MAX_AGE_MS'))
+checkTrue('host checks the DWG To PDF plotter config live', source.includes('findPdfPlotter') && source.includes("PDF_PLOTTER_FILE = 'DWG To PDF.pc3'"))
+checkTrue('host verifies GB templates live for the health bar', source.includes('gbHealthFromSummary'))
+checkTrue('panel renders the environment health bar', clientSource.includes('cadp-health') && clientSource.includes('function HealthBar'))
+checkTrue('health bar reveals hints when expanded', clientSource.includes('cadp-health-hints') && clientSource.includes('展开环境详情'))
+checkTrue('health bar auto-expands on errors', clientSource.includes("!touched.current && overall === 'error'"))
+checkTrue('guide documents the environment health bar', guideSource.includes('环境健康条'))
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
 

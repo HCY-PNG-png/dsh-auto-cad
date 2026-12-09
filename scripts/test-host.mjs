@@ -770,6 +770,176 @@ try {
     __test.invalidateSnapshotListCache()
   }
 
+  // ------------------------------------ C2 panel environment health (offline)
+  // The AutoCAD probe itself needs the worker (covered by the live checklist);
+  // these assert the pure classification + payload builders: status colours,
+  // actionable hints and the GB-template / plotter live checks.
+  const okEnvironment = {
+    ok: true,
+    issues: [],
+    host: {
+      platform: 'win32 x64',
+      node: '24.21.0',
+      dsh: { status: 'ok', message: 'DSH 0.2.2-rc.5 与本插件验证版本一致。', runtimeVersion: '0.2.2-rc.5' },
+      powershell: { label: 'PowerShell 7' },
+    },
+  }
+  const okAutoCad = { ok: true, appName: 'AutoCAD', appVersion: '25.1s', document: '装配图.dwg', documentCount: 1 }
+  const okPlotter = { found: true, path: 'C:\\fake\\Plotters\\DWG To PDF.pc3' }
+  const okGb = __test.healthItem('gb-templates', 'GB 模板', 'ok', 'GB 模板就绪（4 个）')
+  const okDaemon = { running: true, pid: 4242, disabled: false }
+  const allOk = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  check('C2: six health items are built', allOk.length, 6)
+  check('C2: health item order is host/dsh/worker/autocad/plotter/gb', allOk.map(item => item.id).join(','), 'host,dsh,worker,autocad,plotter,gb-templates')
+  check('C2: a fully healthy environment is green', __test.panelHealthOverall(allOk), 'ok')
+  check('C2: a healthy AutoCAD item names the drawing', /当前图纸：装配图\.dwg/.test(allOk.find(item => item.id === 'autocad').detail), true)
+  check('C2: a running daemon is reported with its pid', /PID 4242/.test(allOk.find(item => item.id === 'worker').detail), true)
+
+  // Overall colour truth table.
+  check('C2: an error item turns the bar red', __test.panelHealthOverall([
+    { status: 'ok' }, { status: 'error' }, { status: 'warn' },
+  ]), 'error')
+  check('C2: a warning item turns the bar amber', __test.panelHealthOverall([{ status: 'ok' }, { status: 'warn' }]), 'warn')
+  check('C2: an unknown item keeps the bar gray', __test.panelHealthOverall([{ status: 'ok' }, { status: 'unknown' }]), 'unknown')
+  check('C2: all-ok is green', __test.panelHealthOverall([{ status: 'ok' }, { status: 'ok' }]), 'ok')
+  check('C2: no items is green', __test.panelHealthOverall([]), 'ok')
+
+  // AutoCAD disconnected -> red with a start/recover hint.
+  const disconnected = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: { ok: false, error: 'AutoCAD is not running', code: 'FILE_NOT_FOUND' },
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  const disconnectedItem = disconnected.find(item => item.id === 'autocad')
+  check('C2: a disconnected AutoCAD is an error', disconnectedItem.status, 'error')
+  check('C2: a disconnected AutoCAD turns the bar red', __test.panelHealthOverall(disconnected), 'error')
+  checkTrue('C2: the AutoCAD hint suggests cad_connect start', disconnectedItem.hints.some(hint => /cad_connect \{start:true\}/.test(hint)))
+  // Another session holding AutoCAD must explain the lock instead.
+  const locked = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: { ok: false, error: '另一个 DSH 会话正在驱动 AutoCAD', code: 'AUTOCAD_LOCKED' },
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  }).find(item => item.id === 'autocad')
+  check('C2: the cross-session lock is an error', locked.status, 'error')
+  checkTrue('C2: the lock hint explains the other session', locked.hints.some(hint => /另一个 DSH 会话/.test(hint)))
+  // AutoCAD running without a drawing is amber, not red.
+  const noDrawing = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: { ok: true, appName: 'AutoCAD', appVersion: '25.1s', document: null, documentCount: 0 },
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  check('C2: a running AutoCAD without a drawing is a warning', noDrawing.find(item => item.id === 'autocad').status, 'warn')
+  check('C2: it suggests opening a drawing', /cad_file/.test(noDrawing.find(item => item.id === 'autocad').hints.join(' ')), true)
+  check('C2: a warning-only environment is amber', __test.panelHealthOverall(noDrawing), 'warn')
+  // Before the first probe finishes the bar is gray, not red.
+  const probing = __test.buildPanelHealth({ environment: okEnvironment, daemon: okDaemon, autoCad: null, plotter: okPlotter, gbTemplates: okGb })
+  check('C2: a missing probe result is unknown', probing.find(item => item.id === 'autocad').status, 'unknown')
+  check('C2: an unknown AutoCAD keeps the bar gray', __test.panelHealthOverall(probing), 'unknown')
+
+  // DSH version mismatch -> red (same rule as the existing red banner).
+  const mismatchEnvironment = {
+    ...okEnvironment,
+    issues: [{ level: 'warning', code: 'dsh-version', message: 'DSH 版本不匹配' }],
+    host: { ...okEnvironment.host, dsh: { status: 'mismatch', message: 'DSH 0.3.0 与本插件验证版本不匹配', compatibleRange: '>=0.2.2-0 <0.2.3-0' } },
+  }
+  const mismatch = __test.buildPanelHealth({
+    environment: mismatchEnvironment,
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  const dshItem = mismatch.find(item => item.id === 'dsh')
+  check('C2: a DSH version mismatch is an error', dshItem.status, 'error')
+  check('C2: the DSH mismatch hint names the compatible range', />=0\.2\.2-0 <0\.2\.3-0/.test(dshItem.hints.join(' ')), true)
+  check('C2: a DSH version mismatch turns the bar red', __test.panelHealthOverall(mismatch), 'error')
+  // The environment issues list also carries the dsh-version warning: it must not
+  // be counted twice in the host item.
+  check('C2: the host item is still green when only the DSH version differs', mismatch.find(item => item.id === 'host').status, 'ok')
+  // A real host error (e.g. no PowerShell) keeps its actionable message.
+  const brokenHost = __test.buildPanelHealth({
+    environment: {
+      ok: false,
+      issues: [{ level: 'error', code: 'powershell', message: '找不到可用的 PowerShell' }],
+      host: okEnvironment.host,
+    },
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  check('C2: a host error is an error', brokenHost.find(item => item.id === 'host').status, 'error')
+  check('C2: a host error carries the guidance', brokenHost.find(item => item.id === 'host').hints.join(' '), '找不到可用的 PowerShell')
+  check('C2: a stopped daemon is a warning', __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: { running: false, pid: null, disabled: true },
+    autoCad: okAutoCad,
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  }).find(item => item.id === 'worker').status, 'warn')
+
+  // Plotter config: every PDF export depends on DWG To PDF.pc3.
+  const noPlotter = __test.buildPanelHealth({ environment: okEnvironment, daemon: okDaemon, autoCad: okAutoCad, plotter: { found: false }, gbTemplates: okGb })
+  check('C2: a missing plotter is an error', noPlotter.find(item => item.id === 'plotter').status, 'error')
+  checkTrue('C2: the plotter hint names the pc3 file', /DWG To PDF\.pc3/.test(noPlotter.find(item => item.id === 'plotter').detail))
+  checkTrue('C2: the plotter hint suggests plotConfig', noPlotter.find(item => item.id === 'plotter').hints.some(hint => /plotConfig/.test(hint)))
+
+  // Bounded plotter search over a realistic per-user profile tree.
+  const plotterEnvRoot = tempWorkspace('dsh-cad-c2-plotter-')
+  const plotterProfileDir = path.join(plotterEnvRoot, 'Autodesk', 'AutoCAD 2026', 'R25.1', 'chs', 'Plotters')
+  mkdirSync(plotterProfileDir, { recursive: true })
+  writeFileSync(path.join(plotterProfileDir, 'DWG To PDF.pc3'), 'pc3', 'utf8')
+  writeFileSync(path.join(plotterProfileDir, 'DWG To PDF.pmp'), 'pmp', 'utf8')
+  const plotterRoots = __test.pdfPlotterRoots({ APPDATA: plotterEnvRoot })
+  check('C2: the plotter roots are the AutoCAD profile folders', plotterRoots.length, 1)
+  check('C2: the plotter roots point at the AutoCAD version folder', plotterRoots[0], path.join(plotterEnvRoot, 'Autodesk', 'AutoCAD 2026'))
+  check('C2: a nested DWG To PDF.pc3 is found', __test.findPdfPlotterIn(plotterRoots), path.join(plotterProfileDir, 'DWG To PDF.pc3'))
+  check('C2: a depth limit stops the search', __test.findPdfPlotterIn(plotterRoots, { maxDepth: 2 }), null)
+  check('C2: a missing plotter returns null', __test.findPdfPlotterIn([path.join(plotterEnvRoot, 'nowhere')]), null)
+  check('C2: the roots of an unknown profile are empty', JSON.stringify(__test.pdfPlotterRoots({})), '[]')
+
+  // GB templates: a live existence check so deleting a template turns the bar red.
+  const gbRoot = tempWorkspace('dsh-cad-c2-gb-')
+  const gbNames = ['GB-A1.dwt', 'GB-A2.dwt', 'GB-A3.dwt', 'GB-A4.dwt']
+  for (const name of gbNames) writeFileSync(path.join(gbRoot, name), 'dwt', 'utf8')
+  const gbSummary = {
+    ok: true,
+    source: 'registry',
+    templateDirs: [gbRoot],
+    installed: gbNames,
+    skipped: [],
+    errors: [],
+  }
+  check('C2: a complete GB template set is green', __test.gbHealthFromSummary(gbSummary).status, 'ok')
+  check('C2: the GB detail counts the templates', /4 个/.test(__test.gbHealthFromSummary(gbSummary).detail), true)
+  check('C2: no GB summary yet is unknown', __test.gbHealthFromSummary(null).status, 'unknown')
+  check('C2: GB install errors are red', __test.gbHealthFromSummary({ ...gbSummary, errors: ['模板目录不可写'] }).status, 'error')
+  check('C2: no GB templates found is amber', __test.gbHealthFromSummary({ ...gbSummary, installed: [], skipped: [] }).status, 'warn')
+  check('C2: no template dir is amber', __test.gbHealthFromSummary({ ...gbSummary, templateDirs: [] }).status, 'warn')
+  rmSync(path.join(gbRoot, 'GB-A4.dwt'), { force: true })
+  const partialGb = __test.gbHealthFromSummary(gbSummary)
+  check('C2: deleting one GB template is amber', partialGb.status, 'warn')
+  check('C2: the GB warning names the missing file', /GB-A4\.dwt/.test(partialGb.detail), true)
+  for (const name of gbNames) rmSync(path.join(gbRoot, name), { force: true })
+  check('C2: deleting every GB template is red', __test.gbHealthFromSummary(gbSummary).status, 'error')
+
+  // Hint/detail caps: an abnormal stack of messages must not bloat /panel.
+  const capped = __test.healthItem('x', 'X', 'error', 'd'.repeat(1000), ['h1', 'h2', 'h3', 'h4', 'h5', ''])
+  check('C2: hints are capped to four entries', capped.hints.length, 4)
+  check('C2: the detail is capped', capped.detail.length, 600)
+
   // --------------------------------------------------- transaction rollback scope
   check('transaction: read-only tool never rolls back', __test.toolModifiesDrawing('cad_query'), false)
   check('transaction: cad_inspect never rolls back', __test.toolModifiesDrawing('cad_inspect'), false)

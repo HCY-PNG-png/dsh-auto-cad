@@ -76,6 +76,9 @@ window.__ModuleLoader__.load({
       pdf: '单张 PDF',
     }
 
+    // C2: health item status labels shown in the expanded bar.
+    const HEALTH_STATUS_TEXT = { ok: '正常', warn: '注意', error: '异常', unknown: '未知' }
+
     // Long jobs report the worker op as `activeJob.kind`; the panel names the
     // running operation from it and stays generic for an unknown kind.
     const ACTIVE_JOB_TITLE = {
@@ -313,6 +316,38 @@ window.__ModuleLoader__.load({
 /* A saved report path can be long; let the notice wrap instead of widening
    the panel. Applies to every banner, not only the report result. */
 .cadp-banner > span:last-child{min-width:0;overflow-wrap:anywhere}
+/* C2: environment health bar. A single summary row by default; expanding lists
+   every check with its actionable hint (red = blocking, amber = heads-up, gray =
+   still probing). */
+.cadp-health{margin-top:12px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff);overflow:hidden}
+.cadp-health-error{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 40%,var(--dsw-alias-border-l1,#e5e7eb))}
+.cadp-health-warn{border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 40%,var(--dsw-alias-border-l1,#e5e7eb))}
+.cadp-health-summary{appearance:none;-webkit-appearance:none;display:flex;align-items:center;gap:8px;width:100%;margin:0;padding:8px 11px;border:0;background:transparent;color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:12px;line-height:1.5;text-align:left;cursor:pointer}
+.cadp-health-summary:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-health-summary:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:-2px}
+.cadp-health-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-health-dot-ok{background:var(--dsw-alias-state-success-primary,#16a34a)}
+.cadp-health-dot-warn{background:var(--dsw-alias-state-warning-primary,#b45309)}
+.cadp-health-dot-error{background:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-health-dot-unknown{background:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-health-text{min-width:0;flex:1 1 auto;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-health-refreshing{font-size:11px;font-weight:400;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-health-chevron{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-health-list{padding:2px 11px 9px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-health-item{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-health-item:last-child{border-bottom:0}
+.cadp-health-item > .cadp-health-dot{margin-top:5px}
+.cadp-health-item-body{min-width:0;flex:1 1 auto}
+.cadp-health-item-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.cadp-health-label{font-size:12px;font-weight:600}
+.cadp-health-status{font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;border:1px solid transparent;white-space:nowrap}
+.cadp-health-status-ok{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 8%,transparent)}
+.cadp-health-status-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 8%,transparent)}
+.cadp-health-status-error{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-health-status-unknown{color:var(--dsw-alias-label-secondary,#6b7280);border-color:var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-health-detail{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-health-hints{margin:4px 0 0;padding-left:16px;font-size:11px;color:var(--dsw-alias-label-primary,#111827);overflow-wrap:anywhere}
+.cadp-health-hints li{margin-top:2px}
 `
 
     function formatTime(value) {
@@ -1452,6 +1487,63 @@ window.__ModuleLoader__.load({
         buttons.length > 0 ? h('div', { className: 'cadp-empty-actions' }, buttons) : null)
     }
 
+    // C2: environment health bar. `health` is the host's cached aggregate; the bar
+    // is a single row until expanded. It auto-expands once when the overall state
+    // is an error so the actionable hints are visible without a click (a manual
+    // collapse is respected: the user touched it).
+    function HealthBar({ health }) {
+      const [open, setOpen] = React.useState(false)
+      const touched = React.useRef(false)
+      const overall = health && typeof health.overall === 'string' ? health.overall : 'unknown'
+      const items = health && Array.isArray(health.items)
+        ? health.items.filter(item => item && typeof item.label === 'string')
+        : []
+      React.useEffect(() => {
+        if (!touched.current && overall === 'error') setOpen(true)
+      }, [overall])
+      if (items.length === 0) return null
+      const errors = items.filter(item => item.status === 'error')
+      const warns = items.filter(item => item.status === 'warn')
+      const summary = overall === 'error'
+        ? `环境异常：${errors.length || 1} 项需要处理`
+        : overall === 'warn'
+          ? `环境可用：${warns.length || 1} 项需要注意`
+          : overall === 'ok' ? '环境正常，可以开始' : '正在探测环境…'
+      const toggle = () => {
+        touched.current = true
+        setOpen(value => !value)
+      }
+      return h('div', { className: `cadp-health cadp-health-${overall}` },
+        h('button', {
+          type: 'button',
+          className: 'cadp-health-summary',
+          onClick: toggle,
+          'aria-expanded': open ? 'true' : 'false',
+          title: open ? '收起环境详情' : '展开环境详情（检查项与操作建议）',
+        },
+        h('span', { className: `cadp-health-dot cadp-health-dot-${overall}`, 'aria-hidden': 'true' }),
+        h('span', { className: 'cadp-health-text' }, summary),
+        health && health.refreshing ? h('span', { className: 'cadp-health-refreshing' }, '探测中…') : null,
+        h('span', { className: 'cadp-health-chevron', 'aria-hidden': 'true' }, open ? '▴ 收起' : '▾ 详情')),
+        open
+          ? h('div', { className: 'cadp-health-list' }, items.map(item => {
+            const status = typeof item.status === 'string' ? item.status : 'unknown'
+            return h('div', { key: item.id || item.label, className: 'cadp-health-item' },
+              h('span', { className: `cadp-health-dot cadp-health-dot-${status}`, 'aria-hidden': 'true' }),
+              h('div', { className: 'cadp-health-item-body' },
+                h('div', { className: 'cadp-health-item-head' },
+                  h('span', { className: 'cadp-health-label' }, item.label),
+                  h('span', { className: `cadp-health-status cadp-health-status-${status}` },
+                    HEALTH_STATUS_TEXT[status] || HEALTH_STATUS_TEXT.unknown)),
+                h('div', { className: 'cadp-health-detail' }, String(item.detail ?? '')),
+                Array.isArray(item.hints) && item.hints.length > 0
+                  ? h('ul', { className: 'cadp-health-hints' },
+                    item.hints.map((hint, index) => h('li', { key: index }, String(hint))))
+                  : null))
+          }))
+          : null)
+    }
+
     // A1: version snapshots of the current task. Presentational on purpose — the
     // host payload decides what is shown (task / count / groups / hint) and
     // CadPanel owns the preview -> confirm -> apply flow. A click on 回滚 only
@@ -1912,6 +2004,7 @@ window.__ModuleLoader__.load({
                       ? `${snapshotBusyLabel}，等它完成后再重载插件`
                       : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
+            h(HealthBar, { health: data?.health }),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
             notice ? h('div', {
               className: noticeIsWarning ? 'cadp-banner cadp-banner-warn' : 'cadp-banner',

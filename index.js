@@ -2457,6 +2457,332 @@ function panelThumbResponse(request) {
   }
 }
 
+// ------------------------------------------------ panel environment health (C2)
+// One-line "can I work now?" bar. The host checks are cheap/synchronous (a few
+// stat calls); the AutoCAD side needs a worker call, so it is cached and
+// refreshed in the background (like the thumbnail) and `/panel` never blocks.
+const HEALTH_AUTOCAD_MAX_AGE_MS = 20 * 1000
+const HEALTH_AUTOCAD_RETRY_MS = 30 * 1000
+const HEALTH_PROBE_TIMEOUT_MS = 15000
+const HEALTH_ATTEMPT_MIN_GAP_MS = 5000
+
+const PDF_PLOTTER_FILE = 'DWG To PDF.pc3'
+const PDF_PLOTTER_CACHE_MS = 5 * 60 * 1000
+const PDF_PLOTTER_SCAN_LIMIT = 400
+const PDF_PLOTTER_SCAN_DEPTH = 6
+
+/** Last AutoCAD probe result; null until the first background probe finishes. */
+let autoCadHealth = null
+let healthInFlight = false
+let healthLastAttempt = 0
+/** Cached `{found, path}` for the DWG To PDF plotter config. */
+let pdfPlotterCache = { at: 0, value: null }
+
+/**
+ * Bounded depth-first search for `DWG To PDF.pc3` under the given roots.
+ * @returns {string|null} first match, or null.
+ */
+function findPdfPlotterIn(roots, options = {}) {
+  const limit = Number.isSafeInteger(options.limit) && options.limit > 0 ? options.limit : PDF_PLOTTER_SCAN_LIMIT
+  const maxDepth = Number.isSafeInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : PDF_PLOTTER_SCAN_DEPTH
+  const wanted = PDF_PLOTTER_FILE.toLowerCase()
+  let visited = 0
+  const visit = (dir, depth) => {
+    if (visited >= limit || depth > maxDepth) return null
+    let entries = null
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return null }
+    visited += 1
+    const childDirs = []
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        if (entry.name.toLowerCase() === wanted) return path.join(dir, entry.name)
+      } else if (entry.isDirectory()) {
+        childDirs.push(entry.name)
+      }
+    }
+    for (const name of childDirs) {
+      if (visited >= limit) break
+      const found = visit(path.join(dir, name), depth + 1)
+      if (found) return found
+    }
+    return null
+  }
+  for (const root of roots) {
+    if (visited >= limit) break
+    if (!root) continue
+    const found = visit(root, 0)
+    if (found) return found
+  }
+  return null
+}
+
+/**
+ * Roots to scan for the per-user plotter config: the `AutoCAD*` children of the
+ * Autodesk profile folders (the plotter folder lives under the user profile, per
+ * AutoCAD version/release/language). Only known names are descended into, so the
+ * scan stays small even though Fusion/Inventor share the parent folder.
+ */
+function pdfPlotterRoots(env = process.env) {
+  const roots = []
+  const parents = [env.APPDATA ? path.join(env.APPDATA, 'Autodesk') : '',
+    env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Autodesk') : '',
+    env.ProgramData ? path.join(env.ProgramData, 'Autodesk') : ''].filter(Boolean)
+  for (const parent of parents) {
+    let entries = null
+    try { entries = readdirSync(parent, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      if (entry.isDirectory() && /^AutoCAD/i.test(entry.name)) roots.push(path.join(parent, entry.name))
+    }
+  }
+  return roots
+}
+
+/** Cached plotter lookup; a missing file is retried only after the cache TTL. */
+function findPdfPlotter() {
+  const now = Date.now()
+  if (pdfPlotterCache.value && now - pdfPlotterCache.at < PDF_PLOTTER_CACHE_MS) return pdfPlotterCache.value
+  const found = findPdfPlotterIn(pdfPlotterRoots())
+  const value = { found: Boolean(found), path: found ?? null, at: new Date().toISOString() }
+  pdfPlotterCache = { at: now, value }
+  return value
+}
+
+/** Probe AutoCAD in the background with the cheap `ping` op; never awaited by /panel. */
+async function probeAutoCadHealth() {
+  if (healthInFlight || activeJob || toolExecutionActive()) return
+  healthInFlight = true
+  healthLastAttempt = Date.now()
+  try {
+    const payload = await runWorker('ping', {}, undefined, HEALTH_PROBE_TIMEOUT_MS)
+    if (payload?.ok !== true) throw new Error(payload?.error || 'ping did not return ok')
+    const data = payload?.data ?? {}
+    autoCadHealth = {
+      ok: true,
+      at: new Date().toISOString(),
+      appName: typeof data.appName === 'string' && data.appName ? data.appName : null,
+      appVersion: typeof data.appVersion === 'string' && data.appVersion ? data.appVersion : null,
+      document: typeof data.document === 'string' && data.document ? data.document : null,
+      documentCount: Number.isFinite(Number(data.documentCount)) ? Number(data.documentCount) : null,
+      warnings: Array.isArray(payload.warnings) ? payload.warnings.slice(0, 3) : [],
+      error: null,
+      code: null,
+    }
+  } catch (error) {
+    let classified = error
+    try { classified = classifyCadError(error) } catch { /* keep original */ }
+    autoCadHealth = {
+      ok: false,
+      at: new Date().toISOString(),
+      appName: null,
+      appVersion: null,
+      document: null,
+      documentCount: null,
+      warnings: [],
+      error: String(classified?.message ?? error?.message ?? error).slice(0, 500),
+      code: classified?.code ?? error?.code ?? null,
+    }
+  } finally {
+    healthInFlight = false
+  }
+}
+
+/** Kick off a background AutoCAD probe when the cached result is stale. */
+function maybeRefreshHealth() {
+  if (healthInFlight || activeJob || toolExecutionActive()) return
+  const age = autoCadHealth ? Date.now() - Date.parse(autoCadHealth.at) : Infinity
+  const maxAge = autoCadHealth && autoCadHealth.ok === false ? HEALTH_AUTOCAD_RETRY_MS : HEALTH_AUTOCAD_MAX_AGE_MS
+  if (age < maxAge) return
+  if (Date.now() - healthLastAttempt < HEALTH_ATTEMPT_MIN_GAP_MS) return
+  probeAutoCadHealth().catch(() => { /* health is advisory */ })
+}
+
+/** One health item (the shape the panel renders). */
+function healthItem(id, label, status, detail, hints = []) {
+  return {
+    id,
+    label,
+    status,
+    detail: String(detail ?? '').slice(0, 600),
+    hints: (Array.isArray(hints) ? hints : []).filter(Boolean).map(hint => String(hint).slice(0, 600)).slice(0, 4),
+  }
+}
+
+/** Overall colour of the health bar from the item statuses. */
+function panelHealthOverall(items) {
+  const list = Array.isArray(items) ? items : []
+  if (list.some(item => item?.status === 'error')) return 'error'
+  if (list.some(item => item?.status === 'warn')) return 'warn'
+  if (list.some(item => item?.status === 'unknown')) return 'unknown'
+  return 'ok'
+}
+
+/**
+ * GB template item. `summary` is `gbTemplatesSummary()` (or a fixture); the
+ * existence check is live so deleting a template makes the bar red at once even
+ * though the install summary is cached from plugin load.
+ */
+function gbHealthFromSummary(summary) {
+  if (!summary || typeof summary !== 'object') {
+    return healthItem('gb-templates', 'GB 模板', 'unknown', '尚未检查 GB 模板（重载插件或调用 cad_status 后更新）', [])
+  }
+  const errors = Array.isArray(summary.errors) ? summary.errors.filter(Boolean) : []
+  const names = [...new Set([...(summary.installed ?? []), ...(summary.skipped ?? [])].filter(Boolean))]
+  const dirs = Array.isArray(summary.templateDirs) ? summary.templateDirs.filter(Boolean) : []
+  if (errors.length > 0) {
+    return healthItem('gb-templates', 'GB 模板', 'error', `GB 模板安装失败：${errors[0]}`, [
+      '在插件页重载插件会自动重试安装；仍失败时检查 AutoCAD 模板目录是否可写。',
+    ])
+  }
+  if (names.length === 0) {
+    return healthItem('gb-templates', 'GB 模板', 'warn', '没有找到 GB 模板（插件内模板缺失或未找到 AutoCAD 模板目录）', [
+      '确认插件目录里有 templates/GB-A*.dwt；重载插件会自动安装到 AutoCAD 模板目录。',
+    ])
+  }
+  if (dirs.length === 0) {
+    return healthItem('gb-templates', 'GB 模板', 'warn', '未找到 AutoCAD 模板目录，无法确认 GB 模板是否就绪', [
+      '安装并启动一次 AutoCAD 后重载插件，插件会自动安装 GB-A1–A4 模板。',
+    ])
+  }
+  const missing = names.filter(name => !dirs.some(dir => existsSync(path.join(dir, name))))
+  if (missing.length === names.length) {
+    return healthItem('gb-templates', 'GB 模板', 'error', `GB 模板全部缺失：${missing.join('、')}`, [
+      '重载插件会自动重新安装到 AutoCAD 模板目录（已存在且内容相同的文件不会重复写入）。',
+    ])
+  }
+  if (missing.length > 0) {
+    return healthItem('gb-templates', 'GB 模板', 'warn', `GB 模板缺少 ${missing.length} 个：${missing.join('、')}`, [
+      '重载插件会自动补装缺失的模板；插件不会覆盖你自己放的同名文件。',
+    ])
+  }
+  return healthItem('gb-templates', 'GB 模板', 'ok', `GB 模板就绪（${names.length} 个）：${names.join('、')}`, [])
+}
+
+/**
+ * Build the health items from already-collected inputs (pure; offline tests drive
+ * this). Inputs:
+ *   environment  result of probeHostEnvironment()
+ *   daemon       {running, pid, disabled, stderrTail}
+ *   autoCad      autoCadHealth (null before the first probe)
+ *   plotter      findPdfPlotter() result
+ *   gbTemplates  gbHealthFromSummary() result
+ *   refreshing   whether an AutoCAD probe is in flight
+ */
+function buildPanelHealth(input = {}) {
+  const environment = input.environment && typeof input.environment === 'object' ? input.environment : {}
+  const host = environment.host && typeof environment.host === 'object' ? environment.host : {}
+  const items = []
+
+  // 1) Host runtime (platform / Node / PowerShell / plugin files / temp dir).
+  const envIssues = (Array.isArray(environment.issues) ? environment.issues : [])
+    .filter(issue => issue && issue.level && !String(issue.code ?? '').startsWith('dsh-version'))
+  const envErrors = envIssues.filter(issue => issue.level === 'error')
+  const envWarnings = envIssues.filter(issue => issue.level === 'warning')
+  const envDetail = envErrors[0]?.message ?? envWarnings[0]?.message
+    ?? `${host.platform ?? `${process.platform} ${process.arch}`} · Node ${host.node ?? process.versions.node}`
+      + ` · ${host.powershell?.label ?? 'PowerShell 未知'}`
+  items.push(healthItem('host', '运行环境', envErrors.length > 0 ? 'error' : envWarnings.length > 0 ? 'warn' : 'ok',
+    envDetail, [...envErrors, ...envWarnings].map(issue => issue.message)))
+
+  // 2) DSH version compatibility (the same check that shows the red banner).
+  const dsh = host.dsh && typeof host.dsh === 'object' ? host.dsh : (input.dsh ?? null)
+  if (!dsh) {
+    items.push(healthItem('dsh', 'DSH 版本', 'unknown', '未读取到 DSH 版本信息', []))
+  } else if (dsh.status === 'ok') {
+    items.push(healthItem('dsh', 'DSH 版本', 'ok', dsh.message || `DSH ${dsh.runtimeVersion ?? ''} 与本插件验证版本一致`, []))
+  } else if (dsh.status === 'mismatch') {
+    items.push(healthItem('dsh', 'DSH 版本', 'error', dsh.message || '当前 DSH 版本与本插件验证版本不匹配', [
+      dsh.compatibleRange ? `插件验证范围：${dsh.compatibleRange}；请安装兼容版本后在插件页重载。` : '请安装兼容的 DSH 版本后在插件页重载。',
+    ]))
+  } else {
+    items.push(healthItem('dsh', 'DSH 版本', 'warn', dsh.message || '无法确认 DSH 版本兼容性', []))
+  }
+
+  // 3) Warm worker (idle is fine; only a disabled daemon is a problem).
+  const daemonInfo = input.daemon && typeof input.daemon === 'object' ? input.daemon : {}
+  if (daemonInfo.disabled === true) {
+    items.push(healthItem('worker', '常驻 worker', 'warn', '常驻 worker 已停用（重载插件后恢复）', ['在插件页重载 dsh-auto-cad。']))
+  } else if (daemonInfo.running === true) {
+    items.push(healthItem('worker', '常驻 worker', 'ok', `运行中${daemonInfo.pid ? `（PID ${daemonInfo.pid}）` : ''}`, []))
+  } else {
+    items.push(healthItem('worker', '常驻 worker', 'ok', '空闲（第一次 CAD 调用时自动启动）', []))
+  }
+
+  // 4) AutoCAD connection / version / current drawing.
+  const autoCad = input.autoCad && typeof input.autoCad === 'object' ? input.autoCad : null
+  if (!autoCad) {
+    items.push(healthItem('autocad', 'AutoCAD', 'unknown',
+      input.refreshing ? '正在探测 AutoCAD…' : '还没有探测结果（下一次面板刷新会重试）', []))
+  } else if (autoCad.ok === true) {
+    const label = [autoCad.appName, autoCad.appVersion].filter(Boolean).join(' ') || 'AutoCAD'
+    if (!autoCad.document) {
+      items.push(healthItem('autocad', 'AutoCAD', 'warn', `${label} 已连接，但没有打开图纸`, [
+        '用 cad_file {action:"new"} 新建，或用 cad_file {action:"open", path:"<图纸>"} 打开一张图纸后再操作。',
+      ]))
+    } else {
+      items.push(healthItem('autocad', 'AutoCAD', 'ok', `${label} · 当前图纸：${autoCad.document}`, []))
+    }
+  } else {
+    const code = typeof autoCad.code === 'string' && autoCad.code ? autoCad.code : ''
+    const hints = []
+    if (code === 'AUTOCAD_LOCKED') {
+      hints.push(autoCad.error || '另一个 DSH 会话正在驱动 AutoCAD，等它结束或关闭该会话后重试。')
+    } else if (code === 'AUTOCAD_BUSY') {
+      hints.push('AutoCAD 正忙或停在对话框：让 AI 调用 cad_connect {recover:true} 按 Esc 解卡，或等它空闲后重试。')
+    } else {
+      hints.push('手动启动 AutoCAD 2026，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
+      hints.push('已打开但仍失败时：cad_connect {recover:true} 按 Esc 解卡后重试；仍不行就看「导出诊断」。')
+    }
+    items.push(healthItem('autocad', 'AutoCAD', 'error',
+      `AutoCAD 不可用${code ? `（${code}）` : ''}：${autoCad.error || '未知错误'}`, hints))
+  }
+
+  // 5) DWG To PDF plotter config (all PDF exports depend on it).
+  const plotter = input.plotter && typeof input.plotter === 'object' ? input.plotter : null
+  if (!plotter) {
+    items.push(healthItem('plotter', '打印驱动', 'unknown', '尚未检查 DWG To PDF.pc3', []))
+  } else if (plotter.found) {
+    items.push(healthItem('plotter', '打印驱动', 'ok', `已找到 ${PDF_PLOTTER_FILE}`, []))
+  } else {
+    items.push(healthItem('plotter', '打印驱动', 'error', `未找到 ${PDF_PLOTTER_FILE}：PDF 出图/批量出图/交付包会失败`, [
+      '在 AutoCAD 里打开「打印」确认 DWG To PDF.pc3 可用；缺失时重新安装 AutoCAD，或给 cad_file export_pdf / cad_batch_plot 传 plotConfig 指定其它设备。',
+    ]))
+  }
+
+  // 6) GB templates (live existence check).
+  items.push(input.gbTemplates && typeof input.gbTemplates === 'object'
+    ? input.gbTemplates
+    : healthItem('gb-templates', 'GB 模板', 'unknown', '尚未检查 GB 模板', []))
+
+  return items
+}
+
+/** Panel-facing health slice; computes cheap checks and triggers a cached probe. */
+function panelHealthPayload() {
+  maybeRefreshHealth()
+  const environment = probeHostEnvironment()
+  const items = buildPanelHealth({
+    environment,
+    daemon: {
+      running: Boolean(daemon.child),
+      pid: daemon.child?.pid ?? null,
+      disabled: daemon.disabled === true,
+      stderrTail: String(daemon.stderr ?? ''),
+    },
+    autoCad: autoCadHealth,
+    plotter: findPdfPlotter(),
+    gbTemplates: gbHealthFromSummary(gbTemplatesSummary()),
+    refreshing: healthInFlight,
+  })
+  return {
+    generatedAt: new Date().toISOString(),
+    overall: panelHealthOverall(items),
+    items,
+    refreshing: healthInFlight,
+    autoCadAt: autoCadHealth?.at ?? null,
+    autoCadAgeMs: autoCadHealth?.at ? Math.max(0, Date.now() - Date.parse(autoCadHealth.at)) : null,
+  }
+}
+
 // ------------------------------------------------------ panel operation report
 /** The panel task the report should describe: current task, else newest record. */
 function panelReportTask(state = panelState) {
@@ -3691,6 +4017,9 @@ function panelPayload() {
     panelToken,
     daemon: daemon?.child ? 'running' : 'idle',
     currentTask: panelState.currentTask ?? panelTaskName(),
+    // C2: one-line environment health ("can I work now?"). The AutoCAD part is
+    // served from a background-cached probe, so /panel never blocks on it.
+    health: panelHealthPayload(),
     // A1: current-task version snapshots + the two-step rollback entry point.
     // Newer hosts add this field; an older client simply ignores it.
     snapshots: panelSnapshotPayload(),
@@ -12553,6 +12882,17 @@ export const __test = {
   readSnapshotRecord,
   snapshotRestoreBusyForTest: () => snapshotRestoreBusy,
   setSnapshotRestoreBusyForTest: value => { snapshotRestoreBusy = value === true },
+  // C2 panel environment health (pure builders; the AutoCAD probe itself needs
+  // the worker and is covered by the live verification checklist).
+  buildPanelHealth,
+  panelHealthOverall,
+  healthItem,
+  gbHealthFromSummary,
+  findPdfPlotterIn,
+  pdfPlotterRoots,
+  healthStateForTest: () => autoCadHealth,
+  setHealthStateForTest: value => { autoCadHealth = value ?? null },
+  pdfPlotterCacheForTest: () => ({ at: pdfPlotterCache.at, value: pdfPlotterCache.value }),
   resolveWorkspaceDir,
   startActiveJob,
   finishActiveJob,
