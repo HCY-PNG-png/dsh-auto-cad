@@ -12,6 +12,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import vm from 'node:vm'
 import { __test } from '../index.js'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -272,10 +273,65 @@ checkTrue('health bar auto-expands on errors and folds when healthy', clientSour
 checkTrue('guide documents the environment health bar', guideSource.includes('环境健康条'))
 // D1 call statistics: host-derived from the same history window.
 checkTrue('host derives call statistics for the panel', source.includes('stats: computeOperationStats(panelState.operations)') && source.includes('function computeOperationStats'))
-checkTrue('call statistics are capped to the 100-record window', source.includes('PANEL_STATS_WINDOW = 100') && source.includes('PANEL_STATS_DAYS = 7'))
+checkTrue('call statistics are capped to the 100-record window', source.includes('const PANEL_STATS_WINDOW = PANEL_OPERATION_LIMIT') && source.includes('PANEL_STATS_DAYS = 7'))
 checkTrue('panel renders the call statistics section', clientSource.includes('cadp-stats') && clientSource.includes('function StatsSection'))
 checkTrue('call statistics avoid NaN in the UI', clientSource.includes('function formatMilliseconds') && clientSource.includes('function formatPercent'))
 checkTrue('guide documents the call statistics window', guideSource.includes('调用统计'))
+// Structural smoke test: the string gates above cannot see a misplaced closing
+// paren, which once put the D1 section outside the panel scroll container. Render
+// CadPanel with a fake React and assert the real element nesting instead.
+{
+  let factory = null
+  const sandbox = { console, window: { __ModuleLoader__: { load(definition) { factory = definition.factory } } } }
+  vm.runInNewContext(clientSource, sandbox, { filename: 'client.js' })
+  checkTrue('client bundle registers its factory on load', typeof factory === 'function')
+  const fakeCreateElement = (type, props, ...children) => ({ type, props: props ?? {}, children })
+  const fakeReact = {
+    createElement: fakeCreateElement,
+    Fragment: 'fragment',
+    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useRef: initial => ({ current: initial ?? null }),
+    useEffect: () => {},
+    useMemo: compute => compute(),
+    useCallback: fn => fn,
+  }
+  const module = factory(() => fakeReact)
+  checkTrue('client exposes the test-only component surface', Boolean(module && module.__test && module.__test.CadPanel))
+  let panelTree = null
+  let renderError = null
+  try { panelTree = module.__test.CadPanel() } catch (error) { renderError = error }
+  check('the client panel renders with an empty payload', renderError, null)
+
+  const componentName = value => (typeof value === 'function' ? value.name : '')
+  const collectByType = (node, predicate, ancestors = [], found = []) => {
+    if (!node || typeof node !== 'object') return found
+    if (Array.isArray(node)) {
+      for (const child of node) collectByType(child, predicate, ancestors, found)
+      return found
+    }
+    if (node.type && predicate(node)) {
+      found.push({ node, ancestors })
+      return found
+    }
+    const className = node.props && typeof node.props.className === 'string' ? node.props.className : ''
+    const nextAncestors = className ? [...ancestors, className] : ancestors
+    for (const child of node.children ?? []) collectByType(child, predicate, nextAncestors, found)
+    return found
+  }
+  const test = module.__test
+  const statsNodes = collectByType(panelTree, node => node.type === test.StatsSection)
+  const healthNodes = collectByType(panelTree, node => node.type === test.HealthBar)
+  const previewNodes = collectByType(panelTree, node => componentName(node.type) === 'PreviewDialog')
+  check('the statistics section is rendered once', statsNodes.length, 1)
+  check('the statistics section stays inside the panel container', statsNodes[0]?.ancestors.includes('cadp-wrap') && statsNodes[0]?.ancestors.includes('cadp-root'), true)
+  check('the health bar stays inside the panel container', healthNodes.length, 1)
+  check('the health bar is inside .cadp-wrap', healthNodes[0]?.ancestors.includes('cadp-wrap'), true)
+  check('the preview dialog stays outside the panel scroll container', previewNodes.length, 1)
+  check('the preview dialog is outside .cadp-root', previewNodes[0]?.ancestors.includes('cadp-root'), false)
+  check('statistics formatter handles null', `${test.formatMilliseconds(null)}/${test.formatPercent(null)}`, '—/—')
+  check('statistics formatter handles empty values', `${test.formatMilliseconds('')}/${test.formatPercent(undefined)}`, '—/—')
+  check('statistics formatter formats real values', `${test.formatMilliseconds(0)}|${test.formatMilliseconds(1500)}|${test.formatPercent(0)}|${test.formatPercent(0.5)}`, '0 ms|1.5 s|0%|50.0%')
+}
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
 

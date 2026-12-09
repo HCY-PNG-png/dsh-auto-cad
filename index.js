@@ -2905,7 +2905,7 @@ function panelHealthPayload() {
 // unit-testable offline and because the timeline payload only carries the newest
 // 50 rows while the statistics window is the full 100 records the panel keeps.
 // No new route is added: the derived block rides along in `/panel`.
-const PANEL_STATS_WINDOW = 100
+const PANEL_STATS_WINDOW = PANEL_OPERATION_LIMIT
 const PANEL_STATS_DAYS = 7
 const PANEL_STATS_TOOLS = 12
 const PANEL_STATS_ERROR_CODES = 5
@@ -2932,10 +2932,13 @@ function panelStatsDateKey(at) {
 function computeOperationStats(operations, options = {}) {
   const limit = Number.isSafeInteger(options.limit) && options.limit > 0 ? options.limit : PANEL_STATS_WINDOW
   const days = Number.isSafeInteger(options.days) && options.days > 0 ? options.days : PANEL_STATS_DAYS
-  const now = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now())
+  const nowCandidate = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now())
+  // A poisoned Date (Invalid Date) would turn every trend bucket into NaN-...;
+  // fall back to the current time instead (only tests inject `now`).
+  const now = Number.isNaN(nowCandidate.getTime()) ? new Date() : nowCandidate
   const records = (Array.isArray(operations) ? operations : [])
     .slice(0, limit)
-    .filter(record => record && typeof record === 'object')
+    .filter(record => record && typeof record === 'object' && !Array.isArray(record))
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   const dayKeys = []
   const dayBuckets = new Map()
@@ -2965,11 +2968,11 @@ function computeOperationStats(operations, options = {}) {
     }
     entry.calls += 1
     if (!ok) entry.failed += 1
-    const ms = Number(record.ms)
-    if (Number.isFinite(ms) && ms >= 0) {
-      entry.durations.push(ms)
-      durations.push(ms)
-      totalMs += ms
+    // Only a real finite number counts: null/''/true are not "0 ms".
+    if (typeof record.ms === 'number' && Number.isFinite(record.ms) && record.ms >= 0) {
+      entry.durations.push(record.ms)
+      durations.push(record.ms)
+      totalMs += record.ms
     }
     const atMs = Date.parse(String(record.at ?? ''))
     if (Number.isFinite(atMs)) {
@@ -2998,7 +3001,7 @@ function computeOperationStats(operations, options = {}) {
     }
   }
   const sortedDurations = durations.slice().sort((a, b) => a - b)
-  const toolRows = [...tools.values()]
+  const allToolRows = [...tools.values()]
     .map(entry => {
       const sorted = entry.durations.slice().sort((a, b) => a - b)
       return {
@@ -3011,7 +3014,8 @@ function computeOperationStats(operations, options = {}) {
       }
     })
     .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool))
-    .slice(0, PANEL_STATS_TOOLS)
+  const toolRows = allToolRows.slice(0, PANEL_STATS_TOOLS)
+  const toolsTruncated = allToolRows.length > PANEL_STATS_TOOLS
   const errorRows = [...codes.values()]
     .map(entry => ({
       code: entry.code,
@@ -3041,6 +3045,7 @@ function computeOperationStats(operations, options = {}) {
       avgMs: sortedDurations.length > 0 ? Math.round(totalMs / sortedDurations.length) : null,
     },
     tools: toolRows,
+    toolsTruncated,
     errorCodes: errorRows,
     daily: dayKeys.map(key => dayBuckets.get(key)),
   }

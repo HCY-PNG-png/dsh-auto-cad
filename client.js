@@ -358,6 +358,8 @@ window.__ModuleLoader__.load({
 .cadp-stat-sub{margin-top:2px;font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cadp-stats-block{margin-top:14px;min-width:0}
 .cadp-stats-title{margin:0 0 6px;font-size:12px;font-weight:650}
+.cadp-stats-legend{margin-left:8px;font-size:10px;font-weight:400;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-stats-tablewrap{max-width:100%;overflow-x:auto}
 .cadp-stats-table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 .cadp-stats-table th{padding:4px 6px;font-size:11px;font-weight:600;color:var(--dsw-alias-label-secondary,#6b7280);text-align:left;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb);white-space:nowrap}
 .cadp-stats-table td{padding:4px 6px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb);white-space:nowrap}
@@ -376,6 +378,7 @@ window.__ModuleLoader__.load({
 .cadp-day-fail{position:absolute;left:0;right:0;bottom:0;background:var(--dsw-alias-state-error-primary,#dc2626)}
 .cadp-day-label{font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
 .cadp-day-count{font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cadp-day-failed{font-size:10px;color:var(--dsw-alias-state-error-primary,#dc2626);font-variant-numeric:tabular-nums;white-space:nowrap}
 .cadp-stats-note{margin-top:10px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
 `
 
@@ -403,6 +406,7 @@ window.__ModuleLoader__.load({
 
     // D1 statistics formatting: never print NaN/undefined, use an em dash instead.
     function formatMilliseconds(ms) {
+      if (ms === null || ms === undefined || ms === '') return '—'
       const value = Number(ms)
       if (!Number.isFinite(value) || value < 0) return '—'
       if (value < 1000) return `${Math.round(value)} ms`
@@ -410,6 +414,7 @@ window.__ModuleLoader__.load({
     }
 
     function formatPercent(rate) {
+      if (rate === null || rate === undefined || rate === '') return '—'
       const value = Number(rate)
       if (!Number.isFinite(value) || value < 0) return '—'
       if (value === 0) return '0%'
@@ -1637,11 +1642,19 @@ window.__ModuleLoader__.load({
         return parts.length === 3 ? `${Number(parts[1])}/${Number(parts[2])}` : String(key)
       }
       const toolLabel = name => String(name).replace(/^cad_/, '')
+      const dateOnly = value => {
+        const text = formatTime(value)
+        return text ? text.split(' ')[0] : ''
+      }
+      const toolsTruncated = stats.toolsTruncated === true
+      const rangeText = windowInfo.oldestAt && windowInfo.newestAt
+        ? `（数据范围 ${dateOnly(windowInfo.oldestAt)} 至 ${dateOnly(windowInfo.newestAt)}）`
+        : ''
       return h('div', { className: 'cadp-section' },
         h('div', { className: 'cadp-section-head' },
           h('div', { className: 'cadp-section-titles' },
             h('h2', { className: 'cadp-h2' }, '调用统计'),
-            h('span', { className: 'cadp-count' }, `最近 ${records} 条操作 · 窗口 ${limit} 条 / 最多 ${days} 天`)),
+            h('span', { className: 'cadp-count' }, `最近 ${records} 条操作（窗口上限 ${limit} 条）· 最多 ${days} 天`)),
           h('button', {
             type: 'button',
             className: 'cadp-btn',
@@ -1662,7 +1675,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'cadp-stat' },
             h('div', { className: 'cadp-stat-label' }, 'P50 耗时'),
             h('div', { className: 'cadp-stat-value' }, formatMilliseconds(totals.p50)),
-            h('div', { className: 'cadp-stat-sub' }, '中位数（最近有效耗时）')),
+            h('div', { className: 'cadp-stat-sub' }, '窗口内有效耗时（中位数）')),
           h('div', { className: 'cadp-stat' },
             h('div', { className: 'cadp-stat-label' }, 'P95 耗时'),
             h('div', { className: 'cadp-stat-value' }, formatMilliseconds(totals.p95)),
@@ -1671,21 +1684,23 @@ window.__ModuleLoader__.load({
           ? h('div', { id: 'cadp-stats-details' },
             toolRows.length > 0
               ? h('div', { className: 'cadp-stats-block' },
-                h('h3', { className: 'cadp-stats-title' }, '按工具'),
-                h('table', { className: 'cadp-stats-table' },
-                  h('thead', null, h('tr', null,
-                    h('th', null, '工具'), h('th', { className: 'cadp-stats-num' }, '调用'),
-                    h('th', { className: 'cadp-stats-num' }, '失败率'), h('th', { className: 'cadp-stats-num' }, 'P50'),
-                    h('th', { className: 'cadp-stats-num' }, 'P95'))),
-                  h('tbody', null, toolRows.map(row => {
-                    const rowRate = Number(row.failRate) || 0
-                    return h('tr', { key: row.tool },
-                      h('td', { className: 'cadp-stats-tool', title: row.tool }, toolLabel(row.tool)),
-                      h('td', { className: 'cadp-stats-num' }, String(Number(row.calls) || 0)),
-                      h('td', { className: `cadp-stats-num${rowRate > 0 ? ' cadp-stats-bad' : ''}` }, formatPercent(rowRate)),
-                      h('td', { className: 'cadp-stats-num' }, formatMilliseconds(row.p50)),
-                      h('td', { className: 'cadp-stats-num' }, formatMilliseconds(row.p95)))
-                  }))))
+                h('h3', { className: 'cadp-stats-title' },
+                  `按工具${toolsTruncated ? '（按调用数前 12）' : '（按调用数排序）'}`),
+                h('div', { className: 'cadp-stats-tablewrap' },
+                  h('table', { className: 'cadp-stats-table' },
+                    h('thead', null, h('tr', null,
+                      h('th', { scope: 'col' }, '工具'), h('th', { scope: 'col', className: 'cadp-stats-num' }, '调用'),
+                      h('th', { scope: 'col', className: 'cadp-stats-num' }, '失败率'), h('th', { scope: 'col', className: 'cadp-stats-num' }, 'P50'),
+                      h('th', { scope: 'col', className: 'cadp-stats-num' }, 'P95'))),
+                    h('tbody', null, toolRows.map(row => {
+                      const rowRate = Number(row.failRate) || 0
+                      return h('tr', { key: row.tool },
+                        h('td', { className: 'cadp-stats-tool', title: row.tool }, toolLabel(row.tool)),
+                        h('td', { className: 'cadp-stats-num' }, String(Number(row.calls) || 0)),
+                        h('td', { className: `cadp-stats-num${rowRate > 0 ? ' cadp-stats-bad' : ''}` }, formatPercent(rowRate)),
+                        h('td', { className: 'cadp-stats-num' }, formatMilliseconds(row.p50)),
+                        h('td', { className: 'cadp-stats-num' }, formatMilliseconds(row.p95)))
+                    })))))
               : null,
             h('div', { className: 'cadp-stats-block' },
               h('h3', { className: 'cadp-stats-title' }, '错误码 Top'),
@@ -1697,27 +1712,46 @@ window.__ModuleLoader__.load({
                     + (row.lastAt ? ` · 最近 ${formatTime(row.lastAt)}` : ''))))
                 : h('div', { className: 'cadp-stats-note' }, '窗口内没有失败调用。')),
             h('div', { className: 'cadp-stats-block' },
-              h('h3', { className: 'cadp-stats-title' }, `最近 ${days} 天趋势`),
+              h('h3', { className: 'cadp-stats-title' },
+                `最近 ${days} 天趋势`,
+                h('span', { className: 'cadp-stats-legend' }, '蓝色=调用 · 红色=失败')),
               daily.length > 0
-                ? h('div', { className: 'cadp-days' }, daily.map(day => {
+                ? h('div', {
+                  className: 'cadp-days',
+                  style: { gridTemplateColumns: `repeat(${Math.max(1, daily.length)}, minmax(0, 1fr))` },
+                }, daily.map(day => {
                   const dayCalls = Math.max(0, Number(day.calls) || 0)
                   const dayFailed = Math.max(0, Math.min(dayCalls, Number(day.failed) || 0))
                   const heightPx = maxCalls > 0 && dayCalls > 0
                     ? Math.max(3, Math.round((dayCalls / maxCalls) * 60))
                     : 0
                   const failPx = dayCalls > 0 ? Math.round(heightPx * (dayFailed / dayCalls)) : 0
-                  return h('div', { key: day.date, className: 'cadp-day', title: `${day.date}：调用 ${dayCalls} 次，失败 ${dayFailed} 次` },
-                    h('div', { className: 'cadp-day-track' },
-                      heightPx > 0
-                        ? h('div', { className: 'cadp-day-fill', style: { height: `${heightPx}px` } },
-                          failPx > 0 ? h('div', { className: 'cadp-day-fail', style: { height: `${failPx}px` } }) : null)
-                        : null),
-                    h('span', { className: 'cadp-day-label' }, dayLabel(day.date)),
-                    h('span', { className: 'cadp-day-count' }, String(dayCalls)))
+                  const dayText = `${day.date}：调用 ${dayCalls} 次，失败 ${dayFailed} 次`
+                  return h('div', {
+                    key: day.date,
+                    className: 'cadp-day',
+                    role: 'img',
+                    'aria-label': dayText,
+                    title: dayText,
+                  },
+                  h('div', { className: 'cadp-day-track' },
+                    heightPx > 0
+                      ? h('div', { className: 'cadp-day-fill', style: { height: `${heightPx}px` } },
+                        failPx > 0 ? h('div', { className: 'cadp-day-fail', style: { height: `${failPx}px` } }) : null)
+                      : null),
+                  h('span', { className: 'cadp-day-label' }, dayLabel(day.date)),
+                  h('span', { className: 'cadp-day-count' }, String(dayCalls)),
+                  dayFailed > 0
+                    ? h('span', { className: 'cadp-day-failed' }, `失败 ${dayFailed}`)
+                    : null)
                 }))
                 : null),
             h('div', { className: 'cadp-stats-note' },
-              `统计窗口：面板只保留最近 ${limit} 条操作（时间线展示最近 50 条）；P50/P95 为窗口内有效耗时的 nearest-rank 值；趋势按本地日期统计最近 ${days} 天，窗口外的记录不计入趋势。`))
+              `统计窗口：面板只保留最近 ${limit} 条操作（时间线展示最近 50 条）${rangeText}；`
+              + '统计为「全部任务」口径，不受上方任务筛选影响。'
+              + ' P50/P95 为窗口内有效耗时的 nearest-rank 值；'
+              + `趋势按本地日期统计最近 ${days} 天，超出最近 ${days} 天的记录仍计入总计/P50/P95，但不计入趋势`
+              + `${toolsTruncated ? '；按工具表只显示调用数前 12 个工具' : ''}。`))
           : null)
     }
 
@@ -2387,8 +2421,9 @@ window.__ModuleLoader__.load({
                     rerunning,
                     lockReason: timelineLockReason,
                     onRerun: canRerun ? rerunOperation : null,
-                  })))))),
+                  })))), // TimelineRow -> map -> .cadp-timeline -> .cadp-section
             h(StatsSection, { stats: data?.stats }),
+          )), // .cadp-wrap -> .cadp-root
         h(PreviewDialog, { plot: preview, onClose: closePreview }))
     }
 
@@ -2426,6 +2461,10 @@ window.__ModuleLoader__.load({
           }
         }
       },
+      // Test-only surface for scripts/test-catalog.mjs: the offline suite renders
+      // CadPanel with a fake React to assert the DOM nesting the string checks
+      // cannot see (e.g. sections accidentally placed outside .cadp-wrap).
+      __test: { CadPanel, StatsSection, HealthBar, SnapshotSection, formatMilliseconds, formatPercent },
     }
   },
 })

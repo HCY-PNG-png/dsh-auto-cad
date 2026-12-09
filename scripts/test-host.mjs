@@ -1110,6 +1110,30 @@ try {
   check('D1: a non-string tool becomes 未知工具', d1Malformed.tools.some(row => row.tool === '未知工具'), true)
   check('D1: invalid durations are not counted', `${d1Malformed.totals.timedCalls}/${d1Malformed.totals.p50}`, '0/null')
   checkTrue('D1: malformed stats stay finite', Number.isFinite(d1Malformed.totals.failRate) && d1Malformed.totals.failRate === 0.5)
+  // Edge shapes: single sample, all failed, zero/typed-away durations, future at.
+  const d1Single = __test.computeOperationStats([{ tool: 'cad_edit', ok: false, ms: 250, at: d1At(0, 9) }], { now: d1Now })
+  check('D1: a single sample has p50 = p95', `${d1Single.totals.p50}/${d1Single.totals.p95}/${d1Single.totals.failRate}`, '250/250/1')
+  const d1ZeroMs = __test.computeOperationStats([
+    { tool: 'cad_query', ok: true, ms: 0, at: d1At(0, 9) },
+    { tool: 'cad_query', ok: true, ms: null, at: d1At(0, 10) },
+    { tool: 'cad_query', ok: true, ms: '', at: d1At(0, 11) },
+    { tool: 'cad_query', ok: true, ms: true, at: d1At(0, 12) },
+  ], { now: d1Now })
+  check('D1: only real numbers count as durations', `${d1ZeroMs.totals.calls}/${d1ZeroMs.totals.timedCalls}/${d1ZeroMs.totals.p50}`, '4/1/0')
+  const d1Future = __test.computeOperationStats([
+    { tool: 'cad_query', ok: true, ms: 100, at: d1At(2, 9) },
+  ], { now: d1Now })
+  check('D1: a future record stays in the totals', d1Future.totals.calls, 1)
+  check('D1: a future record is not in the trend', d1Future.daily.reduce((sum, day) => sum + day.calls, 0), 0)
+  check('D1: a future record still sets newestAt', d1Future.window.newestAt, d1At(2, 9))
+  const d1ManyTools = Array.from({ length: 13 }, (_, index) => ({ tool: `cad_tool${String(index).padStart(2, '0')}`, ok: true, ms: 10, at: d1At(0, 9) }))
+  const d1ToolCap = __test.computeOperationStats(d1ManyTools, { now: d1Now })
+  check('D1: the tool table caps at 12', d1ToolCap.tools.length, 12)
+  check('D1: tool truncation is reported', d1ToolCap.toolsTruncated, true)
+  check('D1: a small tool set is not truncated', d1.toolsTruncated, false)
+  // A poisoned injected clock must not produce NaN dates.
+  const d1BadNow = __test.computeOperationStats([{ tool: 'cad_query', ok: true, ms: 10, at: d1At(0, 9) }], { now: new Date('not-a-date') })
+  checkTrue('D1: an invalid now falls back to a real date', d1BadNow.daily.every(day => /^\d{4}-\d{2}-\d{2}$/.test(day.date)))
   // Percentile/date helpers.
   check('D1: percentile helper clamps', `${__test.panelStatsPercentile([10, 20, 30, 40], 50)}/${__test.panelStatsPercentile([10, 20, 30, 40], 95)}/${__test.panelStatsPercentile([], 50)}`, '20/40/null')
   check('D1: a local date key is derived', __test.panelStatsDateKey(d1At(0, 9)), '2026-12-09')
