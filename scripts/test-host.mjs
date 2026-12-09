@@ -166,6 +166,9 @@ const panelPaths = __test.panelRoutePaths()
   check('panel data answers GET as a resource', typeof carrier.routes.find(route => route.path === panelPaths[0])?.resource, 'function')
   check('panel diagnostics answers GET as a resource', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/diagnostics')?.resource, 'function')
   check('panel reload owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/reload')?.handler, 'function')
+  // A1: the snapshot rollback route is a POST route like reload/rerun/delete (it
+  // owns its request body and its own JSON response).
+  check('panel snapshot restore owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/snapshot-restore')?.handler, 'function')
   check('panel routes are disposed with the injection', effects.length, 1)
   effects[0]()
   check('disposing the injection removes every route', carrier.routes.length, 0)
@@ -435,6 +438,225 @@ try {
   check('H12: task delete is refused while a long job runs', guardedDelete.status, 409)
   check('H12: refused delete keeps the operation history', deleteState2.operations.length, 1)
   __test.finishActiveJob(activeJobForDelete)
+
+  // ------------------------------------- A1 panel snapshot listing + rollback
+  // The panel lists the CURRENT task's 中间/备份 snapshots and the restore route
+  // only previews offline (a real restore needs AutoCAD; it is covered by the
+  // live verification checklist). These assert the security boundary: the page may
+  // only name a .dwg inside the recorded task's backup folder, and a confirm must
+  // carry the planToken minted by its preview.
+  const snapWs = tempWorkspace('dsh-cad-a1-snap-')
+  const snapBackupDir = path.join(snapWs, 'CAD输出', '任务', '中间', '备份')
+  mkdirSync(snapBackupDir, { recursive: true })
+  const snapSource = path.join(snapWs, '图纸', '装配图.dwg')
+  mkdirSync(path.dirname(snapSource), { recursive: true })
+  writeFileSync(snapSource, 'dwg-content-v1', 'utf8')
+  const snapName = '装配图-20261209-101500.dwg'
+  writeFileSync(path.join(snapBackupDir, snapName), 'dwg-content-v1', 'utf8')
+  writeFileSync(path.join(snapBackupDir, '装配图-20261209-101500.json'), JSON.stringify({
+    drawing: '装配图.dwg',
+    source: snapSource,
+    label: 'edit',
+    savedAt: '2026-12-09T02:15:00.000Z',
+    sourceSize: 13,
+    dirty: true,
+  }), 'utf8')
+  const legacySnapName = '其他-20261208-090000.dwg'
+  writeFileSync(path.join(snapBackupDir, legacySnapName), 'x', 'utf8')
+  // A sidecar whose `source` is relative must never be resolved against the
+  // process cwd by the panel route.
+  const relativeSnapName = '手工改名-20261208-080000.dwg'
+  writeFileSync(path.join(snapBackupDir, relativeSnapName), 'y', 'utf8')
+  writeFileSync(path.join(snapBackupDir, '手工改名-20261208-080000.json'), JSON.stringify({
+    drawing: '手工改名.dwg',
+    source: '../outside.dwg',
+    label: 'manual',
+    savedAt: '2026-12-08T00:00:00.000Z',
+  }), 'utf8')
+  const snapState = {
+    currentTask: '任务',
+    currentWorkspace: snapWs,
+    operations: [{ id: 's1', task: '任务', tool: 'cad_edit', workspaceDir: snapWs }],
+    plots: [],
+  }
+  const snapDir = __test.panelSnapshotDirectory('任务', snapState)
+  check('A1 面板快照: snapshot folder is inside the task 中间/', snapDir.dir, snapBackupDir)
+  check('A1 面板快照: snapshot folder resolution reports the recorded workspace', snapDir.workspace, snapWs)
+  check('A1 面板快照: a task without a recorded workspace resolves no folder', __test.panelSnapshotDirectory('无记录', { operations: [], plots: [] }).reason, 'unknown-workspace')
+  check('A1 面板快照: no task resolves no folder', __test.panelSnapshotDirectory('', snapState).reason, 'no-task')
+  check('A1 面板快照: the snapshot task never falls back to the workspace/cwd', __test.panelSnapshotTask({ currentTask: null }), '')
+
+  const snapPayload = __test.panelSnapshotPayload(snapState)
+  check('A1 面板快照: payload lists the current task', snapPayload.task, '任务')
+  check('A1 面板快照: payload lists all snapshots', snapPayload.count, 3)
+  check('A1 面板快照: payload groups snapshots by drawing', snapPayload.groups.length, 3)
+  check('A1 面板快照: payload exposes the restore endpoint', snapPayload.restoreEndpoint, '/dsh-auto-cad/snapshot-restore')
+  check('A1 面板快照: payload allows restore when idle', snapPayload.canRestore, true)
+  check('A1 面板快照: payload reports the tool window', typeof snapPayload.toolActive, 'boolean')
+  const sidecarRecord = snapPayload.records.find(record => record.id === snapName)
+  const legacyRecord = snapPayload.records.find(record => record.id === legacySnapName)
+  const relativeSourceRecord = snapPayload.records.find(record => record.id === relativeSnapName)
+  checkTrue('A1 面板快照: the sidecar snapshot is listed', Boolean(sidecarRecord))
+  check('A1 面板快照: snapshot label maps to the tool that took it', sidecarRecord.labelText, 'cad_edit')
+  check('A1 面板快照: snapshot dirty flag survives', sidecarRecord.dirty, true)
+  check('A1 面板快照: a sidecar snapshot is restorable', sidecarRecord.restorable, true)
+  check('A1 面板快照: legacy snapshot without metadata is labelled', legacyRecord?.labelText, '旧版备份（无元数据）')
+  check('A1 面板快照: legacy snapshot without metadata is not restorable', legacyRecord?.restorable, false)
+  check('A1 面板快照: a relative sidecar source is not restorable', relativeSourceRecord?.restorable, false)
+  check('A1 面板快照: payload does not leak absolute snapshot paths', Object.keys(sidecarRecord).includes('path'), false)
+  check('A1 面板快照: payload does not leak source drawing paths', Object.keys(sidecarRecord).includes('source'), false)
+  check('A1 面板快照: snapshot payload counts bytes', typeof sidecarRecord.bytes, 'number')
+  check('A1 面板快照: label mapping covers manual/restore-before', `${__test.snapshotLabelText('manual')}|${__test.snapshotLabelText('restore-before')}`, '手动快照|回滚前自动备份')
+  const planDigestA = __test.panelSnapshotPlanDigest(snapSource, { mtimeMs: 123 }, snapSource)
+  const planDigestB = __test.panelSnapshotPlanDigest(snapSource, { mtimeMs: 123 }, 'C:\\other.dwg')
+  check('A1 面板快照: plan token is bound to the target', planDigestA === planDigestB, false)
+  check('A1 面板快照: plan token is deterministic', planDigestA, __test.panelSnapshotPlanDigest(snapSource, { mtimeMs: 123 }, snapSource))
+  check('A1 面板快照: plan token has a fixed length', planDigestA.length, 32)
+  const ambiguousSnapState = {
+    currentTask: '任务',
+    currentWorkspace: null,
+    operations: [
+      { id: 'a', task: '任务', tool: 'cad_edit', workspaceDir: path.normalize('C:\\workspace-a') },
+      { id: 'b', task: '任务', tool: 'cad_edit', workspaceDir: path.normalize('D:\\workspace-b') },
+    ],
+    plots: [],
+  }
+  const ambiguousSnapPayload = __test.panelSnapshotPayload(ambiguousSnapState)
+  check('A1 面板快照: ambiguous workspace lists no snapshots', ambiguousSnapPayload.count, 0)
+  check('A1 面板快照: ambiguous workspace is flagged', ambiguousSnapPayload.ambiguous, true)
+  checkTrue('A1 面板快照: ambiguous workspace explains why', /多个工作区/.test(ambiguousSnapPayload.hint))
+  const noTaskSnapPayload = __test.panelSnapshotPayload({ currentTask: null, currentWorkspace: null, operations: [{ task: '别的任务', workspaceDir: snapWs }], plots: [] })
+  check('A1 面板快照: no recorded task lists no snapshots', noTaskSnapPayload.count, 0)
+  check('A1 面板快照: no recorded task keeps the payload task null', noTaskSnapPayload.task, null)
+  checkTrue('A1 面板快照: no recorded task explains how to start', /还没有当前任务/.test(noTaskSnapPayload.hint))
+  check('A1 面板快照: resolving the backup folder uses the validated folder override', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: snapBackupDir }), path.normalize(snapBackupDir))
+  check('A1 面板快照: a non-备份 folder override is ignored', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: path.join(snapWs, 'CAD输出') }), null)
+  check('A1 面板快照: a relative folder override is ignored', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: '备份' }), null)
+  check('A1 面板快照: the payload hides restore while a long job runs', (() => {
+    const job = __test.startActiveJob('a1-payload', 1, 'x')
+    const payload = __test.panelSnapshotPayload(snapState)
+    __test.finishActiveJob(job)
+    return payload.canRestore
+  })(), false)
+  __test.invalidateSnapshotListCache()
+
+  // The restore route reads the process-wide panel state (the panel route has no
+  // session), so point it at the temp task for the duration of these calls and
+  // replace the history: the real panel-state.json may contain a record of a task
+  // also named "任务" from another workspace, which would make the path ambiguous.
+  const livePanelState = __test.panelStateForTest()
+  const a1SavedTask = livePanelState.currentTask
+  const a1SavedWorkspace = livePanelState.currentWorkspace
+  const a1SavedOps = livePanelState.operations
+  const a1SavedPlots = livePanelState.plots
+  livePanelState.currentTask = '任务'
+  livePanelState.currentWorkspace = snapWs
+  livePanelState.operations = snapState.operations
+  livePanelState.plots = []
+  try {
+    const emptyBody = await __test.panelSnapshotRestoreResponse({})
+    check('A1 面板快照: restore requires a snapshot name', emptyBody.status, 400)
+    const traversal = await __test.panelSnapshotRestoreResponse({ snapshot: '../evil.dwg' })
+    check('A1 面板快照: restore rejects a path traversal snapshot', traversal.status, 400)
+    const absoluteSnapshot = await __test.panelSnapshotRestoreResponse({ snapshot: path.join(snapBackupDir, snapName) })
+    check('A1 面板快照: restore rejects an absolute snapshot path', absoluteSnapshot.status, 400)
+    const missingSnapshot = await __test.panelSnapshotRestoreResponse({ snapshot: '没有这个.dwg' })
+    check('A1 面板快照: restore reports a missing snapshot', missingSnapshot.status, 404)
+    const fileCountBeforePreview = readdirSync(snapBackupDir).length
+    const preview = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+    check('A1 面板快照: restore defaults to a dry-run preview', preview.status, 200)
+    check('A1 面板快照: preview does not touch the file', readFileSync(snapSource, 'utf8'), 'dwg-content-v1')
+    check('A1 面板快照: preview writes nothing into the backup folder', readdirSync(snapBackupDir).length, fileCountBeforePreview)
+    check('A1 面板快照: preview reports the target drawing', preview.payload.target, snapSource)
+    check('A1 面板快照: preview reports whether the target exists', preview.payload.targetExists, true)
+    check('A1 面板快照: preview marks itself as dry-run', preview.payload.dryRun, true)
+    check('A1 面板快照: preview returns the plan token', typeof preview.payload.planToken === 'string' && preview.payload.planToken.length === 32, true)
+    const anyTarget = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, target: snapSource })
+    check('A1 面板快照: the page cannot pick the restore target', anyTarget.status, 400)
+    check('A1 面板快照: a page target is reported as invalid', anyTarget.payload.code, 'INVALID_TARGET')
+    const legacyPreview = await __test.panelSnapshotRestoreResponse({ snapshot: legacySnapName })
+    check('A1 面板快照: a legacy snapshot without a source is refused', legacyPreview.status, 409)
+    check('A1 面板快照: missing-source error code', legacyPreview.payload.code, 'SNAPSHOT_NO_TARGET')
+    const relativePreview = await __test.panelSnapshotRestoreResponse({ snapshot: relativeSnapName })
+    check('A1 面板快照: a relative sidecar source is refused', relativePreview.status, 409)
+    check('A1 面板快照: relative source error code', relativePreview.payload.code, 'SNAPSHOT_NO_TARGET')
+    const previewJob = __test.startActiveJob('a1-preview', 1, 'x')
+    const busyPreview = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+    check('A1 面板快照: restore is refused while a long job runs', busyPreview.status, 409)
+    __test.finishActiveJob(previewJob)
+    const confirmWithoutToken = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false })
+    check('A1 面板快照: confirm without a preview token is refused', confirmWithoutToken.status, 400)
+    check('A1 面板快照: confirm without a token has a clear code', confirmWithoutToken.payload.code, 'PLAN_TOKEN_REQUIRED')
+    const confirmWithWrongToken = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false, planToken: '0'.repeat(32) })
+    check('A1 面板快照: confirm with a forged token is refused', confirmWithWrongToken.status, 409)
+    check('A1 面板快照: forged token has a clear code', confirmWithWrongToken.payload.code, 'PLAN_TOKEN_STALE')
+    // A token minted for the record goes stale when the snapshot changes between
+    // preview and confirm (mtime is part of the digest).
+    const stalePreview = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+    const later = new Date(Date.now() + 5000)
+    utimesSync(path.join(snapBackupDir, snapName), later, later)
+    const staleConfirm = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false, planToken: stalePreview.payload.planToken })
+    check('A1 面板快照: a token goes stale when the snapshot changes', staleConfirm.status, 409)
+    check('A1 面板快照: stale token has a clear code', staleConfirm.payload.code, 'PLAN_TOKEN_STALE')
+    // The page may not turn a recorded rerunable op into a cad_snapshot rerun: a
+    // worker-op record has no `action`, so the policy must not default to list.
+    check('A1 面板快照: a worker-op snapshot record is not rerunnable', __test.isRerunAllowed('cad_snapshot', { snapshot: snapName, target: snapSource }), false)
+    check('A1 面板快照: cad_snapshot list stays rerunnable', __test.isRerunAllowed('cad_snapshot', { action: 'list' }), true)
+    const a1SavedRerunOps = livePanelState.operations
+    livePanelState.operations = [{
+      id: 'a1-snap-rerun',
+      at: new Date().toISOString(),
+      tool: 'cad_snapshot',
+      task: '任务',
+      workspaceDir: snapWs,
+      ok: true,
+      ms: 1,
+      summary: '回滚快照',
+      rerunable: true,
+      args: { snapshot: snapName, target: snapSource },
+    }]
+    try {
+      const snapshotRerun = await __test.panelRerunResponse('a1-snap-rerun')
+      check('A1 面板快照: a restore record is not replayed from the panel', snapshotRerun.status, 409)
+    } finally {
+      livePanelState.operations = a1SavedRerunOps
+    }
+    __test.setSnapshotRestoreBusyForTest(true)
+    try {
+      const busyRestore = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+      check('A1 面板快照: a second restore is refused while one is in flight', busyRestore.status, 409)
+      check('A1 面板快照: in-flight restore is reported by the payload', __test.panelSnapshotPayload().busy, true)
+      const a1SavedSnapshotOps = livePanelState.operations
+      livePanelState.operations = [{
+        id: 'a1-rerun',
+        at: new Date().toISOString(),
+        tool: 'cad_query',
+        task: '任务',
+        workspaceDir: snapWs,
+        ok: true,
+        ms: 1,
+        summary: '查询',
+        rerunable: true,
+        args: { what: 'layers' },
+      }]
+      try {
+        const rerunDuringRestore = await __test.panelRerunResponse('a1-rerun')
+        check('A1 面板快照: rerun refuses while a snapshot restore is in flight', rerunDuringRestore.status, 409)
+      } finally {
+        livePanelState.operations = a1SavedSnapshotOps
+      }
+      const deleteDuringRestore = await __test.panelTaskDeleteResponse('任务', false, snapState)
+      check('A1 面板快照: task delete refuses while a snapshot restore is in flight', deleteDuringRestore.status, 409)
+    } finally {
+      __test.setSnapshotRestoreBusyForTest(false)
+    }
+  } finally {
+    livePanelState.currentTask = a1SavedTask
+    livePanelState.currentWorkspace = a1SavedWorkspace
+    livePanelState.operations = a1SavedOps
+    livePanelState.plots = a1SavedPlots
+    __test.invalidateSnapshotListCache()
+  }
 
   // --------------------------------------------------- transaction rollback scope
   check('transaction: read-only tool never rolls back', __test.toolModifiesDrawing('cad_query'), false)

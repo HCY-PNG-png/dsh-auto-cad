@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.39.0 面板版本快照一键回滚（A1）
+
+侧边栏规划里的 **A1（安全网）**：Agent 改坏了图纸时，不再只能回对话里让 AI 调 `cad_snapshot restore`——面板上直接列出当前任务的快照，两步回滚。本版只含 A1；同一排期的 C2 环境健康条、D1 调用统计尚未开始。
+
+- **面板「版本快照」区块**：`/panel` 新增 `snapshots` 字段——按面板历史里的当前任务 + 工作区定位 `CAD输出/<任务>/中间/备份/`，按图纸分组给出份数、最新时间与总大小，每行显示快照时间、来源（自动快照的 worker op 映射成 `cad_edit`/`cad_draw` 等工具名；`manual`→手动快照；`restore-before`→回滚前自动备份）、大小与「拍快照时有未保存修改」标记。没有快照/任务未知/工作区歧义时给引导文案而不是空框；没有记录源图纸路径的旧快照行禁用并说明原因；最多返回最近 60 份（目录扫描按 mtime 缓存 5 秒，避免 1 秒轮询反复读 sidecar）。
+- **两步回滚**：新 `POST /dsh-auto-cad/snapshot-restore`，body `{snapshot, dryRun?, planToken?}`。点「回滚」先发 `dryRun:true` 只读预演（返回目标 DWG、快照时间与来源、`planToken`，不碰文件），确认条自动滚动到可见处并聚焦「取消」，点「确认回滚」带上 `planToken` 以 `dryRun:false` 真正执行；宿主复用 `cad_snapshot` 的恢复逻辑（先写 `restore-before` 安全副本，关闭已打开的该图纸再覆盖、重开，失败在错误文本里带备份路径）。成功后面板刷新：时间线出现一条 `cad_snapshot`、快照列表多出 `restore-before` 副本。
+- **安全边界**：面板路由没有 session，因此只按面板历史里记录的当前任务/工作区定位备份目录（不回退到「工作区当前任务/进程 cwd」）；`snapshot` 只接受 `.dwg` **文件名**（拒绝目录、盘符、`..`）；**页面不能指定回滚目标**——目标固定为快照元数据里的源图纸绝对路径，`source` 缺失/非绝对路径的旧快照返回 409 `SNAPSHOT_NO_TARGET`；预演与确认用 HMAC `planToken` 绑定（缺失 400 `PLAN_TOKEN_REQUIRED`，快照 mtime/任务/目标在确认前变化则 409 `PLAN_TOKEN_STALE`）。有长任务、有工具正在执行（payload `snapshots.toolActive`）、或另一次回滚进行中时 409，回滚期间重跑/删除任务/重载插件同样 409，面板对应按钮禁用。
+- **共享逻辑与既有缺陷**：`cad_snapshot` 的恢复分支改为接受宿主内部传入的已校验备份目录（`exec.snapshotBackupDir`，且必须是名为 `备份` 的目录），回滚前的安全副本必定落在**当前任务**的 `中间/备份/`；`panelSummary` 为快照操作补了中文摘要（时间线显示「回滚快照 xxx」）；同时修复 `RERUN_POLICIES.cad_snapshot` 把「缺少 `action` 的 worker op 记录」默认当成 `list` 的既有缺陷——面板/AI 回滚记录此前会被标成可重跑，点 ↻ 必然 500，现在只有 `{action:"list"}` 可重跑。
+- **测试与文档**：`test-host` 新增 66 条离线断言（任务只取面板记录、列表分组/来源映射/不泄漏绝对路径、预演零写、目录扫描缓存、目录穿越/绝对 snapshot/页面 target 拒绝、旧快照与相对 source 的 409、planToken 缺失/伪造/过期、长任务与并发回滚 409、回滚期间重跑/删除 409、`cad_snapshot` 重跑策略、备份目录 override 校验）；`test-catalog` 增加面板区块/两步确认/planToken/重跑策略的静态护栏；`guide`/`limits`/架构页（面板路由 10→11）与中英文 README 同步。
+
 ## v0.38.5 v0.38.4 复审整改（文档 + 测试护栏）
 
 v0.38.4 发布后的独立增量复审未发现 critical/high，但指出 1 条 medium 文档口径错误与 3 条 low（静态护栏与夹具健壮性）。本版只改文档与测试，**工具行为与 v0.38.4 相同**。

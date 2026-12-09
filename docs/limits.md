@@ -175,3 +175,13 @@
 - 本版只修正文档与测试护栏，**工具行为与 v0.38.4 相同**：
 - **`save=false` 与 `hint` 的口径**：v0.38.4 段落曾写成「`save=false` 与『请求保存但没落盘』给不同的 `hint`」，实际 `hint` 只在「请求保存但没落盘」时设置（并区分「存盘失败」与「图纸从未保存过」）；`save=false` **不设 `hint`**，它的提示来自 worker 的英文 memory-only warning（中文 warning 按措辞去重后通常不再出现）。`docs/limits.md`、`docs/guide.md` 与 `CHANGELOG` 已改为与 `annotatePlotStyleResult` 一致。
 - **测试护栏收紧（不影响运行时）**：`npm test` 的「属性 safearray 转换必须在 `vl-catch-all-apply` 内」改为精确统计「转换表达式」与「完整 guarded 形状」数量并要求相等（不再用字符窗口启发式），并新增 worker here-string 块总数断言（25）；集成夹具的 3z 成功判断改为严格 `OK`、`assertLispBalanced` 支持 `;` 注释。
+
+## v0.39.0 新增/变化的行为限制（A1 面板快照回滚）
+
+- **面板回滚只处理当前任务**：面板「版本快照」区块只列**当前任务**（面板历史里记录的任务名 + 工作区）的 `中间/备份/`；同一任务在多个工作区里都有记录时列表只给提示（`GET /panel` 返回 200 + 空列表 + `hint`，不读任何目录），POST 回滚则 409 `PANEL_WORKSPACE_UNKNOWN`。没有记录的当前任务时也不回退到「工作区当前任务/进程 cwd」，避免列到别的项目。
+- **页面输入**：`snapshot` 只接受**文件名**（不能带目录/盘符/`..`）；`target` **不接受**（回滚目标固定为快照元数据里记录的源图纸，页面不能改）；旧版 `.json` 缺失、`source` 缺失或不是绝对路径的快照返回 409 `SNAPSHOT_NO_TARGET`，仍需让 AI 用 `cad_snapshot {action:"restore", snapshot:"<完整路径>", target:"<DWG 路径>"}` 指定目标。
+- **预演与确认绑定**：`dryRun:true`（默认）只读元数据、不写任何文件，返回 `planToken`；`dryRun:false` 必须带同一个 `planToken`，缺失返回 400 `PLAN_TOKEN_REQUIRED`，快照 mtime/当前任务/目标在两次请求之间变化则 409 `PLAN_TOKEN_STALE`。token 由进程内面板 token 做 HMAC，随插件重载变化。
+- **回滚过程**：回滚前会写 `restore-before` 安全副本（目标文件不存在时只备份已打开的该图纸，两份内容相同的副本是已知现象）；目标若在 AutoCAD 中打开会先关闭（**未保存的修改会丢失**）再覆盖，并总是重新打开；失败时错误文本里保留 `restore-before` 备份路径（没有结构化 `backup` 字段）。回滚是文件级覆盖，不重建 AutoCAD 撤销栈。
+- **互斥**：有长任务（`activeJob`）、有工具正在执行（多步操作窗口，payload 的 `snapshots.toolActive`）、或已经有另一次回滚在进行时，回滚返回 409；回滚期间重跑、删除任务、重载插件同样返回 409，面板对应按钮禁用。
+- **重跑**：`cad_snapshot` 只有 `{action:"list"}` 可重跑；面板回滚记录（worker op 无 `action` 字段）不再被标记为可重跑，不会出现点了必报错的 ↻。
+- **列表上限**：面板每次返回最近 60 份快照（分组统计的是全部份数）；更多的用 `cad_snapshot {action:"list"}` 查看。`/panel` 轮询时快照目录扫描按目录 mtime 缓存 5 秒，回滚后立即失效。

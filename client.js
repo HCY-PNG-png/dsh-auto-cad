@@ -17,6 +17,10 @@ window.__ModuleLoader__.load({
     const TASK_DELETE_ENDPOINT = '/dsh-auto-cad/task-delete'
     const PDF_PREVIEW_ENDPOINT = '/dsh-auto-cad/pdf-preview'
     const DIAGNOSTICS_ENDPOINT = '/dsh-auto-cad/diagnostics'
+    // A1: one-click rollback of a version snapshot. The host advertises the real
+    // route in the /panel payload (`snapshots.restoreEndpoint`); the constant is
+    // the fallback for a stale payload.
+    const SNAPSHOT_RESTORE_ENDPOINT = '/dsh-auto-cad/snapshot-restore'
 
     // ---------------------------------------------------------- panel token
     // K2: the host mints a random token per plugin load and returns it in the
@@ -196,7 +200,7 @@ window.__ModuleLoader__.load({
 .cadp-task-delete:focus-visible{outline:2px solid var(--dsw-alias-state-error-primary,#dc2626);outline-offset:2px}
 .cadp-task-delete[disabled]{opacity:.5;cursor:default}
 .cadp-task-confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:8px 10px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l2,#d1d5db));border-radius:8px;background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 6%,var(--dsw-alias-bg-layer-1,#fff))}
-.cadp-task-confirm-text{font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-task-confirm-text{font-size:12px;color:var(--dsw-alias-label-primary,#111827);min-width:0;overflow-wrap:anywhere}
 .cadp-task-confirm button{appearance:none;padding:4px 9px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer}
 .cadp-task-confirm button:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
 .cadp-task-confirm button[disabled]{opacity:.55;cursor:default}
@@ -241,6 +245,27 @@ window.__ModuleLoader__.load({
 .cadp-row-rerun:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l2,#d1d5db);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-row-rerun:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-row-rerun[disabled]{opacity:.5;cursor:default;background:transparent;border-color:transparent}
+/* Version snapshots (A1): one card per drawing, one row per snapshot. The
+   rollback button opens the shared inline confirm bar (same vocabulary as the
+   task-delete confirmation), so nothing destructive happens on a single click. */
+.cadp-snap{margin-top:10px;padding:2px 13px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff)}
+.cadp-snap-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 0 3px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-snap-drawing{min-width:0;font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-snap-meta{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-snap-row{display:grid;grid-template-columns:64px minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-snap-row:last-child{border-bottom:0}
+.cadp-snap-time{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;font-variant-numeric:tabular-nums}
+.cadp-snap-main{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.cadp-snap-label{font-size:12px;font-weight:600}
+.cadp-snap-name{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-snap-dirty{font-size:10px;padding:1px 6px;border-radius:999px;white-space:nowrap;color:var(--dsw-alias-state-warning-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 10%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent)}
+.cadp-snap-bytes{font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;font-variant-numeric:tabular-nums}
+.cadp-snap-restore{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;padding:3px 10px;border-radius:999px;border:1px dashed color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 55%,var(--dsw-alias-border-l2,#d1d5db));background:transparent;color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer;transition:background .15s ease,opacity .15s ease}
+.cadp-snap-restore:hover{background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 10%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-snap-restore:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-snap-restore[disabled]{opacity:.55;cursor:default}
+.cadp-snap-restore[disabled]:hover{background:transparent}
+.cadp-snap-note{margin:9px 0 11px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(6,9,20,.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
 .cadp-dialog{display:flex;flex-direction:column;width:min(1120px,94vw);max-height:90vh;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#e5e7eb));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#fff));color:var(--dsw-alias-label-primary,#111827);box-shadow:0 28px 70px rgba(3,7,18,.5)}
 .cadp-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
@@ -424,6 +449,11 @@ window.__ModuleLoader__.load({
       const [rerunning, setRerunning] = React.useState(null)
       // Task name whose delete request is in flight, or null.
       const [deletingTask, setDeletingTask] = React.useState(null)
+      // A1 snapshot rollback: the snapshot id being previewed/restored and the
+      // phase of the request, so the row and the confirm bar can show a spinner
+      // while everything else stays interactive.
+      const [restoringSnapshot, setRestoringSnapshot] = React.useState('')
+      const [restorePhase, setRestorePhase] = React.useState(null)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -435,6 +465,9 @@ window.__ModuleLoader__.load({
       // the ref makes the "only one rerun at a time" rule hold within a tick.
       const rerunBusy = React.useRef(false)
       const taskDeleteBusy = React.useRef(false)
+      // One snapshot rollback at a time. The host enforces this too (409), but a
+      // double click before the next render must not fire two confirm requests.
+      const snapshotRestoreBusy = React.useRef(false)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -643,6 +676,10 @@ window.__ModuleLoader__.load({
           setNotice('正在删除任务，等删除完成后再重跑')
           return
         }
+        if (snapshotRestoreBusy.current) {
+          setNotice('正在回滚快照，等它完成后再重跑')
+          return
+        }
         rerunBusy.current = true
         setRerunning(operationId)
         try {
@@ -691,6 +728,10 @@ window.__ModuleLoader__.load({
         // mutually exclusive in the panel.
         if (rerunBusy.current) {
           setNotice('有重跑请求进行中，等它完成后再删除任务')
+          return null
+        }
+        if (snapshotRestoreBusy.current) {
+          setNotice('正在回滚快照，等它完成后再删除任务')
           return null
         }
         taskDeleteBusy.current = true
@@ -749,6 +790,85 @@ window.__ModuleLoader__.load({
         }
       }, [data, load])
 
+      // A1: roll a snapshot back. `dryRun !== false` only asks the host for the
+      // plan + planToken (no file is touched); the confirm bar then calls again
+      // with `dryRun:false` AND that token. The host owns the safety checks (the
+      // snapshot must live in the current task's backup folder, the target comes
+      // from the snapshot metadata, active jobs), so the panel never sends a path.
+      const restoreSnapshot = React.useCallback(async (snapshot, dryRun, planToken) => {
+        const id = typeof snapshot?.id === 'string' ? snapshot.id : ''
+        if (!id) return null
+        if (snapshotRestoreBusy.current) return null
+        // A restore closes/reopens a drawing and writes into the task folder:
+        // it must not race a delete or a rerun (vice versa in both callbacks).
+        if (taskDeleteBusy.current) {
+          setNotice('正在删除任务，等删除完成后再回滚快照')
+          return null
+        }
+        if (rerunBusy.current) {
+          setNotice('有重跑请求进行中，等它完成后再回滚快照')
+          return null
+        }
+        if (data?.activeJob) {
+          setNotice('有长任务进行中，等它完成后再回滚快照')
+          return null
+        }
+        if (data?.snapshots?.toolActive === true) {
+          setNotice('有工具正在执行（多步操作尚未完成），等它结束后再回滚快照')
+          return null
+        }
+        const endpoint = typeof data?.snapshots?.restoreEndpoint === 'string' && data.snapshots.restoreEndpoint
+          ? data.snapshots.restoreEndpoint
+          : SNAPSHOT_RESTORE_ENDPOINT
+        const applying = dryRun === false
+        const token = typeof planToken === 'string' ? planToken.trim() : ''
+        if (applying && !token) {
+          setNotice('回滚预演已失效：请重新点「回滚」预演后再确认')
+          return null
+        }
+        snapshotRestoreBusy.current = true
+        setRestoringSnapshot(id)
+        setRestorePhase(applying ? 'apply' : 'preview')
+        try {
+          const response = await panelFetch(endpoint, {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(applying ? { snapshot: id, dryRun: false, planToken: token } : { snapshot: id, dryRun: true }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || payload?.ok === false) {
+            const reason = panelHttpError(response, payload,
+              response.status === 404 ? '快照不存在（可能已被清理）' : undefined)
+            throw new Error(reason)
+          }
+          if (applying) {
+            const target = typeof payload?.target === 'string' ? payload.target : ''
+            const backup = typeof payload?.backup === 'string' ? payload.backup : ''
+            const opened = payload?.opened === true
+            const warnings = Array.isArray(payload?.warnings)
+              ? payload.warnings.map(item => String(item ?? '').trim()).filter(Boolean)
+              : []
+            setNotice(`${warnings.length > 0 ? '⚠ ' : ''}已回滚快照${target ? `：${target}` : ''}`
+              + (backup ? `（回滚前的文件已备份到 ${backup}）` : '')
+              + (opened ? '；已在 AutoCAD 中重新打开' : '')
+              + (warnings.length > 0 ? `；宿主提醒：${warnings.join('；')}` : ''))
+            // Refresh so the new cad_snapshot operation and the restore-before
+            // safety copy show up in the timeline / snapshot list.
+            load(true)
+          }
+          return payload
+        } catch (restoreError) {
+          setNotice(`${applying ? '回滚失败' : '读取回滚预演失败'}：${restoreError?.message || '无法连接插件面板接口'}`)
+          return null
+        } finally {
+          snapshotRestoreBusy.current = false
+          setRestoringSnapshot('')
+          setRestorePhase(null)
+        }
+      }, [data, load])
+
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
@@ -787,7 +907,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot }
     }
 
     function RefreshIcon({ spinning }) {
@@ -1321,8 +1441,197 @@ window.__ModuleLoader__.load({
         buttons.length > 0 ? h('div', { className: 'cadp-empty-actions' }, buttons) : null)
     }
 
+    // A1: version snapshots of the current task. Presentational on purpose — the
+    // host payload decides what is shown (task / count / groups / hint) and
+    // CadPanel owns the preview -> confirm -> apply flow. A click on 回滚 only
+    // asks the host for a dry-run plan; the file is overwritten only from the
+    // confirm bar, so nothing destructive happens on a single click.
+    function SnapshotRow({ record, disabledReason, previewing, applying, onPreview }) {
+      const savedText = formatTime(record.savedAt)
+      const busy = previewing || applying
+      return h('div', { className: 'cadp-snap-row' },
+        h('span', {
+          className: 'cadp-snap-time',
+          title: savedText,
+          'aria-label': `快照时间 ${savedText || '未知'}`,
+        }, savedText.split(' ').pop() || savedText),
+        h('div', { className: 'cadp-snap-main' },
+          h('span', { className: 'cadp-snap-label' }, record.labelText || record.label || '快照'),
+          record.dirty === true
+            ? h('span', {
+              className: 'cadp-snap-dirty',
+              title: '拍快照时图纸有未保存修改；快照只包含磁盘上最后一次保存的版本',
+            }, '有未保存修改')
+            : null,
+          h('span', { className: 'cadp-snap-name', title: record.id }, record.id)),
+        h('span', { className: 'cadp-snap-bytes' }, formatBytes(record.bytes)),
+        h('button', {
+          type: 'button',
+          className: 'cadp-snap-restore',
+          disabled: busy || Boolean(disabledReason),
+          title: previewing ? '正在读取回滚预演…'
+            : applying ? '正在回滚…'
+              : (disabledReason || '回滚到这份快照（先看预演，再二次确认）'),
+          'aria-label': `回滚快照 ${record.id}`,
+          'aria-busy': busy ? 'true' : undefined,
+          onClick: () => onPreview(record),
+        },
+        busy ? h(RefreshIcon, { spinning: true }) : null,
+        h('span', null, applying ? '回滚中…' : previewing ? '预演中…' : '回滚')))
+    }
+
+    function SnapshotGroup({ group, records, rowDisabledReason, previewingId, applyingId, onPreview }) {
+      const drawing = typeof group.drawing === 'string' && group.drawing ? group.drawing : '未命名图纸'
+      const groupMeta = [
+        `${Number(group.count) || records.length} 份`,
+        group.latest ? `最新 ${formatTime(group.latest)}` : '',
+        formatBytes(group.bytes),
+      ].filter(Boolean).join(' · ')
+      return h('div', { className: 'cadp-snap' },
+        h('div', { className: 'cadp-snap-head' },
+          h('span', { className: 'cadp-snap-drawing', title: `图纸：${drawing}` }, `图纸：${drawing}`),
+          h('span', { className: 'cadp-snap-meta' }, groupMeta)),
+        records.map(record => h(SnapshotRow, {
+          key: record.id,
+          record,
+          // A backup without source metadata cannot be restored from the panel;
+          // say why instead of letting the click fail with a 409.
+          disabledReason: record.restorable === false
+            ? '该快照没有记录源图纸路径（旧版备份），不能从面板回滚；请让 AI 用 cad_snapshot 指定 target'
+            : rowDisabledReason,
+          previewing: previewingId === record.id,
+          applying: applyingId === record.id,
+          onPreview,
+        })))
+    }
+
+    // The confirmation bar reuses the task-delete vocabulary; it is the only
+    // control that actually calls the restore route with dryRun:false (plus the
+    // planToken from the preview). It scrolls itself into view and focuses the
+    // SAFE action: on a long list the bar can be off-screen, and a destructive
+    // confirm must not be the first thing a keyboard user lands on.
+    function SnapshotConfirmBar({ plan, lockReason, applying, onConfirm, onCancel }) {
+      const barRef = React.useRef(null)
+      const cancelRef = React.useRef(null)
+      React.useEffect(() => {
+        try { barRef.current?.scrollIntoView({ block: 'nearest' }) } catch { /* older shells */ }
+        try { cancelRef.current?.focus() } catch { /* not focusable */ }
+      }, [])
+      const target = typeof plan.target === 'string' ? plan.target : ''
+      const label = typeof plan.labelText === 'string' && plan.labelText
+        ? plan.labelText
+        : (plan.label ? String(plan.label) : '快照')
+      const savedAt = formatTime(plan.savedAt)
+      const missingTarget = plan.targetExists === false
+      return h('div', { className: 'cadp-task-confirm', role: 'alert', ref: barRef },
+        h('span', { className: 'cadp-task-confirm-text' },
+          `回滚到「${label}」拍于 ${savedAt || '（时间未知）'} 的快照？`
+          + `将用该快照覆盖：${target || '（快照未记录目标路径）'}${missingTarget ? '（目标文件当前不存在，会新建）' : ''}。`
+          + '执行前会先把当前文件（若存在）和已打开的该图纸备份到 中间/备份；'
+          + '该图纸若在 AutoCAD 中打开会先关闭（未保存的修改会丢失），回滚后在 AutoCAD 中重新打开。'),
+        h('button', {
+          type: 'button',
+          disabled: Boolean(applying),
+          onClick: onCancel,
+          ref: cancelRef,
+        }, '取消'),
+        h('button', {
+          type: 'button',
+          className: 'cadp-danger',
+          disabled: Boolean(lockReason) || Boolean(applying),
+          title: lockReason || (applying ? '正在回滚…' : '确认后会真正覆盖目标图纸'),
+          onClick: onConfirm,
+        }, applying ? '回滚中…' : '确认回滚'))
+    }
+
+    function SnapshotSection({ snapshots, activeJob, deletingTask, rerunning, restoringSnapshot, restorePhase, confirmRestore, onPreview, onConfirm, onCancel }) {
+      if (!snapshots || typeof snapshots !== 'object' || Array.isArray(snapshots)) return null
+      const task = typeof snapshots.task === 'string' ? snapshots.task : ''
+      const hint = typeof snapshots.hint === 'string' ? snapshots.hint : ''
+      const records = Array.isArray(snapshots.records)
+        ? snapshots.records.filter(record => record && typeof record.id === 'string' && record.id)
+        : []
+      const groups = Array.isArray(snapshots.groups)
+        ? snapshots.groups.filter(group => group && typeof group.key === 'string' && group.key)
+        : []
+      const count = Number.isFinite(Number(snapshots.count)) ? Number(snapshots.count) : records.length
+      // A fresh panel (no task recorded at all) should not render an empty or
+      // purely instructional section; once a task exists the guidance text is
+      // worth showing (A1 acceptance: no empty frames).
+      if (!task && count === 0) return null
+      const byGroup = new Map()
+      for (const record of records) {
+        const key = typeof record.groupKey === 'string' ? record.groupKey : ''
+        if (!byGroup.has(key)) byGroup.set(key, [])
+        byGroup.get(key).push(record)
+      }
+      // Fallback grouping when the host sent records without groups (older/
+      // partial payload): keep the rows visible instead of rendering nothing.
+      let groupList = groups
+      if (groupList.length === 0 && records.length > 0) {
+        const fallback = new Map()
+        for (const record of records) {
+          const key = typeof record.groupKey === 'string' ? record.groupKey : 'g0'
+          if (!fallback.has(key)) fallback.set(key, { key, drawing: record.drawing, count: 0, latest: null, bytes: 0 })
+          const group = fallback.get(key)
+          group.count += 1
+          group.bytes += Number(record.bytes) || 0
+        }
+        groupList = [...fallback.values()]
+      }
+      const previewingId = restorePhase === 'preview' ? restoringSnapshot : ''
+      const applyingId = restorePhase === 'apply' ? restoringSnapshot : ''
+      // One reason string for every disabled control; the host refuses these
+      // cases too (409/400), the panel just does not offer the click. A request
+      // that is already in flight disables the other rows as well (the host
+      // allows one restore at a time), while the affected row shows its spinner.
+      const requestBusy = Boolean(restoringSnapshot)
+      const busyReason = requestBusy ? '快照请求进行中，等它完成' : ''
+      const lockReason = activeJob ? '有长任务进行中，暂不能回滚快照'
+        : deletingTask ? '正在删除任务，暂不能回滚快照'
+          : rerunning ? '有重跑请求进行中，暂不能回滚快照'
+            : snapshots.toolActive === true ? '有工具正在执行（多步操作尚未完成），暂不能回滚快照'
+              : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成' : ''
+      const rowDisabledReason = lockReason || busyReason
+      const plan = confirmRestore && confirmRestore.plan && typeof confirmRestore.plan === 'object'
+        ? confirmRestore.plan
+        : null
+      const countText = [task ? `任务「${task}」` : '', count > 0 ? `${count} 份` : ''].filter(Boolean).join(' · ')
+      // Groups whose records were cut by the payload limit still show a count in
+      // the meta line but have no rows; the note below explains how to see them.
+      const visibleGroups = groupList.filter(group => (byGroup.get(group.key) ?? []).length > 0)
+      const cut = count > records.length
+      return h('div', { className: 'cadp-section' },
+        h('div', { className: 'cadp-section-head' },
+          h('div', { className: 'cadp-section-titles' },
+            h('h2', { className: 'cadp-h2' }, '版本快照'),
+            countText ? h('span', { className: 'cadp-count', 'aria-live': 'polite' }, countText) : null)),
+        plan ? h(SnapshotConfirmBar, {
+          plan,
+          lockReason,
+          applying: Boolean(applyingId),
+          onConfirm,
+          onCancel,
+        }) : null,
+        count === 0
+          ? h(EmptyState, { text: hint || '当前任务还没有快照。' })
+          : h(React.Fragment, null,
+            hint ? h('div', { className: 'cadp-snap-note' }, hint) : null,
+            visibleGroups.length === 0
+              ? h('div', { className: 'cadp-snap-note' }, '快照较多，面板只展开最近的部分；其余的用 cad_snapshot {action:"list"} 查看。')
+              : visibleGroups.map(group => h(SnapshotGroup, {
+                key: group.key,
+                group,
+                records: byGroup.get(group.key) ?? [],
+                rowDisabledReason,
+                previewingId,
+                applyingId,
+                onPreview,
+              })),
+            cut ? h('div', { className: 'cadp-snap-note' }, '快照较多，只展开最近的部分；更早的用 cad_snapshot {action:"list"} 查看。') : null))
+    }
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -1330,12 +1639,20 @@ window.__ModuleLoader__.load({
       const [plotQuery, setPlotQuery] = React.useState('')
       // Task whose delete confirmation bar is open (null when closed).
       const [confirmDeleteTask, setConfirmDeleteTask] = React.useState(null)
+      // A1: snapshot whose preview/confirm bar is open, with the dry-run plan the
+      // host returned. The file is only overwritten from the confirm button.
+      const [confirmRestore, setConfirmRestore] = React.useState(null)
       const closePreview = React.useCallback(() => setPreview(null), [])
       const rootRef = React.useRef(null)
       const drawingThumb = data?.drawingThumb ?? null
       const dshCheck = data?.dsh && typeof data.dsh === 'object' ? data.dsh : null
       const plots = data?.plots ?? []
       const operations = data?.operations ?? []
+      // Host-advertised A1 slice; an older host omits it and the section stays
+      // hidden instead of rendering a dead list.
+      const snapshots = data && data.snapshots && typeof data.snapshots === 'object' && !Array.isArray(data.snapshots)
+        ? data.snapshots
+        : null
       // The 当前图纸 preview is only useful next to a history. With nothing
       // recorded (fresh panel, or the last task was deleted) it would be a big
       // blank card, so the whole section is dropped instead of rendered empty.
@@ -1383,13 +1700,15 @@ window.__ModuleLoader__.load({
       }, [canRerun, taskCommands, taskFilter])
       // Chips and row buttons are disabled while a long job runs: a rerun queues
       // another worker call, and stacking it behind a batch would only fight for
-      // AutoCAD. A task delete in flight also blocks reruns (and vice versa in
-      // usePanelData): deleting removes the folder a rerun would write into.
+      // AutoCAD. A task delete or a snapshot restore in flight also blocks reruns
+      // (and vice versa in usePanelData): those rewrite the same files/folders.
       const commandsLocked = Boolean(data?.activeJob)
       const rerunBusy = Boolean(rerunning)
+      const restoreInFlight = Boolean(restoringSnapshot)
       const timelineLockReason = commandsLocked
         ? '有长任务进行中，暂不能重跑'
-        : deletingTask ? '正在删除任务，暂不能重跑' : ''
+        : deletingTask ? '正在删除任务，暂不能重跑'
+          : restoreInFlight ? '正在回滚快照，暂不能重跑' : ''
       const plotGroups = React.useMemo(() => {
         const groups = []
         const byTask = new Map()
@@ -1436,12 +1755,47 @@ window.__ModuleLoader__.load({
       }, [confirmDeleteTask, taskFilter, tasks])
       const selectedTask = taskFilter !== TASK_FILTER_ALL && tasks.includes(taskFilter) ? taskFilter : null
       // Deleting is a destructive, irreversible operation on the output folder;
-      // it must not race a long job, a rerun or another delete request.
-      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask) || Boolean(rerunning)
+      // it must not race a long job, a rerun, a snapshot restore or another
+      // delete request.
+      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
       const deleteTitle = commandsLocked
         ? '有长任务进行中，暂不能删除任务'
         : rerunning ? '有重跑请求进行中，暂不能删除任务'
-          : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
+          : restoringSnapshot ? '正在回滚快照，暂不能删除任务'
+            : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
+      // A1: 回滚 only asks the host for a dry-run plan (and a planToken); 确认回滚
+      // is the only call that touches files and it must carry that token. Both go
+      // through the hook so the in-flight/notice/reload behaviour matches delete
+      // and rerun.
+      const requestRestorePreview = React.useCallback(async (record) => {
+        // A new preview replaces any open confirm: the old plan's token is bound
+        // to the old snapshot and must not stay clickable.
+        setConfirmRestore(null)
+        const plan = await restoreSnapshot(record, true)
+        if (plan) setConfirmRestore({ record, plan })
+      }, [restoreSnapshot])
+      const applyRestore = React.useCallback(async () => {
+        if (!confirmRestore) return
+        const token = confirmRestore.plan && typeof confirmRestore.plan.planToken === 'string'
+          ? confirmRestore.plan.planToken
+          : ''
+        const applied = await restoreSnapshot(confirmRestore.record, false, token)
+        if (applied) setConfirmRestore(null)
+      }, [confirmRestore, restoreSnapshot])
+      const cancelRestore = React.useCallback(() => setConfirmRestore(null), [])
+      // A confirmation for a snapshot that disappeared from the refreshed payload
+      // (pruned by another session) or a newly started long job must not survive:
+      // the confirm would be refused by the host (404/409) or target a stale plan.
+      React.useEffect(() => {
+        if (!confirmRestore || !data) return
+        if (data.activeJob) {
+          setConfirmRestore(null)
+          return
+        }
+        const stillListed = (Array.isArray(snapshots?.records) ? snapshots.records : [])
+          .some(record => record?.id === confirmRestore.record?.id)
+        if (!stillListed) setConfirmRestore(null)
+      }, [confirmRestore, data, snapshots])
       const updatedText = flash ? '已刷新' : refreshedAt ? `更新于 ${formatClock(refreshedAt)}` : (loading ? '读取中…' : '')
       // A delete can succeed while the host reports warnings (output folder or
       // workspace current-task cleanup failed); those notices start with ⚠ and
@@ -1502,10 +1856,16 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'cadp-btn cadp-btn-accent',
                   onClick: requestReload,
-                  disabled: reloading,
+                  // A reload disposes the plugin and stops the worker; while a
+                  // snapshot rollback is closing/reopening a drawing that could
+                  // leave the file half-written, so it is disabled here too (the
+                  // host also refuses with 409).
+                  disabled: reloading || Boolean(restoringSnapshot),
                   title: confirming
                     ? '会短暂停用插件并中断正在执行的 CAD 调用：再点一次确认'
-                    : '停用并重新启用 dsh-auto-cad，然后刷新页面',
+                    : restoringSnapshot
+                      ? '正在回滚快照，等它完成后再重载插件'
+                      : '停用并重新启用 dsh-auto-cad，然后刷新页面',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
             notice ? h('div', {
@@ -1588,7 +1948,7 @@ window.__ModuleLoader__.load({
             taskCommandList.map(command => {
               const commandId = command.operationId
               const runningThis = rerunning === commandId
-              const disabled = rerunBusy || commandsLocked || Boolean(deletingTask)
+              const disabled = rerunBusy || commandsLocked || Boolean(deletingTask) || Boolean(restoringSnapshot)
               const toolLabel = String(command.tool ?? '').replace(/^cad_/, '') || '命令'
               const summaryText = typeof command.summary === 'string' ? command.summary : ''
               const label = summaryText ? `${toolLabel} · ${summaryText}` : toolLabel
@@ -1598,7 +1958,8 @@ window.__ModuleLoader__.load({
                 : commandsLocked
                   ? '有长任务进行中，暂不能重跑'
                   : deletingTask ? '正在删除任务，暂不能重跑'
-                    : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
+                    : restoringSnapshot ? '正在回滚快照，暂不能重跑'
+                      : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
               return h('button', {
                 key: commandId,
                 type: 'button',
@@ -1612,6 +1973,18 @@ window.__ModuleLoader__.load({
               runningThis ? h(RefreshIcon, { spinning: true }) : null,
               h('span', { className: 'cadp-cmdchip-text' }, text))
             })) : null,
+            h(SnapshotSection, {
+              snapshots,
+              activeJob: data?.activeJob ?? null,
+              deletingTask,
+              rerunning,
+              restoringSnapshot,
+              restorePhase,
+              confirmRestore,
+              onPreview: requestRestorePreview,
+              onConfirm: applyRestore,
+              onCancel: cancelRestore,
+            }),
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
                 h('div', { className: 'cadp-section-titles' },

@@ -269,7 +269,7 @@
       <p class="meta">
         <span>v0.38.5</span><span>DSH 0.2.2 · Windows · AutoCAD 2026</span>
         <span><b>37</b> 个 <code>cad_*</code> 工具（core 17）</span>
-        <span><b>10</b> 条面板路由</span>
+        <span><b>11</b> 条面板路由</span>
         <span><b>40</b> 个 worker op</span>
       </p>
     </div>
@@ -360,7 +360,7 @@
         <div class="card k1" xmlns="http://www.w3.org/1999/xhtml">
           <div class="card-head"><span class="dot"></span><span class="card-title">DSH Web GUI · CAD 出图面板</span><span class="tag">浏览器</span></div>
           <div class="card-sub"><code>client.js</code> · client bundle · slot <code>main</code> + <code>sidebar.panellist</code></div>
-          <div class="card-body">当前任务 / 最近出图（PNG、PDF 内嵌预览）/ 时间线 / 进度取消 / 重跑 / 导出诊断；空闲 5 s、长任务 1 s 轮询。</div>
+          <div class="card-body">当前任务 / 最近出图（PNG、PDF 内嵌预览）/ 时间线 / 进度取消 / 重跑 / 版本快照回滚 / 导出诊断；空闲 5 s、长任务 1 s 轮询。</div>
           <div class="chips"><span>同源 fetch</span><span>主题 token</span><span>中英 locale</span></div>
         </div>
       </foreignObject>
@@ -377,7 +377,7 @@
           <div class="card-sub">运行在 DSH Host 进程内，复用 <code>ctx.tools</code> / <code>ctx.webServer</code>；兼容 DSH 0.2.2。</div>
           <div class="chips">
             <span><code>ctx.tools</code> 工具注册表</span>
-            <span><code>webServer</code> 路由 ×10（<code>ctx.inject</code> 等待载体）</span>
+            <span><code>webServer</code> 路由 ×11（<code>ctx.inject</code> 等待载体）</span>
             <span><code>pluginManager</code> 重载</span>
             <span><code>clientModules</code> 客户端包</span>
           </div>
@@ -385,7 +385,7 @@
             <div class="kbox"><h4>工具面</h4><p>37 个 <code>cad_*</code>：参数 schema + execute；core 子集 17 个，链式工具不受影响</p></div>
             <div class="kbox"><h4>编排与保护</h4><p>串行队列 · 每 op 硬超时（提前 10 s 兜底）· 取消/进度 · 事务回滚 · 错误码分类</p></div>
             <div class="kbox"><h4>缓存</h4><p>图纸指纹 → worker 整图 dump（4 张 / 10 min）· review/preview 复用 · 缩略图 5 min</p></div>
-            <div class="kbox"><h4>面板与诊断</h4><p><code>/panel</code> 聚合 · 重跑白名单 · 任务删除 · <code>panel-routes.json</code> · <code>/diagnostics</code></p></div>
+            <div class="kbox"><h4>面板与诊断</h4><p><code>/panel</code> 聚合 · 重跑白名单 · 任务删除 · 快照回滚（预演 + planToken 确认）· <code>panel-routes.json</code> · <code>/diagnostics</code></p></div>
             <div class="kbox"><h4>交付与快照</h4><p><code>交付/</code>、<code>中间/</code> 落盘 · 快照回滚 · 低版本 DWG/DXF · zip · xlsx</p></div>
             <div class="kbox"><h4>门禁与模板</h4><p>DSH 版本检查（0.2.2）· GB-A1…A4 模板安装/卸载 · 环境自检</p></div>
           </div>
@@ -453,7 +453,7 @@
           <div class="card-head"><span class="dot"></span><span class="card-title">关键数字</span><span class="tag">v0.38.5</span></div>
           <div class="stats">
             <div class="stat"><b>37</b><span>个 cad_* 工具（core 17）</span></div>
-            <div class="stat"><b>10</b><span>条面板 HTTP 路由</span></div>
+            <div class="stat"><b>11</b><span>条面板 HTTP 路由</span></div>
             <div class="stat"><b>40</b><span>个 worker op</span></div>
             <div class="stat"><b>4</b><span>张图 dump 缓存 · 10 min</span></div>
           </div>
@@ -519,7 +519,7 @@
       </li>
       <li data-flow="f2">
         <span class="num">2</span>
-        <div><strong>面板数据</strong><p>浏览器同源 <code>fetch</code> 10 条路由：JSON 数据、PNG 缩略图、PDF 页图片；「重载插件」走 <code>pluginManager</code>，导出诊断读路由状态与环境。</p></div>
+        <div><strong>面板数据</strong><p>浏览器同源 <code>fetch</code> 11 条路由：JSON 数据、PNG 缩略图、PDF 页图片、快照回滚（预演/确认两步 POST）；「重载插件」走 <code>pluginManager</code>，导出诊断读路由状态与环境。</p></div>
       </li>
       <li data-flow="f3">
         <span class="num">3</span>

@@ -244,6 +244,23 @@ checkTrue('plot images retry once before the failure placeholder', clientSource.
 checkTrue('current drawing thumbnail reports load failures', clientSource.includes('缩略图加载失败') && clientSource.includes('THUMB_GENERATING_TIMEOUT_MS'))
 checkTrue('panel polling skips while a request is in flight or hidden', clientSource.includes('loadInFlight') && clientSource.includes('visibilityState'))
 checkTrue('cancel pending state is bound to the job id', clientSource.includes('cancellingJobId') && clientSource.includes('cancelling: cancelPending'))
+// A1 version-snapshot rollback: host route + panel section + two-step confirm.
+// These are easy to drop during a refactor (the route list and the client are
+// separate files), so the load-bearing pieces get static gates.
+const guideSource = readFileSync(path.join(root, 'docs/guide.md'), 'utf8')
+checkTrue('host advertises the snapshot restore route', source.includes("snapshotRestore: '/dsh-auto-cad/snapshot-restore'") && source.includes('panelSnapshotRestoreResponse'))
+checkTrue('host lists current-task snapshots in the panel payload', source.includes('snapshots: panelSnapshotPayload()'))
+checkTrue('host snapshot restore validates the task backup folder', source.includes('panelSnapshotDirectory') && source.includes('snapshotBackupDir'))
+checkTrue('snapshot confirm is bound to its preview', source.includes('PANEL_SNAPSHOT_NAME') && source.includes('panelSnapshotPlanDigest') && source.includes('PLAN_TOKEN_STALE'))
+checkTrue('panel no longer hands the restore target to the page', source.includes('面板回滚不接受 target'))
+checkTrue('snapshot restore ops are not marked rerunnable', source.includes("cad_snapshot: args => args?.action === 'list'"))
+checkTrue('panel renders the version snapshot section', clientSource.includes('版本快照') && clientSource.includes("className: 'cadp-snap'"))
+checkTrue('snapshot rollback previews before applying', clientSource.includes('restoreSnapshot') && clientSource.includes('确认回滚') && clientSource.includes('planToken'))
+checkTrue('snapshot rollback is disabled during long jobs and deletes', clientSource.includes('有长任务进行中，暂不能回滚快照') && clientSource.includes('正在删除任务，暂不能回滚快照'))
+checkTrue('snapshot rollback blocks while a multi-step tool runs', clientSource.includes('snapshots.toolActive === true') && source.includes('toolActive'))
+checkTrue('snapshot rollback is mutually exclusive with rerun and delete', clientSource.includes('snapshotRestoreBusy') && clientSource.includes('正在回滚快照，暂不能重跑'))
+checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
+checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
 
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')

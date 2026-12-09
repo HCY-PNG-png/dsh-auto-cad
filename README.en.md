@@ -126,7 +126,7 @@ Full parameters, examples and notes: **[docs/guide.md](docs/guide.md)**; all kno
 
 ## Panel
 
-The DSH Plugins page includes a panel showing the current task, recent plots (embedded PDF preview; the title row can search drawing names/tasks), long-task progress and cancel, and one-click rerun of common commands.
+The DSH Plugins page includes a panel showing the current task, recent plots (embedded PDF preview; the title row can search drawing names/tasks), long-task progress and cancel, one-click rerun of common commands, and **one-click version-snapshot rollback** (preview first, then confirm).
 Failed rows carry structured error codes (for example `BACKUP_FAILED`, `FILE_LOCKED`, `AUTOCAD_BUSY`), and "Export diagnostics" in the top-right downloads a JSON with environment, worker and recent-error details.
 After editing `client.js`, refresh the page (`Ctrl+R`) or reload the plugin to see the new UI.
 
