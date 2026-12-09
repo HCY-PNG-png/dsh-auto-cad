@@ -203,6 +203,9 @@ function Handle-Request($req) {
     }
     $data.action = [string]$a.action
     $data.written = ($a.dryRun -ne $true)
+    # A3: echo whether the worker was asked to preview (the host's timeline chip
+    # and the dry-run assertions read this).
+    $data.dryRun = ($a.dryRun -eq $true)
   }
   return [ordered]@{ ok = $true; data = $data }
 }
@@ -955,6 +958,115 @@ try {
     check('A2 变更摘要: the env switch skips both probes', deltaRequests().length, 0)
     check('A2 变更摘要: the env switch keeps no delta', latestOperation().delta, undefined)
     try { rmSync(countFixturePath, { force: true }) } catch { /* already gone */ }
+  }
+
+  // ------------------------------------------- A3 预演模式（dry run by default）
+  // The panel switch must reach the tool layer through the real runTool chain and
+  // land on the worker request, while an explicit dryRun always wins. The suite
+  // runs with a redirected LOCALAPPDATA, so the switch's persistence is safe to
+  // test here as well.
+  {
+    const statePath = path.join(process.env.LOCALAPPDATA, 'dsh-auto-cad', 'panel-state.json')
+    const stateFileValue = () => {
+      try { return JSON.parse(readFileSync(statePath, 'utf8')).dryRunDefault } catch { return 'missing' }
+    }
+    const cleanRequests = () => readLog().filter(item => item.op === 'clean')
+    const latest = () => internals.panelStateForTest().operations[0]
+    // Same counter fixture the A2 block uses; it lives in its own block scope there.
+    const writeCountFixture = (values = {}) => writeFileSync(countFixturePath, JSON.stringify({
+      name: 'test.dwg',
+      path: 'C:\\fake\\test.dwg',
+      entities: 100,
+      text: 10,
+      layers: 5,
+      blocks: 2,
+      writeDelta: -1,
+      ...values,
+    }), 'utf8')
+
+    // Switch OFF: the tool's own default decides (clean writes by default).
+    internals.setDryRunDefaultForTest(false)
+    clearLog()
+    await runTool('cad_clean', { steps: ['purge'], save: false })
+    check('A3 预演模式: switch off sends the caller default', cleanRequests()[0]?.args?.dryRun, false)
+    check('A3 预演模式: switch off adds no dry-run flag', latest().dryRun, undefined)
+
+    // Switch ON: an omitted dryRun is injected and the result says so.
+    clearLog()
+    const enabledResponse = await internals.panelDryRunResponse({ enabled: true })
+    check('A3 预演模式: enabling the switch answers with the new value', enabledResponse.payload.enabled, true)
+    check('A3 预演模式: the switch is persisted for the next load', stateFileValue(), true)
+    const previewViaSwitch = await runTool('cad_clean', { steps: ['purge'], save: false })
+    check('A3 预演模式: the switch injects dryRun into the worker request', cleanRequests()[0]?.args?.dryRun, true)
+    check('A3 预演模式: the worker echoed the injected preview flag', previewViaSwitch.dryRun, true)
+    check('A3 预演模式: a previewed call is marked on the timeline', latest().dryRun, true)
+
+    // An explicit dryRun always wins over the switch (both directions).
+    clearLog()
+    const explicitWrite = await runTool('cad_clean', { steps: ['purge'], save: false, dryRun: false })
+    check('A3 预演模式: an explicit dryRun:false overrides the switch', cleanRequests()[0]?.args?.dryRun, false)
+    check('A3 预演模式: an explicit write is not annotated', explicitWrite.dryRunDefaultApplied, undefined)
+    check('A3 预演模式: an explicit write is not marked as a preview', latest().dryRun, undefined)
+    clearLog()
+    const explicitPreview = await runTool('cad_clean', { steps: ['purge'], save: false, dryRun: true })
+    check('A3 预演模式: an explicit dryRun:true is kept', cleanRequests()[0]?.args?.dryRun, true)
+    check('A3 预演模式: an explicit preview is not annotated as injected', explicitPreview.dryRunDefaultApplied, undefined)
+
+    // The injected preview is unmistakable in the result the agent reads.
+    const injected = await runTool('cad_clean', { steps: ['purge'], save: false })
+    check('A3 预演模式: the injected result is flagged', injected.dryRunDefaultApplied, true)
+    check('A3 预演模式: the injected result carries a warning', (injected.warnings ?? []).some(text => /预演模式已开启/.test(text)), true)
+    check('A3 预演模式: the injected result keeps its own hint', typeof injected.hint, 'string')
+
+    // Tools outside the whitelist never get a stray dryRun argument.
+    clearLog()
+    await runTool('cad_draw', { entities: [{ type: 'line', start: [0, 0], end: [1, 1] }] })
+    check('A3 预演模式: cad_draw is never injected', readLog()[0]?.args?.dryRun, undefined)
+
+    // The panel preflight's read-only probes keep their own arguments.
+    clearLog()
+    await internals.runTool(internals.findTool('cad_clean'), { steps: ['purge'], save: false }, { readOnlyProbe: true })
+    check('A3 预演模式: a read-only probe is never injected', cleanRequests()[0]?.args?.dryRun, false)
+
+    // Invalid bodies are refused and leave the switch untouched.
+    check('A3 预演模式: a missing enabled value is refused', (await internals.panelDryRunResponse({})).status, 400)
+    check('A3 预演模式: a non-boolean enabled value is refused', (await internals.panelDryRunResponse({ enabled: 'yes' })).status, 400)
+    check('A3 预演模式: an array body is refused', (await internals.panelDryRunResponse([])).status, 400)
+    check('A3 预演模式: a refused body keeps the switch on', internals.panelDryRunPayload().enabled, true)
+
+    // A preview cannot have changed the drawing, so a FAILING preview must not
+    // auto-rollback the user's open transaction (that would throw away edits the
+    // preview never touched). Since A3 makes previews the default path for
+    // cad_clean / cad_layer / cad_plot_style, this used to be a real data-loss path.
+    {
+      const previewTx = { id: 'tx-preview', document: 'test.dwg', backup: null, startedAt: new Date().toISOString() }
+      internals.setActiveTransactionForTest(previewTx)
+      internals.persistTransaction(previewTx)
+      writeCountFixture({ failWrite: true })
+      clearLog()
+      let previewFailure = ''
+      try {
+        await runTool('cad_clean', { steps: ['purge'], save: false })
+      } catch (error) {
+        previewFailure = String(error?.message ?? error)
+      }
+      checkTrue('A3 预演模式: a failed preview reports the worker error', /simulated write failure/.test(previewFailure))
+      check('A3 预演模式: a failed preview does not roll the transaction back', requestsOf(readLog(), 'transaction').length, 0)
+      checkTrue('A3 预演模式: a failed preview keeps the transaction open', /事务仍打开/.test(previewFailure))
+      checkTrue('A3 预演模式: a failed preview says nothing was written', /没有落盘/.test(previewFailure))
+      internals.setActiveTransactionForTest(null)
+      internals.persistTransaction(null)
+      writeCountFixture()
+    }
+
+    // Switch OFF again: the previous behaviour comes back, and the file follows.
+    const disabledResponse = await internals.panelDryRunResponse({ enabled: false })
+    check('A3 预演模式: disabling the switch answers with the new value', disabledResponse.payload.enabled, false)
+    check('A3 预演模式: the disabled state is persisted', stateFileValue(), false)
+    clearLog()
+    await runTool('cad_clean', { steps: ['purge'], save: false })
+    check('A3 预演模式: after disabling, the tool default is back', cleanRequests()[0]?.args?.dryRun, false)
+    check('A3 预演模式: the /panel slice reports the switch off', internals.panelDryRunPayload().enabled, false)
   }
 } catch (error) {
   failures += 1

@@ -3898,6 +3898,153 @@ try {
     check('A2 变更摘要: the payload keeps the newest 50 rows', __test.panelOperationsPayload(manyRecords).length, 50)
     check('A2 变更摘要: a non-array history is tolerated', __test.panelOperationsPayload(null).length, 0)
   }
+
+  // ------------------------------------------- A3 面板预演模式（dry-run switch）
+  // The switch is a tool-layer policy: only tools that already HAVE a dryRun
+  // contract, only when the caller did not decide, and never for the panel's own
+  // read-only probes. The route's success path (state write + persistence) is
+  // covered in test-host-safety, which redirects LOCALAPPDATA. This suite runs
+  // against the REAL %LOCALAPPDATA%, so the switch is reset in a finally: a later
+  // test that happens to save the panel cache must never persist "dry run by
+  // default" onto the developer's machine.
+  {
+    const exec = { signal: undefined }
+    try {
+    const clean = { name: 'cad_clean' }
+    __test.setDryRunDefaultForTest(false)
+    check('A3 预演模式: the switch reports the in-memory value', __test.panelDryRunPayload().enabled, false)
+    check('A3 预演模式: with the switch off nothing is injected', __test.applyDryRunDefault(clean, { steps: ['purge'] }, exec).applied, false)
+    check('A3 预演模式: the /panel slice advertises the endpoint', __test.panelDryRunPayload().endpoint, '/dsh-auto-cad/dry-run')
+    check('A3 预演模式: the /panel slice has no paths', /[A-Za-z]:[\\/]|\\\\/.test(JSON.stringify(__test.panelDryRunPayload())), false)
+
+    // The covered set is exactly the tools with a dryRun contract.
+    const dryRunTools = __test.panelDryRunTools()
+    check('A3 预演模式: the switch covers the dryRun-capable tools', dryRunTools.join(','),
+      'cad_batch_attr,cad_bom,cad_clean,cad_layer,cad_plot_style,cad_rename,cad_snapshot,cad_text')
+    check('A3 预演模式: the payload lists the same tools', __test.panelDryRunPayload().tools.join(','), dryRunTools.join(','))
+
+    __test.setDryRunDefaultForTest(true)
+    check('A3 预演模式: the switch is reflected in the payload', __test.panelDryRunPayload().enabled, true)
+    // One representative WRITE call per covered tool (the read-only actions of the
+    // same tools are asserted below).
+    const writeCallFor = {
+      cad_layer: { action: 'create', layers: [{ name: 'X' }] },
+      cad_plot_style: { action: 'apply', style: 'monochrome.ctb' },
+      cad_bom: { action: 'writeback', csv: 'a.csv' },
+      cad_snapshot: { action: 'restore', snapshot: 'a.dwg' },
+    }
+    for (const name of dryRunTools) {
+      const result = __test.applyDryRunDefault({ name }, writeCallFor[name] ?? { steps: ['purge'] }, exec)
+      check(`A3 预演模式: ${name} gets dryRun injected`, `${result.applied}|${result.args.dryRun}`, 'true|true')
+    }
+    const injected = __test.applyDryRunDefault(clean, { steps: ['purge'], save: false }, exec)
+    check('A3 预演模式: injection keeps the caller arguments', `${injected.args.steps.join(',')}|${injected.args.save}`, 'purge|false')
+    const originalArgs = { steps: ['purge'] }
+    const injectedCopy = __test.applyDryRunDefault(clean, originalArgs, exec)
+    check('A3 预演模式: injection returns a copy, not the caller object', injectedCopy.args === originalArgs, false)
+    check('A3 预演模式: the caller object is left untouched', Object.prototype.hasOwnProperty.call(originalArgs, 'dryRun'), false)
+
+    // An explicit choice always wins, including an explicit preview.
+    for (const explicit of [true, false]) {
+      const result = __test.applyDryRunDefault(clean, { dryRun: explicit, steps: ['purge'] }, exec)
+      check(`A3 预演模式: an explicit dryRun:${explicit} is not overridden`, result.applied, false)
+      check(`A3 预演模式: an explicit dryRun:${explicit} is passed through`, result.args.dryRun, explicit)
+    }
+    // A MALFORMED dryRun is not an explicit choice: the tools treat anything but
+    // `true` as a write, so letting `null`/`"false"` through would bypass the switch.
+    for (const malformed of [null, 'false', 0, 'yes']) {
+      const result = __test.applyDryRunDefault(clean, { dryRun: malformed, steps: ['purge'] }, exec)
+      check(`A3 预演模式: a malformed dryRun (${JSON.stringify(malformed)}) cannot bypass the switch`, `${result.applied}|${result.args.dryRun}`, 'true|true')
+    }
+
+    // Tools without a dryRun contract are never touched.
+    for (const [name, args] of [
+      ['cad_draw', { entities: [] }], ['cad_edit', { action: 'delete', handles: ['A'] }],
+      ['cad_command', { commands: ['_.ZOOM _E'] }], ['cad_lisp', { code: '(princ)' }],
+      ['cad_package', { paths: ['a.dwg'] }], ['cad_file', { action: 'save' }],
+    ]) {
+      check(`A3 预演模式: ${name} is never injected`, __test.applyDryRunDefault({ name }, args, exec).applied, false)
+    }
+
+    // Guards: the panel's own read-only probes and odd inputs.
+    check('A3 预演模式: a read-only probe keeps its arguments', __test.applyDryRunDefault(clean, { steps: ['purge'] }, { readOnlyProbe: true }).applied, false)
+    check('A3 预演模式: a missing tool is tolerated', __test.applyDryRunDefault(null, { steps: ['purge'] }, exec).applied, false)
+    check('A3 预演模式: a tool without a name is tolerated', __test.applyDryRunDefault({}, {}, exec).applied, false)
+    check('A3 预演模式: missing args are not invented', __test.applyDryRunDefault(clean, undefined, exec).applied, false)
+    check('A3 预演模式: array args are not injected', __test.applyDryRunDefault(clean, [], exec).applied, false)
+
+    // Read-only actions of a covered tool must not get a fake "preview" flag: a
+    // `cad_layer list` / `cad_snapshot capture` was never going to write.
+    const readOnlyActions = [
+      ['cad_layer', { action: 'list' }], ['cad_layer', {}],
+      ['cad_plot_style', { action: 'list' }], ['cad_plot_style', { action: 'check' }], ['cad_plot_style', {}],
+      ['cad_bom', { action: 'extract' }], ['cad_bom', {}],
+      ['cad_snapshot', { action: 'list' }], ['cad_snapshot', { action: 'capture' }], ['cad_snapshot', {}],
+    ]
+    for (const [name, args] of readOnlyActions) {
+      check(`A3 预演模式: ${name} ${String(args.action ?? '(default)')} is a read and is not injected`, __test.applyDryRunDefault({ name }, args, exec).applied, false)
+    }
+    const writeActions = [
+      ['cad_layer', { action: 'create' }], ['cad_layer', { action: 'move' }],
+      ['cad_plot_style', { action: 'apply' }],
+      ['cad_bom', { action: 'writeback' }], ['cad_bom', { action: 'write-table' }],
+      ['cad_snapshot', { action: 'restore' }], ['cad_snapshot', { action: 'prune' }],
+    ]
+    for (const [name, args] of writeActions) {
+      check(`A3 预演模式: ${name} ${args.action} is a write and is injected`, __test.applyDryRunDefault({ name }, args, exec).applied, true)
+    }
+
+    // The result annotation: flagged, warned, but never lying about `dryRun`.
+    const annotated = __test.annotateDryRunDefaultResult(clean, { ok: true, dryRun: true, warnings: ['existing'] })
+    check('A3 预演模式: the result is flagged as injected', annotated.dryRunDefaultApplied, true)
+    check('A3 预演模式: the existing warnings are kept', annotated.warnings[0], 'existing')
+    check('A3 预演模式: the injected preview is explained', /预演模式已开启/.test(annotated.warnings[1]), true)
+    check('A3 预演模式: the tool keeps its own dryRun value', annotated.dryRun, true)
+    check('A3 预演模式: a hint is filled in', /预演模式已开启/.test(annotated.hint), true)
+    const captureLike = __test.annotateDryRunDefaultResult({ name: 'cad_snapshot' }, { ok: true })
+    check('A3 预演模式: a tool that did not preview is not marked as one', captureLike.dryRun, undefined)
+    check('A3 预演模式: an unconfirmed preview never promises nothing was written', /没有报告预演结果/.test(captureLike.warnings[0]), true)
+    check('A3 预演模式: an unconfirmed preview does not claim 没有落盘', /没有落盘/.test(captureLike.warnings[0]), false)
+    check('A3 预演模式: an existing hint is respected', __test.annotateDryRunDefaultResult(clean, { ok: true, hint: 'keep me' }).hint, 'keep me')
+    check('A3 预演模式: non-object results are tolerated', __test.annotateDryRunDefaultResult(clean, null), null)
+
+    // Invalid route bodies are refused without touching the switch.
+    check('A3 预演模式: an array body is refused', __test.panelDryRunResponse([]).status, 400)
+    check('A3 预演模式: an array body is a body error', __test.panelDryRunResponse([]).payload.code, 'DRY_RUN_BODY_INVALID')
+    check('A3 预演模式: a null body is refused', __test.panelDryRunResponse(null).status, 400)
+    check('A3 预演模式: a null body is a body error', __test.panelDryRunResponse(null).payload.code, 'DRY_RUN_BODY_INVALID')
+    check('A3 预演模式: a missing enabled is refused', __test.panelDryRunResponse({}).status, 400)
+    check('A3 预演模式: a missing enabled is a value error', __test.panelDryRunResponse({}).payload.code, 'DRY_RUN_INVALID')
+    check('A3 预演模式: a non-boolean enabled is refused', __test.panelDryRunResponse({ enabled: 1 }).status, 400)
+    check('A3 预演模式: a refused body keeps the switch as it was', __test.panelDryRunPayload().enabled, true)
+
+    // ---- Cross-process convergence: the newest toggle wins, so one DSH process
+    // cannot silently revert another's choice when it saves the panel cache.
+    check('A3 预演模式: a newer on-disk toggle wins the merge',
+      JSON.stringify(__test.mergePanelDryRun({ dryRunDefault: false, dryRunDefaultAt: 100 }, { dryRunDefault: true, dryRunDefaultAt: 200 })),
+      JSON.stringify({ dryRunDefault: true, dryRunDefaultAt: 200 }))
+    check('A3 预演模式: an older on-disk toggle loses the merge',
+      JSON.stringify(__test.mergePanelDryRun({ dryRunDefault: true, dryRunDefaultAt: 300 }, { dryRunDefault: false, dryRunDefaultAt: 200 })),
+      JSON.stringify({ dryRunDefault: true, dryRunDefaultAt: 300 }))
+    check('A3 预演模式: a file without a timestamp loses to local memory',
+      __test.mergePanelDryRun({ dryRunDefault: true, dryRunDefaultAt: 5 }, { dryRunDefault: false }).dryRunDefault, true)
+    const dryRunStateFile = path.join(tempWorkspaces[0] ?? os.tmpdir(), `dry-run-state-${process.pid}.json`)
+    {
+      writeFileSync(dryRunStateFile, JSON.stringify({ dryRunDefault: false, dryRunDefaultAt: 1 }), 'utf8')
+      __test.setDryRunDefaultForTest(true)
+      check('A3 预演模式: a stale disk value is not adopted', __test.refreshPanelDryRunFromDisk(dryRunStateFile), false)
+      check('A3 预演模式: the local switch survives a stale disk value', __test.panelDryRunPayload().enabled, true)
+      writeFileSync(dryRunStateFile, JSON.stringify({ dryRunDefault: false, dryRunDefaultAt: Date.now() + 60000 }), 'utf8')
+      check('A3 预演模式: a newer disk value is adopted', __test.refreshPanelDryRunFromDisk(dryRunStateFile), true)
+      check('A3 预演模式: the adopted value reaches the /panel slice', __test.panelDryRunPayload().enabled, false)
+      check('A3 预演模式: a missing state file keeps memory', __test.refreshPanelDryRunFromDisk(`${dryRunStateFile}.missing`), false)
+      try { rmSync(dryRunStateFile, { force: true }) } catch { /* best effort */ }
+    }
+    } finally {
+      __test.setDryRunDefaultForTest(false)
+    }
+    check('A3 预演模式: the test leaves the switch off', __test.panelDryRunPayload().enabled, false)
+  }
 } finally {
   for (const dir of tempWorkspaces) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }

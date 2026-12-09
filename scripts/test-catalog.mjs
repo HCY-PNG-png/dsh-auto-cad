@@ -215,7 +215,9 @@ check('unknown tool is not rerunnable', __test.isRerunAllowed('cad_nope', {}), f
 checkTrue('dead xlsx reader is gone', !source.includes('readXlsxSheetRows'))
 checkTrue('dead xml helper is gone', !source.includes('decodeXmlText'))
 check('only the transaction guard awaits tool.execute', (source.match(/await tool\.execute\(/g) ?? []).length, 1)
-checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,200}await tool\.execute\(/.test(source))
+// A3 added a few lines (dry-run injection) before the execute call; the window is
+// wide enough for those and still far too narrow to reach any other execute site.
+checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,600}await tool\.execute\(/.test(source))
 checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
 checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, operation.args'))
 
@@ -971,6 +973,132 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     const a2OverflowChips = test.deltaChips({ before: { entities: 0, text: 0, layers: 0, blocks: 0 }, after: { entities: 12000, text: 3, layers: 2, blocks: 1 }, change: { entities: 12000, text: 3, layers: 2, blocks: 1 } })
     check('deltaChips keeps large counts readable', a2OverflowChips[0].label, '图元 ↑12000')
   }
+
+  // ---- A3 预演模式: the switch row renders its three states (off / on / not
+  // supported) and its click path; the timeline marks a previewed call. The row is
+  // a real switch (role=switch + aria-checked), not a checkbox.
+  {
+    const sampleDryRun = {
+      enabled: false,
+      endpoint: '/dsh-auto-cad/dry-run',
+      tools: ['cad_clean', 'cad_layer', 'cad_plot_style', 'cad_text', 'cad_batch_attr', 'cad_rename', 'cad_bom', 'cad_snapshot'],
+    }
+    const renderDryRun = overrides => test.DryRunBar({
+      dryRun: sampleDryRun,
+      pending: false,
+      error: '',
+      onToggle: () => {},
+      ...overrides,
+    })
+    const offTree = renderDryRun({})
+    const offSwitch = collectClass(offTree, 'cadp-dryrun-switch')
+    check('the dry-run row renders one switch', offSwitch.length, 1)
+    check('the switch is a real switch role', `${offSwitch[0]?.node.props?.role}|${offSwitch[0]?.node.props?.['aria-checked']}`, 'switch|false')
+    check('the switch has an accessible name', String(offSwitch[0]?.node.props?.['aria-label'] ?? '').includes('预演模式'), true)
+    check('the off row is not warning-toned', treeText(offTree).includes('预演模式已开启'), false)
+    check('the off row explains what it covers', treeText(offTree).includes('默认只预演'), true)
+    check('the row names the covered tools', treeText(offTree).includes('cad_clean'), true)
+    check('the switch is enabled when the host supports it', offSwitch[0]?.node.props?.disabled, false)
+    let dryRunClicks = 0
+    const clickTree = renderDryRun({ onToggle: () => { dryRunClicks += 1 } })
+    collectClass(clickTree, 'cadp-dryrun-switch')[0]?.node.props?.onClick?.()
+    check('clicking the switch calls onToggle once', dryRunClicks, 1)
+
+    const onTree = renderDryRun({ dryRun: { ...sampleDryRun, enabled: true } })
+    const onSwitch = collectClass(onTree, 'cadp-dryrun-switch')
+    check('the on row marks the switch checked', onSwitch[0]?.node.props?.['aria-checked'], 'true')
+    check('the on row says the mode is on', treeText(onTree).includes('预演模式已开启'), true)
+    check('the on row explains how to write for real', treeText(onTree).includes('dryRun:false'), true)
+    check('the on row is warning-toned', collectByType(onTree, node => typeof node.props?.className === 'string' && node.props.className.includes('cadp-dryrun-on')).length, 1)
+    check('the on row says cad_draw is unaffected', treeText(onTree).includes('cad_draw'), true)
+
+    const pendingTree = renderDryRun({ pending: true })
+    check('the switch is disabled while the request is in flight', collectClass(pendingTree, 'cadp-dryrun-switch')[0]?.node.props?.disabled, true)
+    check('the row says it is switching', treeText(pendingTree).includes('切换中'), true)
+    const errorTree = renderDryRun({ error: '面板安全 token 失效，请刷新页面后重试' })
+    check('a failed toggle is reported on the row', collectClass(errorTree, 'cadp-dryrun-err').length, 1)
+    check('the failed toggle is announced', collectClass(errorTree, 'cadp-dryrun-err')[0]?.node.props?.role, 'alert')
+    const oldHostTree = renderDryRun({ dryRun: { ...sampleDryRun, endpoint: '' } })
+    check('an older host disables the switch', collectClass(oldHostTree, 'cadp-dryrun-switch')[0]?.node.props?.disabled, true)
+    check('an older host explains why', String(collectClass(oldHostTree, 'cadp-dryrun-switch')[0]?.node.props?.title ?? '').includes('不支持预演模式'), true)
+    check('a missing dryRun slice hides the row', renderDryRun({ dryRun: null }), null)
+
+    // ---- The slice normalizer and the request shape the page sends.
+    check('dryRunBarState reads the host slice', JSON.stringify(test.dryRunBarState({ dryRun: sampleDryRun })), JSON.stringify(sampleDryRun))
+    check('dryRunBarState tolerates an old host', test.dryRunBarState({}), null)
+    check('dryRunBarState tolerates a non-object slice', test.dryRunBarState({ dryRun: 'on' }), null)
+    check('dryRunBarState defaults enabled to false', test.dryRunBarState({ dryRun: {} }).enabled, false)
+    check('dryRunBarState drops non-string tool names', test.dryRunBarState({ dryRun: { tools: ['cad_clean', 42, '', null] } }).tools.join(','), 'cad_clean')
+    const dryRunCalls = []
+    const dryRunFetch = async (url, options) => { dryRunCalls.push({ url, options }); return { ok: true, status: 200, json: async () => ({ ok: true, enabled: true }) } }
+    const toggled = await test.requestDryRunToggle('/dsh-auto-cad/dry-run', true, dryRunFetch)
+    check('the toggle POST succeeds', toggled.ok, true)
+    check('the toggle POST trusts the host answer', toggled.enabled, true)
+    check('the toggle POST sends the endpoint and body', `${dryRunCalls[0]?.url}|${dryRunCalls[0]?.options?.body}`, '/dsh-auto-cad/dry-run|{"enabled":true}')
+    check('the toggle POST is same-origin JSON', `${dryRunCalls[0]?.options?.method}|${dryRunCalls[0]?.options?.credentials}|${dryRunCalls[0]?.options?.headers?.['Content-Type']}`, 'POST|same-origin|application/json')
+    await test.requestDryRunToggle('/dsh-auto-cad/dry-run', false, dryRunFetch)
+    check('the toggle POST can turn the switch off', dryRunCalls[1]?.options?.body, '{"enabled":false}')
+    const dryRunRefused = await test.requestDryRunToggle('/dsh-auto-cad/dry-run', true, async () => ({ ok: false, status: 403, json: async () => ({ ok: false, error: 'invalid panel token' }) }))
+    check('a refused toggle explains the token', `${dryRunRefused.ok}|${/token|刷新/.test(dryRunRefused.message)}`, 'false|true')
+    const dryRunOldHost = await test.requestDryRunToggle('/dsh-auto-cad/dry-run', true, async () => ({ ok: false, status: 404, json: async () => null }))
+    check('a missing route explains the old host', /不支持预演模式/.test(dryRunOldHost.message), true)
+    const dryRunWarning = await test.requestDryRunToggle('/dsh-auto-cad/dry-run', true, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, enabled: true, warning: '状态文件写入失败' }) }))
+    check('a non-persisted toggle keeps the host warning', dryRunWarning.message, '状态文件写入失败')
+
+    // ---- CadPanel wiring: the row is inside the panel container and gets the
+    // hook's toggle. A misplaced paren here would put it outside .cadp-wrap.
+    const dryRunPanelPayload = {
+      ok: true,
+      version: '0.42.0',
+      panelToken: 'tok',
+      daemon: 'idle',
+      currentTask: '',
+      tasks: [],
+      taskCommands: {},
+      operations: [{ id: 'op-dry', at: '2026-12-09T10:00:00.000Z', tool: 'cad_clean', ok: true, ms: 40, summary: '清理模型空间（purge，dryRun）', task: null, rerunable: false, dryRun: true }],
+      plots: [],
+      dryRun: { ...sampleDryRun },
+    }
+    let dryRunPanelCalls = 0
+    const dryRunReact = {
+      createElement: fakeCreateElement,
+      Fragment: 'fragment',
+      useState: initial => {
+        dryRunPanelCalls += 1
+        if (dryRunPanelCalls === 1) return [dryRunPanelPayload, () => {}]
+        return [typeof initial === 'function' ? initial() : initial, () => {}]
+      },
+      useRef: initial => ({ current: initial ?? null }),
+      useEffect: () => {},
+      useMemo: compute => compute(),
+      useCallback: fn => fn,
+    }
+    const dryRunModule = factory(() => dryRunReact)
+    let dryRunPanelTree = null
+    let dryRunPanelError = null
+    try { dryRunPanelTree = dryRunModule.__test.CadPanel() } catch (error) { dryRunPanelError = error }
+    check('the panel renders with a dry-run payload', dryRunPanelError, null)
+    const dryRunRows = collectByType(dryRunPanelTree, node => node.type === dryRunModule.__test.DryRunBar)
+    check('the panel renders the dry-run row once', dryRunRows.length, 1)
+    check('the dry-run row stays inside the panel container', dryRunRows[0]?.ancestors.includes('cadp-wrap') && dryRunRows[0]?.ancestors.includes('cadp-root'), true)
+    check('the panel passes the toggle to the row', typeof dryRunRows[0]?.node.props?.onToggle, 'function')
+    check('the panel passes the host switch state', dryRunRows[0]?.node.props?.dryRun?.enabled, false)
+    // The previewed operation row shows the 预演 chip (A3) and no delta.
+    const dryRunRowTree = dryRunModule.__test.TimelineRow({
+      operation: dryRunPanelPayload.operations[0],
+      rerunning: null,
+      lockReason: '',
+      onRerun: () => {},
+    })
+    check('a previewed row shows the 预演 chip', collectClass(dryRunRowTree, 'cadp-row-dryrun').length, 1)
+    const plainRowTree = dryRunModule.__test.TimelineRow({
+      operation: { ...dryRunPanelPayload.operations[0], dryRun: undefined },
+      rerunning: null,
+      lockReason: '',
+      onRerun: () => {},
+    })
+    check('a written row shows no 预演 chip', collectClass(plainRowTree, 'cadp-row-dryrun').length, 0)
+  }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
@@ -1197,6 +1325,37 @@ checkTrue('the change summary stays neutral, never red/green',
   !/\.cadp-delta[^{]*\{[^}]*state-(?:error|success)/.test(clientSource))
 checkTrue('guide documents the change summary', guideSource.includes('变更摘要'))
 checkTrue('limits document the change summary boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A2 变更摘要'))
+// A3 预演模式: ONE panel switch that injects `dryRun:true` into the tools that
+// already have a dryRun contract, at the tool-dispatch choke point, and only when
+// the caller did not decide for itself. No new tool, one new POST route.
+checkTrue('host implements the dry-run switch route',
+  source.includes("dryRun: '/dsh-auto-cad/dry-run'") && source.includes('function panelDryRunResponse') && source.includes('PANEL_ROUTES.dryRun'))
+checkTrue('the switch is injected at the single tool dispatch point',
+  source.includes('const dryRunDefault = applyDryRunDefault(tool, args, exec)') && source.includes('const effectiveArgs = dryRunDefault.applied ? dryRunDefault.args : args'))
+checkTrue('the switch only covers tools with a dryRun contract',
+  source.includes('const PANEL_DRY_RUN_TOOLS = new Set([') && source.includes("'cad_clean', 'cad_layer', 'cad_plot_style', 'cad_text'"))
+checkTrue('an explicit boolean dryRun always wins', source.includes("if (typeof args.dryRun === 'boolean') return unchanged"))
+checkTrue('the panel preflight probes are exempt', source.includes('if (exec?.readOnlyProbe === true) return unchanged'))
+checkTrue('read-only actions of a covered tool are not injected',
+  source.includes('const PANEL_DRY_RUN_SKIP_ACTIONS') && source.includes("cad_snapshot: args => !['restore', 'prune']"))
+checkTrue('an injected preview is unmistakable in the result',
+  source.includes('value.dryRunDefaultApplied = true') && source.includes('预演模式已开启'))
+checkTrue('a failure under the switch says nothing was written',
+  source.includes('error.dryRunDefaultApplied = true') && source.includes('本次调用没有落盘'))
+checkTrue('the switch state is persisted with the panel cache',
+  source.includes('dryRunDefault: parsed.dryRunDefault === true') && source.includes('dryRunDefaultAt') && source.includes('function mergePanelDryRun'))
+checkTrue('the /panel payload advertises the switch', source.includes('dryRun: panelDryRunPayload()'))
+checkTrue('a previewed operation is marked on the timeline', source.includes('...(ok && value?.dryRun === true ? { dryRun: true } : {})'))
+checkTrue('the dry-run route uses the shared POST guard', source.includes("panelPostRequestGuard(request, 'dry-run')") && source.includes('panelDryRunResponse(body)'))
+checkTrue('the switch state converges across processes by newest toggle',
+  source.includes('function mergePanelDryRun') && source.includes('refreshPanelDryRunFromDisk()') && source.includes('dryRunDefaultAt'))
+checkTrue('panel renders the dry-run switch', clientSource.includes('function DryRunBar') && clientSource.includes('cadp-dryrun-switch') && clientSource.includes('预演模式'))
+checkTrue('an unconfirmed optimistic switch value expires', clientSource.includes('DRY_RUN_OPTIMISTIC_TTL_MS') && clientSource.includes('dryRunOptimisticTimer'))
+checkTrue('the switch and its click path are testable',
+  clientSource.includes('function dryRunBarState') && clientSource.includes('function requestDryRunToggle'))
+checkTrue('the switch turns into a warning-toned banner when on', clientSource.includes('cadp-dryrun-on') && clientSource.includes('.cadp-dryrun-switch[aria-checked="true"]'))
+checkTrue('guide documents the dry-run switch', guideSource.includes('预演模式'))
+checkTrue('limits document the dry-run switch boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A3 预演模式'))
 
 // -------------------------------------------------- generated LISP templates
 // The worker builds its LISP from here-string templates that only run inside

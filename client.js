@@ -160,6 +160,21 @@ window.__ModuleLoader__.load({
 .cadp-banner{margin-top:12px;padding:8px 11px;border-radius:8px;font-size:12px;display:flex;align-items:flex-start;gap:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-banner-error{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
 .cadp-banner-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 40%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 9%,transparent)}
+/* A3 预演模式：一行开关；开启时整条转成警示色（忘记关掉会让每次写操作静默预演） */
+.cadp-dryrun{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0 0;padding:6px 11px;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px}
+.cadp-dryrun-on{border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 45%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 9%,transparent)}
+.cadp-dryrun-switch{appearance:none;-webkit-appearance:none;position:relative;flex:0 0 auto;width:34px;height:18px;padding:0;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-3,#e5e7eb);cursor:pointer;transition:background .15s ease,border-color .15s ease}
+.cadp-dryrun-switch::after{content:"";position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(3,7,18,.35);transition:transform .15s ease}
+.cadp-dryrun-switch[aria-checked="true"]{background:var(--dsw-alias-state-warning-primary,#b45309);border-color:var(--dsw-alias-state-warning-primary,#b45309)}
+.cadp-dryrun-switch[aria-checked="true"]::after{transform:translateX(16px)}
+.cadp-dryrun-switch:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-dryrun-switch[disabled]{opacity:.55;cursor:default}
+.cadp-dryrun-label{flex:0 0 auto;font-weight:600;color:var(--dsw-alias-label-primary,#111827);white-space:nowrap}
+.cadp-dryrun-hint{flex:1 1 260px;min-width:0;overflow-wrap:anywhere}
+.cadp-dryrun-pending{flex:0 0 auto;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-dryrun-err{flex:1 1 100%;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
+/* A3: timeline rows that only previewed (explicit dryRun or the panel switch). */
+.cadp-row-dryrun{font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;white-space:nowrap;color:var(--dsw-alias-state-warning-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 10%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 32%,transparent)}
 .cadp-section{margin-top:22px}
 .cadp-section + .cadp-section{margin-top:26px}
 .cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;margin-bottom:10px}
@@ -959,6 +974,61 @@ window.__ModuleLoader__.load({
       return { ok: true, payload }
     }
 
+    // ---------------------------------------------------------- A3 预演模式
+    // The panel switch that makes dryRun-capable writes preview by default. The
+    // host owns the state; this is only the switch, its optimistic value and the
+    // POST that flips it.
+    const DRY_RUN_REQUEST_TIMEOUT_MS = 15000
+    // How long an optimistic switch value may outlive the click: the panel polls
+    // every 5 s, so a value the host did not confirm by then is dropped in favour
+    // of the host's answer (another tab may have changed it meanwhile).
+    const DRY_RUN_OPTIMISTIC_TTL_MS = 6500
+
+    /** Normalize the host's /panel.dryRun slice (older hosts: no switch at all). */
+    function dryRunBarState(data) {
+      const slice = data && data.dryRun && typeof data.dryRun === 'object' && !Array.isArray(data.dryRun)
+        ? data.dryRun
+        : null
+      if (!slice) return null
+      return {
+        enabled: slice.enabled === true,
+        endpoint: typeof slice.endpoint === 'string' ? slice.endpoint : '',
+        tools: Array.isArray(slice.tools) ? slice.tools.filter(name => typeof name === 'string' && name) : [],
+      }
+    }
+
+    async function requestDryRunToggle(endpoint, enabled, fetchImpl) {
+      const options = {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabled === true }),
+      }
+      // A hung POST must not leave the switch stuck in "切换中…".
+      try {
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+          options.signal = AbortSignal.timeout(DRY_RUN_REQUEST_TIMEOUT_MS)
+        }
+      } catch { /* older shell: no timeout, the host answers fast */ }
+      const response = await fetchImpl(endpoint, options)
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        return {
+          ok: false,
+          enabled: null,
+          message: panelHttpError(response, payload,
+            response.status === 404 ? '当前插件版本不支持预演模式' : '切换预演模式失败'),
+        }
+      }
+      // Trust the host's answer, not the request: the switch state is the host's.
+      return {
+        ok: true,
+        enabled: payload?.enabled === true,
+        message: typeof payload?.warning === 'string' ? payload.warning : '',
+      }
+    }
+
     // Notice line after one 体检 run. A blocked verdict is a warning banner (⚠).
     function preflightResultText(result) {
       const value = result && typeof result === 'object' ? result : {}
@@ -1115,6 +1185,11 @@ window.__ModuleLoader__.load({
       // makes the result appear the instant the request returns.
       const [preflighting, setPreflighting] = React.useState(false)
       const [preflightResult, setPreflightResult] = React.useState(null)
+      // A3: 预演模式 switch. The host owns the value; the optimistic copy keeps the
+      // click instant until the next /panel poll confirms it.
+      const [dryRunPending, setDryRunPending] = React.useState(false)
+      const [dryRunOptimistic, setDryRunOptimistic] = React.useState(null)
+      const [dryRunError, setDryRunError] = React.useState('')
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -1135,6 +1210,10 @@ window.__ModuleLoader__.load({
       // One 交付体检 at a time (same reason as above: a double click before the
       // next render must not fire two requests).
       const preflightBusyRef = React.useRef(false)
+      // A3: one switch toggle at a time (a double click must not race two POSTs)
+      // and the timer that expires an unconfirmed optimistic value.
+      const dryRunBusyRef = React.useRef(false)
+      const dryRunOptimisticTimer = React.useRef(0)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -1142,6 +1221,16 @@ window.__ModuleLoader__.load({
       // The cancel button is pending only while the cancellation belongs to the
       // job the host is currently reporting; a new job re-enables it immediately.
       const cancelPending = cancellingJobId !== null && cancellingJobId === activeJobId
+      // A3: 预演模式 slice. `dryRunFromHost` is what the host reports; the
+      // optimistic value only bridges the gap until the next poll.
+      const dryRunSlice = dryRunBarState(data)
+      const dryRunFromHost = dryRunSlice ? dryRunSlice.enabled : false
+      React.useEffect(() => {
+        if (dryRunOptimistic !== null && dryRunFromHost === dryRunOptimistic) setDryRunOptimistic(null)
+      }, [dryRunFromHost, dryRunOptimistic])
+      const dryRun = dryRunSlice
+        ? { ...dryRunSlice, enabled: dryRunOptimistic === null ? dryRunSlice.enabled : dryRunOptimistic }
+        : null
 
       const load = React.useCallback(async (isManual) => {
         if (loadInFlight.current) return
@@ -1736,6 +1825,46 @@ window.__ModuleLoader__.load({
           : '复制失败：浏览器拒绝了剪贴板写入。请在对话里直接说明要修哪一项（例如「体检里字体缺 gbenor.shx」），让 AI 用对应工具修复。')
       }, [])
 
+      // A3: flip the 预演模式 switch. The host is authoritative (it answers with the
+      // new value); the notice states the consequence, because this switch changes
+      // what every later write call does.
+      const toggleDryRun = React.useCallback(async () => {
+        if (dryRunBusyRef.current) return
+        const slice = dryRunBarState(data)
+        if (!slice || !slice.endpoint) {
+          setNotice('当前插件版本不支持预演模式：刷新页面或重载插件后再试。')
+          return
+        }
+        const fromHost = dryRunOptimistic === null ? slice.enabled : dryRunOptimistic
+        const next = !fromHost
+        dryRunBusyRef.current = true
+        setDryRunPending(true)
+        setDryRunError('')
+        try {
+          const result = await requestDryRunToggle(slice.endpoint, next, panelFetch)
+          if (!result.ok) {
+            setDryRunError(result.message)
+            return
+          }
+          setDryRunOptimistic(result.enabled)
+          if (dryRunOptimisticTimer.current) window.clearTimeout(dryRunOptimisticTimer.current)
+          // Do not let an optimistic value survive an unconfirming host (another
+          // tab may have flipped the switch back): fall back to the host's answer.
+          dryRunOptimisticTimer.current = window.setTimeout(() => setDryRunOptimistic(null), DRY_RUN_OPTIMISTIC_TTL_MS)
+          setNotice(result.enabled
+            ? '预演模式已开启：支持 dryRun 的写操作默认只预演、不会落盘；要真正执行请关闭开关或显式传 dryRun:false。'
+            : '预演模式已关闭：写操作恢复默认执行。')
+          // A failed state-file write still leaves the switch active in memory: say
+          // so instead of letting a reload silently turn it off.
+          if (result.message) setDryRunError(result.message)
+        } catch (dryRunFailure) {
+          setDryRunError(`切换预演模式失败：${dryRunFailure?.message || '无法连接插件面板接口'}`)
+        } finally {
+          dryRunBusyRef.current = false
+          setDryRunPending(false)
+        }
+      }, [data, dryRunOptimistic])
+
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
         if (confirmTimer.current) window.clearTimeout(confirmTimer.current)
@@ -1774,7 +1903,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt }
     }
 
     function RefreshIcon({ spinning }) {
@@ -2284,6 +2413,12 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cadp-row-tool' }, operation.tool),
           !operation.ok && operation.code ? h('span', { className: 'cadp-row-code', title: `错误码 ${operation.code}；摘要里是失败原因` }, operation.code) : null,
           operation.task ? h('span', { className: 'cadp-row-task', title: `任务：${operation.task}` }, operation.task) : null,
+          // A3: the tool itself reported that it only previewed (explicit dryRun or
+          // the panel switch). A preview row must never look like a real write.
+          operation.dryRun === true ? h('span', {
+            className: 'cadp-row-dryrun',
+            title: '这次调用只预演、没有落盘（显式 dryRun 或面板的「预演模式」）',
+          }, '预演') : null,
           chips.map(chip => h('span', {
             key: chip.key,
             className: chip.zero ? 'cadp-delta cadp-delta-zero' : 'cadp-delta',
@@ -2315,6 +2450,46 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'cadp-empty' },
         text,
         buttons.length > 0 ? h('div', { className: 'cadp-empty-actions' }, buttons) : null)
+    }
+
+    // A3: the 预演模式 switch. A single row: a real switch (role=switch) + what it
+    // covers. When ON it turns into a warning-toned banner, because a forgotten
+    // switch means every write silently previews — the page must be loud about it.
+    function DryRunBar({ dryRun, pending, error, onToggle }) {
+      if (!dryRun) return null
+      const enabled = dryRun.enabled === true
+      const endpoint = typeof dryRun.endpoint === 'string' ? dryRun.endpoint : ''
+      const tools = Array.isArray(dryRun.tools) ? dryRun.tools : []
+      const supported = endpoint !== ''
+      const busy = pending === true
+      // Unknown tool list must not print covers undefined tools: drop the
+      // parenthetical entirely when the host did not advertise the tools.
+      const covers = tools.length > 0 ? `（覆盖 ${tools.length} 个工具：${tools.join(' / ')}）` : ''
+      const hint = enabled
+        ? `写操作默认只预演、不落盘${covers}。要真正执行请关闭开关，或在调用里显式传 dryRun:false；cad_draw / cad_edit 等没有 dryRun 的工具不受影响。`
+        : `打开后，支持 dryRun 的写操作会默认只预演、不落盘${covers}。`
+      const title = supported
+        ? hint
+        : '当前插件版本不支持预演模式（缺少接口）：刷新页面或重载插件'
+      return h('div', {
+        className: enabled ? 'cadp-dryrun cadp-dryrun-on' : 'cadp-dryrun',
+        role: 'group',
+        'aria-label': '预演模式',
+      },
+        h('button', {
+          type: 'button',
+          className: 'cadp-dryrun-switch',
+          role: 'switch',
+          'aria-checked': enabled ? 'true' : 'false',
+          'aria-label': '预演模式：写操作默认只预演、不落盘',
+          title,
+          disabled: busy || !supported,
+          onClick: () => { if (typeof onToggle === 'function') onToggle() },
+        }),
+        h('span', { className: 'cadp-dryrun-label' }, enabled ? '预演模式已开启' : '预演模式'),
+        h('span', { className: 'cadp-dryrun-hint', title }, hint),
+        busy ? h('span', { className: 'cadp-dryrun-pending' }, '切换中…') : null,
+        error ? h('span', { className: 'cadp-dryrun-err', role: 'alert' }, error) : null)
     }
 
     // C2: environment health bar. `health` is the host's cached aggregate; the bar
@@ -3099,7 +3274,7 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -3404,6 +3579,7 @@ window.__ModuleLoader__.load({
                         ? `${snapshotBusyLabel}，等它完成后再重载插件`
                         : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
+            h(DryRunBar, { dryRun, pending: dryRunPending, error: dryRunError, onToggle: toggleDryRun }),
             h(HealthBar, { health: data?.health }),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
             notice ? h('div', {
@@ -3692,6 +3868,10 @@ window.__ModuleLoader__.load({
         TimelineRow,
         operationDelta,
         deltaChips,
+        // A3: 预演模式 switch (render, slice normalization, request shape).
+        DryRunBar,
+        dryRunBarState,
+        requestDryRunToggle,
         formatMilliseconds,
         formatPercent,
         deliverablePreviewTarget,

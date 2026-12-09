@@ -287,6 +287,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **最近出图**：`cad_preview`、`cad_batch_plot`、`cad_file export_pdf` / `cad_layout export` 产生的文件。PNG 与 PDF 都显示首页缩略图，**点击卡片在面板内打开预览**（PNG 大图；PDF 为服务端渲染的逐页图片，可上一页/下一页；`Esc`、点遮罩或「关闭」退出，预览里可下载）。文件已被移动/删除的记录会自动从面板移除；图片加载失败时显示占位卡片，不再显示破图图标。标题行右侧有**搜索框**（v0.33）：按图名 / 任务 / 布局 / 出图类型过滤，空格分隔多个关键字且需全部命中，命中片段高亮，计数显示「匹配 3 / 11 条」。
 - **操作时间线**：最近 50 条 CAD 调用，含工具名、摘要、耗时、成功/失败；每条带任务名，顶部**任务筛选**按钮可以只看某个任务（如「减速器装配图」）的操作和出图，默认「全部」。
 - **变更摘要（v0.42.0，A2）**：写操作那一行会多出 `图元 ↓2`、`文字 ↑1` 这样的中性 chip，说明这次调用把图纸改成了什么样（悬停看完整的 `1495 → 1493（-2）`）；前后没变化时给一个弱化的「无变化」。计数是图纸级的四项——图元、文字、图层、块引用——只在有意义的写操作上采样，读操作/预演不采样，失败行不给数字。详见下面的「面板变更摘要」。
+- **预演模式（v0.42.0，A3）**：标题下面一行开关。打开后**所有支持 `dryRun` 的写操作默认只预演、不落盘**（调用里显式传 `dryRun:false` 时仍按调用方的来）。开启时整条变成警示色——忘了关它，写操作就一直是预演。时间线上被预演的调用带「预演」chip。详见下面的「面板预演模式」。
 - **任务常用命令一键重跑**：选中任务后，筛选条下方出现「常用命令」chips（该任务最常用的可重放命令，使用最近一次参数），点一下直接重跑；时间线里可重放的行尾也有 ↻。重跑只对读/出图类工具开放（预览、查询、体检、批量出图、交付包、BOM 导出、字体检查等），绘图/编辑/命令/LISP 不开放；有长任务进行中时按钮禁用。
 - **删除任务**：选中任务后任务条上出现「删除任务」，点击后在下方弹出二次确认，可选「仅移除记录」（只清面板历史）或「连同输出文件删除」（再删掉 `CAD输出/<任务>/` 整个文件夹）；删除不可撤销，若它是当前任务会一并清除当前任务标记。
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
@@ -325,7 +326,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **中间文件**：`CAD输出/<任务>/中间/` 里的预览 PNG、出图中间文件、临时副本等默认**折叠**（点「▸ 展开 中间文件 N 个」才有），避免过程垃圾淹没交付物；`中间/备份/` 里的版本快照不在这里重复列出，仍看上方「版本快照」。
 - **只读当前任务**：和版本快照一样，只读面板历史里记录的当前任务——面板历史还没有记录当前任务时区块只给提示（不会去读进程 cwd 或别的项目的目录）；任务在多个工作区里都有记录时，若面板缓存的当前工作区标记能确认该任务，就按这个工作区只读显示，无法确认时只给提示、不显示文件。文件列表最多 200 条（`中间/` 最多 100 条），另有目录数/条目数上限（500 个目录 / 5000 个条目）防止超宽目录树卡住面板，超出时区块会提示「只扫描了一部分」；更多文件请直接到资源管理器打开任务目录查看。交付文件树与版本快照一样固定为「当前任务」视图，**不随上方任务筛选变化**（任务筛选只影响「最近出图」与「操作时间线」）。
 - **安全边界**：页面只能传不透明 id（`d:…` = 交付、`t:…` = 中间），**不能传路径**；宿主每次请求都按当前记录任务重新校验，绝对路径、盘符、`..`、反斜杠、指向任务目录之外的 junction 一律拒绝，任务目录之外的文件（包括工作区的其它文件）不会被下载。交付文件树不会变成通用文件浏览器。
-- 接口：`/file?file=<id>` 下载/内嵌、`/file?file=<id>&probe=1` 查存在性（返回 `name/size/mtime/kind/preview/pages/scope/task`，`pages` 仅 PDF）、`/pdf-preview?file=<id>&page=N` 渲染 PDF 页（B1 本身不新增路由；B3 加入 `POST /dsh-auto-cad/package-task`、B2 加入 `POST /dsh-auto-cad/preflight` 后面板路由共 13 条）。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
+- 接口：`/file?file=<id>` 下载/内嵌、`/file?file=<id>&probe=1` 查存在性（返回 `name/size/mtime/kind/preview/pages/scope/task`，`pages` 仅 PDF）、`/pdf-preview?file=<id>&page=N` 渲染 PDF 页（B1 本身不新增路由；B3 加入 `POST /dsh-auto-cad/package-task`、B2 加入 `POST /dsh-auto-cad/preflight`、A3 加入 `POST /dsh-auto-cad/dry-run` 后面板路由共 14 条）。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
 ### 面板一键打包交付（v0.40.0，B3）
 
@@ -368,6 +369,17 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **谁说**：显式白名单——`cad_draw`/`cad_frame`/`cad_hatch`/`cad_edit`/`cad_clean`/`cad_text`/`cad_batch_attr`/`cad_undo`/`cad_command`/`cad_lisp`/`cad_bom` 回写与写表/`cad_layer` 的 create|update|move/`cad_dim` 的非 list 动作/`cad_standard apply`/`cad_fonts {fix:true}`/`cad_xref` 的 bind|repair|pack/`cad_snapshot restore`。**不采样**：读操作、`dryRun` 预演、`cad_rename`（改名不动计数）、`cad_file`（可能换掉活动图纸）、`cad_pdf`/`cad_package`/`cad_batch_plot`（不改模型）、只读的 `cad_command`（`ZOOM`/`REGEN` 这类，宿主已判定 read-only）、带 `paths`/`drawings` 的批量写（改的是磁盘上的 DWG 文件，不是活动图纸）、按 `drawing` 参数路由到后台图纸的写（见下）、`cad_transaction`（begin/commit 不改图，rollback 总是按事务图纸名路由），以及交付体检的内部探测。
 - **降级规则**：摘要读不到（AutoCAD 忙、停在对话框、LISP 报错、没打开图纸）只是这一行没有 Δ，**不会让写操作失败**；只有成功调用才记 Δ；两次探测之间活动图纸变了（打开了另一个文档/LISP 切了文档）时**不显示 Δ**，不会写成「这张图少了 5000 个图元」。按 `drawing` 参数**路由到后台图纸**的写操作**不采样**（不给 Δ）：那类调用本来就要切活动文档，再叠加两次路由探测会放大 worker 既有的路由抖动，宁可没有数字也不冒险。探测**不计入「工具是否碰过 worker」的计数**（那是事务自动回滚的判断依据），所以它不会把一次没碰到 AutoCAD 的失败变成一次回滚。
 - **不污染其它视图**：探测走宿主内部的静默通道（`callCadSilent`），不写操作时间线、不进调用统计、也不清空查询缓存；`/panel` 下发前会重新校验 `delta`：`before`/`after` 任一畸形就整条丢弃，`change` 一律由前后值重算（不信任记录里存的数字），`delta` 里不含任何路径。改 `index.js` 或 `cad-worker.ps1` 要重载插件，改 `client.js` 刷新页面即可。
+
+### 面板预演模式（v0.42.0，A3）
+
+标题下面一行「预演模式」开关：打开后，**所有支持 `dryRun` 的写操作在没显式表态时默认只预演、不落盘**。开启时整条变成警示色（忘了关掉，写操作就一直是预演），时间线上被预演的调用带「预演」chip。
+
+- **覆盖哪些（8 个工具）**：`cad_clean`、`cad_layer`（create/update/move）、`cad_plot_style`（apply）、`cad_text`、`cad_batch_attr`、`cad_rename`、`cad_bom`（writeback/write-table）、`cad_snapshot`（restore/prune）。其中 **`cad_clean` / `cad_layer` / `cad_plot_style` 默认是真写**，开关对这三个最有用；另外五个本来就默认预演（`dryRun !== false`），开关只是把语义固定下来。工具清单会随 `/panel` 下发，页面直接显示。**不接受 dryRun 的动作不注入**：`cad_layer {action:"list"}`、`cad_plot_style {action:"list"|"check"}` 是纯读；`cad_bom {action:"extract"}`（写 CSV/XLSX 交付文件）与 `cad_snapshot {action:"capture"}`（写快照文件）**会真的写文件**、只是不支持 dryRun，注入了反而会谎报「没落盘」，所以一律跳过。
+- **不管哪些**：`cad_draw` / `cad_edit` / `cad_command` / `cad_lisp` / `cad_file` / `cad_package` / `cad_frame` / `cad_hatch` / `cad_dim` / `cad_undo` / `cad_transaction` 等**没有 `dryRun` 语义**，预演模式管不到它们（硬塞会改工具契约与 Agent 提示词，是规划里明确的取舍）。这些工具想要"先看效果"，用版本快照回滚、`cad_transaction` 包一层，或先 `cad_query` 看内容。
+- **显式优先**：调用里传了**布尔** `dryRun:false`（或 `true`）就按调用方的来——面板只补「没表态」的情况。所以对话里让 AI「这次真的写」只需要 `dryRun:false`，不必先关开关。（`dryRun:null` / `"false"` 这类非法值不算表态：工具会把它们当"非 true"真写，所以开关会把它改成预演。）
+- **调用方能看出来**：被注入的调用返回里多一个 `dryRunDefaultApplied:true` 和一条 warning；**只有工具自己报告 `dryRun:true` 时**才写「只预演、没有落盘」，工具没报告时如实写「已按预演请求，但没报告结果，请核实是否落盘」；失败时错误信息追加「本次调用没有落盘」。时间线的「预演」chip 只出现在**有操作记录且工具报告 `dryRun:true`** 的行上（`cad_bom` 回写、`cad_snapshot restore/prune` 的预览在宿主层直接返回、不产生操作记录，因此没有行也就没有 chip）。
+- **状态与持久**：开关存在面板缓存（`panel-state.json` 的 `dryRunDefault` + `dryRunDefaultAt`），刷新页面、重载插件都还在；**多个 DSH 进程共享**这个开关——合并与 `/panel` 读取都取最新一次切换，别的会话切换后本会话最多约 5 秒（轮询间隔）采纳。关掉 DSH 面板页面不会自动关闭开关（它是进程级状态）。
+- **接口**：`POST /dsh-auto-cad/dry-run`，body `{enabled:true|false}`，返回 `{ok, enabled, endpoint, warning?}`（非对象/数组 400 `DRY_RUN_BODY_INVALID`，缺 `enabled` 或非布尔 400 `DRY_RUN_INVALID`；`warning` 只在状态文件写不进去时出现：开关仍在当前进程生效，重载后可能回到上一次保存的值）；`/panel` 的 `dryRun:{enabled, endpoint, tools[]}` 供页面渲染。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
 ## 批量重命名（`cad_rename`）
 

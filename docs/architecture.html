@@ -269,7 +269,7 @@
       <p class="meta">
         <span>v0.41.0</span><span>DSH 0.2.2 · Windows · AutoCAD 2026</span>
         <span><b>37</b> 个 <code>cad_*</code> 工具（core 17）</span>
-        <span><b>13</b> 条面板路由</span>
+        <span><b>14</b> 条面板路由</span>
         <span><b>40</b> 个 worker op</span>
       </p>
     </div>
@@ -377,7 +377,7 @@
           <div class="card-sub">运行在 DSH Host 进程内，复用 <code>ctx.tools</code> / <code>ctx.webServer</code>；兼容 DSH 0.2.2。</div>
           <div class="chips">
             <span><code>ctx.tools</code> 工具注册表</span>
-            <span><code>webServer</code> 路由 ×13（<code>ctx.inject</code> 等待载体）</span>
+            <span><code>webServer</code> 路由 ×14（<code>ctx.inject</code> 等待载体）</span>
             <span><code>pluginManager</code> 重载</span>
             <span><code>clientModules</code> 客户端包</span>
           </div>
@@ -453,7 +453,7 @@
           <div class="card-head"><span class="dot"></span><span class="card-title">关键数字</span><span class="tag">v0.41.0</span></div>
           <div class="stats">
             <div class="stat"><b>37</b><span>个 cad_* 工具（core 17）</span></div>
-            <div class="stat"><b>13</b><span>条面板 HTTP 路由</span></div>
+            <div class="stat"><b>14</b><span>条面板 HTTP 路由</span></div>
             <div class="stat"><b>40</b><span>个 worker op</span></div>
             <div class="stat"><b>4</b><span>张图 dump 缓存 · 10 min</span></div>
           </div>
@@ -519,7 +519,7 @@
       </li>
       <li data-flow="f2">
         <span class="num">2</span>
-        <div><strong>面板数据</strong><p>浏览器同源 <code>fetch</code> 13 条路由：JSON 数据、PNG 缩略图、PDF 页图片、交付文件下载/预览、快照回滚（预演/确认两步 POST）、一键打包（POST）、交付体检（POST）；「重载插件」走 <code>pluginManager</code>，导出诊断读路由状态与环境。</p></div>
+        <div><strong>面板数据</strong><p>浏览器同源 <code>fetch</code> 14 条路由：JSON 数据、PNG 缩略图、PDF 页图片、交付文件下载/预览、快照回滚（预演/确认两步 POST）、一键打包（POST）、交付体检（POST）、预演模式开关（POST）；「重载插件」走 <code>pluginManager</code>，导出诊断读路由状态与环境。</p></div>
       </li>
       <li data-flow="f3">
         <span class="num">3</span>

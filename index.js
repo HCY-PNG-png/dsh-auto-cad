@@ -1812,9 +1812,15 @@ function toolExecutionActive() {
 async function withTransactionGuard(tool, args, exec) {
   const workerCallsBefore = workerCallSeq
   toolExecutionDepth += 1
+  // A3: the panel's dry-run switch ("every dryRun-capable write previews first").
+  // Injected here so it covers the agent's calls AND panel reruns, and only when
+  // the caller did not decide for itself.
+  const dryRunDefault = applyDryRunDefault(tool, args, exec)
+  const effectiveArgs = dryRunDefault.applied ? dryRunDefault.args : args
   try {
-    validateToolArgs(tool.name, args)
-    return await tool.execute(args, exec)
+    validateToolArgs(tool.name, effectiveArgs)
+    const value = await tool.execute(effectiveArgs, exec)
+    return dryRunDefault.applied ? annotateDryRunDefaultResult(tool, value) : value
   } catch (raw) {
     const error = classifyCadError(raw)
     // A transaction loaded from ANOTHER session's marker is never auto-rolled
@@ -1823,11 +1829,14 @@ async function withTransactionGuard(tool, args, exec) {
     const foreignOrphan = activeTransaction?.foreignOrphan === true
     if (activeTransaction && tool.name !== 'cad_transaction' && !foreignOrphan) {
       const workerTouched = workerCallSeq !== workerCallsBefore
-      // A failed READ-ONLY call, or a write tool that failed its host-side
-      // argument checks before any worker call, did not touch the drawing:
-      // rolling back would throw away edits the user still wants. Keep the
-      // transaction open and say so.
-      if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true)) {
+      // A failed READ-ONLY call, a write tool that failed its host-side argument
+      // checks before any worker call, or a PREVIEW (`dryRun:true`, injected by the
+      // panel switch or passed by the caller) did not touch the drawing: rolling
+      // back would throw away edits the user still wants. Keep the transaction open
+      // and say so. The preview case matters more since A3 made previews the
+      // default path for cad_clean / cad_layer / cad_plot_style.
+      const previewOnly = effectiveArgs?.dryRun === true
+      if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true || previewOnly)) {
         error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
         error.transactionStillOpen = true
       } else {
@@ -1843,6 +1852,13 @@ async function withTransactionGuard(tool, args, exec) {
           error.retryable = true
         }
       }
+    }
+    // A3: a failure under the panel's dry-run switch must not read as "the write
+    // failed halfway" — a preview writes nothing by contract. The wording stays
+    // neutral because a validation failure never even reached the preview.
+    if (dryRunDefault.applied) {
+      error.message += '（预演模式已开启：本次调用没有落盘；要真正执行请关闭面板的「预演模式」或显式传 dryRun:false）'
+      error.dryRunDefaultApplied = true
     }
     throw error
   } finally {
@@ -2272,6 +2288,9 @@ const PANEL_ROUTES = {
   snapshotRestore: '/dsh-auto-cad/snapshot-restore',
   packageTask: '/dsh-auto-cad/package-task',
   preflight: '/dsh-auto-cad/preflight',
+  // A3: the panel's "dry run by default" switch. It changes how every later
+  // tool call in this process behaves, so it needs its own guarded POST route.
+  dryRun: '/dsh-auto-cad/dry-run',
 }
 
 let pluginVersion = 'unknown'
@@ -2335,7 +2354,19 @@ const OP_TOOL_NAME = {
 }
 
 function emptyPanelState() {
-  return { version: PANEL_STATE_VERSION, operations: [], plots: [], currentTask: null, currentWorkspace: null }
+  return {
+    version: PANEL_STATE_VERSION,
+    operations: [],
+    plots: [],
+    currentTask: null,
+    currentWorkspace: null,
+    // A3: panel switch — "every dryRun-capable write call previews by default".
+    // Persisted so a page refresh (or a plugin reload) keeps the user's choice;
+    // `dryRunDefaultAt` lets several processes converge on the newest toggle
+    // instead of overwriting each other's choice on every panel-state save.
+    dryRunDefault: false,
+    dryRunDefaultAt: 0,
+  }
 }
 
 function readPanelStateFile() {
@@ -2350,6 +2381,8 @@ function readPanelStateFile() {
       currentWorkspace: typeof parsed.currentWorkspace === 'string' && path.isAbsolute(parsed.currentWorkspace)
         ? path.normalize(parsed.currentWorkspace)
         : null,
+      dryRunDefault: parsed.dryRunDefault === true,
+      dryRunDefaultAt: Number.isFinite(parsed.dryRunDefaultAt) ? Math.max(0, Math.trunc(parsed.dryRunDefaultAt)) : 0,
     }
   } catch {
     return emptyPanelState()
@@ -3310,6 +3343,37 @@ function mergePanelState(local, remote) {
     plots: mergePanelRecords(base.plots, other.plots, PANEL_PLOT_LIMIT),
     currentTask,
     currentWorkspace,
+    // A3: the switch is a process-wide safety setting that several DSH processes
+    // can share through this file, so the NEWEST toggle wins instead of "whoever
+    // saves last". A missing timestamp (old file) counts as 0.
+    ...mergePanelDryRun(base, other),
+  }
+}
+
+/** Newest `dryRunDefault` wins; ties keep this process's value. */
+function mergePanelDryRun(base, other) {
+  const localAt = Number.isFinite(base?.dryRunDefaultAt) ? Number(base.dryRunDefaultAt) : 0
+  const otherAt = Number.isFinite(other?.dryRunDefaultAt) ? Number(other.dryRunDefaultAt) : 0
+  if (otherAt > localAt) return { dryRunDefault: other?.dryRunDefault === true, dryRunDefaultAt: otherAt }
+  return { dryRunDefault: base?.dryRunDefault === true, dryRunDefaultAt: localAt }
+}
+
+/**
+ * Adopt a switch value another process recorded (typically another DSH session),
+ * so `/panel` and the tool layer agree across processes. Reads the cache file only;
+ * a failure keeps the in-memory value. `statePath` is injectable for tests.
+ */
+function refreshPanelDryRunFromDisk(statePath = panelStatePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'))
+    const diskAt = Number.isFinite(parsed?.dryRunDefaultAt) ? Number(parsed.dryRunDefaultAt) : 0
+    const localAt = Number.isFinite(panelState.dryRunDefaultAt) ? Number(panelState.dryRunDefaultAt) : 0
+    if (diskAt <= localAt) return false
+    panelState.dryRunDefault = parsed.dryRunDefault === true
+    panelState.dryRunDefaultAt = diskAt
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -3643,6 +3707,132 @@ function clearPanelPreflightLastForTask(task) {
   return true
 }
 
+// ------------------------------------------------------- A3: dry-run default
+// One panel switch that makes every dryRun-capable write call preview first.
+// Deliberately limited to tools that ALREADY have a dryRun contract: cad_draw /
+// cad_edit / cad_command / cad_lisp have none, and inventing one would change the
+// tool contract and every agent prompt (the plan's "本轮不覆盖" decision).
+const PANEL_DRY_RUN_TOOLS = new Set([
+  'cad_clean', 'cad_layer', 'cad_plot_style', 'cad_text',
+  'cad_batch_attr', 'cad_rename', 'cad_bom', 'cad_snapshot',
+])
+// Read-only actions of a covered tool: injecting a "preview" flag into
+// `cad_layer list` or `cad_snapshot capture` would only attach a misleading
+// "没有落盘" note to something that never previews. Note that `cad_bom extract`
+// and `cad_snapshot capture` are NOT read-only — they write CSV/XLSX and snapshot
+// files; they simply do not accept dryRun, so the switch must not claim otherwise.
+const PANEL_DRY_RUN_SKIP_ACTIONS = {
+  cad_layer: args => String(args?.action ?? 'list').toLowerCase() === 'list',
+  cad_plot_style: args => ['list', 'check'].includes(String(args?.action ?? 'check').toLowerCase()),
+  cad_bom: args => String(args?.action ?? 'extract').toLowerCase() === 'extract',
+  cad_snapshot: args => !['restore', 'prune'].includes(String(args?.action ?? 'list').toLowerCase()),
+}
+
+/**
+ * Apply the panel's dry-run switch to one tool call.
+ * `applied` is false whenever the caller decided for itself (`dryRun` sent as a
+ * real boolean) or the switch is off, so an explicit choice always wins; a
+ * malformed `dryRun` (`null`, `"false"`, …) is NOT an explicit choice — the tools
+ * treat anything but `true` as a write, so letting it through would silently
+ * bypass the switch.
+ * Never throws: it runs before the tool's try/finally, and a throwing args proxy
+ * must not leave `toolExecutionDepth` latched.
+ * @returns {{applied:boolean, args:object}}
+ */
+function applyDryRunDefault(tool, args, exec) {
+  const unchanged = { applied: false, args }
+  try {
+    if (panelState.dryRunDefault !== true) return unchanged
+    if (!tool || typeof tool.name !== 'string' || !PANEL_DRY_RUN_TOOLS.has(tool.name)) return unchanged
+    // The panel's own preflight probes must keep their read-only arguments (review
+    // H1): those calls carry `readOnlyProbe` and never preview on the user's behalf.
+    if (exec?.readOnlyProbe === true) return unchanged
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return unchanged
+    if (typeof args.dryRun === 'boolean') return unchanged
+    const skipAction = PANEL_DRY_RUN_SKIP_ACTIONS[tool.name]
+    if (skipAction) {
+      try { if (skipAction(args) === true) return unchanged } catch { /* treat as writable */ }
+    }
+    return { applied: true, args: { ...args, dryRun: true } }
+  } catch {
+    return unchanged
+  }
+}
+
+/**
+ * Make an injected preview unmistakable in the tool result: an agent must not be
+ * able to read "ok:true" as "the drawing was changed". Only the flags/warning are
+ * added — `dryRun` itself is left to the tool, which already reports whether it
+ * previewed. When the tool does NOT report `dryRun:true` the note must not promise
+ * "nothing was written": it says the preview was requested but not confirmed.
+ */
+function annotateDryRunDefaultResult(tool, value) {
+  if (!value || typeof value !== 'object') return value
+  value.dryRunDefaultApplied = true
+  const name = tool?.name ?? '本次调用'
+  const previewed = value.dryRun === true
+  const note = previewed
+    ? `预演模式已开启：${name} 只预演、没有落盘。要真正执行请关闭面板的「预演模式」，或显式传 dryRun:false。`
+    : `预演模式已开启：已按预演请求 ${name}（传入 dryRun:true），但工具没有报告预演结果（返回里没有 dryRun:true），请核实是否落盘。`
+  const existing = Array.isArray(value.warnings) ? value.warnings : []
+  if (!existing.includes(note)) existing.push(note)
+  value.warnings = existing
+  if (!value.hint) value.hint = note
+  return value
+}
+
+/** `/panel` slice for the switch (additive: an older page ignores it). */
+function panelDryRunPayload() {
+  return {
+    enabled: panelState.dryRunDefault === true,
+    endpoint: PANEL_ROUTES.dryRun,
+    // Sorted so the page can list what the switch covers in a stable order.
+    tools: [...PANEL_DRY_RUN_TOOLS].sort(),
+  }
+}
+
+/**
+ * `POST /dsh-auto-cad/dry-run` — flip the switch.
+ * The new value takes effect in this process immediately (even when the panel
+ * state file cannot be written), and the timestamp lets other processes adopt it.
+ */
+function panelDryRunResponse(body = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { status: 400, payload: { ok: false, code: 'DRY_RUN_BODY_INVALID', error: '请求体必须是一个对象' } }
+  }
+  if (typeof body.enabled !== 'boolean') {
+    return { status: 400, payload: { ok: false, code: 'DRY_RUN_INVALID', error: 'enabled 必须是 true 或 false' } }
+  }
+  const enabled = body.enabled
+  const at = Date.now()
+  panelState.dryRunDefault = enabled
+  panelState.dryRunDefaultAt = at
+  let persisted = false
+  try {
+    // Force the pair past the merge (which would otherwise keep a newer on-disk
+    // value): this route is the newest toggle by definition.
+    persisted = withPanelStateLock(state => ({ ...state, dryRunDefault: enabled, dryRunDefaultAt: at })) === true
+  } catch {
+    persisted = false
+  }
+  // withPanelStateLock replaces panelState with the merged copy; re-assert because
+  // a failed write (lock busy) leaves the merged copy without our value.
+  panelState.dryRunDefault = enabled
+  panelState.dryRunDefaultAt = at
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      enabled,
+      endpoint: PANEL_ROUTES.dryRun,
+      ...(persisted ? {} : {
+        warning: '预演模式在当前进程内已生效，但面板缓存写入没有成功（可能被其它进程占用）；'
+          + '重载插件后可能恢复为上一次成功保存的值，届时请再确认一次开关。',
+      }),
+    },
+  }
+}
+
 // ------------------------------------------------------- A2: change summary
 // What the timeline says about a write call: "cad_edit · 图元 1495 → 1493".
 // The numbers are four cheap counters read from the drawing before and after the
@@ -3843,6 +4033,9 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec, delta
       rerunable: Boolean(rerunArgs),
       ...(rerunArgs ? { args: rerunArgs } : {}),
       ...(deltaRecord ? { delta: deltaRecord } : {}),
+      // A3: the tool itself said it only previewed (either the caller asked for a
+      // dry run or the panel switch injected one) — the timeline shows a 预演 chip.
+      ...(ok && value?.dryRun === true ? { dryRun: true } : {}),
       ...(ok ? {} : { code: error?.code ?? null }),
     }
     panelState.operations.unshift(operation)
@@ -6123,6 +6316,10 @@ function panelOperationsPayload(operations) {
 }
 
 function panelPayload() {
+  // A3: adopt a switch value another DSH process recorded (newest toggle wins)
+  // before reporting it, so several sessions cannot silently disagree about
+  // whether writes preview.
+  refreshPanelDryRunFromDisk()
   pruneMissingPanelPlots()
   // The panel hides the 当前图纸 preview when it has nothing recorded, so skip the
   // worker call behind it too: an empty panel must not touch AutoCAD for a
@@ -6154,6 +6351,9 @@ function panelPayload() {
     // B2: 交付体检 entry point + live progress + the last finished checklist.
     // Additive; an older client ignores it.
     preflight: panelPreflightPayload(),
+    // A3: the "dry run by default" switch state + its endpoint + covered tools.
+    // Additive; an older client simply does not show the switch.
+    dryRun: panelDryRunPayload(),
     activeJob: panelActiveJob(),
     drawingThumb: hasRecords ? panelThumbPayload() : null,
     // Additive (low #98): lets the client show why no thumbnail arrived instead
@@ -6951,6 +7151,27 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板交付体检路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.dryRun,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'dry-run')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
+            return
+          }
+          try {
+            const body = await readRequestJson(request)
+            const result = panelDryRunResponse(body)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板预演模式路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -15267,6 +15488,20 @@ export const __test = {
   readPanelDeltaSummary,
   workerCallSeqForTest: () => workerCallSeq,
   panelOperationsPayload,
+  // A3 dry-run switch: the injection policy, the result annotation, the /panel
+  // slice and the POST handler (all pure except the handler's state write).
+  applyDryRunDefault,
+  annotateDryRunDefaultResult,
+  panelDryRunPayload,
+  panelDryRunResponse,
+  panelDryRunTools: () => [...PANEL_DRY_RUN_TOOLS].sort(),
+  mergePanelDryRun,
+  refreshPanelDryRunFromDisk,
+  mergePanelState,
+  setDryRunDefaultForTest: value => {
+    panelState.dryRunDefault = value === true
+    panelState.dryRunDefaultAt = Date.now()
+  },
   currentTask,
   // C2 panel environment health (pure builders; the AutoCAD probe itself needs
   // the worker and is covered by the live verification checklist).
