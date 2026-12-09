@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.38.4</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.38.5</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.38.4-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.38.5-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.38.4**（2026-12）
+- 当前版本：**v0.38.5**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.38.5**：纯文档/测试补丁：修正 v0.38.4 文档中 save=false 与 hint 的口径（hint 只在请求保存但没落盘时出现），收紧 LISP/safearray 静态护栏的匹配方式，加固集成夹具健壮性。
 - **v0.38.4**：`cad_plot_style` 保存失败改为结构化返回（`saved:false` + `saveErrors` + 逐图结果保留，宿主补中文提示）；4 个 LISP 行文件生成器重构（`vl-catch-all-apply` + 无条件 `close`，用户值里的 `__OUT__` 等字面量原样写入）；`cad_batch_attr` 首次进入集成覆盖。
 - **v0.38.3**：新增英文 README（`README.en.md`）与「English | 中文」语言切换；GitHub Issue/PR 模板与社交预览图；仓库界面深色模式架构图自适应。
 - **v0.38.2**：README 增加「与 DeepSeek / Autodesk 官方无关」的安全声明（首屏提示 + 文末声明与商标归属）；发布包内 README 同步更新。

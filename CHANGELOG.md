@@ -2,6 +2,14 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.38.5 v0.38.4 复审整改（文档 + 测试护栏）
+
+v0.38.4 发布后的独立增量复审未发现 critical/high，但指出 1 条 medium 文档口径错误与 3 条 low（静态护栏与夹具健壮性）。本版只改文档与测试，**工具行为与 v0.38.4 相同**。
+
+- **文档口径修正（medium）**：v0.38.4 的 `docs/limits.md`/`docs/guide.md`/`CHANGELOG` 写成「宿主对 `save=false` 与『请求保存但失败』给不同的 `hint`」，但代码里 `hint` 只在「请求保存但没落盘」时设置；`save=false` 不设 `hint`（它的提示是 worker 的英文 memory-only warning，中文 warning 还会按措辞去重）。三处文字已改为与 `annotatePlotStyleResult` 一致。
+- **静态护栏收紧（low）**：`test-catalog` 的「属性 safearray 转换必须在 `vl-catch-all-apply` 内」不再用「转换前 140 字符内出现过 catch-all」的窗口启发式，改为统计「转换表达式总数」与「完整 guarded 形状数」并要求两者相等（数量也断言 ≥6），避免被同一行里无关的 catch-all 误判为已包；新增 worker here-string 块总数断言（25），防止未来以注释开头的 LISP 模板同时逃过括号检查与精确计数。
+- **集成夹具健壮性（low）**：3z 的 `cad_batch_attr` 夹具成功判断从 `includes('OK')` 改为严格 `=== 'OK'`（避免错误文本恰好含 OK 时误判）；`assertLispBalanced` 增加 `;` 注释状态机（未来夹具注释里带括号不再误报）。
+
 ## v0.38.4 保存失败结构化返回与 LISP 生成器健壮性（P5）
 
 本版处理审计收尾遗留的两项主线与第一轮集成覆盖缺口，行为变化见 `docs/limits.md` 的 v0.38.4 段落。

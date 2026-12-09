@@ -169,3 +169,9 @@
 - **`cad_xref repair` 的支持路径命中口径**：保持 v0.38.1 的保守行为（目标路径只靠「文件名」在支持路径里命中、且该文件名不被任何本地已解析参照贡献时，结果报未解析），本版不改。
 - **无属性块实例（`cad_batch_attr` / `cad_bom`）**：块实例没有任何属性时，AutoCAD 返回空 safearray，`vlax-safearray->list` 会抛 `无效索引`——此前这会让整个属性扫描/明细表扫描失败（`cad_batch_attr` 此前从未被集成测试覆盖，缺陷长期存在）。现在按「没有属性」处理：`cad_batch_attr` 扫描为该实例记 `EMPTY` 行、写回跳过它，`cad_bom extract/writeback` 跳过该实例，不再中断整批。
 - **测试护栏**：`npm test` 现在会校验 worker 里所有 LISP here-string 模板（单引号 18 个 + 双引号 5 个，共 23 个）的括号平衡与 ASCII-only、用户数据槽位（恰好 2 个模板各 1 个 `__PAYLOAD__`）与行文件模板数量、所有「属性 safearray → list」转换都在 `vl-catch-all-apply` 内，以及架构页里所有源码文件名引用（不限于 `<code>` 包裹）都存在。
+
+## v0.38.5 v0.38.4 复审文档整改（无行为变化）
+
+- 本版只修正文档与测试护栏，**工具行为与 v0.38.4 相同**：
+- **`save=false` 与 `hint` 的口径**：v0.38.4 段落曾写成「`save=false` 与『请求保存但没落盘』给不同的 `hint`」，实际 `hint` 只在「请求保存但没落盘」时设置（并区分「存盘失败」与「图纸从未保存过」）；`save=false` **不设 `hint`**，它的提示来自 worker 的英文 memory-only warning（中文 warning 按措辞去重后通常不再出现）。`docs/limits.md`、`docs/guide.md` 与 `CHANGELOG` 已改为与 `annotatePlotStyleResult` 一致。
+- **测试护栏收紧（不影响运行时）**：`npm test` 的「属性 safearray 转换必须在 `vl-catch-all-apply` 内」改为精确统计「转换表达式」与「完整 guarded 形状」数量并要求相等（不再用字符窗口启发式），并新增 worker here-string 块总数断言（25）；集成夹具的 3z 成功判断改为严格 `OK`、`assertLispBalanced` 支持 `;` 注释。

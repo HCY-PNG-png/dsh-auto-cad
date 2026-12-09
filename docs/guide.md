@@ -716,4 +716,8 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 - `cad_batch_attr` / `cad_bom`：图纸里存在「没有任何属性的块实例」时不再整批失败（以前空属性 safearray 会让扫描报 `无效索引`）；这类实例按「没有属性」跳过（`cad_batch_attr` 扫描记 `EMPTY` 行），明细表照常输出。
 - `npm test` 新增静态护栏：worker 的 23 个 LISP here-string 模板（单引号 18 个 + 双引号 5 个）必须括号平衡且 ASCII-only，并校验用户数据槽位（2 个模板各 1 个 `__PAYLOAD__`）、行文件模板数量与「属性 safearray 转换都在 `vl-catch-all-apply` 内」；`docs/architecture.html` 里提到的源码文件（不限 `<code>` 包裹）必须存在。
 
-> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.4 段落。
+## v0.38.5 行为变化速查（文档补丁）
+
+- 本版**无行为变化**：只修正 v0.38.4 文档中 `save=false` 与 `hint` 的口径（`hint` 只在「请求保存但没落盘」时出现；`save=false` 的提示来自 worker 的英文 memory-only warning），并收紧 LISP/safearray 静态护栏的匹配方式、加固集成夹具。
+
+> 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.5 段落。
