@@ -1050,6 +1050,71 @@ try {
   check('C2: hints are capped to four entries', capped.hints.length, 4)
   check('C2: the detail is capped', capped.detail.length, 600)
 
+  // ------------------------------------ D1 panel operation statistics (offline)
+  // Deterministic "now": the 7-day trend buckets must not depend on the wall clock.
+  const d1Now = new Date(2026, 11, 9, 12, 0, 0) // 2026-12-09 12:00 local
+  const d1At = (dayOffset, hour) => new Date(2026, 11, 9 + dayOffset, hour, 0, 0).toISOString()
+  const d1Records = [
+    { id: '1', tool: 'cad_query', ok: true, ms: 100, at: d1At(0, 9) },
+    { id: '2', tool: 'cad_query', ok: true, ms: 200, at: d1At(0, 10) },
+    { id: '3', tool: 'cad_edit', ok: false, ms: 300, at: d1At(0, 11), code: 'FILE_LOCKED' },
+    { id: '4', tool: 'cad_edit', ok: true, ms: 400, at: d1At(-1, 9) },
+    { id: '5', tool: 'cad_preview', ok: false, ms: 500, at: d1At(-1, 10), code: 'FILE_LOCKED' },
+    { id: '6', tool: 'cad_preview', ok: false, ms: 600, at: d1At(-1, 11), code: 'TIMEOUT' },
+    { id: '7', tool: 'cad_draw', ok: true, ms: 700, at: d1At(-2, 9) },
+    { id: '8', tool: 'cad_draw', ok: false, ms: 800, at: d1At(-3, 9) },
+    { id: '9', tool: 'cad_batch_plot', ok: true, ms: 900, at: d1At(-8, 9) },
+    { id: '10', tool: 'cad_query', ok: false, ms: 1100, at: d1At(-4, 9), code: 'TIMEOUT' },
+  ]
+  const d1 = __test.computeOperationStats(d1Records, { now: d1Now })
+  check('D1: window record count', d1.window.records, 10)
+  check('D1: window limit/days', `${d1.window.limit}/${d1.window.days}`, '100/7')
+  check('D1: total calls', d1.totals.calls, 10)
+  check('D1: total ok/failed', `${d1.totals.ok}/${d1.totals.failed}`, '5/5')
+  check('D1: failure rate', d1.totals.failRate, 0.5)
+  check('D1: p50 uses nearest-rank', d1.totals.p50, 500)
+  check('D1: p95 uses nearest-rank', d1.totals.p95, 1100)
+  check('D1: average duration', d1.totals.avgMs, 560)
+  check('D1: every record has a finite duration here', d1.totals.timedCalls, 10)
+  check('D1: tools are sorted by calls then name', d1.tools.map(row => row.tool).join(','), 'cad_query,cad_draw,cad_edit,cad_preview,cad_batch_plot')
+  const d1Tool = name => d1.tools.find(row => row.tool === name)
+  check('D1: per-tool calls', d1Tool('cad_query').calls, 3)
+  check('D1: per-tool failed', d1Tool('cad_preview').failed, 2)
+  check('D1: per-tool fail rate', d1Tool('cad_edit').failRate, 0.5)
+  check('D1: per-tool p50/p95', `${d1Tool('cad_query').p50}/${d1Tool('cad_query').p95}`, '200/1100')
+  check('D1: error codes are counted and sorted', d1.errorCodes.map(row => `${row.code}:${row.count}`).join(','), 'FILE_LOCKED:2,TIMEOUT:2,未记录错误码:1')
+  check('D1: the latest occurrence of a code wins', d1.errorCodes.find(row => row.code === 'FILE_LOCKED').lastAt, d1At(0, 11))
+  check('D1: an error code keeps its tools', JSON.stringify(d1.errorCodes.find(row => row.code === 'FILE_LOCKED').tools), JSON.stringify(['cad_edit', 'cad_preview']))
+  check('D1: records without a code are grouped', JSON.stringify(d1.errorCodes.find(row => row.code === '未记录错误码').tools), JSON.stringify(['cad_draw']))
+  check('D1: the 7-day trend has seven buckets', d1.daily.length, 7)
+  check('D1: the oldest trend day is today-6', d1.daily[0].date, '2026-12-03')
+  check('D1: the newest trend day is today', d1.daily[6].date, '2026-12-09')
+  check('D1: daily buckets count calls/failures', d1.daily.map(day => `${day.calls}/${day.failed}`).join(','), '0/0,0/0,1/1,1/1,1/0,3/2,3/1')
+  check('D1: records older than the trend still count in totals', d1.totals.calls, 10)
+  check('D1: oldest/newest timestamps are tracked', d1.window.oldestAt, d1At(-8, 9))
+  check('D1: newest timestamp', d1.window.newestAt, d1At(0, 11))
+  // Empty history must never produce NaN.
+  const d1Empty = __test.computeOperationStats([], { now: d1Now })
+  check('D1: empty totals are zero', `${d1Empty.totals.calls}/${d1Empty.totals.failed}/${d1Empty.totals.failRate}`, '0/0/0')
+  check('D1: empty percentiles are null', `${d1Empty.totals.p50}/${d1Empty.totals.p95}/${d1Empty.totals.avgMs}`, 'null/null/null')
+  check('D1: empty trend is still seven zero buckets', d1Empty.daily.map(day => day.calls).join(','), '0,0,0,0,0,0,0')
+  checkTrue('D1: empty stats contain no NaN', !/NaN/.test(JSON.stringify(d1Empty)))
+  check('D1: empty tools/error lists', `${d1Empty.tools.length}/${d1Empty.errorCodes.length}`, '0/0')
+  // Only the newest 100 records belong to the window.
+  const many = Array.from({ length: 120 }, (_, index) => ({ tool: 'cad_query', ok: true, ms: 10, at: d1At(0, 9) }))
+  const d1Capped = __test.computeOperationStats(many, { now: d1Now })
+  check('D1: the window caps at 100 records', `${d1Capped.window.records}/${d1Capped.totals.calls}`, '100/100')
+  // Malformed rows must be skipped without throwing or leaking NaN.
+  const d1Malformed = __test.computeOperationStats([null, 'x', { tool: 42, ok: true, ms: 'bad' }, { tool: 'cad_x', ok: false }], { now: d1Now })
+  check('D1: malformed rows are skipped', d1Malformed.totals.calls, 2)
+  check('D1: a non-string tool becomes 未知工具', d1Malformed.tools.some(row => row.tool === '未知工具'), true)
+  check('D1: invalid durations are not counted', `${d1Malformed.totals.timedCalls}/${d1Malformed.totals.p50}`, '0/null')
+  checkTrue('D1: malformed stats stay finite', Number.isFinite(d1Malformed.totals.failRate) && d1Malformed.totals.failRate === 0.5)
+  // Percentile/date helpers.
+  check('D1: percentile helper clamps', `${__test.panelStatsPercentile([10, 20, 30, 40], 50)}/${__test.panelStatsPercentile([10, 20, 30, 40], 95)}/${__test.panelStatsPercentile([], 50)}`, '20/40/null')
+  check('D1: a local date key is derived', __test.panelStatsDateKey(d1At(0, 9)), '2026-12-09')
+  check('D1: a bad date key is null', __test.panelStatsDateKey('not-a-date'), null)
+
   // --------------------------------------------------- transaction rollback scope
   check('transaction: read-only tool never rolls back', __test.toolModifiesDrawing('cad_query'), false)
   check('transaction: cad_inspect never rolls back', __test.toolModifiesDrawing('cad_inspect'), false)

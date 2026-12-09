@@ -2900,6 +2900,152 @@ function panelHealthPayload() {
   }
 }
 
+// -------------------------------------------------- panel operation stats (D1)
+// Read-only aggregation over the panel history. Kept host-side so the numbers are
+// unit-testable offline and because the timeline payload only carries the newest
+// 50 rows while the statistics window is the full 100 records the panel keeps.
+// No new route is added: the derived block rides along in `/panel`.
+const PANEL_STATS_WINDOW = 100
+const PANEL_STATS_DAYS = 7
+const PANEL_STATS_TOOLS = 12
+const PANEL_STATS_ERROR_CODES = 5
+
+/** nearest-rank percentile over an ascending numeric array (null when empty). */
+function panelStatsPercentile(sorted, percentile) {
+  if (!Array.isArray(sorted) || sorted.length === 0) return null
+  const rank = Math.ceil((percentile / 100) * sorted.length)
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))]
+}
+
+/** Local-date key (`YYYY-MM-DD`) for a panel record timestamp, or null. */
+function panelStatsDateKey(at) {
+  const date = new Date(String(at ?? ''))
+  if (Number.isNaN(date.getTime())) return null
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+/**
+ * Aggregate the panel operation records for the D1 statistics block.
+ * Deterministic: `options.now` fixes "today" so the 7-day trend is testable.
+ * @returns {{window:object, totals:object, tools:object[], errorCodes:object[], daily:object[]}}
+ */
+function computeOperationStats(operations, options = {}) {
+  const limit = Number.isSafeInteger(options.limit) && options.limit > 0 ? options.limit : PANEL_STATS_WINDOW
+  const days = Number.isSafeInteger(options.days) && options.days > 0 ? options.days : PANEL_STATS_DAYS
+  const now = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now())
+  const records = (Array.isArray(operations) ? operations : [])
+    .slice(0, limit)
+    .filter(record => record && typeof record === 'object')
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const dayKeys = []
+  const dayBuckets = new Map()
+  for (let offset = days - 1; offset >= 0; offset -= 1) {
+    const date = new Date(todayStart.getFullYear(), todayStart.getMonth(), todayStart.getDate() - offset)
+    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+    dayKeys.push(key)
+    dayBuckets.set(key, { date: key, calls: 0, failed: 0 })
+  }
+  const tools = new Map()
+  const codes = new Map()
+  const durations = []
+  let calls = 0
+  let failed = 0
+  let totalMs = 0
+  let oldestMs = null
+  let newestMs = null
+  for (const record of records) {
+    calls += 1
+    const ok = record.ok === true
+    if (!ok) failed += 1
+    const tool = typeof record.tool === 'string' && record.tool ? record.tool : '未知工具'
+    let entry = tools.get(tool)
+    if (!entry) {
+      entry = { tool, calls: 0, failed: 0, durations: [] }
+      tools.set(tool, entry)
+    }
+    entry.calls += 1
+    if (!ok) entry.failed += 1
+    const ms = Number(record.ms)
+    if (Number.isFinite(ms) && ms >= 0) {
+      entry.durations.push(ms)
+      durations.push(ms)
+      totalMs += ms
+    }
+    const atMs = Date.parse(String(record.at ?? ''))
+    if (Number.isFinite(atMs)) {
+      if (oldestMs === null || atMs < oldestMs) oldestMs = atMs
+      if (newestMs === null || atMs > newestMs) newestMs = atMs
+      const key = panelStatsDateKey(record.at)
+      const bucket = key ? dayBuckets.get(key) : null
+      if (bucket) {
+        bucket.calls += 1
+        if (!ok) bucket.failed += 1
+      }
+    }
+    if (!ok) {
+      const code = typeof record.code === 'string' && record.code ? record.code : '未记录错误码'
+      let codeEntry = codes.get(code)
+      if (!codeEntry) {
+        codeEntry = { code, count: 0, lastAt: null, lastMs: null, tools: new Set() }
+        codes.set(code, codeEntry)
+      }
+      codeEntry.count += 1
+      if (Number.isFinite(atMs) && (codeEntry.lastMs === null || atMs > codeEntry.lastMs)) {
+        codeEntry.lastMs = atMs
+        codeEntry.lastAt = typeof record.at === 'string' ? record.at : null
+      }
+      codeEntry.tools.add(tool)
+    }
+  }
+  const sortedDurations = durations.slice().sort((a, b) => a - b)
+  const toolRows = [...tools.values()]
+    .map(entry => {
+      const sorted = entry.durations.slice().sort((a, b) => a - b)
+      return {
+        tool: entry.tool,
+        calls: entry.calls,
+        failed: entry.failed,
+        failRate: entry.calls > 0 ? entry.failed / entry.calls : 0,
+        p50: panelStatsPercentile(sorted, 50),
+        p95: panelStatsPercentile(sorted, 95),
+      }
+    })
+    .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool))
+    .slice(0, PANEL_STATS_TOOLS)
+  const errorRows = [...codes.values()]
+    .map(entry => ({
+      code: entry.code,
+      count: entry.count,
+      lastAt: entry.lastAt,
+      tools: [...entry.tools].sort(),
+    }))
+    .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+    .slice(0, PANEL_STATS_ERROR_CODES)
+  return {
+    window: {
+      limit,
+      days,
+      records: records.length,
+      oldestAt: oldestMs === null ? null : new Date(oldestMs).toISOString(),
+      newestAt: newestMs === null ? null : new Date(newestMs).toISOString(),
+    },
+    totals: {
+      calls,
+      ok: calls - failed,
+      failed,
+      failRate: calls > 0 ? failed / calls : 0,
+      p50: panelStatsPercentile(sortedDurations, 50),
+      p95: panelStatsPercentile(sortedDurations, 95),
+      timedCalls: sortedDurations.length,
+      totalMs,
+      avgMs: sortedDurations.length > 0 ? Math.round(totalMs / sortedDurations.length) : null,
+    },
+    tools: toolRows,
+    errorCodes: errorRows,
+    daily: dayKeys.map(key => dayBuckets.get(key)),
+  }
+}
+
 // ------------------------------------------------------ panel operation report
 /** The panel task the report should describe: current task, else newest record. */
 function panelReportTask(state = panelState) {
@@ -4152,6 +4298,9 @@ function panelPayload() {
     diagnosticsEndpoint: PANEL_ROUTES.diagnostics,
     taskCommands: panelTaskCommands(),
     tasks: panelTaskList(),
+    // D1: read-only statistics over the same history window (the panel keeps at
+    // most 100 operations). Additive: an older client simply ignores it.
+    stats: computeOperationStats(panelState.operations),
     operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
       ...operation,
       task: operation.task ?? null,
@@ -13018,6 +13167,10 @@ export const __test = {
   setPdfPlotterCacheForTest: value => { pdfPlotterCache = { at: Date.now(), value: value ?? null } },
   gbHealthCacheForTest: () => ({ at: gbHealthCache.at, value: gbHealthCache.value }),
   setGbHealthCacheForTest: value => { gbHealthCache = { at: Date.now(), value: value ?? null } },
+  // D1 operation statistics (pure, deterministic with an injected `now`).
+  computeOperationStats,
+  panelStatsPercentile,
+  panelStatsDateKey,
   resolveWorkspaceDir,
   startActiveJob,
   finishActiveJob,

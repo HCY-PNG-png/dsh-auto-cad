@@ -270,6 +270,12 @@ checkTrue('panel renders the environment health bar', clientSource.includes('cad
 checkTrue('health bar reveals hints when expanded', clientSource.includes('cadp-health-hints') && clientSource.includes('展开环境详情'))
 checkTrue('health bar auto-expands on errors and folds when healthy', clientSource.includes('autoOpened.current') && clientSource.includes("if (overall === 'error')"))
 checkTrue('guide documents the environment health bar', guideSource.includes('环境健康条'))
+// D1 call statistics: host-derived from the same history window.
+checkTrue('host derives call statistics for the panel', source.includes('stats: computeOperationStats(panelState.operations)') && source.includes('function computeOperationStats'))
+checkTrue('call statistics are capped to the 100-record window', source.includes('PANEL_STATS_WINDOW = 100') && source.includes('PANEL_STATS_DAYS = 7'))
+checkTrue('panel renders the call statistics section', clientSource.includes('cadp-stats') && clientSource.includes('function StatsSection'))
+checkTrue('call statistics avoid NaN in the UI', clientSource.includes('function formatMilliseconds') && clientSource.includes('function formatPercent'))
+checkTrue('guide documents the call statistics window', guideSource.includes('调用统计'))
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
 
