@@ -162,7 +162,7 @@
 
 ## v0.38.4 新增/变化的行为限制（P5 收尾）
 
-- **`cad_plot_style apply` 的保存失败**：不再整条报错。请求保存但没落盘时，worker 返回 `saved:false` + 新增顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并**保留** `files`、`leftOpen`、逐布局结果与 `closed`——批量里其它图纸的结果不会丢。宿主 `cad_plot_style` 会补中文 `hint`（`save=false` 与「请求保存但失败」的 hint 不同）；worker 已经用英文 warning 说明过的场景，宿主按措辞去重、不再重复中文 warning（旧 worker 或没有 warning 时才会补中文 warning）；`saved=false` 但图纸从未保存过时提示先用 `cad_file save_as` 指定路径。`list`/`check` 结果结构不变（只增字段）。注意：`saved=false` 意味着**改动没有落盘**，关闭或丢弃图纸前请自行保存。
+- **`cad_plot_style apply` 的保存失败**：不再整条报错。请求保存但没落盘时，worker 返回 `saved:false` + 新增顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并**保留** `files`、`leftOpen`、逐布局结果与 `closed`——批量里其它图纸的结果不会丢。宿主 `cad_plot_style` 只为「请求保存但没落盘」补中文 `hint`（区分「存盘失败」与「图纸从未保存过」两种提示）；`save=false`（主动只改内存）**不补 `hint`**，它的提示是 worker 的英文 memory-only warning。worker 已经用英文 warning 说明过的场景（如 `saving ... failed`），宿主按措辞去重、不再重复中文 warning；旧 worker 或没有 warning 时才会补一条中文 warning。`saved=false` 但图纸从未保存过时，`hint` 提示先用 `cad_file save_as` 指定路径。`list`/`check` 结果结构不变（只增字段）。注意：`saved=false` 意味着**改动没有落盘**，关闭或丢弃图纸前请自行保存。
 - **`cad_batch_attr` / `cad_text` 的值里的占位符字面量**：属性值或替换文本若本身包含 `__OUT__` 这类字面量，现在会**原样写入**。旧实现先把用户值插进模板、之后仍然替换 `__OUT__`，所以值里的 `__OUT__` 会被改写成行文件路径；现在所有占位符（含用户数据槽位与块名）在**同一次扫描**里替换，插入值不会被再次改写。行格式（INS/ATTR/EMPTY/DRY/SET/6 列）与结果字段不变。
 - **LISP 中途出错时的返回**：`cad_batch_attr` / `cad_text` 的扫描/应用 LISP 现在用 `vl-catch-all-apply` 兜住，并**无条件关闭**行文件，再返回 `ERR <消息>`。因此中途出错得到的是明确的 LISP 错误文本（与原有错误语义一致），而不是「结果文件缺失」类现象或残留的文件句柄；`close` 本身失败也按错误返回（不会把截断的行文件当成成功）。被看门狗杀掉时残留的临时行文件仍由 `Clear-StaleTempFiles` 清理。
 - **发版脚本（不影响运行时）**：`scripts/release.mjs` 升版本阶段中途失败（写 `package.json` 之后 `README.md`/`docs/architecture.html` 同步抛错）现在也会回滚；`restoreVersionFiles` 改用 options 对象，避免位置参数错序。

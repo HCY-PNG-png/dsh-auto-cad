@@ -379,6 +379,9 @@ const hereStringBlocks = [
 const lispTemplates = hereStringBlocks.filter(block => block.text.trimStart().startsWith('('))
 // Exact counts, not ">= N": a new LISP template must be noticed by whoever adds
 // it (and a template that stops looking like LISP must not slip out silently).
+// The total here-string count catches a template written with a leading comment
+// (it would no longer start with "(" and would escape every check below).
+check('worker here-string block total is unchanged', hereStringBlocks.length, 25)
 check('worker single-quoted LISP templates were found',
   lispTemplates.filter(block => block.flavor === "''").length, 18)
 check('worker double-quoted LISP templates were found',
@@ -441,19 +444,20 @@ check('exactly four LISP templates write a row file',
 // with no attributes that safearray is EMPTY and vlax-safearray->list raises
 // "invalid index" (AutoCAD 2026), which used to abort the whole batch_attr/BOM
 // scan as soon as one block instance had no attributes. Every attribute
-// conversion must therefore sit inside vl-catch-all-apply.
-const unguardedAttributeConversions = lispTemplates
-  .filter(block => {
-    const pattern = /\(vlax-safearray->list \(vlax-variant-value/g
-    let match
-    while ((match = pattern.exec(block.text)) !== null) {
-      const before = block.text.slice(Math.max(0, match.index - 140), match.index)
-      if (!before.includes('vl-catch-all-apply')) return true
-    }
-    return false
-  })
-  .map(block => (block.text.split('\n').find(line => line.trim()) ?? '').trim().slice(0, 40))
-check('attribute safearray conversions are guarded', unguardedAttributeConversions.join(' | '), '')
+// conversion must therefore use the guarded shape:
+//   (vl-catch-all-apply '(lambda () (vlax-safearray->list (vlax-variant-value x))))
+// Counting that exact shape (instead of "a vl-catch-all-apply appears nearby")
+// keeps the guard from being satisfied by an unrelated call in the same line.
+const conversionPattern = /\(vlax-safearray->list \(vlax-variant-value/g
+const guardedConversionPattern = /\(vl-catch-all-apply\s+(?:\(quote\s+\(lambda|'\(lambda)\s+\(\)\s+\(vlax-safearray->list \(vlax-variant-value/g
+const conversionCounts = lispTemplates.reduce((totals, block) => {
+  totals.total += (block.text.match(conversionPattern) ?? []).length
+  totals.guarded += (block.text.match(guardedConversionPattern) ?? []).length
+  return totals
+}, { total: 0, guarded: 0 })
+check('attribute safearray conversions were found', conversionCounts.total >= 6, true)
+check('all attribute safearray conversions are guarded',
+  `${conversionCounts.guarded}/${conversionCounts.total}`, `${conversionCounts.total}/${conversionCounts.total}`)
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

@@ -121,13 +121,20 @@ function assertLispBalanced(label, code) {
   let depth = 0
   let minimum = 0
   let inString = false
+  let inComment = false
   for (let index = 0; index < code.length; index += 1) {
     const char = code[index]
+    if (inComment) {
+      if (char === '\n') inComment = false
+      continue
+    }
     if (inString) {
       if (char === '\\') { index += 1; continue }
       if (char === '"') inString = false
       continue
     }
+    // A future fixture may carry a `;` comment with parentheses in it.
+    if (char === ';') { inComment = true; continue }
     if (char === '"') { inString = true; continue }
     if (char === '(') depth += 1
     else if (char === ')') {
@@ -992,7 +999,10 @@ async function main() {
   } catch (error) {
     batchAttrSeed = `LISP-ERROR: ${error.message}`
   }
-  if (!batchAttrSeed.includes('OK')) {
+  // The fixture returns exactly "OK" on success and "FAIL:<stage>" otherwise;
+  // a substring check could accept an unrelated message that happens to contain
+  // "OK" and then fail later with a misleading "did not find the fixture block".
+  if (batchAttrSeed.trim() !== 'OK') {
     console.log(`   (skipped: the attribute fixture could not be created on this build: ${batchAttrSeed.slice(0, 300)})`)
   } else {
     const attrScan = await request('batch_attr', {

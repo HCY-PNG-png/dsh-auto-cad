@@ -710,7 +710,7 @@ cad_snapshot {action:"prune", keep:20, dryRun:false}
 
 ## v0.38.4 行为变化速查（P5 收尾）
 
-- `cad_plot_style apply`：请求保存但没落盘时不再整条报错，而是返回 `saved:false` + 顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并保留 `files`/`leftOpen`/逐布局结果；宿主补中文 `hint`（`save=false` 与「请求保存但失败」的 hint 不同），worker 已用英文 warning 说明的场景按措辞去重、不再重复中文 warning。批量里其它图纸的结果不再丢失。
+- `cad_plot_style apply`：请求保存但没落盘时不再整条报错，而是返回 `saved:false` + 顶层 `saveErrors`（`[{target,error}]`）+ `failures[{stage:'save'}]`，并保留 `files`/`leftOpen`/逐布局结果；宿主只为「请求保存但没落盘」补中文 `hint`（区分「存盘失败」与「图纸从未保存过」），`save=false` **不补 `hint`**（提示来自 worker 的英文 memory-only warning），worker 已用英文 warning 说明的场景按措辞去重、不再重复中文 warning。批量里其它图纸的结果不再丢失。
 - `cad_batch_attr` / `cad_text`：属性值或替换文本里含 `__OUT__` 这类字面量时**原样写入**（旧实现会把值里的 `__OUT__` 改写成行文件路径）。
 - `cad_batch_attr` / `cad_text` 的扫描/应用 LISP：中途出错统一返回 `ERR <消息>`，并保证行文件被关闭（不再有半截行文件或残留句柄；`close` 失败也按错误返回）。
 - `cad_batch_attr` / `cad_bom`：图纸里存在「没有任何属性的块实例」时不再整批失败（以前空属性 safearray 会让扫描报 `无效索引`）；这类实例按「没有属性」跳过（`cad_batch_attr` 扫描记 `EMPTY` 行），明细表照常输出。
