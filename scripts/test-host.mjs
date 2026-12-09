@@ -807,6 +807,8 @@ try {
   ]), 'error')
   check('C2: a warning item turns the bar amber', __test.panelHealthOverall([{ status: 'ok' }, { status: 'warn' }]), 'warn')
   check('C2: an unknown item keeps the bar gray', __test.panelHealthOverall([{ status: 'ok' }, { status: 'unknown' }]), 'unknown')
+  check('C2: unknown outranks a warning (probe still running)', __test.panelHealthOverall([{ status: 'warn' }, { status: 'unknown' }]), 'unknown')
+  check('C2: a non-enum status is treated as unknown', __test.panelHealthOverall([{ status: 'ok' }, { status: 'bogus' }]), 'unknown')
   check('C2: all-ok is green', __test.panelHealthOverall([{ status: 'ok' }, { status: 'ok' }]), 'ok')
   check('C2: no items is green', __test.panelHealthOverall([]), 'ok')
 
@@ -930,10 +932,118 @@ try {
   check('C2: no template dir is amber', __test.gbHealthFromSummary({ ...gbSummary, templateDirs: [] }).status, 'warn')
   rmSync(path.join(gbRoot, 'GB-A4.dwt'), { force: true })
   const partialGb = __test.gbHealthFromSummary(gbSummary)
-  check('C2: deleting one GB template is amber', partialGb.status, 'warn')
-  check('C2: the GB warning names the missing file', /GB-A4\.dwt/.test(partialGb.detail), true)
+  // C2 acceptance is "delete a template -> the bar turns red": a missing GB paper
+  // size breaks cad_file new/frame for that size, so it is an error (not a warn).
+  check('C2: deleting one GB template is red', partialGb.status, 'error')
+  check('C2: the GB error names the missing file', /GB-A4\.dwt/.test(partialGb.detail), true)
   for (const name of gbNames) rmSync(path.join(gbRoot, name), { force: true })
   check('C2: deleting every GB template is red', __test.gbHealthFromSummary(gbSummary).status, 'error')
+
+  // A "PowerShell 7 recommended" advisory must not paint a healthy machine amber.
+  const advisoryEnvironment = {
+    ...okEnvironment,
+    issues: [{ level: 'warning', code: 'powershell-7-recommended', message: '本机只有 Windows PowerShell 5.1……' }],
+  }
+  const advisory = __test.buildPanelHealth({
+    environment: advisoryEnvironment,
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  })
+  check('C2: a PowerShell-7 recommendation keeps the host item green', advisory.find(item => item.id === 'host').status, 'ok')
+  check('C2: the advisory is still shown in the host item', /Windows PowerShell 5\.1/.test(advisory.find(item => item.id === 'host').detail), true)
+  check('C2: a healthy machine with only an advisory stays green', __test.panelHealthOverall(advisory), 'ok')
+  // "Not installed" needs different advice than "installed but not running".
+  const notInstalled = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: { ok: false, error: '[CAD_ERROR] AutoCAD is not installed: no AutoCAD registry entry', code: 'CAD_ERROR' },
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  }).find(item => item.id === 'autocad')
+  checkTrue('C2: a missing AutoCAD install suggests installing it', /安装 AutoCAD 2026/.test(notInstalled.hints.join(' ')))
+  const notRunning = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: { ok: false, error: '[CAD_ERROR] AutoCAD is installed but not running', code: 'CAD_ERROR' },
+    plotter: okPlotter,
+    gbTemplates: okGb,
+  }).find(item => item.id === 'autocad')
+  checkTrue('C2: a stopped AutoCAD suggests starting it', /cad_connect \{start:true\}/.test(notRunning.hints.join(' ')))
+  check('C2: the code prefix is not repeated in the detail', /\[CAD_ERROR\]/.test(notRunning.detail), false)
+  // Plotter: no profile yet / scan timed out are unknown, not a false red alarm.
+  const noProfilePlotter = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: { found: false, roots: 0, timedOut: false },
+    gbTemplates: okGb,
+  }).find(item => item.id === 'plotter')
+  check('C2: a missing AutoCAD profile makes the plotter check unknown', noProfilePlotter.status, 'unknown')
+  const slowPlotter = __test.buildPanelHealth({
+    environment: okEnvironment,
+    daemon: okDaemon,
+    autoCad: okAutoCad,
+    plotter: { found: false, roots: 2, timedOut: true },
+    gbTemplates: okGb,
+  }).find(item => item.id === 'plotter')
+  check('C2: a timed-out plotter scan is unknown, not red', slowPlotter.status, 'unknown')
+  // The bounded scan honours its directory cap and reports what it visited.
+  const scanRoot = tempWorkspace('dsh-cad-c2-scan-')
+  for (const name of ['a', 'b', 'c', 'd']) mkdirSync(path.join(scanRoot, name), { recursive: true })
+  const cappedScan = __test.scanPdfPlotterIn([scanRoot], { limit: 2 })
+  check('C2: the plotter scan honours the directory cap', cappedScan.visited, 2)
+  check('C2: a capped scan finds no plotter here', cappedScan.path, null)
+  check('C2: the fast plotter path finds the standard layout', __test.quickPdfPlotterCandidates(plotterRoots), path.join(plotterProfileDir, 'DWG To PDF.pc3'))
+
+  // The /panel health slice itself: inject a fresh probe + cached lookups so the
+  // payload can be asserted offline without starting PowerShell/AutoCAD.
+  __test.setHealthStateForTest({
+    ok: true,
+    at: new Date().toISOString(),
+    appName: 'AutoCAD',
+    appVersion: '25.1s',
+    document: '装配图.dwg',
+    documentCount: 1,
+    warnings: [],
+    error: null,
+    code: null,
+  })
+  __test.setPdfPlotterCacheForTest({ found: true, path: 'C:\\fake\\DWG To PDF.pc3', roots: 1, timedOut: false, at: new Date().toISOString() })
+  __test.setGbHealthCacheForTest(okGb)
+  try {
+    const healthPayload = __test.panelHealthPayload()
+    check('C2: the panel health payload has six items', healthPayload.items.length, 6)
+    check('C2: the payload overall matches its items', healthPayload.overall, __test.panelHealthOverall(healthPayload.items))
+    check('C2: the payload reports the AutoCAD result', healthPayload.items.find(item => item.id === 'autocad').status, 'ok')
+    check('C2: the payload reports the plotter result', healthPayload.items.find(item => item.id === 'plotter').status, 'ok')
+    check('C2: the payload exposes the probe age', typeof healthPayload.autoCadAgeMs, 'number')
+    check('C2: a fresh probe is not refreshing', healthPayload.refreshing, false)
+    check('C2: a fresh probe is not stale', healthPayload.items.find(item => item.id === 'autocad').detail.includes('秒前探测'), false)
+    // While a tool executes, the background probe must not start (and a stale
+    // cached result is shown instead).
+    __test.setHealthStateForTest({ ...__test.healthStateForTest(), at: new Date(Date.now() - 60000).toISOString() })
+    let releaseSlow
+    const slowGate = new Promise(resolve => { releaseSlow = resolve })
+    const slowRun = __test.runTool({ name: 'cad_fake_slow_health', execute: async () => { await slowGate; return { ok: true } } }, {}, {})
+    await new Promise(resolve => setTimeout(resolve, 5))
+    try {
+      const gated = __test.panelHealthPayload()
+      check('C2: a tool window suppresses the background probe', gated.refreshing, false)
+      check('C2: the stale probe is marked in the detail', /秒前探测/.test(gated.items.find(item => item.id === 'autocad').detail), true)
+    } finally {
+      releaseSlow()
+      await slowRun
+    }
+    // A plugin reload drops the probe from the previous lifetime.
+    __test.resetRuntimeStateForReload()
+    check('C2: a reload clears the AutoCAD probe state', __test.healthStateForTest(), null)
+  } finally {
+    __test.setHealthStateForTest(null)
+    __test.setPdfPlotterCacheForTest(null)
+    __test.setGbHealthCacheForTest(null)
+  }
 
   // Hint/detail caps: an abnormal stack of messages must not bloat /panel.
   const capped = __test.healthItem('x', 'X', 'error', 'd'.repeat(1000), ['h1', 'h2', 'h3', 'h4', 'h5', ''])

@@ -1494,21 +1494,38 @@ window.__ModuleLoader__.load({
     function HealthBar({ health }) {
       const [open, setOpen] = React.useState(false)
       const touched = React.useRef(false)
-      const overall = health && typeof health.overall === 'string' ? health.overall : 'unknown'
+      const autoOpened = React.useRef(false)
+      const rawOverall = health && typeof health.overall === 'string' ? health.overall : 'unknown'
+      const overall = ['ok', 'warn', 'error', 'unknown'].includes(rawOverall) ? rawOverall : 'unknown'
       const items = health && Array.isArray(health.items)
         ? health.items.filter(item => item && typeof item.label === 'string')
         : []
       React.useEffect(() => {
-        if (!touched.current && overall === 'error') setOpen(true)
+        if (touched.current) return
+        if (overall === 'error') {
+          // Expand once so the actionable hints are visible without a click.
+          autoOpened.current = true
+          setOpen(true)
+        } else if (autoOpened.current) {
+          // The problem cleared: fold the details back (unless the user opened
+          // them by hand, which sets `touched` and is respected above).
+          autoOpened.current = false
+          setOpen(false)
+        }
       }, [overall])
       if (items.length === 0) return null
       const errors = items.filter(item => item.status === 'error')
       const warns = items.filter(item => item.status === 'warn')
+      const probing = Boolean(health && health.refreshing)
       const summary = overall === 'error'
         ? `环境异常：${errors.length || 1} 项需要处理`
         : overall === 'warn'
           ? `环境可用：${warns.length || 1} 项需要注意`
-          : overall === 'ok' ? '环境正常，可以开始' : '正在探测环境…'
+          : overall === 'ok' ? '环境正常，可以开始'
+            : probing ? '正在探测环境…' : '环境状态未知（部分检查尚未完成）'
+      // Only advertise the probe while the result is still unknown: during the
+      // periodic re-probe of a known state the label must not flicker.
+      const showRefreshing = probing && overall === 'unknown'
       const toggle = () => {
         touched.current = true
         setOpen(value => !value)
@@ -1519,15 +1536,16 @@ window.__ModuleLoader__.load({
           className: 'cadp-health-summary',
           onClick: toggle,
           'aria-expanded': open ? 'true' : 'false',
+          'aria-controls': 'cadp-health-details',
           title: open ? '收起环境详情' : '展开环境详情（检查项与操作建议）',
         },
         h('span', { className: `cadp-health-dot cadp-health-dot-${overall}`, 'aria-hidden': 'true' }),
-        h('span', { className: 'cadp-health-text' }, summary),
-        health && health.refreshing ? h('span', { className: 'cadp-health-refreshing' }, '探测中…') : null,
+        h('span', { className: 'cadp-health-text', 'aria-live': 'polite' }, summary),
+        showRefreshing ? h('span', { className: 'cadp-health-refreshing' }, '探测中…') : null,
         h('span', { className: 'cadp-health-chevron', 'aria-hidden': 'true' }, open ? '▴ 收起' : '▾ 详情')),
         open
-          ? h('div', { className: 'cadp-health-list' }, items.map(item => {
-            const status = typeof item.status === 'string' ? item.status : 'unknown'
+          ? h('div', { className: 'cadp-health-list', id: 'cadp-health-details', role: 'region', 'aria-label': '环境检查明细' }, items.map(item => {
+            const status = typeof item.status === 'string' && HEALTH_STATUS_TEXT[item.status] ? item.status : 'unknown'
             return h('div', { key: item.id || item.label, className: 'cadp-health-item' },
               h('span', { className: `cadp-health-dot cadp-health-dot-${status}`, 'aria-hidden': 'true' }),
               h('div', { className: 'cadp-health-item-body' },

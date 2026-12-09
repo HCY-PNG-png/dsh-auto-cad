@@ -1112,6 +1112,13 @@ function resetRuntimeStateForReload() {
   thumbLastError = null
   thumbLastAttempt = 0
   pdfPreviewInflight.clear()
+  // C2: a probe from the previous plugin lifetime must not survive a reload (the
+  // worker it described is gone). The plotter cache is file-system state and can
+  // stay; the GB cache is cheap to rebuild.
+  autoCadHealth = null
+  healthInFlight = false
+  healthLastAttempt = 0
+  gbHealthCache = { at: 0, value: null }
 }
 
 function ensureDaemon() {
@@ -2458,40 +2465,55 @@ function panelThumbResponse(request) {
 }
 
 // ------------------------------------------------ panel environment health (C2)
-// One-line "can I work now?" bar. The host checks are cheap/synchronous (a few
-// stat calls); the AutoCAD side needs a worker call, so it is cached and
-// refreshed in the background (like the thumbnail) and `/panel` never blocks.
+// One-line "can I work now?" bar. The AutoCAD probe needs a worker call, so it is
+// cached and refreshed in the background (like the thumbnail). The remaining
+// checks are bounded/synchronous: host stats, up to 4 GB-template stats (cached
+// 10s) and the plotter lookup (fast known-path stats first, bounded DFS fallback
+// with a small time budget), so a slow/roaming profile cannot wedge /panel.
 const HEALTH_AUTOCAD_MAX_AGE_MS = 20 * 1000
 const HEALTH_AUTOCAD_RETRY_MS = 30 * 1000
 const HEALTH_PROBE_TIMEOUT_MS = 15000
 const HEALTH_ATTEMPT_MIN_GAP_MS = 5000
+const HEALTH_GB_CACHE_MS = 10 * 1000
 
 const PDF_PLOTTER_FILE = 'DWG To PDF.pc3'
 const PDF_PLOTTER_CACHE_MS = 5 * 60 * 1000
 const PDF_PLOTTER_SCAN_LIMIT = 400
 const PDF_PLOTTER_SCAN_DEPTH = 6
+const PDF_PLOTTER_SCAN_BUDGET_MS = 150
 
 /** Last AutoCAD probe result; null until the first background probe finishes. */
 let autoCadHealth = null
 let healthInFlight = false
 let healthLastAttempt = 0
-/** Cached `{found, path}` for the DWG To PDF plotter config. */
+/** Cached `{found, path, timedOut, at}` for the DWG To PDF plotter config. */
 let pdfPlotterCache = { at: 0, value: null }
+/** Cached GB-template health item (a network template dir must not be stat'ed every poll). */
+let gbHealthCache = { at: 0, value: null }
 
 /**
- * Bounded depth-first search for `DWG To PDF.pc3` under the given roots.
- * @returns {string|null} first match, or null.
+ * Bounded, time-budgeted depth-first search for `DWG To PDF.pc3`.
+ * @returns {{path: string|null, visited: number, timedOut: boolean}}
  */
-function findPdfPlotterIn(roots, options = {}) {
+function scanPdfPlotterIn(roots, options = {}) {
   const limit = Number.isSafeInteger(options.limit) && options.limit > 0 ? options.limit : PDF_PLOTTER_SCAN_LIMIT
   const maxDepth = Number.isSafeInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : PDF_PLOTTER_SCAN_DEPTH
+  const budgetMs = Number.isFinite(options.budgetMs) && options.budgetMs > 0 ? options.budgetMs : PDF_PLOTTER_SCAN_BUDGET_MS
+  const startedAt = Date.now()
   const wanted = PDF_PLOTTER_FILE.toLowerCase()
   let visited = 0
+  let timedOut = false
+  const outOfBudget = () => {
+    if (Date.now() - startedAt > budgetMs) { timedOut = true; return true }
+    return false
+  }
   const visit = (dir, depth) => {
-    if (visited >= limit || depth > maxDepth) return null
+    if (visited >= limit || depth > maxDepth || outOfBudget()) return null
+    // Count every attempted directory, including ones whose readdir throws: the
+    // cap must bound the work even when a tree is full of unreadable folders.
+    visited += 1
     let entries = null
     try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return null }
-    visited += 1
     const childDirs = []
     for (const entry of entries) {
       if (entry.isFile()) {
@@ -2501,26 +2523,30 @@ function findPdfPlotterIn(roots, options = {}) {
       }
     }
     for (const name of childDirs) {
-      if (visited >= limit) break
+      if (visited >= limit || outOfBudget()) break
       const found = visit(path.join(dir, name), depth + 1)
       if (found) return found
     }
     return null
   }
   for (const root of roots) {
-    if (visited >= limit) break
+    if (visited >= limit || outOfBudget()) break
     if (!root) continue
     const found = visit(root, 0)
-    if (found) return found
+    if (found) return { path: found, visited, timedOut: false }
   }
-  return null
+  return { path: null, visited, timedOut }
+}
+
+/** Convenience wrapper: just the first match (used by the offline tests too). */
+function findPdfPlotterIn(roots, options = {}) {
+  return scanPdfPlotterIn(roots, options).path
 }
 
 /**
  * Roots to scan for the per-user plotter config: the `AutoCAD*` children of the
  * Autodesk profile folders (the plotter folder lives under the user profile, per
- * AutoCAD version/release/language). Only known names are descended into, so the
- * scan stays small even though Fusion/Inventor share the parent folder.
+ * AutoCAD version/release/language).
  */
 function pdfPlotterRoots(env = process.env) {
   const roots = []
@@ -2537,12 +2563,58 @@ function pdfPlotterRoots(env = process.env) {
   return roots
 }
 
-/** Cached plotter lookup; a missing file is retried only after the cache TTL. */
+/**
+ * Fast path: probe the standard profile layout
+ * `AutoCAD <ver>/<release>/<lang>/Plotters/DWG To PDF.pc3` with a handful of
+ * readdir/stat calls. Falls back to the bounded DFS only when this misses.
+ */
+function quickPdfPlotterCandidates(roots) {
+  const wanted = PDF_PLOTTER_FILE.toLowerCase()
+  for (const root of roots) {
+    let releases = null
+    try { releases = readdirSync(root, { withFileTypes: true }) } catch { continue }
+    for (const release of releases) {
+      if (!release.isDirectory()) continue
+      const releaseDir = path.join(root, release.name)
+      let langs = null
+      try { langs = readdirSync(releaseDir, { withFileTypes: true }) } catch { continue }
+      for (const lang of langs) {
+        if (!lang.isDirectory()) continue
+        const plotterDir = path.join(releaseDir, lang.name, 'Plotters')
+        let files = null
+        try { files = readdirSync(plotterDir, { withFileTypes: true }) } catch { continue }
+        for (const file of files) {
+          if (file.isFile() && file.name.toLowerCase() === wanted) return path.join(plotterDir, file.name)
+        }
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Cached plotter lookup. A miss is retried only after the TTL; a scan that ran
+ * out of its time budget is reported as `timedOut` (health shows "unknown"
+ * instead of a false alarm on a slow/roaming profile).
+ */
 function findPdfPlotter() {
   const now = Date.now()
   if (pdfPlotterCache.value && now - pdfPlotterCache.at < PDF_PLOTTER_CACHE_MS) return pdfPlotterCache.value
-  const found = findPdfPlotterIn(pdfPlotterRoots())
-  const value = { found: Boolean(found), path: found ?? null, at: new Date().toISOString() }
+  const roots = pdfPlotterRoots()
+  let found = quickPdfPlotterCandidates(roots)
+  let timedOut = false
+  if (!found) {
+    const scan = scanPdfPlotterIn(roots)
+    found = scan.path
+    timedOut = scan.timedOut
+  }
+  const value = {
+    found: Boolean(found),
+    path: found ?? null,
+    timedOut: !found && timedOut,
+    roots: roots.length,
+    at: new Date().toISOString(),
+  }
   pdfPlotterCache = { at: now, value }
   return value
 }
@@ -2610,9 +2682,12 @@ function healthItem(id, label, status, detail, hints = []) {
 /** Overall colour of the health bar from the item statuses. */
 function panelHealthOverall(items) {
   const list = Array.isArray(items) ? items : []
-  if (list.some(item => item?.status === 'error')) return 'error'
-  if (list.some(item => item?.status === 'warn')) return 'warn'
-  if (list.some(item => item?.status === 'unknown')) return 'unknown'
+  const known = item => ['ok', 'warn', 'error', 'unknown'].includes(item?.status)
+  if (list.some(item => known(item) && item.status === 'error')) return 'error'
+  // "Not verified yet" outranks "heads-up": while the AutoCAD probe is still
+  // running the bar must not claim a degraded state from an unrelated advisory.
+  if (list.some(item => !known(item) || item.status === 'unknown')) return 'unknown'
+  if (list.some(item => known(item) && item.status === 'warn')) return 'warn'
   return 'ok'
 }
 
@@ -2626,8 +2701,12 @@ function gbHealthFromSummary(summary) {
     return healthItem('gb-templates', 'GB 模板', 'unknown', '尚未检查 GB 模板（重载插件或调用 cad_status 后更新）', [])
   }
   const errors = Array.isArray(summary.errors) ? summary.errors.filter(Boolean) : []
-  const names = [...new Set([...(summary.installed ?? []), ...(summary.skipped ?? [])].filter(Boolean))]
-  const dirs = Array.isArray(summary.templateDirs) ? summary.templateDirs.filter(Boolean) : []
+  const nameList = [...(Array.isArray(summary.installed) ? summary.installed : []),
+    ...(Array.isArray(summary.skipped) ? summary.skipped : [])]
+    .filter(name => typeof name === 'string' && name.trim())
+  const names = [...new Set(nameList)]
+  const dirs = (Array.isArray(summary.templateDirs) ? summary.templateDirs : [])
+    .filter(dir => typeof dir === 'string' && dir.trim())
   if (errors.length > 0) {
     return healthItem('gb-templates', 'GB 模板', 'error', `GB 模板安装失败：${errors[0]}`, [
       '在插件页重载插件会自动重试安装；仍失败时检查 AutoCAD 模板目录是否可写。',
@@ -2644,15 +2723,14 @@ function gbHealthFromSummary(summary) {
     ])
   }
   const missing = names.filter(name => !dirs.some(dir => existsSync(path.join(dir, name))))
-  if (missing.length === names.length) {
-    return healthItem('gb-templates', 'GB 模板', 'error', `GB 模板全部缺失：${missing.join('、')}`, [
-      '重载插件会自动重新安装到 AutoCAD 模板目录（已存在且内容相同的文件不会重复写入）。',
-    ])
-  }
   if (missing.length > 0) {
-    return healthItem('gb-templates', 'GB 模板', 'warn', `GB 模板缺少 ${missing.length} 个：${missing.join('、')}`, [
-      '重载插件会自动补装缺失的模板；插件不会覆盖你自己放的同名文件。',
-    ])
+    // The C2 acceptance is "delete a template -> the bar turns red": a missing
+    // template breaks one of the GB paper sizes (and cad_file new/frame), so it
+    // is an error and not merely a heads-up.
+    return healthItem('gb-templates', 'GB 模板', 'error',
+      `GB 模板缺失 ${missing.length} 个：${missing.join('、')}（对应图幅的新建/图框会失败）`, [
+        '重载插件会自动补装缺失的模板（已存在且内容相同的文件不会重复写入）；插件不会覆盖你自己放的同名文件。',
+      ])
   }
   return healthItem('gb-templates', 'GB 模板', 'ok', `GB 模板就绪（${names.length} 个）：${names.join('、')}`, [])
 }
@@ -2673,15 +2751,21 @@ function buildPanelHealth(input = {}) {
   const items = []
 
   // 1) Host runtime (platform / Node / PowerShell / plugin files / temp dir).
+  // The "PowerShell 7 recommended" warning is advisory only (the plugin works on
+  // Windows PowerShell 5.1, and most Windows machines have no pwsh7): it must not
+  // paint an otherwise healthy environment amber forever.
+  const ADVISORY_ISSUE_CODES = new Set(['powershell-7-recommended'])
   const envIssues = (Array.isArray(environment.issues) ? environment.issues : [])
     .filter(issue => issue && issue.level && !String(issue.code ?? '').startsWith('dsh-version'))
+  const envAdvisories = envIssues.filter(issue => ADVISORY_ISSUE_CODES.has(String(issue.code ?? '')))
   const envErrors = envIssues.filter(issue => issue.level === 'error')
-  const envWarnings = envIssues.filter(issue => issue.level === 'warning')
+  const envWarnings = envIssues.filter(issue => issue.level === 'warning' && !ADVISORY_ISSUE_CODES.has(String(issue.code ?? '')))
+  const baseDetail = `${host.platform ?? `${process.platform} ${process.arch}`} · Node ${host.node ?? process.versions.node}`
+    + ` · ${host.powershell?.label ?? 'PowerShell 未知'}`
   const envDetail = envErrors[0]?.message ?? envWarnings[0]?.message
-    ?? `${host.platform ?? `${process.platform} ${process.arch}`} · Node ${host.node ?? process.versions.node}`
-      + ` · ${host.powershell?.label ?? 'PowerShell 未知'}`
+    ?? (envAdvisories.length > 0 ? `${baseDetail}（建议：${envAdvisories[0].message}）` : baseDetail)
   items.push(healthItem('host', '运行环境', envErrors.length > 0 ? 'error' : envWarnings.length > 0 ? 'warn' : 'ok',
-    envDetail, [...envErrors, ...envWarnings].map(issue => issue.message)))
+    envDetail, [...envErrors, ...envWarnings, ...envAdvisories].map(issue => issue.message)))
 
   // 2) DSH version compatibility (the same check that shows the red banner).
   const dsh = host.dsh && typeof host.dsh === 'object' ? host.dsh : (input.dsh ?? null)
@@ -2709,31 +2793,47 @@ function buildPanelHealth(input = {}) {
 
   // 4) AutoCAD connection / version / current drawing.
   const autoCad = input.autoCad && typeof input.autoCad === 'object' ? input.autoCad : null
+  const autoCadAgeMs = autoCad && typeof autoCad.at === 'string' ? Date.now() - Date.parse(autoCad.at) : NaN
+  const ageNote = Number.isFinite(autoCadAgeMs) && autoCadAgeMs > 25000
+    ? ` · ${Math.round(autoCadAgeMs / 1000)} 秒前探测`
+    : ''
   if (!autoCad) {
     items.push(healthItem('autocad', 'AutoCAD', 'unknown',
       input.refreshing ? '正在探测 AutoCAD…' : '还没有探测结果（下一次面板刷新会重试）', []))
   } else if (autoCad.ok === true) {
-    const label = [autoCad.appName, autoCad.appVersion].filter(Boolean).join(' ') || 'AutoCAD'
+    const versionText = [autoCad.appName || 'AutoCAD', autoCad.appVersion].filter(Boolean).join(' ')
+    const label = versionText || 'AutoCAD'
+    // Worker warnings (e.g. a build that refused the media probe) are worth
+    // surfacing here instead of dropping them.
+    const warnings = Array.isArray(autoCad.warnings) ? autoCad.warnings : []
     if (!autoCad.document) {
-      items.push(healthItem('autocad', 'AutoCAD', 'warn', `${label} 已连接，但没有打开图纸`, [
+      items.push(healthItem('autocad', 'AutoCAD', 'warn', `${label} 已连接，但没有打开图纸${ageNote}`, [
         '用 cad_file {action:"new"} 新建，或用 cad_file {action:"open", path:"<图纸>"} 打开一张图纸后再操作。',
+        ...warnings,
       ]))
     } else {
-      items.push(healthItem('autocad', 'AutoCAD', 'ok', `${label} · 当前图纸：${autoCad.document}`, []))
+      items.push(healthItem('autocad', 'AutoCAD', 'ok', `${label} · 当前图纸：${autoCad.document}${ageNote}`, warnings))
     }
   } else {
     const code = typeof autoCad.code === 'string' && autoCad.code ? autoCad.code : ''
+    const rawError = String(autoCad.error ?? '')
+    const errorText = rawError.replace(/^\[[A-Z_]+\]\s*/, '').slice(0, 400)
     const hints = []
     if (code === 'AUTOCAD_LOCKED') {
-      hints.push(autoCad.error || '另一个 DSH 会话正在驱动 AutoCAD，等它结束或关闭该会话后重试。')
+      hints.push(rawError || '另一个 DSH 会话正在驱动 AutoCAD，等它结束或关闭该会话后重试。')
     } else if (code === 'AUTOCAD_BUSY') {
       hints.push('AutoCAD 正忙或停在对话框：让 AI 调用 cad_connect {recover:true} 按 Esc 解卡，或等它空闲后重试。')
+    } else if (/not installed|未安装|找不到 AutoCAD 安装|no AutoCAD/i.test(rawError)) {
+      // "Not installed" needs a different fix from "installed but not running".
+      hints.push('未检测到可用的 AutoCAD 安装：先安装 AutoCAD 2026，或让 AI 用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。')
+    } else if (/not running|未运行/i.test(rawError)) {
+      hints.push('AutoCAD 当前没有运行：手动启动它，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
     } else {
       hints.push('手动启动 AutoCAD 2026，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
       hints.push('已打开但仍失败时：cad_connect {recover:true} 按 Esc 解卡后重试；仍不行就看「导出诊断」。')
     }
     items.push(healthItem('autocad', 'AutoCAD', 'error',
-      `AutoCAD 不可用${code ? `（${code}）` : ''}：${autoCad.error || '未知错误'}`, hints))
+      `AutoCAD 不可用${code ? `（${code}）` : ''}：${errorText || '未知错误'}`, hints))
   }
 
   // 5) DWG To PDF plotter config (all PDF exports depend on it).
@@ -2742,6 +2842,18 @@ function buildPanelHealth(input = {}) {
     items.push(healthItem('plotter', '打印驱动', 'unknown', '尚未检查 DWG To PDF.pc3', []))
   } else if (plotter.found) {
     items.push(healthItem('plotter', '打印驱动', 'ok', `已找到 ${PDF_PLOTTER_FILE}`, []))
+  } else if (plotter.timedOut) {
+    // A roaming/network profile can exceed the scan budget: "unknown" is honest,
+    // "missing" would be a false alarm that blocks the whole bar.
+    items.push(healthItem('plotter', '打印驱动', 'unknown',
+      `打印驱动检查未完成（${PDF_PLOTTER_FILE} 扫描超时，配置目录可能很大或在网络盘上）`, [
+        '稍后刷新面板重试；仍超时可在「导出诊断」里确认 AutoCAD 配置目录位置。',
+      ]))
+  } else if (plotter.roots === 0) {
+    items.push(healthItem('plotter', '打印驱动', 'unknown',
+      `尚未找到 AutoCAD 配置目录，无法确认 ${PDF_PLOTTER_FILE}`, [
+        '启动一次 AutoCAD 2026 后刷新面板（首次启动会生成 Plotters 配置目录）。',
+      ]))
   } else {
     items.push(healthItem('plotter', '打印驱动', 'error', `未找到 ${PDF_PLOTTER_FILE}：PDF 出图/批量出图/交付包会失败`, [
       '在 AutoCAD 里打开「打印」确认 DWG To PDF.pc3 可用；缺失时重新安装 AutoCAD，或给 cad_file export_pdf / cad_batch_plot 传 plotConfig 指定其它设备。',
@@ -2760,17 +2872,22 @@ function buildPanelHealth(input = {}) {
 function panelHealthPayload() {
   maybeRefreshHealth()
   const environment = probeHostEnvironment()
+  const now = Date.now()
+  // GB template dirs can live on a network TemplatePath; keep the live existence
+  // check off the per-poll path (a deleted template still shows up within ~10s).
+  if (!gbHealthCache.value || now - gbHealthCache.at > HEALTH_GB_CACHE_MS) {
+    gbHealthCache = { at: now, value: gbHealthFromSummary(gbTemplatesSummary()) }
+  }
   const items = buildPanelHealth({
     environment,
     daemon: {
       running: Boolean(daemon.child),
       pid: daemon.child?.pid ?? null,
       disabled: daemon.disabled === true,
-      stderrTail: String(daemon.stderr ?? ''),
     },
     autoCad: autoCadHealth,
     plotter: findPdfPlotter(),
-    gbTemplates: gbHealthFromSummary(gbTemplatesSummary()),
+    gbTemplates: gbHealthCache.value,
     refreshing: healthInFlight,
   })
   return {
@@ -12889,10 +13006,18 @@ export const __test = {
   healthItem,
   gbHealthFromSummary,
   findPdfPlotterIn,
+  scanPdfPlotterIn,
+  quickPdfPlotterCandidates,
   pdfPlotterRoots,
+  panelHealthPayload,
+  // Test-only injection points so the /panel health shape and the probe gating
+  // can be covered offline without starting PowerShell/AutoCAD.
   healthStateForTest: () => autoCadHealth,
   setHealthStateForTest: value => { autoCadHealth = value ?? null },
   pdfPlotterCacheForTest: () => ({ at: pdfPlotterCache.at, value: pdfPlotterCache.value }),
+  setPdfPlotterCacheForTest: value => { pdfPlotterCache = { at: Date.now(), value: value ?? null } },
+  gbHealthCacheForTest: () => ({ at: gbHealthCache.at, value: gbHealthCache.value }),
+  setGbHealthCacheForTest: value => { gbHealthCache = { at: Date.now(), value: value ?? null } },
   resolveWorkspaceDir,
   startActiveJob,
   finishActiveJob,
