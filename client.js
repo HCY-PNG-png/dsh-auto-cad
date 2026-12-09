@@ -227,7 +227,7 @@ window.__ModuleLoader__.load({
 .cadp-card-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cadp-card-meta{display:flex;justify-content:space-between;gap:8px;margin-top:5px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-card-extra{margin-top:3px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cadp-empty{padding:26px 18px;text-align:center;color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);border-radius:10px}
+.cadp-empty{padding:26px 18px;text-align:center;color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);border-radius:10px;overflow-wrap:anywhere}
 .cadp-timeline{background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;padding:2px 13px}
 .cadp-row{display:grid;grid-template-columns:74px minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
 .cadp-row:last-child{border-bottom:0}
@@ -265,7 +265,7 @@ window.__ModuleLoader__.load({
 .cadp-snap-restore:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-snap-restore[disabled]{opacity:.55;cursor:default}
 .cadp-snap-restore[disabled]:hover{background:transparent}
-.cadp-snap-note{margin:9px 0 11px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-snap-note{margin:9px 0 11px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
 .cadp-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(6,9,20,.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
 .cadp-dialog{display:flex;flex-direction:column;width:min(1120px,94vw);max-height:90vh;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#e5e7eb));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#fff));color:var(--dsw-alias-label-primary,#111827);box-shadow:0 28px 70px rgba(3,7,18,.5)}
 .cadp-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
@@ -454,6 +454,9 @@ window.__ModuleLoader__.load({
       // while everything else stays interactive.
       const [restoringSnapshot, setRestoringSnapshot] = React.useState('')
       const [restorePhase, setRestorePhase] = React.useState(null)
+      // Last failed preview/confirm with a host error code; CadPanel closes the
+      // confirm bar when the token went stale so the user cannot retry a dead plan.
+      const [restoreFailure, setRestoreFailure] = React.useState(null)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -677,7 +680,7 @@ window.__ModuleLoader__.load({
           return
         }
         if (snapshotRestoreBusy.current) {
-          setNotice('正在回滚快照，等它完成后再重跑')
+          setNotice('正在处理快照请求（预演/回滚），等它完成后再重跑')
           return
         }
         rerunBusy.current = true
@@ -731,7 +734,7 @@ window.__ModuleLoader__.load({
           return null
         }
         if (snapshotRestoreBusy.current) {
-          setNotice('正在回滚快照，等它完成后再删除任务')
+          setNotice('正在处理快照请求（预演/回滚），等它完成后再删除任务')
           return null
         }
         taskDeleteBusy.current = true
@@ -814,7 +817,7 @@ window.__ModuleLoader__.load({
           return null
         }
         if (data?.snapshots?.toolActive === true) {
-          setNotice('有工具正在执行（多步操作尚未完成），等它结束后再回滚快照')
+          setNotice('有工具正在执行，等它结束后再回滚快照')
           return null
         }
         const endpoint = typeof data?.snapshots?.restoreEndpoint === 'string' && data.snapshots.restoreEndpoint
@@ -827,8 +830,10 @@ window.__ModuleLoader__.load({
           return null
         }
         snapshotRestoreBusy.current = true
+        setRestoreFailure(null)
         setRestoringSnapshot(id)
         setRestorePhase(applying ? 'apply' : 'preview')
+        let failureCode = null
         try {
           const response = await panelFetch(endpoint, {
             method: 'POST',
@@ -839,6 +844,7 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json().catch(() => null)
           if (!response.ok || payload?.ok === false) {
+            failureCode = typeof payload?.code === 'string' ? payload.code : null
             const reason = panelHttpError(response, payload,
               response.status === 404 ? '快照不存在（可能已被清理）' : undefined)
             throw new Error(reason)
@@ -860,6 +866,11 @@ window.__ModuleLoader__.load({
           }
           return payload
         } catch (restoreError) {
+          // A stale/failed preview token must invalidate the open confirm bar:
+          // re-clicking 确认回滚 with the same token can only fail again.
+          if (failureCode === 'PLAN_TOKEN_STALE' || failureCode === 'PLAN_TOKEN_REQUIRED') {
+            setRestoreFailure({ code: failureCode, at: Date.now() })
+          }
           setNotice(`${applying ? '回滚失败' : '读取回滚预演失败'}：${restoreError?.message || '无法连接插件面板接口'}`)
           return null
         } finally {
@@ -907,7 +918,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot }
     }
 
     function RefreshIcon({ spinning }) {
@@ -1494,10 +1505,10 @@ window.__ModuleLoader__.load({
         records.map(record => h(SnapshotRow, {
           key: record.id,
           record,
-          // A backup without source metadata cannot be restored from the panel;
-          // say why instead of letting the click fail with a 409.
+          // A backup without a usable source path cannot be restored from the
+          // panel; say why instead of letting the click fail with a 409.
           disabledReason: record.restorable === false
-            ? '该快照没有记录源图纸路径（旧版备份），不能从面板回滚；请让 AI 用 cad_snapshot 指定 target'
+            ? '该快照没有记录可用的源图纸路径（旧版备份或路径不可用），不能从面板回滚；请让 AI 用 cad_snapshot 指定 target'
             : rowDisabledReason,
           previewing: previewingId === record.id,
           applying: applyingId === record.id,
@@ -1513,9 +1524,16 @@ window.__ModuleLoader__.load({
     function SnapshotConfirmBar({ plan, lockReason, applying, onConfirm, onCancel }) {
       const barRef = React.useRef(null)
       const cancelRef = React.useRef(null)
+      const restoreFocusRef = React.useRef(null)
       React.useEffect(() => {
+        try { restoreFocusRef.current = document.activeElement } catch { /* test harness */ }
         try { barRef.current?.scrollIntoView({ block: 'nearest' }) } catch { /* older shells */ }
         try { cancelRef.current?.focus() } catch { /* not focusable */ }
+        // Closing the bar (confirmed, cancelled or auto-closed after a refresh)
+        // puts keyboard focus back on the control that opened it.
+        return () => {
+          try { restoreFocusRef.current?.focus?.() } catch { /* element unmounted */ }
+        }
       }, [])
       const target = typeof plan.target === 'string' ? plan.target : ''
       const label = typeof plan.labelText === 'string' && plan.labelText
@@ -1544,7 +1562,7 @@ window.__ModuleLoader__.load({
         }, applying ? '回滚中…' : '确认回滚'))
     }
 
-    function SnapshotSection({ snapshots, activeJob, deletingTask, rerunning, restoringSnapshot, restorePhase, confirmRestore, onPreview, onConfirm, onCancel }) {
+    function SnapshotSection({ snapshots, fallbackTask, activeJob, deletingTask, rerunning, restoringSnapshot, restorePhase, confirmRestore, onPreview, onConfirm, onCancel }) {
       if (!snapshots || typeof snapshots !== 'object' || Array.isArray(snapshots)) return null
       const task = typeof snapshots.task === 'string' ? snapshots.task : ''
       const hint = typeof snapshots.hint === 'string' ? snapshots.hint : ''
@@ -1555,10 +1573,10 @@ window.__ModuleLoader__.load({
         ? snapshots.groups.filter(group => group && typeof group.key === 'string' && group.key)
         : []
       const count = Number.isFinite(Number(snapshots.count)) ? Number(snapshots.count) : records.length
-      // A fresh panel (no task recorded at all) should not render an empty or
-      // purely instructional section; once a task exists the guidance text is
-      // worth showing (A1 acceptance: no empty frames).
-      if (!task && count === 0) return null
+      // No recorded task: hide on a truly fresh panel, but when the header already
+      // shows a workspace task the host's "panel history has no record yet" hint
+      // explains why the section is empty instead of vanishing silently.
+      if (!task && count === 0 && !fallbackTask) return null
       const byGroup = new Map()
       for (const record of records) {
         const key = typeof record.groupKey === 'string' ? record.groupKey : ''
@@ -1587,11 +1605,13 @@ window.__ModuleLoader__.load({
       // allows one restore at a time), while the affected row shows its spinner.
       const requestBusy = Boolean(restoringSnapshot)
       const busyReason = requestBusy ? '快照请求进行中，等它完成' : ''
+      // `busy` comes first: while a restore runs the tool window is also active,
+      // and "another rollback is running" is the more precise reason.
       const lockReason = activeJob ? '有长任务进行中，暂不能回滚快照'
         : deletingTask ? '正在删除任务，暂不能回滚快照'
           : rerunning ? '有重跑请求进行中，暂不能回滚快照'
-            : snapshots.toolActive === true ? '有工具正在执行（多步操作尚未完成），暂不能回滚快照'
-              : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成' : ''
+            : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成'
+              : snapshots.toolActive === true ? '有工具正在执行，暂不能回滚快照' : ''
       const rowDisabledReason = lockReason || busyReason
       const plan = confirmRestore && confirmRestore.plan && typeof confirmRestore.plan === 'object'
         ? confirmRestore.plan
@@ -1607,6 +1627,9 @@ window.__ModuleLoader__.load({
             h('h2', { className: 'cadp-h2' }, '版本快照'),
             countText ? h('span', { className: 'cadp-count', 'aria-live': 'polite' }, countText) : null)),
         plan ? h(SnapshotConfirmBar, {
+          // Re-key on the plan token: a new preview must remount the bar so its
+          // scroll-into-view/focus effect runs again.
+          key: typeof plan.planToken === 'string' && plan.planToken ? plan.planToken : 'plan',
           plan,
           lockReason,
           applying: Boolean(applyingId),
@@ -1616,9 +1639,13 @@ window.__ModuleLoader__.load({
         count === 0
           ? h(EmptyState, { text: hint || '当前任务还没有快照。' })
           : h(React.Fragment, null,
-            hint ? h('div', { className: 'cadp-snap-note' }, hint) : null,
+            // A truncation note comes from `cut` below; rendering the host hint
+            // too would show the same message twice.
+            hint && !cut ? h('div', { className: 'cadp-snap-note' }, hint) : null,
             visibleGroups.length === 0
-              ? h('div', { className: 'cadp-snap-note' }, '快照较多，面板只展开最近的部分；其余的用 cad_snapshot {action:"list"} 查看。')
+              ? h('div', { className: 'cadp-snap-note' }, cut
+                ? `快照较多，面板只展开最近 ${records.length} 份；更早的用 cad_snapshot {action:"list"} 查看。`
+                : '没有可显示的快照记录。')
               : visibleGroups.map(group => h(SnapshotGroup, {
                 key: group.key,
                 group,
@@ -1628,10 +1655,12 @@ window.__ModuleLoader__.load({
                 applyingId,
                 onPreview,
               })),
-            cut ? h('div', { className: 'cadp-snap-note' }, '快照较多，只展开最近的部分；更早的用 cad_snapshot {action:"list"} 查看。') : null))
+            cut && visibleGroups.length > 0
+              ? h('div', { className: 'cadp-snap-note' }, `快照较多，只展开最近 ${records.length} 份；更早的用 cad_snapshot {action:"list"} 查看。`)
+              : null))
     }
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -1705,10 +1734,13 @@ window.__ModuleLoader__.load({
       const commandsLocked = Boolean(data?.activeJob)
       const rerunBusy = Boolean(rerunning)
       const restoreInFlight = Boolean(restoringSnapshot)
+      const snapshotBusyLabel = restoreInFlight
+        ? (restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照')
+        : ''
       const timelineLockReason = commandsLocked
         ? '有长任务进行中，暂不能重跑'
         : deletingTask ? '正在删除任务，暂不能重跑'
-          : restoreInFlight ? '正在回滚快照，暂不能重跑' : ''
+          : restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑` : ''
       const plotGroups = React.useMemo(() => {
         const groups = []
         const byTask = new Map()
@@ -1761,7 +1793,7 @@ window.__ModuleLoader__.load({
       const deleteTitle = commandsLocked
         ? '有长任务进行中，暂不能删除任务'
         : rerunning ? '有重跑请求进行中，暂不能删除任务'
-          : restoringSnapshot ? '正在回滚快照，暂不能删除任务'
+          : restoringSnapshot ? `${restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照'}，暂不能删除任务`
             : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
       // A1: 回滚 only asks the host for a dry-run plan (and a planToken); 确认回滚
       // is the only call that touches files and it must carry that token. Both go
@@ -1790,12 +1822,25 @@ window.__ModuleLoader__.load({
         if (!confirmRestore || !data) return
         if (data.activeJob) {
           setConfirmRestore(null)
+          setNotice('有长任务开始，回滚确认已关闭；等它完成后再重新预演。')
           return
         }
         const stillListed = (Array.isArray(snapshots?.records) ? snapshots.records : [])
           .some(record => record?.id === confirmRestore.record?.id)
-        if (!stillListed) setConfirmRestore(null)
+        if (!stillListed) {
+          setConfirmRestore(null)
+          setNotice('快照列表已变化，回滚确认已关闭；请重新点「回滚」预演。')
+        }
       }, [confirmRestore, data, snapshots])
+      // A stale/forged preview token (e.g. the task or snapshot changed between
+      // preview and confirm) invalidates the open bar; retrying the same plan can
+      // only fail, so close it and let the notice point at a fresh preview.
+      React.useEffect(() => {
+        if (!restoreFailure) return
+        if (restoreFailure.code === 'PLAN_TOKEN_STALE' || restoreFailure.code === 'PLAN_TOKEN_REQUIRED') {
+          setConfirmRestore(null)
+        }
+      }, [restoreFailure])
       const updatedText = flash ? '已刷新' : refreshedAt ? `更新于 ${formatClock(refreshedAt)}` : (loading ? '读取中…' : '')
       // A delete can succeed while the host reports warnings (output folder or
       // workspace current-task cleanup failed); those notices start with ⚠ and
@@ -1862,10 +1907,10 @@ window.__ModuleLoader__.load({
                   // host also refuses with 409).
                   disabled: reloading || Boolean(restoringSnapshot),
                   title: confirming
-                    ? '会短暂停用插件并中断正在执行的 CAD 调用：再点一次确认'
+                    ? '会先检查：有长任务/工具正在执行或回滚快照时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
                     : restoringSnapshot
-                      ? '正在回滚快照，等它完成后再重载插件'
-                      : '停用并重新启用 dsh-auto-cad，然后刷新页面',
+                      ? `${snapshotBusyLabel}，等它完成后再重载插件`
+                      : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
             notice ? h('div', {
@@ -1958,7 +2003,7 @@ window.__ModuleLoader__.load({
                 : commandsLocked
                   ? '有长任务进行中，暂不能重跑'
                   : deletingTask ? '正在删除任务，暂不能重跑'
-                    : restoringSnapshot ? '正在回滚快照，暂不能重跑'
+                    : restoringSnapshot ? `${snapshotBusyLabel}，暂不能重跑`
                       : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
               return h('button', {
                 key: commandId,
@@ -1975,6 +2020,7 @@ window.__ModuleLoader__.load({
             })) : null,
             h(SnapshotSection, {
               snapshots,
+              fallbackTask: data?.currentTask ?? '',
               activeJob: data?.activeJob ?? null,
               deletingTask,
               rerunning,

@@ -258,7 +258,7 @@ checkTrue('panel renders the version snapshot section', clientSource.includes('�
 checkTrue('snapshot rollback previews before applying', clientSource.includes('restoreSnapshot') && clientSource.includes('确认回滚') && clientSource.includes('planToken'))
 checkTrue('snapshot rollback is disabled during long jobs and deletes', clientSource.includes('有长任务进行中，暂不能回滚快照') && clientSource.includes('正在删除任务，暂不能回滚快照'))
 checkTrue('snapshot rollback blocks while a multi-step tool runs', clientSource.includes('snapshots.toolActive === true') && source.includes('toolActive'))
-checkTrue('snapshot rollback is mutually exclusive with rerun and delete', clientSource.includes('snapshotRestoreBusy') && clientSource.includes('正在回滚快照，暂不能重跑'))
+checkTrue('snapshot rollback is mutually exclusive with rerun and delete', clientSource.includes('snapshotRestoreBusy') && clientSource.includes('snapshotBusyLabel') && clientSource.includes('暂不能重跑'))
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
 

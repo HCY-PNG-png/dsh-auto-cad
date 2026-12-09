@@ -107,6 +107,11 @@ const allowed = [
   ['cad_plot_style', { action: 'check' }],
   ['cad_xref', { action: 'list' }],
   ['cad_clean', { dryRun: true }],
+  // Tool-level shapes for the ops whose records used to look "read-only" because
+  // the worker args had no action field (layouts/diff_mark/bom_apply/bom_table).
+  ['cad_diff', { before: 'A.dwg', after: 'B.dwg' }],
+  ['cad_batch_plot', { paths: ['A.dwg'] }],
+  ['cad_bom', { action: 'extract' }],
 ]
 for (const [tool, args] of allowed) {
   check(`rerun allowed: ${tool}`, __test.isRerunAllowed(tool, args), true)
@@ -120,6 +125,12 @@ const denied = [
   ['cad_snapshot', { action: 'restore' }],
   ['cad_lisp', {}],
   ['cad_command', {}],
+  // Worker-op records of internal ops carry no `action`/tool-level fields: they
+  // must not offer a rerun that would replay the wrong tool action.
+  ['cad_snapshot', { snapshot: 'a.dwg', target: 'b.dwg' }],
+  ['cad_batch_plot', {}],
+  ['cad_diff', { after: 'B.dwg', output: 'C.png', markers: [] }],
+  ['cad_bom', { rows: [{ tag: 'A' }] }],
 ]
 for (const [tool, args] of denied) {
   check(`rerun denied: ${tool}`, __test.isRerunAllowed(tool, args), false)
@@ -473,6 +484,16 @@ try {
     label: 'manual',
     savedAt: '2026-12-08T00:00:00.000Z',
   }), 'utf8')
+  // An absolute but non-.dwg source is just as unusable (the route and the row
+  // must agree on that).
+  const nonDwgSnapName = '坏元数据-20261208-060000.dwg'
+  writeFileSync(path.join(snapBackupDir, nonDwgSnapName), 'z', 'utf8')
+  writeFileSync(path.join(snapBackupDir, '坏元数据-20261208-060000.json'), JSON.stringify({
+    drawing: '坏元数据.dwg',
+    source: path.join(snapWs, '图纸', 'notes.txt'),
+    label: 'manual',
+    savedAt: '2026-12-08T00:00:00.000Z',
+  }), 'utf8')
   const snapState = {
     currentTask: '任务',
     currentWorkspace: snapWs,
@@ -488,14 +509,15 @@ try {
 
   const snapPayload = __test.panelSnapshotPayload(snapState)
   check('A1 面板快照: payload lists the current task', snapPayload.task, '任务')
-  check('A1 面板快照: payload lists all snapshots', snapPayload.count, 3)
-  check('A1 面板快照: payload groups snapshots by drawing', snapPayload.groups.length, 3)
+  check('A1 面板快照: payload lists all snapshots', snapPayload.count, 4)
+  check('A1 面板快照: payload groups snapshots by drawing', snapPayload.groups.length, 4)
   check('A1 面板快照: payload exposes the restore endpoint', snapPayload.restoreEndpoint, '/dsh-auto-cad/snapshot-restore')
   check('A1 面板快照: payload allows restore when idle', snapPayload.canRestore, true)
   check('A1 面板快照: payload reports the tool window', typeof snapPayload.toolActive, 'boolean')
   const sidecarRecord = snapPayload.records.find(record => record.id === snapName)
   const legacyRecord = snapPayload.records.find(record => record.id === legacySnapName)
   const relativeSourceRecord = snapPayload.records.find(record => record.id === relativeSnapName)
+  const nonDwgRecord = snapPayload.records.find(record => record.id === nonDwgSnapName)
   checkTrue('A1 面板快照: the sidecar snapshot is listed', Boolean(sidecarRecord))
   check('A1 面板快照: snapshot label maps to the tool that took it', sidecarRecord.labelText, 'cad_edit')
   check('A1 面板快照: snapshot dirty flag survives', sidecarRecord.dirty, true)
@@ -503,6 +525,7 @@ try {
   check('A1 面板快照: legacy snapshot without metadata is labelled', legacyRecord?.labelText, '旧版备份（无元数据）')
   check('A1 面板快照: legacy snapshot without metadata is not restorable', legacyRecord?.restorable, false)
   check('A1 面板快照: a relative sidecar source is not restorable', relativeSourceRecord?.restorable, false)
+  check('A1 面板快照: a non-dwg sidecar source is not restorable', nonDwgRecord?.restorable, false)
   check('A1 面板快照: payload does not leak absolute snapshot paths', Object.keys(sidecarRecord).includes('path'), false)
   check('A1 面板快照: payload does not leak source drawing paths', Object.keys(sidecarRecord).includes('source'), false)
   check('A1 面板快照: snapshot payload counts bytes', typeof sidecarRecord.bytes, 'number')
@@ -528,7 +551,7 @@ try {
   const noTaskSnapPayload = __test.panelSnapshotPayload({ currentTask: null, currentWorkspace: null, operations: [{ task: '别的任务', workspaceDir: snapWs }], plots: [] })
   check('A1 面板快照: no recorded task lists no snapshots', noTaskSnapPayload.count, 0)
   check('A1 面板快照: no recorded task keeps the payload task null', noTaskSnapPayload.task, null)
-  checkTrue('A1 面板快照: no recorded task explains how to start', /还没有当前任务/.test(noTaskSnapPayload.hint))
+  checkTrue('A1 面板快照: no recorded task explains how to start', /还没有记录当前任务/.test(noTaskSnapPayload.hint))
   check('A1 面板快照: resolving the backup folder uses the validated folder override', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: snapBackupDir }), path.normalize(snapBackupDir))
   check('A1 面板快照: a non-备份 folder override is ignored', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: path.join(snapWs, 'CAD输出') }), null)
   check('A1 面板快照: a relative folder override is ignored', __test.resolveBackupDirReadOnly({ workspaceDir: snapWs, snapshotBackupDir: '备份' }), null)
@@ -538,6 +561,36 @@ try {
     __test.finishActiveJob(job)
     return payload.canRestore
   })(), false)
+
+  // A folder with only unrestorable backups must not advertise a rollback.
+  const legacyOnlyWs = tempWorkspace('dsh-cad-a1-legacy-')
+  const legacyOnlyDir = path.join(legacyOnlyWs, 'CAD输出', '任务', '中间', '备份')
+  mkdirSync(legacyOnlyDir, { recursive: true })
+  writeFileSync(path.join(legacyOnlyDir, '旧备份-20261208-070000.dwg'), 'q', 'utf8')
+  const legacyOnlyState = {
+    currentTask: '任务',
+    currentWorkspace: legacyOnlyWs,
+    operations: [{ id: 'l1', task: '任务', tool: 'cad_edit', workspaceDir: legacyOnlyWs }],
+    plots: [],
+  }
+  const legacyOnlyPayload = __test.panelSnapshotPayload(legacyOnlyState)
+  check('A1 面板快照: a purely legacy folder still lists backups', legacyOnlyPayload.count, 1)
+  check('A1 面板快照: a purely legacy folder cannot restore', legacyOnlyPayload.canRestore, false)
+
+  // Snapshot listing cache: a second read within the TTL reuses the scan; a newly
+  // created snapshot changes the directory mtime and must be visible right away.
+  __test.invalidateSnapshotListCache()
+  check('A1 面板快照: the listing cache starts empty after invalidation', __test.snapshotListCacheForTest().at, 0)
+  __test.listSnapshotRecordsCached(snapBackupDir)
+  const firstScan = __test.snapshotListCacheForTest()
+  check('A1 面板快照: the first scan fills the listing cache', firstScan.size, 4)
+  __test.listSnapshotRecordsCached(snapBackupDir)
+  check('A1 面板快照: a repeated scan hits the listing cache', __test.snapshotListCacheForTest().at, firstScan.at)
+  writeFileSync(path.join(snapBackupDir, '新增快照-20261209-120000.dwg'), 'n', 'utf8')
+  __test.listSnapshotRecordsCached(snapBackupDir)
+  const refreshedScan = __test.snapshotListCacheForTest()
+  check('A1 面板快照: a new snapshot changes the cache key', refreshedScan.key !== firstScan.key, true)
+  check('A1 面板快照: the refreshed scan sees the new snapshot', refreshedScan.size, firstScan.size + 1)
   __test.invalidateSnapshotListCache()
 
   // The restore route reads the process-wide panel state (the panel route has no
@@ -598,6 +651,65 @@ try {
     const staleConfirm = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false, planToken: stalePreview.payload.planToken })
     check('A1 面板快照: a token goes stale when the snapshot changes', staleConfirm.status, 409)
     check('A1 面板快照: stale token has a clear code', staleConfirm.payload.code, 'PLAN_TOKEN_STALE')
+    const nonDwgPreview = await __test.panelSnapshotRestoreResponse({ snapshot: nonDwgSnapName })
+    check('A1 面板快照: an absolute non-dwg sidecar source is refused', nonDwgPreview.status, 409)
+    check('A1 面板快照: non-dwg source error code', nonDwgPreview.payload.code, 'SNAPSHOT_NO_TARGET')
+    // Inside a tool execution window the route must refuse before any worker call
+    // and the payload must report it, so the buttons can be disabled.
+    let releaseSlowA1
+    const slowGateA1 = new Promise(resolve => { releaseSlowA1 = resolve })
+    const slowRunA1 = __test.runTool({ name: 'cad_fake_slow_a1', execute: async () => { await slowGateA1; return { ok: true } } }, {}, {})
+    await new Promise(resolve => setTimeout(resolve, 5))
+    try {
+      const windowRestore = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+      check('A1 面板快照: restore is refused inside a tool window', windowRestore.status, 409)
+      checkTrue('A1 面板快照: the tool-window 409 explains why', /有工具正在执行/.test(String(windowRestore.payload?.error ?? '')))
+      check('A1 面板快照: the payload reports the tool window', __test.panelSnapshotPayload(snapState).toolActive, true)
+      check('A1 面板快照: the payload hides restore inside a tool window', __test.panelSnapshotPayload(snapState).canRestore, false)
+    } finally {
+      releaseSlowA1()
+      await slowRunA1
+    }
+    // The confirm path needs the tool to reach the worker; stub Tool.execute with a
+    // fake worker result so the offline suite can cover success/failure and the
+    // busy-flag release without AutoCAD (and without writing panel-state.json).
+    const snapshotTool = __test.findTool('cad_snapshot')
+    const realSnapshotExecute = snapshotTool.execute
+    try {
+      const previewForConfirm = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+      let capturedArgs = null
+      snapshotTool.execute = async (args) => {
+        capturedArgs = args
+        return {
+          ok: true,
+          action: 'snapshot_restore',
+          snapshot: args.snapshot,
+          target: args.target,
+          backup: path.join(snapBackupDir, 'restore-before.dwg'),
+          closedOpen: false,
+          opened: true,
+          openedName: '装配图.dwg',
+          sourceSize: 13,
+          warnings: ['fake restore warning'],
+        }
+      }
+      const confirmed = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false, planToken: previewForConfirm.payload.planToken })
+      check('A1 面板快照: confirm with a valid token restores', confirmed.status, 200)
+      check('A1 面板快照: a confirmed restore marks itself as applied', confirmed.payload.dryRun, false)
+      check('A1 面板快照: a confirmed restore passes the worker warnings through', JSON.stringify(confirmed.payload.warnings), JSON.stringify(['fake restore warning']))
+      check('A1 面板快照: the confirmed target is the snapshot source', confirmed.payload.target, snapSource)
+      check('A1 面板快照: the restore runs the tool with dryRun=false', capturedArgs?.dryRun, false)
+      check('A1 面板快照: the busy flag is released after a confirm', __test.snapshotRestoreBusyForTest(), false)
+      // Mint a fresh plan while the tool still succeeds, then make the apply fail.
+      const previewForFailure = await __test.panelSnapshotRestoreResponse({ snapshot: snapName })
+      snapshotTool.execute = async () => { throw new Error('fake worker exploded') }
+      const failedConfirm = await __test.panelSnapshotRestoreResponse({ snapshot: snapName, dryRun: false, planToken: previewForFailure.payload.planToken })
+      check('A1 面板快照: a failing restore reports 500', failedConfirm.status, 500)
+      check('A1 面板快照: a failing restore keeps the message', /fake worker exploded/.test(String(failedConfirm.payload?.error ?? '')), true)
+      check('A1 面板快照: the busy flag is released after a failure', __test.snapshotRestoreBusyForTest(), false)
+    } finally {
+      snapshotTool.execute = realSnapshotExecute
+    }
     // The page may not turn a recorded rerunable op into a cad_snapshot rerun: a
     // worker-op record has no `action`, so the policy must not default to list.
     check('A1 面板快照: a worker-op snapshot record is not rerunnable', __test.isRerunAllowed('cad_snapshot', { snapshot: snapName, target: snapSource }), false)

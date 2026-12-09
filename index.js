@@ -2784,11 +2784,19 @@ const RERUN_POLICIES = {
   cad_layer: args => String(args?.action ?? 'list') === 'list',
   cad_dim: args => String(args?.action ?? 'list') === 'list',
   cad_bench: () => true,
-  cad_diff: () => true,
-  cad_batch_plot: () => true,
+  // Policies are asked about BOTH tool-level args and the args of a recorded
+  // worker op (recordPanelOperation maps an op to its public tool). A worker op
+  // written by an internal op (`layouts`, `diff_mark`, `bom_apply`, `bom_table`,
+  // `snapshot_restore`…) has no `action`, so a permissive default would offer a ↻
+  // that replays the tool with the wrong shape and fails. Require the shape the
+  // public tool needs; the panel simply hides the button otherwise.
+  cad_diff: args => typeof args?.before === 'string' && args.before.trim() !== ''
+    && typeof args?.after === 'string' && args.after.trim() !== '',
+  cad_batch_plot: args => (Array.isArray(args?.paths) && args.paths.length > 0)
+    || (Array.isArray(args?.drawings) && args.drawings.length > 0),
   cad_package: () => true,
   cad_pdf: () => true,
-  cad_bom: args => (args?.action ?? 'extract') === 'extract',
+  cad_bom: args => args?.action === 'extract',
   cad_fonts: args => args?.fix !== true,
   cad_workspace: args => ['current', 'list'].includes(String(args?.action ?? 'current')),
   cad_layout: args => String(args?.action ?? 'list') === 'list',
@@ -2796,8 +2804,7 @@ const RERUN_POLICIES = {
   // a restore has NO `action` field (the host calls the worker op directly), so a
   // permissive default would mark "回滚快照" as rerunnable and clicking it would
   // fail with "action 必须是 list、restore…".
-  cad_snapshot: args => args?.action === 'list',
-  cad_standard: args => String(args?.action ?? 'check') === 'check',
+  cad_snapshot: args => args?.action === 'list',  cad_standard: args => String(args?.action ?? 'check') === 'check',
   cad_plot_style: args => ['list', 'check'].includes(String(args?.action ?? 'check')),
   cad_xref: args => String(args?.action ?? 'list') === 'list',
   cad_file: args => ['export_pdf', 'list'].includes(String(args?.action)),
@@ -3375,6 +3382,18 @@ function snapshotLabelText(label) {
   return OP_TOOL_NAME[text] ?? text
 }
 
+/**
+ * Restore target recorded for one snapshot, or '' when the panel cannot restore
+ * it. Shared by the payload (`restorable`) and the route so the button state and
+ * the server answer can never disagree: an absolute .dwg path written by the
+ * host/worker into the sidecar, nothing else.
+ */
+function snapshotRestoreTarget(record) {
+  const target = typeof record?.source === 'string' ? record.source.trim() : ''
+  if (!target || !path.isAbsolute(target)) return ''
+  return path.extname(target).toLowerCase() === '.dwg' ? target : ''
+}
+
 /** Panel payload slice: current-task snapshots grouped by source drawing. */
 function panelSnapshotPayload(state = panelState) {
   const task = panelSnapshotTask(state)
@@ -3398,7 +3417,7 @@ function panelSnapshotPayload(state = panelState) {
     toolActive,
   }
   if (!task) {
-    payload.hint = '还没有当前任务：先调用 cad_workspace {action:"begin", task:"…"} 或任意 cad_* 工具建立任务；写操作会在当前任务的 中间/备份/ 自动拍快照。'
+    payload.hint = '面板历史里还没有记录当前任务（进程刚启动或任务记录被清空）；先在会话里调用一次 cad_* 工具或 cad_workspace {action:"begin"}，快照会显示在这里。'
     return payload
   }
   if (!resolved.dir) {
@@ -3441,13 +3460,14 @@ function panelSnapshotPayload(state = panelState) {
     savedAt: record.savedAt,
     bytes: record.bytes,
     dirty: typeof record.dirty === 'boolean' ? record.dirty : null,
-    // A backup without `.json` metadata (or with a non-absolute source) has no
-    // restore target; the row is disabled instead of failing on click. The path
-    // itself stays out of the payload.
-    restorable: typeof record.source === 'string' && path.isAbsolute(record.source),
+    // A backup without source metadata (or whose source is not an absolute .dwg
+    // path) has no restore target; the row is disabled instead of failing on
+    // click. The path itself stays out of the payload.
+    restorable: Boolean(snapshotRestoreTarget(record)),
   }))
   payload.truncated = records.length > PANEL_SNAPSHOT_LIMIT
-  payload.canRestore = records.length > 0 && !snapshotRestoreBusy && !activeJob && !toolActive
+  payload.canRestore = records.some(record => Boolean(snapshotRestoreTarget(record)))
+    && !snapshotRestoreBusy && !activeJob && !toolActive
   if (records.length === 0) {
     payload.hint = '当前任务还没有快照：写操作（cad_edit、cad_draw、cad_clean 等）执行前会自动拍一份，也可以调用 cad_snapshot {action:"capture", label:"改图前"} 手动拍。'
   } else if (payload.truncated) {
@@ -3460,11 +3480,13 @@ function panelSnapshotPayload(state = panelState) {
 const PANEL_SNAPSHOT_NAME = /^[^\\/:*?"<>|\u0000-\u001f]+\.dwg$/i
 
 /**
- * Bind a dry-run preview to the confirm request. HMAC keyed by the per-process
- * panel token, over the exact snapshot + record mtime + target: the page cannot
- * mint a plan for a different snapshot/target, and a task/snapshot change
- * between the two requests invalidates the token instead of silently retargeting
- * the restore. (The panel token itself never leaves the host.)
+ * Bind a dry-run preview to the confirm request. HMAC over the exact snapshot +
+ * record mtime + target: the page cannot mint a plan for a different
+ * snapshot/target, and a task/snapshot change between the two requests
+ * invalidates the token instead of silently retargeting the restore. Keyed by the
+ * per-process panel token — that token is also handed to the (same-origin) panel
+ * page, so this binds the two requests to each other rather than serving as a
+ * secret; the real path/identity checks stay server-side.
  */
 function panelSnapshotPlanDigest(snapshotPath, record, target) {
   return createHmac('sha256', panelToken)
@@ -3506,7 +3528,7 @@ async function panelSnapshotRestoreResponse(body = {}) {
     return { status: 409, payload: { ok: false, error: '已有一次快照回滚在进行中，请等它完成', code: 'SNAPSHOT_BUSY' } }
   }
   if (toolExecutionActive()) {
-    return { status: 409, payload: { ok: false, error: '有工具正在执行（多步操作尚未完成），等它结束后再回滚快照，避免与正在进行的修改交叉。', code: 'AUTOCAD_BUSY' } }
+    return { status: 409, payload: { ok: false, error: '有工具正在执行，等它结束后再回滚快照，避免与正在进行的修改交叉（面板最多 5 秒后才会显示为禁用）。', code: 'AUTOCAD_BUSY' } }
   }
   const dryRun = body?.dryRun !== false
   // The panel NEVER accepts a target from the page: the restore target is the
@@ -3550,32 +3572,20 @@ async function panelSnapshotRestoreResponse(body = {}) {
   if (!record) {
     return { status: 500, payload: { ok: false, error: `无法读取快照：${rawName}` } }
   }
-  const target = typeof record.source === 'string' ? record.source.trim() : ''
+  // The source is written by the host/worker as an absolute .dwg path. A missing,
+  // relative or non-DWG source (legacy/hand-edited sidecar) must not be resolved
+  // against the process cwd (that could let `..` escape the panel's workspace
+  // boundary) and cannot be restored from the panel at all.
+  const target = snapshotRestoreTarget(record)
   if (!target) {
     return {
       status: 409,
       payload: {
         ok: false,
         code: 'SNAPSHOT_NO_TARGET',
-        error: '这份快照没有记录源图纸路径（旧版备份），无法从面板确定要回滚到哪张图；请让 AI 用 cad_snapshot {action:"restore", snapshot:"<完整路径>", target:"<DWG 路径>"} 指定目标。',
+        error: '这份快照没有记录可用的源图纸路径（旧版备份或元数据不是绝对 .dwg 路径），无法从面板确定回滚目标；请让 AI 用 cad_snapshot {action:"restore", snapshot:"<完整路径>", target:"<DWG 路径>"} 指定目标。',
       },
     }
-  }
-  // A source is written by the host/worker as an absolute path; a hand-edited or
-  // legacy relative source must not be resolved against the process cwd (that
-  // would let `..` escape the panel's workspace boundary).
-  if (!path.isAbsolute(target)) {
-    return {
-      status: 409,
-      payload: {
-        ok: false,
-        code: 'SNAPSHOT_NO_TARGET',
-        error: `快照记录的源图纸不是绝对路径（${target}），已拒绝回滚；请让 AI 用 cad_snapshot {action:"restore", snapshot:"<完整路径>", target:"<DWG 路径>"} 指定目标。`,
-      },
-    }
-  }
-  if (path.extname(target).toLowerCase() !== '.dwg') {
-    return { status: 409, payload: { ok: false, error: `回滚目标必须是 .dwg 文件：${target}`, code: 'INVALID_TARGET' } }
   }
   const tool = findTool('cad_snapshot')
   if (!tool) return { status: 501, payload: { ok: false, error: '工具 cad_snapshot 不存在或不可调用' } }
@@ -3612,7 +3622,7 @@ async function panelSnapshotRestoreResponse(body = {}) {
     if (!panelSnapshotPlanTokenMatches(planToken, givenToken)) {
       return {
         status: 409,
-        payload: { ok: false, code: 'PLAN_TOKEN_STALE', error: '回滚预演已失效（快照、目标或当前任务在确认前发生了变化）；请刷新面板后重新预演。' },
+        payload: { ok: false, code: 'PLAN_TOKEN_STALE', error: '回滚预演已失效（快照、目标或当前任务在确认前发生了变化）；请重新点「回滚」预演后再确认（刷新页面不会让旧预演生效）。' },
       }
     }
   }
@@ -12535,6 +12545,9 @@ export const __test = {
   panelSnapshotRestoreResponse,
   panelSnapshotPlanDigest,
   invalidateSnapshotListCache,
+  listSnapshotRecordsCached,
+  snapshotListCacheForTest: () => ({ key: snapshotListCache.key, at: snapshotListCache.at, size: Array.isArray(snapshotListCache.value) ? snapshotListCache.value.length : 0 }),
+  snapshotRestoreTarget,
   snapshotLabelText,
   listSnapshotRecords,
   readSnapshotRecord,
