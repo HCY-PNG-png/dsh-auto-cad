@@ -251,6 +251,11 @@ window.__ModuleLoader__.load({
 .cadp-row-ms{font-size:11px;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-row-ms-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .cadp-row-code{font-size:10px;font-weight:600;letter-spacing:.02em;padding:1px 5px;border-radius:4px;white-space:nowrap;color:var(--dsw-alias-state-error-primary,#dc2626);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent)}
+/* A2 change summary: neutral chips with an arrow, never red/green — "more
+   entities" is not an error in a drawing. Tabular figures keep a column of
+   deltas aligned while rows stream in. */
+.cadp-delta{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto;padding:0 6px;border-radius:4px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);font-size:11px;font-weight:600;line-height:1.55;white-space:nowrap;font-variant-numeric:tabular-nums}
+.cadp-delta-zero{font-weight:500;border-style:dashed;background:transparent}
 /* Right end of a timeline row: elapsed time plus the optional rerun button. */
 .cadp-row-end{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-width:0}
 .cadp-row-rerun{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:0 0 auto;padding:0;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,opacity .15s ease}
@@ -493,6 +498,72 @@ window.__ModuleLoader__.load({
       if (!Number.isFinite(value) || value < 0) return '—'
       if (value === 0) return '0%'
       return `${(value * 100).toFixed(1)}%`
+    }
+
+    // A2: the timeline's change summary. The host records
+    // `delta: {before, after, change}` for a successful write call; everything
+    // here re-validates it so a malformed record (hand-edited state file, a
+    // record from a newer host) can never put NaN on the page.
+    const DELTA_METRICS = [
+      { key: 'entities', label: '图元' },
+      { key: 'text', label: '文字' },
+      { key: 'layers', label: '图层' },
+      { key: 'blocks', label: '块' },
+    ]
+
+    function readDeltaCounts(raw) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const counts = {}
+      for (const metric of DELTA_METRICS) {
+        const value = raw[metric.key]
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null
+        counts[metric.key] = value
+      }
+      return counts
+    }
+
+    /** The validated per-row delta, or null when there is nothing to show. */
+    function operationDelta(operation) {
+      const raw = operation?.delta
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+      const before = readDeltaCounts(raw.before)
+      const after = readDeltaCounts(raw.after)
+      if (!before || !after) return null
+      const change = {}
+      for (const metric of DELTA_METRICS) change[metric.key] = after[metric.key] - before[metric.key]
+      return { before, after, change }
+    }
+
+    /**
+     * One chip per changed counter ("图元 ↓2"), plus a single muted "无变化" chip
+     * when the call was measured but no counter moved (改颜色/移动/改文字内容).
+     * Arrows instead of colours: an engineering drawing context should not read
+     * "more entities" as an error.
+     */
+    function deltaChips(delta) {
+      if (!delta) return []
+      const chips = []
+      for (const metric of DELTA_METRICS) {
+        const change = delta.change[metric.key]
+        if (!Number.isFinite(change) || change === 0) continue
+        const arrow = change > 0 ? '↑' : '↓'
+        const amount = Math.abs(change)
+        chips.push({
+          key: metric.key,
+          label: `${metric.label} ${arrow}${amount}`,
+          title: `${metric.label} ${delta.before[metric.key]} → ${delta.after[metric.key]}（${change > 0 ? '+' : ''}${change}）`,
+          zero: false,
+        })
+      }
+      if (chips.length === 0) {
+        chips.push({
+          key: 'zero',
+          label: '无变化',
+          title: '本次调用没有改变图元/文字/图层/块引用数量（改颜色、移动、改文字内容这类编辑不计入计数）',
+          zero: true,
+        })
+      }
+      return chips
     }
 
     // Live-job elapsed time is derived on every poll render; no extra timer.
@@ -2192,6 +2263,9 @@ window.__ModuleLoader__.load({
         ? '正在重跑…'
         : busy ? '已有重跑请求进行中'
           : lockReason || '用上次记录的参数重跑'
+      // A2: what the call changed ("图元 ↓2"), kept before the free-text summary
+      // so a long summary can never truncate the numbers away.
+      const chips = deltaChips(operationDelta(operation))
       return h('div', { className: 'cadp-row', title: `${status} · ${operation.tool} · ${operation.ms} ms` },
         h('span', { className: 'cadp-row-time' }, formatTime(operation.at).split(' ').pop()),
         h('div', { className: 'cadp-row-main' },
@@ -2204,6 +2278,11 @@ window.__ModuleLoader__.load({
           h('span', { className: 'cadp-row-tool' }, operation.tool),
           !operation.ok && operation.code ? h('span', { className: 'cadp-row-code', title: `错误码 ${operation.code}；摘要里是失败原因` }, operation.code) : null,
           operation.task ? h('span', { className: 'cadp-row-task', title: `任务：${operation.task}` }, operation.task) : null,
+          chips.map(chip => h('span', {
+            key: chip.key,
+            className: chip.zero ? 'cadp-delta cadp-delta-zero' : 'cadp-delta',
+            title: chip.title,
+          }, chip.label)),
           h('span', { className: 'cadp-row-summary', title: operation.summary }, operation.summary)),
         h('div', { className: 'cadp-row-end' },
           h('span', {
@@ -3602,6 +3681,10 @@ window.__ModuleLoader__.load({
         DeliverableGroup,
         DeliverableRow,
         PreviewDialog,
+        // A2: timeline change summary (render + counter formatting).
+        TimelineRow,
+        operationDelta,
+        deltaChips,
         formatMilliseconds,
         formatPercent,
         deliverablePreviewTarget,

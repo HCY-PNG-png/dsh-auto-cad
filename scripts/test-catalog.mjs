@@ -902,6 +902,71 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     check('the panel passes no progress for an idle run', preflightSections[0]?.node.props?.progress, null)
     check('the panel passes the running flag', preflightSections[0]?.node.props?.running, false)
   }
+
+  // ---- A2 change summary: the timeline row renders one neutral chip per moved
+  // counter, a single muted chip when nothing moved, and no chip at all for a row
+  // the host never measured. The chips sit before the free-text summary so a long
+  // summary can never truncate the numbers away.
+  {
+    const a2Delta = {
+      before: { entities: 1495, text: 12, layers: 8, blocks: 3 },
+      after: { entities: 1493, text: 13, layers: 8, blocks: 3 },
+      change: { entities: -2, text: 1, layers: 0, blocks: 0 },
+    }
+    const a2Row = overrides => test.TimelineRow({
+      operation: {
+        id: 'a2-row',
+        at: '2026-12-09T10:17:09.000Z',
+        tool: 'cad_edit',
+        ok: true,
+        ms: 384,
+        summary: '编辑 3 个图元（句柄）',
+        rerunable: false,
+        delta: a2Delta,
+        ...overrides,
+      },
+      rerunning: null,
+      lockReason: '',
+      onRerun: () => {},
+    })
+    const a2Tree = a2Row({})
+    const a2Chips = collectClass(a2Tree, 'cadp-delta')
+    check('the timeline row renders one chip per moved counter', a2Chips.length, 2)
+    check('a falling counter is an arrow chip', a2Chips[0].node.children.join(''), '图元 ↓2')
+    check('a rising counter is an arrow chip', a2Chips[1].node.children.join(''), '文字 ↑1')
+    check('a counter that did not move gets no chip', treeText(a2Tree).includes('图层'), false)
+    check('a chip keeps the before/after numbers in its tooltip', a2Chips[0].node.props.title, '图元 1495 → 1493（-2）')
+    check('a chip carries a signed change in the tooltip', a2Chips[1].node.props.title, '文字 12 → 13（+1）')
+    // The row is a grid: time | main | end. The chips live in the main column,
+    // immediately before the free-text summary.
+    const a2Main = collectClass(a2Tree, 'cadp-row-main')[0]?.node
+    const a2MainClasses = (a2Main?.children ?? [])
+      .flatMap(child => (Array.isArray(child) ? child : [child]))
+      .map(child => (child && child.props && child.props.className) || '')
+    check('the chips render inside the row main column', a2MainClasses.includes('cadp-delta'), true)
+    check('the chips precede the free-text summary', a2MainClasses.indexOf('cadp-delta') < a2MainClasses.indexOf('cadp-row-summary'), true)
+    const a2ZeroTree = a2Row({ delta: { before: a2Delta.before, after: a2Delta.before, change: { entities: 0, text: 0, layers: 0, blocks: 0 } } })
+    const a2ZeroChips = collectByType(a2ZeroTree, node => typeof node.props?.className === 'string' && node.props.className.includes('cadp-delta-zero'))
+    check('an unmoved measurement renders one muted chip', a2ZeroChips.length, 1)
+    check('the muted chip says it did not change', a2ZeroChips[0].node.children.join(''), '无变化')
+    check('the muted chip explains what is not counted', String(a2ZeroChips[0].node.props.title ?? '').includes('改颜色'), true)
+    check('an unmeasured row renders no chip', collectClassStarts(a2Row({ delta: undefined }), 'cadp-delta').length, 0)
+    check('a malformed delta renders no chip', collectClassStarts(a2Row({ delta: { before: 'junk', after: a2Delta.after, change: a2Delta.change } }), 'cadp-delta').length, 0)
+    check('a failed row keeps its error chip and no delta', `${collectClass(a2Row({ ok: false, delta: undefined, code: 'LAYER_NOT_FOUND' }), 'cadp-row-code').length}|${collectClassStarts(a2Row({ ok: false, delta: undefined }), 'cadp-delta').length}`, '1|0')
+
+    // ---- Pure helpers the row is built from.
+    check('operationDelta recomputes the change from the two readings', JSON.stringify(test.operationDelta({ delta: a2Delta }).change), JSON.stringify(a2Delta.change))
+    check('operationDelta trusts the readings, not a stale change', test.operationDelta({ delta: { ...a2Delta, change: { entities: 99, text: 99, layers: 99, blocks: 99 } } }).change.entities, -2)
+    check('operationDelta rejects a missing delta', test.operationDelta({}), null)
+    check('operationDelta rejects a null delta', test.operationDelta({ delta: null }), null)
+    check('operationDelta rejects a partial reading', test.operationDelta({ delta: { before: { entities: 1 }, after: a2Delta.after } }), null)
+    check('operationDelta rejects a non-integer counter', test.operationDelta({ delta: { ...a2Delta, after: { ...a2Delta.after, entities: 1.5 } } }), null)
+    check('operationDelta rejects a negative counter', test.operationDelta({ delta: { ...a2Delta, before: { ...a2Delta.before, entities: -1 } } }), null)
+    check('deltaChips returns nothing without a delta', test.deltaChips(null).length, 0)
+    check('deltaChips labels every counter', test.deltaChips({ before: { entities: 1, text: 1, layers: 1, blocks: 1 }, after: { entities: 2, text: 0, layers: 3, blocks: 1 }, change: { entities: 1, text: -1, layers: 2, blocks: 0 } }).map(chip => chip.label).join('|'), '图元 ↑1|文字 ↓1|图层 ↑2')
+    const a2OverflowChips = test.deltaChips({ before: { entities: 0, text: 0, layers: 0, blocks: 0 }, after: { entities: 12000, text: 3, layers: 2, blocks: 1 }, change: { entities: 12000, text: 3, layers: 2, blocks: 1 } })
+    check('deltaChips keeps large counts readable', a2OverflowChips[0].label, '图元 ↑12000')
+  }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
@@ -1088,6 +1153,37 @@ check('host and worker read-only op lists match', workerReadOnly.join(','), host
 checkTrue('write ops are not in the read-only lists', !hostReadOnly.includes('draw') && !hostReadOnly.includes('edit'))
 checkTrue('invalidateDrawingCaches is callable', typeof __test.invalidateDrawingCaches === 'function')
 
+// A2 change summary: the timeline row explains what a write call changed. The
+// numbers ride on the read-only fingerprint op (`counts:true` — one LISP pass with
+// selection-set filters), never on cad_diff and never as a new worker op or panel
+// route, so the route table and the dispatch table stay unchanged.
+checkTrue('host samples a drawing summary around write calls',
+  source.includes('function panelDeltaSampling') && source.includes('readPanelDeltaSummary(args, exec)') && source.includes('buildPanelDelta(before'))
+checkTrue('the summary rides on the read-only fingerprint op',
+  source.includes("callCadSilent('fingerprint', {") && source.includes('counts: true') && source.includes('PANEL_DELTA_READ_TIMEOUT_MS'))
+check('only the A2 sampler asks for fingerprint counts', (source.match(/counts: true/g) ?? []).length, 1)
+checkTrue('the worker counts the drawing in one LISP pass',
+  workerText.includes('dsh-sum-count') && workerText.includes('(ssget "_X" flt)') && workerText.includes('(0 . "TEXT,MTEXT,ATTDEF")'))
+checkTrue('the worker only counts when the caller asks', workerText.includes('$a.counts -eq $true'))
+checkTrue('the fingerprint op still answers the read-cache callers unchanged',
+  workerText.includes('$data.modelSpaceCount = [int](Com { $doc.ModelSpace.Count }).Value'))
+checkTrue('the delta is recorded on the write call itself',
+  source.includes('const deltaRecord = ok ? normalizePanelDeltaRecord(delta) : null') && source.includes('...(deltaRecord ? { delta: deltaRecord } : {})'))
+checkTrue('the panel payload re-validates the delta',
+  source.includes('function panelOperationsPayload') && source.includes('const delta = normalizePanelDeltaRecord(recordedDelta)'))
+checkTrue('a failed call never records a delta',
+  source.includes('recordPanelOperation(op, args, false, Date.now() - started, null, failure, exec, null)'))
+checkTrue('large drawings can switch the summary off', source.includes("process.env.DSH_AUTO_CAD_NO_PANEL_DELTA === '1'"))
+checkTrue('the measured write ops are an explicit allowlist',
+  source.includes('const PANEL_DELTA_OPS = new Set([') && source.includes('const PANEL_DELTA_ACTION_RULES = {'))
+checkTrue('a document swap never produces a delta', source.includes('if (before.key !== after.key) return null'))
+checkTrue('panel renders the change summary chips',
+  clientSource.includes('function deltaChips') && clientSource.includes('cadp-delta') && clientSource.includes('cadp-delta-zero'))
+checkTrue('the change summary stays neutral, never red/green',
+  !/\.cadp-delta[^{]*\{[^}]*state-(?:error|success)/.test(clientSource))
+checkTrue('guide documents the change summary', guideSource.includes('变更摘要'))
+checkTrue('limits document the change summary boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A2 变更摘要'))
+
 // -------------------------------------------------- generated LISP templates
 // The worker builds its LISP from here-string templates that only run inside
 // AutoCAD (integration test), so a stray parenthesis would ship silently and
@@ -1110,12 +1206,13 @@ const lispTemplates = hereStringBlocks.filter(block => block.text.trimStart().st
 // it (and a template that stops looking like LISP must not slip out silently).
 // The total here-string count catches a template written with a leading comment
 // (it would no longer start with "(" and would escape every check below).
-check('worker here-string block total is unchanged', hereStringBlocks.length, 25)
+check('worker here-string block total is unchanged', hereStringBlocks.length, 26)
 check('worker single-quoted LISP templates were found',
-  lispTemplates.filter(block => block.flavor === "''").length, 18)
+  lispTemplates.filter(block => block.flavor === "''").length, 19)
 check('worker double-quoted LISP templates were found',
   lispTemplates.filter(block => block.flavor === '"').length, 5)
-check('worker LISP template total is unchanged', lispTemplates.length, 23)
+// 23 + A2's drawing-counter pass (fingerprint counts:true).
+check('worker LISP template total is unchanged', lispTemplates.length, 24)
 
 function lispParenBalance(text) {
   let depth = 0

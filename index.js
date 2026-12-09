@@ -1350,8 +1350,13 @@ function mergeWorkerWarnings(value, payload) {
   return value
 }
 
-async function callCad(op, args, exec, hardTimeoutMs) {
-  const started = Date.now()
+/**
+ * One worker call plus the AUTOCAD_BUSY recovery retry, without any panel
+ * bookkeeping. Split out of callCad so the A2 before/after drawing summary can
+ * wrap exactly one logical call (the retry belongs to it and must not produce a
+ * second timeline row).
+ */
+async function runCadCall(op, args, exec, hardTimeoutMs, started) {
   try {
     const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
     const value = { ok: true, ...(payload.data ?? {}) }
@@ -1359,7 +1364,6 @@ async function callCad(op, args, exec, hardTimeoutMs) {
     // (P4: BOM write-back failures) also Warn() to the payload level, and both
     // lists must reach the caller. Duplicates are removed case-sensitively.
     mergeWorkerWarnings(value, payload)
-    recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
     return value
   } catch (error) {
     let coded = classifyCadError(error)
@@ -1389,7 +1393,6 @@ async function callCad(op, args, exec, hardTimeoutMs) {
           mergeWorkerWarnings(value, payload)
           if (!Array.isArray(value.warnings)) value.warnings = []
           value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
-          recordPanelOperation(op, args, true, Date.now() - started, value, null, exec)
           return value
         } catch (retryError) {
           coded = classifyCadError(retryError)
@@ -1397,8 +1400,31 @@ async function callCad(op, args, exec, hardTimeoutMs) {
         }
       }
     }
-    recordPanelOperation(op, args, false, Date.now() - started, null, coded, exec)
     throw coded
+  }
+}
+
+async function callCad(op, args, exec, hardTimeoutMs) {
+  const started = Date.now()
+  // A2: before/after drawing counts for the panel timeline. Strictly additive —
+  // a failed sample costs the call nothing but the (silent, read-only) probe —
+  // and only successful calls keep a delta: a failed row already explains itself
+  // with an error code, and a half-applied edit must not look like a measurement.
+  const sampleDelta = panelDeltaSampling(op, args, exec)
+  if (sampleDelta) enterPanelDeltaSampling(exec)
+  try {
+    const before = sampleDelta ? await readPanelDeltaSummary(args, exec) : null
+    try {
+      const value = await runCadCall(op, args, exec, hardTimeoutMs, started)
+      const delta = before ? buildPanelDelta(before, await readPanelDeltaSummary(args, exec)) : null
+      recordPanelOperation(op, args, true, Date.now() - started, value, null, exec, delta)
+      return value
+    } catch (failure) {
+      recordPanelOperation(op, args, false, Date.now() - started, null, failure, exec, null)
+      throw failure
+    }
+  } finally {
+    if (sampleDelta) leavePanelDeltaSampling(exec)
   }
 }
 
@@ -3611,7 +3637,140 @@ function clearPanelPreflightLastForTask(task) {
   return true
 }
 
-function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
+// ------------------------------------------------------- A2: change summary
+// What the timeline says about a write call: "cad_edit · 图元 1495 → 1493".
+// The numbers are four cheap counters read from the drawing before and after the
+// call (图元 / 文字 / 图层 / 块引用). They ride on the read-only `fingerprint` op
+// with `counts:true` — one LISP pass with native selection-set filters — because
+// cad_diff opens two drawings and the dump path behind `query count` took 60 s
+// on a 53k-entity drawing while these counters took 63 ms.
+const PANEL_DELTA_METRICS = ['entities', 'text', 'layers', 'blocks']
+const PANEL_DELTA_READ_TIMEOUT_MS = 20000
+// Ops whose arguments can also mean "read only": the action decides. A missing
+// action falls back to the tool's own default (all read-only defaults).
+const PANEL_DELTA_ACTION_RULES = {
+  layer: args => ['create', 'update', 'move'].includes(String(args?.action ?? 'list')),
+  dim: args => String(args?.action ?? 'list') !== 'list',
+  // `check` only reads; `apply` creates layers/styles.
+  standard: args => String(args?.action ?? 'check') === 'apply',
+  // Only `fix:true` writes; a check-only call changes nothing.
+  fonts: args => args?.fix === true,
+  // `list` reads; bind/repair/pack change the drawing or its references.
+  xref: args => ['bind', 'repair', 'pack'].includes(String(args?.action ?? 'list')),
+  // begin/commit touch no geometry; rollback restores whatever the edits removed.
+  transaction: args => String(args?.action ?? 'begin') === 'rollback',
+}
+const PANEL_DELTA_OPS = new Set([
+  'draw', 'edit', 'clean', 'text', 'batch_attr', 'hatch', 'bom_apply', 'bom_table',
+  'command', 'lisp', 'undo', 'frame', 'snapshot_restore',
+  ...Object.keys(PANEL_DELTA_ACTION_RULES),
+])
+
+/**
+ * Whether this worker call gets a before/after drawing summary.
+ * Deliberately excluded: plot/package/batch_plot/preview (they do not change the
+ * model), `rename` (names do not move any counter), `file` (it can swap the
+ * active drawing, so before and after would describe different documents) and
+ * every read-only op. Routed calls (`args.drawing`) ARE sampled: both probes are
+ * routed to the same drawing, so the numbers stay comparable.
+ */
+function panelDeltaSampling(op, args, exec) {
+  if (process.env.DSH_AUTO_CAD_NO_PANEL_DELTA === '1') return false
+  if (typeof op !== 'string' || !PANEL_DELTA_OPS.has(op)) return false
+  if (args?.dryRun === true) return false
+  if (exec?.suppressPanelRecord === true) return false
+  if (exec?.readOnlyProbe === true) return false
+  // A nested call inside an already-sampling one (package -> batch plot) must not
+  // pay two more probes; the outermost record is the one the user reads.
+  if (exec?.panelDeltaActive === true) return false
+  const rule = PANEL_DELTA_ACTION_RULES[op]
+  if (!rule) return true
+  try { return rule(args ?? {}) === true } catch { return false }
+}
+
+/** Mark the sampling window on the exec context (best effort, plain object). */
+function enterPanelDeltaSampling(exec) {
+  try { if (exec && typeof exec === 'object') exec.panelDeltaActive = true } catch { /* frozen exec */ }
+}
+
+function leavePanelDeltaSampling(exec) {
+  try { if (exec && typeof exec === 'object') exec.panelDeltaActive = false } catch { /* frozen exec */ }
+}
+
+/** Four non-negative integer counters, or null when the payload is not usable. */
+function normalizePanelDeltaCounts(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const counts = {}
+  for (const metric of PANEL_DELTA_METRICS) {
+    const value = raw[metric]
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return null
+    counts[metric] = value
+  }
+  return counts
+}
+
+/**
+ * Normalize one fingerprint answer into `{key, counts}`; null when the answer is
+ * unusable (no counts, a malformed counter, no drawing). `key` identifies the
+ * drawing only in memory: it never reaches /panel (the payload carries no paths).
+ */
+function panelDeltaSnapshot(value) {
+  if (!value || value.ok !== true) return null
+  const counts = normalizePanelDeltaCounts(value.counts)
+  if (!counts) return null
+  const name = typeof value.name === 'string' ? value.name.trim().toLowerCase() : ''
+  const drawingPath = typeof value.path === 'string' ? value.path.trim().toLowerCase() : ''
+  return { key: `${name}|${drawingPath}`, counts }
+}
+
+/** Read one drawing summary; a failure here must never fail the CAD call. */
+async function readPanelDeltaSummary(args, exec) {
+  try {
+    const drawing = typeof args?.drawing === 'string' ? args.drawing.trim() : ''
+    const value = await callCadSilent('fingerprint', {
+      counts: true,
+      ...(drawing ? { drawing } : {}),
+    }, exec, PANEL_DELTA_READ_TIMEOUT_MS)
+    return panelDeltaSnapshot(value)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Turn two snapshots into the recorded `{before, after, change}` block. Returns
+ * null when either side is missing or when the active drawing changed in between
+ * (a document swap makes the two readings incomparable).
+ */
+function buildPanelDelta(before, after) {
+  if (!before || !after) return null
+  if (before.key !== after.key) return null
+  const change = {}
+  for (const metric of PANEL_DELTA_METRICS) change[metric] = after.counts[metric] - before.counts[metric]
+  return {
+    before: { ...before.counts },
+    after: { ...after.counts },
+    change,
+  }
+}
+
+/** Keep only a well-formed delta when one is handed to the panel history. */
+function normalizePanelDeltaRecord(delta) {
+  if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return null
+  const before = normalizePanelDeltaCounts(delta.before)
+  const after = normalizePanelDeltaCounts(delta.after)
+  const rawChange = delta.change
+  if (!before || !after || !rawChange || typeof rawChange !== 'object') return null
+  const change = {}
+  for (const metric of PANEL_DELTA_METRICS) {
+    const value = rawChange[metric]
+    if (typeof value !== 'number' || !Number.isSafeInteger(value)) return null
+    change[metric] = value
+  }
+  return { before, after, change }
+}
+
+function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec, delta) {
   try {
     if (op === 'ping') return
     // B2: a preflight runs six read-only tool calls on the user's behalf. They
@@ -3630,6 +3789,9 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
     }
     const tool = OP_TOOL_NAME[op] ?? `cad_${op}`
     const rerunArgs = isRerunAllowed(tool, args) ? compactRerunArgs(args) : null
+    // A2: only successful calls carry the change summary (a failed row explains
+    // itself with an error code, and a half-applied call must not look measured).
+    const deltaRecord = ok ? normalizePanelDeltaRecord(delta) : null
     const operation = {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       at: new Date().toISOString(),
@@ -3643,6 +3805,7 @@ function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
       layout: args?.layout ?? null,
       rerunable: Boolean(rerunArgs),
       ...(rerunArgs ? { args: rerunArgs } : {}),
+      ...(deltaRecord ? { delta: deltaRecord } : {}),
       ...(ok ? {} : { code: error?.code ?? null }),
     }
     panelState.operations.unshift(operation)
@@ -5905,6 +6068,23 @@ function panelPreflightPayload(state = panelState) {
   return payload
 }
 
+/**
+ * The `/panel` operations list: newest 50 records, replay arguments stripped.
+ * A2 deltas are re-validated on the way out so a hand-edited state file (or a
+ * record written by an older version) cannot put a malformed delta on the page.
+ */
+function panelOperationsPayload(operations) {
+  return (Array.isArray(operations) ? operations : []).slice(0, 50).map(({ args: _args, delta: recordedDelta, ...operation }) => {
+    const delta = normalizePanelDeltaRecord(recordedDelta)
+    return {
+      ...operation,
+      task: operation.task ?? null,
+      rerunable: operation.rerunable === true,
+      ...(delta ? { delta } : {}),
+    }
+  })
+}
+
 function panelPayload() {
   pruneMissingPanelPlots()
   // The panel hides the 当前图纸 preview when it has nothing recorded, so skip the
@@ -5952,11 +6132,7 @@ function panelPayload() {
     // D1: read-only statistics over the same history window (the panel keeps at
     // most 100 operations). Additive: an older client simply ignores it.
     stats: computeOperationStats(panelState.operations),
-    operations: panelState.operations.slice(0, 50).map(({ args: _args, ...operation }) => ({
-      ...operation,
-      task: operation.task ?? null,
-      rerunable: operation.rerunable === true,
-    })),
+    operations: panelOperationsPayload(panelState.operations),
     plots: panelState.plots.slice(0, 24).map(plot => ({
       id: plot.id,
       kind: plot.kind,
@@ -15042,6 +15218,15 @@ export const __test = {
   preflightSkippedItem,
   panelPreflightBudgetMs: () => PANEL_PREFLIGHT_BUDGET_MS,
   recordPanelOperation,
+  // A2 change summary: pure builders plus the sampling policy (no worker needed).
+  panelDeltaSampling,
+  panelDeltaSnapshot,
+  buildPanelDelta,
+  normalizePanelDeltaRecord,
+  normalizePanelDeltaCounts,
+  panelDeltaMetrics: () => [...PANEL_DELTA_METRICS],
+  readPanelDeltaSummary,
+  panelOperationsPayload,
   currentTask,
   // C2 panel environment health (pure builders; the AutoCAD probe itself needs
   // the worker and is covered by the live verification checklist).

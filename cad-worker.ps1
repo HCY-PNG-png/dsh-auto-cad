@@ -3031,7 +3031,7 @@ function Op-Status($app) {
     return $data
 }
 
-function Op-Fingerprint($app) {
+function Op-Fingerprint($app, $a) {
     # Cheap identity for host-side caching: a drawing whose DB is unchanged has
     # the same fingerprint, so review/query/preview results can be reused.
     $doc = Get-AcadDocument -App $app
@@ -3058,6 +3058,38 @@ function Op-Fingerprint($app) {
     }
     try { $data.extmin = (Read-Point (Com { $doc.GetVariable('EXTMIN') }).Value) } catch { }
     try { $data.extmax = (Read-Point (Com { $doc.GetVariable('EXTMAX') }).Value) } catch { }
+    # A2: the panel's change summary needs drawing-wide counts before and after a
+    # write call. They ride on this read-only op (the host already asks for a
+    # fingerprint around writes) instead of a new op: one LISP pass with native
+    # selection-set filters costs about 60 ms on a 50k-entity drawing, while the
+    # dump.lsp path behind count/entities took 60 s on the same drawing.
+    if ($null -ne $a -and $a.counts -eq $true) {
+        $countsCode = @'
+(progn
+  (defun dsh-sum-count (flt / ss) (if (setq ss (ssget "_X" flt)) (sslength ss) 0))
+  (defun dsh-sum-table (tbl / e n) (setq n 0 e (tblnext tbl T)) (while e (setq n (1+ n)) (setq e (tblnext tbl))) n)
+  (strcat
+    (itoa (dsh-sum-count nil))
+    "|" (itoa (dsh-sum-count (quote ((0 . "TEXT,MTEXT,ATTDEF")))))
+    "|" (itoa (dsh-sum-table "LAYER"))
+    "|" (itoa (dsh-sum-count (quote ((0 . "INSERT")))))))
+'@
+        $invoke = Invoke-LispCode -Document $doc -Code $countsCode -TimeoutMs 10000
+        $raw = ([string]$invoke.result).Trim()
+        $parts = $raw.Split('|')
+        if ($parts.Count -ne 4) { throw ('fingerprint counts: unexpected LISP result: ' + $raw) }
+        $countNames = @('entities', 'text', 'layers', 'blocks')
+        $counts = [ordered]@{}
+        for ($index = 0; $index -lt $countNames.Count; $index++) {
+            $parsed = 0
+            if (-not [int]::TryParse([string]$parts[$index], [ref]$parsed) -or $parsed -lt 0) {
+                throw ('fingerprint counts: bad ' + $countNames[$index] + ' value: ' + [string]$parts[$index])
+            }
+            $counts[$countNames[$index]] = $parsed
+        }
+        $data.counts = $counts
+        $data.countsMs = [int]$invoke.elapsedMs
+    }
     return $data
 }
 
@@ -13604,7 +13636,7 @@ function Invoke-CadRequest {
         switch ($op) {
             'ping' { $data = Op-Ping $app }
             'status' { $data = Op-Status $app }
-            'fingerprint' { $data = Op-Fingerprint $app }
+            'fingerprint' { $data = Op-Fingerprint $app $a }
             'template_dir' { $data = Op-TemplateDir $app }
             'query' { $data = Op-Query $app $a }
             'draw' { $data = Op-Draw $app $a }

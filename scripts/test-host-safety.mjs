@@ -55,6 +55,33 @@ function Write-Out([object]$payload) {
   $stream.Flush()
 }
 
+# A2 change summary: a JSON fixture the test rewrites between calls holds the
+# drawing counters the fake fingerprint returns. A simulated write op below
+# mutates it, so the host's before/after probes see different numbers.
+function Read-CountFixture([string]$Path) {
+  $result = [ordered]@{
+    name = 'test.dwg'; path = 'C:\fake\test.dwg'
+    entities = 100; text = 10; layers = 5; blocks = 2
+    writeDelta = -1; switchOnWrite = $false; fail = $false; failWrite = $false; failAfter = $false; calls = 0
+  }
+  if (-not $Path -or -not [System.IO.File]::Exists($Path)) { return $result }
+  try {
+    $parsed = ([System.IO.File]::ReadAllText($Path, $utf8)) | ConvertFrom-Json
+    foreach ($key in @('name', 'path')) { if ($null -ne $parsed.$key) { $result[$key] = [string]$parsed.$key } }
+    foreach ($key in @('entities', 'text', 'layers', 'blocks', 'writeDelta', 'calls')) { if ($null -ne $parsed.$key) { $result[$key] = [int]$parsed.$key } }
+    foreach ($key in @('switchOnWrite', 'fail', 'failWrite', 'failAfter')) { if ($null -ne $parsed.$key) { $result[$key] = [bool]$parsed.$key } }
+  } catch { }
+  return $result
+}
+
+function Save-CountFixture([string]$Path, $Fixture) {
+  if (-not $Path) { return }
+  try {
+    $json = $Fixture | ConvertTo-Json -Compress -Depth 6
+    [System.IO.File]::WriteAllText($Path, $json, $utf8)
+  } catch { }
+}
+
 function Handle-Request($req) {
   if ($log) { [System.IO.File]::AppendAllText($log, (($req | ConvertTo-Json -Compress -Depth 10) + [string][char]10), $utf8) }
   $op = [string]$req.op
@@ -123,6 +150,30 @@ function Handle-Request($req) {
     $data.fileSize = 0
     $data.fileMtime = 0
     $data.activeLayout = 'Model'
+    if ($a.counts -eq $true) {
+      # A2: only an explicit counts:true pays for the counters (the read-cache
+      # fingerprint stays the cheap shape).
+      $countPath = [string]$env:DSH_FAKE_COUNTS
+      $fixture = Read-CountFixture $countPath
+      if ($fixture.fail) { return [ordered]@{ ok = $false; error = 'simulated counts failure' } }
+      $fixture.calls = [int]$fixture.calls + 1
+      Save-CountFixture $countPath $fixture
+      if ($fixture.failAfter -and $fixture.calls -ge 2) { return [ordered]@{ ok = $false; error = 'simulated counts failure' } }
+      $routed = [string]$a.drawing
+      if ($routed) {
+        $data.name = $routed
+        $data.path = 'C:\fake\' + $routed
+      } else {
+        $data.name = [string]$fixture.name
+        $data.path = [string]$fixture.path
+      }
+      $data.counts = [ordered]@{
+        entities = [int]$fixture.entities
+        text = [int]$fixture.text
+        layers = [int]$fixture.layers
+        blocks = [int]$fixture.blocks
+      }
+    }
   } elseif ($op -eq 'transaction') {
     # P2-A2: transaction begin/commit/rollback for the orphan/retry tests.
     # The marker file (not an env var) is used because the warm daemon keeps the
@@ -142,6 +193,22 @@ function Handle-Request($req) {
   } elseif ($op -eq 'status') {
     $data.connected = $true
     $data.document = [ordered]@{ name = 'test'; saved = $true; path = '' }
+  } elseif ($op -eq 'edit' -or $op -eq 'clean' -or $op -eq 'draw' -or $op -eq 'text') {
+    # A2: a simulated drawing write. It mutates the counter fixture so the host's
+    # after-probe differs from its before-probe; a dry run touches nothing.
+    $countPath = [string]$env:DSH_FAKE_COUNTS
+    $fixture = Read-CountFixture $countPath
+    if ($fixture.failWrite) { return [ordered]@{ ok = $false; error = 'simulated write failure' } }
+    if ($a.dryRun -ne $true) {
+      $fixture.entities = [int]$fixture.entities + [int]$fixture.writeDelta
+      if ($fixture.switchOnWrite) {
+        $fixture.name = 'switched.dwg'
+        $fixture.path = 'C:\fake\switched.dwg'
+      }
+      Save-CountFixture $countPath $fixture
+    }
+    $data.action = [string]$a.action
+    $data.written = ($a.dryRun -ne $true)
   }
   return [ordered]@{ ok = $true; data = $data }
 }
@@ -171,6 +238,9 @@ process.env.DSH_FAKE_FAIL_OPEN = 'FAIL_OPEN'
 // per call by the transaction-state tests (see the fake worker's transaction op).
 const txFailMarker = path.join(tempDir, 'fail-transaction.flag')
 process.env.DSH_FAKE_FAIL_TX_FILE = txFailMarker
+// A2: the JSON fixture behind the fake fingerprint counts:true. Written per case.
+const countFixturePath = path.join(tempDir, 'counts.json')
+process.env.DSH_FAKE_COUNTS = countFixturePath
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 process.env.DSH_AUTO_CAD_NO_DIAGNOSTICS = '1'
 process.env.LOCALAPPDATA = path.join(tempDir, 'localappdata')
@@ -763,6 +833,125 @@ try {
   internals.setActiveTransactionForTest(null)
   internals.persistTransaction(null)
   rmSync(reloadRoot, { recursive: true, force: true })
+
+  // ------------------------------------- A2 change summary (delta), end to end
+  // The host must probe the drawing before and after a write call, keep the two
+  // readings on the timeline record and never let a probe failure fail the CAD
+  // call. The fake fingerprint returns the JSON fixture below, and the fake write
+  // op mutates it, so the two probes really see different numbers.
+  {
+    const writeFixture = (values = {}) => {
+      writeFileSync(countFixturePath, JSON.stringify({
+        name: 'test.dwg',
+        path: 'C:\\fake\\test.dwg',
+        entities: 100,
+        text: 10,
+        layers: 5,
+        blocks: 2,
+        writeDelta: -1,
+        ...values,
+      }), 'utf8')
+    }
+    const liveOperations = () => internals.panelStateForTest().operations
+    const latestOperation = () => liveOperations()[0]
+    const deltaRequests = () => readLog().filter(item => item.op === 'fingerprint' && item.args?.counts === true)
+
+    writeFixture()
+    clearLog()
+    const operationCountBefore = liveOperations().length
+    const editResult = await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    checkTrue('A2 变更摘要: the measured write call still succeeds', editResult.ok === true)
+    const editLog = readLog()
+    check('A2 变更摘要: one write call sends two probes', deltaRequests().length, 2)
+    const probeOrder = editLog.map(item => item.op)
+    check('A2 变更摘要: the probes bracket the worker call',
+      `${probeOrder.indexOf('fingerprint')}|${probeOrder.indexOf('edit')}|${probeOrder.lastIndexOf('fingerprint')}`, '0|1|2')
+    const editDelta = latestOperation().delta
+    check('A2 变更摘要: the record keeps both readings', `${editDelta?.before?.entities}->${editDelta?.after?.entities}`, '100->99')
+    check('A2 变更摘要: the record keeps the signed change', JSON.stringify(editDelta?.change), JSON.stringify({ entities: -1, text: 0, layers: 0, blocks: 0 }))
+    check('A2 变更摘要: the record keeps the untouched counters', `${editDelta?.before?.text}/${editDelta?.after?.text}`, '10/10')
+    check('A2 变更摘要: one write call adds exactly one timeline row', liveOperations().length - operationCountBefore, 1)
+    check('A2 变更摘要: a probe never becomes its own timeline row', liveOperations().slice(0, 1).some(item => item.tool === 'cad_status'), false)
+
+    // A read-only call must not pay for the probes.
+    clearLog()
+    await runTool('cad_query', { what: 'count' })
+    check('A2 变更摘要: a read-only call sends no probe', deltaRequests().length, 0)
+    check('A2 变更摘要: a read-only call keeps no delta', latestOperation().delta, undefined)
+
+    // A dry run changes nothing, so it is not measured and does not touch the
+    // fixture either (the fake worker honours dryRun).
+    writeFixture()
+    clearLog()
+    await runTool('cad_clean', { dryRun: true, steps: ['purge'] })
+    check('A2 变更摘要: a dry run sends no probe', deltaRequests().length, 0)
+    check('A2 变更摘要: a dry run keeps no delta', latestOperation().delta, undefined)
+    check('A2 变更摘要: a dry run leaves the drawing untouched', JSON.parse(readFileSync(countFixturePath, 'utf8')).entities, 100)
+
+    // A routed write probes the routed drawing on both sides, so the numbers stay
+    // comparable even when the active drawing is another one.
+    writeFixture()
+    clearLog()
+    await runTool('cad_edit', { drawing: 'B.dwg', action: 'delete', handles: ['A2'] })
+    const routedProbes = deltaRequests()
+    check('A2 变更摘要: a routed write probes twice', routedProbes.length, 2)
+    check('A2 变更摘要: both probes name the routed drawing', routedProbes.every(item => item.args?.drawing === 'B.dwg'), true)
+    check('A2 变更摘要: a routed write records a delta', latestOperation().delta?.change?.entities, -1)
+
+    // A probe failure (worker busy, no drawing, a LISP error) must never fail the
+    // write itself, and must not be retried. When the before probe fails there is
+    // nothing to compare, so the after probe is skipped entirely.
+    writeFixture({ fail: true })
+    clearLog()
+    const probeFailureResult = await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    check('A2 变更摘要: a failed probe does not fail the write', probeFailureResult.ok, true)
+    check('A2 变更摘要: a failed probe leaves no delta', latestOperation().delta, undefined)
+    check('A2 变更摘要: a failed before probe skips the after probe', deltaRequests().length, 1)
+
+    // ... while a failure of the after probe keeps the successful before probe and
+    // still leaves no delta.
+    writeFixture({ failAfter: true })
+    clearLog()
+    const afterProbeFailure = await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    check('A2 变更摘要: a failed after probe does not fail the write', afterProbeFailure.ok, true)
+    check('A2 变更摘要: a failed after probe leaves no delta', latestOperation().delta, undefined)
+    check('A2 变更摘要: a failed after probe was attempted', deltaRequests().length, 2)
+
+    // The active drawing changed underneath the call (another document): the two
+    // readings describe different drawings, so no delta may be recorded.
+    writeFixture({ switchOnWrite: true })
+    clearLog()
+    const swappedResult = await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    check('A2 变更摘要: a document swap produces no delta', latestOperation().delta, undefined)
+    check('A2 变更摘要: the swapped call still succeeds', swappedResult.ok, true)
+
+    // A failed write keeps its error code and no delta; only the before probe ran.
+    writeFixture({ failWrite: true })
+    clearLog()
+    let failedWriteMessage = ''
+    try {
+      await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    } catch (error) {
+      failedWriteMessage = String(error?.message ?? error)
+    }
+    checkTrue('A2 变更摘要: a failed write reports its error', /simulated write failure/.test(failedWriteMessage))
+    check('A2 变更摘要: a failed write keeps no delta', latestOperation().delta, undefined)
+    check('A2 变更摘要: a failed write is recorded as failed', latestOperation().ok, false)
+    check('A2 变更摘要: a failed write only probes the before side', deltaRequests().length, 1)
+
+    // The escape hatch for large drawings: no probes at all.
+    writeFixture()
+    clearLog()
+    process.env.DSH_AUTO_CAD_NO_PANEL_DELTA = '1'
+    try {
+      await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    } finally {
+      delete process.env.DSH_AUTO_CAD_NO_PANEL_DELTA
+    }
+    check('A2 变更摘要: the env switch skips both probes', deltaRequests().length, 0)
+    check('A2 变更摘要: the env switch keeps no delta', latestOperation().delta, undefined)
+    try { rmSync(countFixturePath, { force: true }) } catch { /* already gone */ }
+  }
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)

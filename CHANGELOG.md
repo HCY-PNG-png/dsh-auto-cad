@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.42.0 面板变更摘要（A2 轻量版）
+
+侧边栏规划 P4 的前一项：时间线从「谁在什么时候调了什么」补上「这次调用改了什么」。此前一行只写 `cad_edit · 编辑 3 个图元（句柄）`，看不出图纸因此多了还是少了东西；现在同一行右侧直接给 `图元 ↓2`、`文字 ↑1`，鼠标悬停是完整的 `1495 → 1493（-2）`。按规划取**轻量版**：只统计四个计数器的差值，不做按句柄的全量对比（`cad_diff` 那种口径每次写操作要多开两张图、串行更慢，适合人工比对而不是每次写操作都跑）。
+
+- **口径（A2）**：四个计数器都在**图纸级**（所有空间合计，含纸布局）——`entities` 图元总数、`text` 文字数（TEXT/MTEXT/ATTDEF）、`layers` 图层数、`blocks` **块引用**数（INSERT；不是块定义数）。写操作前后各读一次，`delta` 存成 `{before, after, change}`（`change` = after − before，带符号），面板只在**有变化**的计数器上出 chip；一次调用前后计数都没动时给一个弱化的「无变化」chip（改颜色、移动、改文字内容这类编辑本来就不改计数），从没测过的行（读操作、失败行）不出 chip。
+- **成本与实现（A2）**：复用已有的**只读** `fingerprint` op，加一个 `counts:true` 参数——一次 LISP 过程用原生选择集过滤数出四个计数器（`(ssget "_X")` + 类型/表过滤），**不新增 worker op、不新增面板路由、工具数不变**（面板仍 13 条路由、37 个工具）。实测：5.33 万图元的图纸上三条 `ssget` 合计 63 ms，一次摘要探测约 0.18 s，一个写操作合计多约 0.36 s；同样这张图用 `cad_query what:"count"` 的 dump 路径取计数要 **60 s**（逐图元 `entget`），所以这里刻意不走 dump。典型图纸（几千图元）每次写操作多约 0.15–0.3 s。大图/慢机器不想要这点开销时设 `DSH_AUTO_CAD_NO_PANEL_DELTA=1` 整体关闭（关掉后时间线只是不再有 Δ，其它不变）。
+- **只在"有意义的"写操作上采样（A2）**：显式白名单——`cad_draw`/`cad_frame`/`cad_hatch`/`cad_edit`/`cad_clean`/`cad_text`/`cad_batch_attr`/`cad_undo`/`cad_command`/`cad_lisp`/`cad_bom` 回写与写表/`cad_layer` 的 create|update|move/`cad_dim` 的非 list 动作/`cad_standard apply`/`cad_fonts {fix:true}`/`cad_xref` 的 bind|repair|pack/`cad_snapshot restore`/`cad_transaction rollback`。读操作、`dryRun` 预演、`cad_rename`（改名不动计数）、`cad_file`（可能换掉活动图纸）、`cad_pdf`/`cad_package`/`cad_batch_plot`（不改模型）、交付体检的内部探测都不采样。
+- **安全与降级（A2）**：摘要读取完全**旁路**——失败（AutoCAD 忙/停在对话框/LISP 报错/图纸没打开）只是这一行没有 Δ，**不会让写操作失败**；只有成功调用才记录 Δ（失败行已经有错误码和原因，半截数字会让人误判）；两次探测之间活动图纸变了（另一个文档被打开、LISP 切文档）时**不记录 Δ**，绝不会写成「这张图少了 5000 个图元」。跨图纸写（`args.drawing` 路由到后台图纸）时两次探测都路由到同一张目标图，数字仍然可比；摘要调用走 `callCadSilent`，**不写时间线、不进调用统计**，也不清空查询缓存。`/panel` 下发前会重新校验 `delta` 形状，畸形记录（手改的 `panel-state.json`、旧版本写的记录）直接丢弃，payload 里不含任何路径。
+- **测试与文档（A2）**：`test-host` 新增 **103 条**离线断言（采样白名单/动作矩阵/env 开关/`exec` 抑制矩阵、计数器归一化与四个指标顺序、`{key,counts}` 快照与大小写/未保存图纸的 key、`change` = after − before 与「换图纸不出 Δ」、记录级校验（缺字段/小数/负数/数组）、`/panel` 切片（剥离 args、保留合法 Δ、丢弃畸形 Δ、最近 50 条上限、非数组历史安全）；`test-host-safety` 用**假 worker** 端到端跑真实 `runTool` 链路新增 **33 条**（一次写调用只发两次探测且夹在 worker 调用两侧、记录 `100→99`/`-1`、只多一行时间线且探测自己不成行、读操作与 dryRun 零探测、`dryRun` 不动图纸夹具、跨图纸两次探测都带 `drawing`、探测失败/仅 after 探测失败/半途换图纸/写失败四种降级、写失败只探一次 before、env 开关零探测）；`test-catalog` 新增 fake-React 渲染门禁（每个变化的计数一个 chip、文字「图元 ↓2」/「文字 ↑1」、tooltip 带前后值、不动计数不出 chip、全零出「无变化」、无 Δ/畸形 Δ 不出 chip、chip 在 `.cadp-row-main` 内且在摘要文本**之前**）与静态护栏（只读 `fingerprint` + 唯一 `counts:true`、worker 只在被要求时计数、Δ 记录位置、失败不记 Δ、中性配色、文档同步）；`docs/guide.md` 新增「面板变更摘要」小节，`docs/limits.md` 新增 v0.42.0 A2 段落（含 9 条已知边界），README 面板描述同步。**无新路由/新 worker op，架构页与架构图不变。**
+
 ## v0.41.0 面板交付体检（B2）
 
 侧边栏规划 P3 的一项，也是「二、交付」大点的收口：B1 让面板看得到交付物、B3 让面板打得出交付包，B2 回答最后一个问题——**这些东西现在能不能交**。此前要靠「逐个工具问」（`cad_fonts`、`cad_standard`、`cad_title`、`cad_plot_style`、`cad_xref`）才能知道图纸够不够格交付，现在一次点击几秒到 30 秒得到 9 项清单与一条结论（v0.41.0，2026-12-09）。

@@ -233,6 +233,24 @@ async function main() {
   const count = await request('query', { what: 'count' })
   assert(count.total >= 2, `query count expected >=2, got ${count.total}`)
   assert(count.dump && count.dump.hit === true, 'count query should reuse the entity dump cache')
+  // A2: the panel's change summary rides on the read-only fingerprint op. An
+  // explicit counts:true returns four drawing-wide counters (selection-set scans,
+  // NOT the dump path: that one costs one entget per entity); callers that do not
+  // ask for counts (the review/query result cache) must keep the old cheap shape.
+  const countsSummary = await request('fingerprint', { counts: true })
+  assert(countsSummary.counts && typeof countsSummary.counts === 'object', `fingerprint counts missing: ${JSON.stringify(countsSummary)}`)
+  assert(
+    ['entities', 'text', 'layers', 'blocks'].every(metric => Number.isInteger(countsSummary.counts[metric]) && countsSummary.counts[metric] >= 0),
+    `fingerprint counts are not four non-negative integers: ${JSON.stringify(countsSummary.counts)}`,
+  )
+  // Drawing-wide >= the model-space-only dump total, and the two entities drawn
+  // above are one line + one text.
+  assert(countsSummary.counts.entities >= count.total, `fingerprint entities ${countsSummary.counts.entities} < query count total ${count.total}`)
+  assert(countsSummary.counts.entities >= 2 && countsSummary.counts.text >= 1, `fingerprint counts too small: ${JSON.stringify(countsSummary.counts)}`)
+  assert(countsSummary.counts.layers >= 2, `fingerprint layers ${countsSummary.counts.layers} should include the created THIN layer`)
+  const fingerprintCheap = await request('fingerprint', {})
+  assert(fingerprintCheap.counts === undefined || fingerprintCheap.counts === null, 'fingerprint without counts must not pay for the counters')
+  assert(fingerprintCheap.modelSpaceCount >= 2 && typeof fingerprintCheap.dbmod === 'number', 'plain fingerprint shape regressed')
   const review = await request('review', { layout: 'Model' })
   const reviewedEntities = Array.isArray(review.entities)
     ? review.entities.length

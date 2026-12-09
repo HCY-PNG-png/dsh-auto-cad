@@ -3751,6 +3751,123 @@ try {
     check('B2 交付体检: a reload clears the live progress', __test.panelPreflightStateForTest(), null)
     check('B2 交付体检: a reload clears the last checklist', __test.panelPreflightLastForTest(), null)
   }
+
+  // ------------------------------------------------- A2 panel 变更摘要 (delta)
+  // The timeline's numbers are pure host logic: a sampling policy (which calls are
+  // measured), the payload normalizer (what the worker/counts may look like) and
+  // the two-snapshot builder (including the "the drawing changed underneath us"
+  // guard). The fake-worker end-to-end run lives in test-host-safety.mjs.
+  {
+    const exec = { signal: undefined }
+    // ---- Sampling policy: which calls pay for the two extra reads.
+    const sampledOps = [
+      ['draw', {}], ['edit', { action: 'delete' }], ['clean', { dryRun: false }],
+      ['text', {}], ['batch_attr', {}], ['hatch', {}], ['bom_apply', { action: 'writeback' }],
+      ['bom_table', { action: 'write-table' }], ['command', { commands: ['_.ZOOM _E'] }],
+      ['lisp', { code: '(princ)' }], ['undo', { steps: 1 }], ['frame', {}],
+      ['snapshot_restore', { snapshot: 'a.dwg' }],
+      ['layer', { action: 'create' }], ['layer', { action: 'update' }], ['layer', { action: 'move' }],
+      ['dim', { action: 'text' }], ['dim', { action: 'update' }],
+      ['standard', { action: 'apply' }], ['fonts', { fix: true }],
+      ['xref', { action: 'bind' }], ['xref', { action: 'pack' }],
+      ['transaction', { action: 'rollback' }],
+    ]
+    for (const [op, args] of sampledOps) {
+      check(`A2 变更摘要: sampled ${op} ${String(args.action ?? '')}`.trim(), __test.panelDeltaSampling(op, args, exec), true)
+    }
+    const skippedOps = [
+      ['query', {}], ['review', {}], ['inspect', {}], ['status', {}], ['preview', {}],
+      ['thumb', {}], ['bom', { action: 'extract' }], ['layouts', {}], ['title_scan', {}],
+      ['bench', {}], ['batch_plot', { paths: ['a.dwg'] }], ['package', {}], ['pdf', {}],
+      ['workspace', { action: 'current' }], ['connect', {}], ['file', { action: 'save' }],
+      ['rename', {}], ['snapshot_capture', {}], ['plot_style', { action: 'apply' }],
+      ['diff_mark', {}],
+      ['layer', { action: 'list' }], ['layer', {}], ['dim', { action: 'list' }], ['dim', {}],
+      ['standard', { action: 'check' }], ['standard', {}], ['fonts', {}], ['fonts', { fix: false }],
+      ['xref', { action: 'list' }], ['xref', {}],
+      ['transaction', { action: 'begin' }], ['transaction', {}], ['transaction', { action: 'commit' }],
+      // A dry run changes nothing, so there is nothing to measure.
+      ['clean', { dryRun: true }], ['text', { dryRun: true }], ['batch_attr', { dryRun: true }],
+      // An unknown op is never sampled (the panel timeline only knows cad_* ops).
+      ['nope', {}],
+    ]
+    for (const [op, args] of skippedOps) {
+      check(`A2 变更摘要: skipped ${op} ${String(args.action ?? '')}`.trim(), __test.panelDeltaSampling(op, args, exec), false)
+    }
+    check('A2 变更摘要: a suppressed record is not measured', __test.panelDeltaSampling('edit', {}, { suppressPanelRecord: true }), false)
+    check('A2 变更摘要: a read-only preflight probe is not measured', __test.panelDeltaSampling('edit', {}, { readOnlyProbe: true }), false)
+    check('A2 变更摘要: a nested call is not measured twice', __test.panelDeltaSampling('edit', {}, { panelDeltaActive: true }), false)
+    check('A2 变更摘要: an undefined exec is measurable', __test.panelDeltaSampling('edit', {}, undefined), true)
+    check('A2 变更摘要: the exec flag is usable for nesting', __test.panelDeltaSampling('edit', {}, { panelDeltaActive: false }), true)
+
+    // ---- Env escape hatch (large drawings can opt out).
+    const previousNoDelta = process.env.DSH_AUTO_CAD_NO_PANEL_DELTA
+    process.env.DSH_AUTO_CAD_NO_PANEL_DELTA = '1'
+    check('A2 变更摘要: the env switch turns sampling off', __test.panelDeltaSampling('edit', {}, exec), false)
+    process.env.DSH_AUTO_CAD_NO_PANEL_DELTA = '0'
+    check('A2 变更摘要: the env switch only honours "1"', __test.panelDeltaSampling('edit', {}, exec), true)
+    if (previousNoDelta === undefined) delete process.env.DSH_AUTO_CAD_NO_PANEL_DELTA
+    else process.env.DSH_AUTO_CAD_NO_PANEL_DELTA = previousNoDelta
+
+    // ---- Metrics: exactly the four documented counters, in a stable order.
+    check('A2 变更摘要: four counters are advertised', __test.panelDeltaMetrics().join(','), 'entities,text,layers,blocks')
+
+    // ---- Snapshot normalization: a worker answer becomes {key, counts} or null.
+    const snapValue = { ok: true, name: 'Test.DWG', path: 'C:\\A\\test.dwg', counts: { entities: 10, text: 2, layers: 3, blocks: 1 } }
+    const snap = __test.panelDeltaSnapshot(snapValue)
+    check('A2 变更摘要: a valid fingerprint becomes a snapshot', JSON.stringify(snap.counts), JSON.stringify({ entities: 10, text: 2, layers: 3, blocks: 1 }))
+    check('A2 变更摘要: the drawing key is case-folded', snap.key, 'test.dwg|c:\\a\\test.dwg')
+    check('A2 变更摘要: an unsaved drawing keys on the name', __test.panelDeltaSnapshot({ ok: true, name: 'Drawing1.dwg', path: '', counts: snapValue.counts }).key, 'drawing1.dwg|')
+    check('A2 变更摘要: a missing drawing name is allowed', __test.panelDeltaSnapshot({ ok: true, counts: snapValue.counts }).key, '|')
+    check('A2 变更摘要: no counts means no snapshot', __test.panelDeltaSnapshot({ ok: true, name: 'a.dwg' }), null)
+    check('A2 变更摘要: a failed fingerprint means no snapshot', __test.panelDeltaSnapshot({ ok: false, counts: snapValue.counts }), null)
+    check('A2 变更摘要: a null answer means no snapshot', __test.panelDeltaSnapshot(null), null)
+    check('A2 变更摘要: a partial counters object is rejected', __test.panelDeltaSnapshot({ ok: true, counts: { entities: 1, text: 2, layers: 3 } }), null)
+    check('A2 变更摘要: a string counter is rejected', __test.panelDeltaSnapshot({ ok: true, counts: { ...snapValue.counts, entities: '10' } }), null)
+    check('A2 变更摘要: a negative counter is rejected', __test.panelDeltaSnapshot({ ok: true, counts: { ...snapValue.counts, text: -1 } }), null)
+    check('A2 变更摘要: a fractional counter is rejected', __test.panelDeltaSnapshot({ ok: true, counts: { ...snapValue.counts, layers: 1.5 } }), null)
+    check('A2 变更摘要: an array is not a counters object', __test.panelDeltaSnapshot({ ok: true, counts: [1, 2, 3, 4] }), null)
+
+    // ---- Delta building.
+    const before = __test.panelDeltaSnapshot(snapValue)
+    const after = __test.panelDeltaSnapshot({ ...snapValue, counts: { entities: 8, text: 3, layers: 3, blocks: 0 } })
+    const delta = __test.buildPanelDelta(before, after)
+    check('A2 变更摘要: the snapshot pair keeps both sides', `${delta.before.entities}->${delta.after.entities}`, '10->8')
+    check('A2 变更摘要: the change is after minus before', JSON.stringify(delta.change), JSON.stringify({ entities: -2, text: 1, layers: 0, blocks: -1 }))
+    check('A2 变更摘要: no movement is a valid delta', JSON.stringify(__test.buildPanelDelta(before, before).change), JSON.stringify({ entities: 0, text: 0, layers: 0, blocks: 0 }))
+    check('A2 变更摘要: a missing before has no delta', __test.buildPanelDelta(null, after), null)
+    check('A2 变更摘要: a missing after has no delta', __test.buildPanelDelta(before, null), null)
+    // A document swap (cad_file open, a LISP switching documents) must never be
+    // reported as "the drawing lost 5000 entities".
+    const otherDrawing = __test.panelDeltaSnapshot({ ...snapValue, name: 'other.dwg', path: 'C:\\A\\other.dwg' })
+    check('A2 变更摘要: a different drawing produces no delta', __test.buildPanelDelta(before, otherDrawing), null)
+    check('A2 变更摘要: the delta carries no drawing path', JSON.stringify(delta).includes('C:'), false)
+
+    // ---- Record normalization: the delta that may enter the panel history.
+    check('A2 变更摘要: a well-formed record is kept', JSON.stringify(__test.normalizePanelDeltaRecord(delta)), JSON.stringify(delta))
+    check('A2 变更摘要: a malformed before is dropped', __test.normalizePanelDeltaRecord({ ...delta, before: { entities: 'x' } }), null)
+    check('A2 变更摘要: a malformed change is dropped', __test.normalizePanelDeltaRecord({ ...delta, change: { entities: 1.5 } }), null)
+    check('A2 变更摘要: a missing change is dropped', __test.normalizePanelDeltaRecord({ before: delta.before, after: delta.after }), null)
+    check('A2 变更摘要: a null record stays null', __test.normalizePanelDeltaRecord(null), null)
+    check('A2 变更摘要: an array is not a delta record', __test.normalizePanelDeltaRecord([delta]), null)
+    check('A2 变更摘要: negative change values are allowed', __test.normalizePanelDeltaRecord(delta)?.change.entities, -2)
+
+    // ---- /panel operations slice: args stripped, delta re-validated, capped.
+    const recordWithDelta = { id: 'a2-1', tool: 'cad_edit', ok: true, ms: 100, delta, args: { secret: true }, rerunable: true }
+    const recordWithJunkDelta = { id: 'a2-2', tool: 'cad_edit', ok: true, ms: 90, delta: { before: 'junk' } }
+    const recordWithoutDelta = { id: 'a2-3', tool: 'cad_query', ok: true, ms: 10, rerunable: false }
+    const payloadOps = __test.panelOperationsPayload([recordWithDelta, recordWithJunkDelta, recordWithoutDelta])
+    check('A2 变更摘要: the payload keeps three rows', payloadOps.length, 3)
+    check('A2 变更摘要: the payload strips replay args', payloadOps[0].args, undefined)
+    check('A2 变更摘要: the payload keeps a valid delta', JSON.stringify(payloadOps[0].delta), JSON.stringify(delta))
+    check('A2 变更摘要: the payload drops a malformed delta', 'delta' in payloadOps[1], false)
+    check('A2 变更摘要: a row without a delta has no delta key', 'delta' in payloadOps[2], false)
+    check('A2 变更摘要: a missing task becomes null', payloadOps[0].task, null)
+    check('A2 变更摘要: rerunable is normalized to a boolean', `${payloadOps[0].rerunable}|${payloadOps[2].rerunable}`, 'true|false')
+    const manyRecords = Array.from({ length: 80 }, (_, index) => ({ id: `a2-${index}`, tool: 'cad_edit', ok: true }))
+    check('A2 变更摘要: the payload keeps the newest 50 rows', __test.panelOperationsPayload(manyRecords).length, 50)
+    check('A2 变更摘要: a non-array history is tolerated', __test.panelOperationsPayload(null).length, 0)
+  }
 } finally {
   for (const dir of tempWorkspaces) {
     try { rmSync(dir, { recursive: true, force: true }) } catch { /* best effort */ }

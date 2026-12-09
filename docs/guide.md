@@ -286,6 +286,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 
 - **最近出图**：`cad_preview`、`cad_batch_plot`、`cad_file export_pdf` / `cad_layout export` 产生的文件。PNG 与 PDF 都显示首页缩略图，**点击卡片在面板内打开预览**（PNG 大图；PDF 为服务端渲染的逐页图片，可上一页/下一页；`Esc`、点遮罩或「关闭」退出，预览里可下载）。文件已被移动/删除的记录会自动从面板移除；图片加载失败时显示占位卡片，不再显示破图图标。标题行右侧有**搜索框**（v0.33）：按图名 / 任务 / 布局 / 出图类型过滤，空格分隔多个关键字且需全部命中，命中片段高亮，计数显示「匹配 3 / 11 条」。
 - **操作时间线**：最近 50 条 CAD 调用，含工具名、摘要、耗时、成功/失败；每条带任务名，顶部**任务筛选**按钮可以只看某个任务（如「减速器装配图」）的操作和出图，默认「全部」。
+- **变更摘要（v0.42.0，A2）**：写操作那一行会多出 `图元 ↓2`、`文字 ↑1` 这样的中性 chip，说明这次调用把图纸改成了什么样（悬停看完整的 `1495 → 1493（-2）`）；前后没变化时给一个弱化的「无变化」。计数是图纸级的四项——图元、文字、图层、块引用——只在有意义的写操作上采样，读操作/预演不采样，失败行不给数字。详见下面的「面板变更摘要」。
 - **任务常用命令一键重跑**：选中任务后，筛选条下方出现「常用命令」chips（该任务最常用的可重放命令，使用最近一次参数），点一下直接重跑；时间线里可重放的行尾也有 ↻。重跑只对读/出图类工具开放（预览、查询、体检、批量出图、交付包、BOM 导出、字体检查等），绘图/编辑/命令/LISP 不开放；有长任务进行中时按钮禁用。
 - **删除任务**：选中任务后任务条上出现「删除任务」，点击后在下方弹出二次确认，可选「仅移除记录」（只清面板历史）或「连同输出文件删除」（再删掉 `CAD输出/<任务>/` 整个文件夹）；删除不可撤销，若它是当前任务会一并清除当前任务标记。
 - 标题栏显示**当前任务**（来自 `cad_workspace begin`，并持久化在面板缓存里）；「最近出图」在「全部」视图下按任务分组，每组带任务名、条数和首张预览缩略图，出图卡片信息里也显示任务。
@@ -357,6 +358,16 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **互斥**：有长任务、正在打包、正在回滚快照、正在删除任务、重跑中、重载插件中都会禁用按钮并说明原因；体检运行期间打包、回滚、删除、重跑、重载都会被拒绝（409；打包与快照回滚带 `PREFLIGHT_BUSY` 错误码，其余只给中文原因），快照回滚按钮同时禁用；反过来，另一个标签页已在打包/回滚时，「开始体检」也会禁用（payload 里的 `packageBusy`/`snapshots.busy`）。
 - **不污染时间线**：体检内部那 6 次工具调用带 `suppressPanelRecord`，不会写进「操作时间线 / 常用命令」（否则一次点击会多出 6 条可重跑的记录），也不计入调用统计；体检结果本身就是记录。
 - **接口**：`POST /dsh-auto-cad/preflight`，body `{task?, workspaceToken?}`；返回 `{ok, task, workspaceToken, drawing, layout, rules, items[], summary, elapsedMs, at}`，每项含 `{id, label, status:"ok|warn|fail", detail, hints[], fix:{label,prompt}|null, tool, ms}`。检查对象固定是 **AutoCAD 当前活动图纸**（页面上不能指定图纸/路径）；AutoCAD 不可用或没有打开图纸时返回 409（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`），不返回空清单。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
+
+### 面板变更摘要（v0.42.0，A2 轻量版）
+
+「操作时间线」的一行从「调了什么」补上「改了什么」：`cad_edit` 那行后面多出 `图元 ↓2`、`文字 ↑1`，鼠标悬停显示完整数值 `图元 1495 → 1493（-2）`。
+
+- **四个计数器（图纸级）**：`图元`（所有空间合计，含纸布局）、`文字`（TEXT/MTEXT/ATTDEF，块属性 ATTRIB 不计）、`图层`、`块`（**块引用**即 INSERT 实例数，不是块定义数）。写操作**前后各读一次**，只显示**有变化**的计数器；前后都没动时显示一个弱化的「无变化」（改颜色、移动、改文字内容、改图层属性这类编辑本来就不改计数），从没测量的行（读操作、失败行）不显示 chip。
+- **怎么采**：复用**只读**的 `fingerprint` op 加 `counts:true`——一次 LISP 过程用原生选择集过滤数出四个值（不是 `cad_diff` 那样按句柄全量对比，也不是 `query count` 那条逐图元 dump 路径）。实测 5.33 万图元图纸：三条选择集计数 63 ms、单次探测约 0.18 s、一个写操作合计多约 0.36 s；几千图元的常规图纸每次写操作多约 0.15–0.3 s。设 `DSH_AUTO_CAD_NO_PANEL_DELTA=1` 可整体关闭（关闭后只是时间线不再有 Δ）。
+- **谁说**：显式白名单——`cad_draw`/`cad_frame`/`cad_hatch`/`cad_edit`/`cad_clean`/`cad_text`/`cad_batch_attr`/`cad_undo`/`cad_command`/`cad_lisp`/`cad_bom` 回写与写表/`cad_layer` 的 create|update|move/`cad_dim` 的非 list 动作/`cad_standard apply`/`cad_fonts {fix:true}`/`cad_xref` 的 bind|repair|pack/`cad_snapshot restore`/`cad_transaction rollback`。读操作、`dryRun` 预演、`cad_rename`（改名不动计数）、`cad_file`（可能换掉活动图纸）、`cad_pdf`/`cad_package`/`cad_batch_plot`（不改模型）以及交付体检的内部探测都不采样。
+- **降级规则**：摘要读不到（AutoCAD 忙、停在对话框、LISP 报错、没打开图纸）只是这一行没有 Δ，**不会让写操作失败**；只有成功调用才记 Δ；两次探测之间活动图纸变了（打开了另一个文档/LISP 切了文档）时**不显示 Δ**，不会写成「这张图少了 5000 个图元」。跨图纸写（`drawing` 参数路由到后台图纸）时两次探测都路由到同一张目标图，数字仍可比。
+- **不污染其它视图**：探测走宿主内部的静默通道（`callCadSilent`），不写操作时间线、不进调用统计、也不清空查询缓存；`/panel` 下发前会重新校验 `delta` 形状，畸形记录直接丢弃，payload 里不含任何路径。改 `index.js` 或 `cad-worker.ps1` 要重载插件，改 `client.js` 刷新页面即可。
 
 ## 批量重命名（`cad_rename`）
 
@@ -499,7 +510,7 @@ cad_standard {}                            # 只检查
 cad_standard {action:"apply"}              # 套用并保存
 cad_standard {action:"apply", scale:"1:2"} # 标注尺寸按 1:2 放大
 ```
-- 图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色按 GB 习惯；CENTER/DASHED 线型会自动从 `acadiso.lin` 载入。
+- 图层：FRAME(0.35)/OUTLINE(0.50)/THIN(0.25)/CENTER(中心线,0.25)/HIDDEN(虚线,0.35)/HATCH(剖面线,0.25)/DIM(标注,0.25)/TEXT(0.25)，颜色按国内通行习惯（GB 不规定颜色，配色细节见 [layer-colors.md](layer-colors.md)）；CENTER/DASHED 线型会自动从 `acadiso.lin` 载入。
 - 标注样式 **GB**：文字/箭头 3.5mm、尺寸界线偏移 0、文字在尺寸线上方、颜色随层；`scale:"1:2"` 时所有尺寸×2。套用后 GB 成为当前标注样式。
 - 文字样式 **GB**（gbenor.shx + gbcbig.shx）、**SONG**（simsun.ttc），缺失才创建。
 - `check` 只读对比图层/文字样式的当前值与期望值，并核对标注样式 GB 是否存在（标注样式的尺寸值暂不回读）；`apply` 逐项修复、自动备份、默认保存。**可重复执行（幂等）**，不会像交互式 DIMSTYLE 那样弹窗卡住。
