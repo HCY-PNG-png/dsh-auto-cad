@@ -865,7 +865,18 @@ try {
     check('A2 变更摘要: the record keeps the signed change', JSON.stringify(editDelta?.change), JSON.stringify({ entities: -1, text: 0, layers: 0, blocks: 0 }))
     check('A2 变更摘要: the record keeps the untouched counters', `${editDelta?.before?.text}/${editDelta?.after?.text}`, '10/10')
     check('A2 变更摘要: one write call adds exactly one timeline row', liveOperations().length - operationCountBefore, 1)
-    check('A2 变更摘要: a probe never becomes its own timeline row', liveOperations().slice(0, 1).some(item => item.tool === 'cad_status'), false)
+    check('A2 变更摘要: a probe never becomes its own timeline row', liveOperations().some(item => item.tool === 'cad_fingerprint'), false)
+
+    // The probes are panel bookkeeping, not the tool's own worker work: they must
+    // not bump workerCallSeq, or a write that never reached the worker would look
+    // like it touched AutoCAD and could auto-rollback an open transaction.
+    writeFixture()
+    const seqBeforeProbe = internals.workerCallSeqForTest()
+    await internals.readPanelDeltaSummary({}, 5000)
+    check('A2 变更摘要: a probe does not count as tool work', internals.workerCallSeqForTest(), seqBeforeProbe)
+    const seqBeforeTool = internals.workerCallSeqForTest()
+    await runTool('cad_edit', { action: 'delete', handles: ['A2'] })
+    check('A2 变更摘要: only the write call counts as tool work', internals.workerCallSeqForTest(), seqBeforeTool + 1)
 
     // A read-only call must not pay for the probes.
     clearLog()

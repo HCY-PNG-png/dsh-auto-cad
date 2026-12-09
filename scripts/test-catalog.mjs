@@ -937,6 +937,9 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     check('a counter that did not move gets no chip', treeText(a2Tree).includes('图层'), false)
     check('a chip keeps the before/after numbers in its tooltip', a2Chips[0].node.props.title, '图元 1495 → 1493（-2）')
     check('a chip carries a signed change in the tooltip', a2Chips[1].node.props.title, '文字 12 → 13（+1）')
+    // The tooltip is not reachable for screen readers, so the same value pair has
+    // to be in the accessible name.
+    check('a chip repeats the value pair for screen readers', a2Chips[0].node.props['aria-label'], '图元 1495 → 1493（-2）')
     // The row is a grid: time | main | end. The chips live in the main column,
     // immediately before the free-text summary.
     const a2Main = collectClass(a2Tree, 'cadp-row-main')[0]?.node
@@ -950,6 +953,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     check('an unmoved measurement renders one muted chip', a2ZeroChips.length, 1)
     check('the muted chip says it did not change', a2ZeroChips[0].node.children.join(''), '无变化')
     check('the muted chip explains what is not counted', String(a2ZeroChips[0].node.props.title ?? '').includes('改颜色'), true)
+    check('the muted chip keeps its explanation accessible', String(a2ZeroChips[0].node.props['aria-label'] ?? '').startsWith('无变化：'), true)
     check('an unmeasured row renders no chip', collectClassStarts(a2Row({ delta: undefined }), 'cadp-delta').length, 0)
     check('a malformed delta renders no chip', collectClassStarts(a2Row({ delta: { before: 'junk', after: a2Delta.after, change: a2Delta.change } }), 'cadp-delta').length, 0)
     check('a failed row keeps its error chip and no delta', `${collectClass(a2Row({ ok: false, delta: undefined, code: 'LAYER_NOT_FOUND' }), 'cadp-row-code').length}|${collectClassStarts(a2Row({ ok: false, delta: undefined }), 'cadp-delta').length}`, '1|0')
@@ -1158,7 +1162,7 @@ checkTrue('invalidateDrawingCaches is callable', typeof __test.invalidateDrawing
 // selection-set filters), never on cad_diff and never as a new worker op or panel
 // route, so the route table and the dispatch table stay unchanged.
 checkTrue('host samples a drawing summary around write calls',
-  source.includes('function panelDeltaSampling') && source.includes('readPanelDeltaSummary(exec)') && source.includes('buildPanelDelta(before'))
+  source.includes('function panelDeltaSampling') && source.includes('await readPanelDeltaSummary(exec, ') && source.includes('buildPanelDelta(before'))
 checkTrue('the summary rides on the read-only fingerprint op',
   source.includes("callCadSilent('fingerprint', {") && source.includes('counts: true') && source.includes('PANEL_DELTA_READ_TIMEOUT_MS'))
 check('only the A2 sampler asks for fingerprint counts', (source.match(/counts: true/g) ?? []).length, 1)
@@ -1178,6 +1182,15 @@ checkTrue('the measured write ops are an explicit allowlist',
   source.includes('const PANEL_DELTA_OPS = new Set([') && source.includes('const PANEL_DELTA_ACTION_RULES = {'))
 checkTrue('a document swap never produces a delta', source.includes('if (before.key !== after.key) return null'))
 checkTrue('a routed write is never sampled', source.includes('const routed = typeof args?.drawing === \'string\'') && source.includes('if (routed) return false'))
+checkTrue('a stored change is recomputed from the two readings', source.includes('for (const metric of PANEL_DELTA_METRICS) change[metric] = after[metric] - before[metric]'))
+checkTrue('a read-only cad_command is never sampled', source.includes('if (args?.readOnly === true) return false'))
+checkTrue('batch DWG-file writes are never sampled', source.includes('Array.isArray(args?.paths)') && source.includes('Array.isArray(args?.drawings)'))
+checkTrue('the probes are bounded by the tool time budget',
+  source.includes('function panelDeltaProbeTimeout') && source.includes('remainingToolBudgetMs(OP_TOOL_NAME[op]')
+  && source.includes('PANEL_DELTA_READ_TIMEOUT_MS = 5000') && source.includes('panelDeltaProbeTimeout(op, started)'))
+checkTrue('a probe never counts as the tool\'s own worker work',
+  source.includes('countAsToolWork') && source.includes("callCadSilent('fingerprint', { counts: true }, exec, timeoutMs, false)"))
+checkTrue('the worker counter LISP gives up before the host probe does', workerText.includes('$countsCode -TimeoutMs 4000'))
 checkTrue('panel renders the change summary chips',
   clientSource.includes('function deltaChips') && clientSource.includes('cadp-delta') && clientSource.includes('cadp-delta-zero'))
 checkTrue('the change summary stays neutral, never red/green',

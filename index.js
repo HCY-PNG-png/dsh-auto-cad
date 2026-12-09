@@ -1306,7 +1306,7 @@ function runWorkerOnce(op, args, signal, limitMs) {
   })
 }
 
-function runWorker(op, args, signal, hardTimeoutMs) {
+function runWorker(op, args, signal, hardTimeoutMs, countAsToolWork = true) {
   const limitMs = hardTimeoutMs ?? resolveHardTimeout(op, args)
   const host = probeHostEnvironment()
   if (!host.ok) {
@@ -1314,8 +1314,10 @@ function runWorker(op, args, signal, hardTimeoutMs) {
   }
   // Count real worker attempts: withTransactionGuard uses this to tell a
   // host-side argument/environment failure (drawing untouched, no rollback) from
-  // a failure that happened after the worker was already involved.
-  workerCallSeq += 1
+  // a failure that happened after the worker was already involved. The A2 count
+  // probes pass false: they are panel bookkeeping, not the tool's own work, and
+  // must not turn a write call that never reached the worker into a rollback.
+  if (countAsToolWork) workerCallSeq += 1
   return serialize(async () => {
     if (signal?.aborted) throw new Error('已取消')
     try {
@@ -1413,10 +1415,14 @@ async function callCad(op, args, exec, hardTimeoutMs) {
   const sampleDelta = panelDeltaSampling(op, args, exec)
   if (sampleDelta) enterPanelDeltaSampling(exec)
   try {
-    const before = sampleDelta ? await readPanelDeltaSummary(exec) : null
+    const beforeTimeout = sampleDelta ? panelDeltaProbeTimeout(op, started) : 0
+    const before = beforeTimeout > 0 ? await readPanelDeltaSummary(exec, beforeTimeout) : null
     try {
       const value = await runCadCall(op, args, exec, hardTimeoutMs, started)
-      const delta = before ? buildPanelDelta(before, await readPanelDeltaSummary(exec)) : null
+      // The after probe may only use what is left of the tool budget: a slow write
+      // must not be pushed past the Host timeout by the summary.
+      const afterTimeout = before ? panelDeltaProbeTimeout(op, started) : 0
+      const delta = afterTimeout > 0 ? buildPanelDelta(before, await readPanelDeltaSummary(exec, afterTimeout)) : null
       recordPanelOperation(op, args, true, Date.now() - started, value, null, exec, delta)
       return value
     } catch (failure) {
@@ -1429,8 +1435,8 @@ async function callCad(op, args, exec, hardTimeoutMs) {
 }
 
 /** Like callCad but leaves the panel timeline alone (used for cheap probes). */
-async function callCadSilent(op, args, exec, hardTimeoutMs) {
-  const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
+async function callCadSilent(op, args, exec, hardTimeoutMs, countAsToolWork = true) {
+  const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs, countAsToolWork)
   const value = { ok: true, ...(payload.data ?? {}) }
   mergeWorkerWarnings(value, payload)
   return value
@@ -3645,7 +3651,13 @@ function clearPanelPreflightLastForTask(task) {
 // cad_diff opens two drawings and the dump path behind `query count` took 60 s
 // on a 53k-entity drawing while these counters took 63 ms.
 const PANEL_DELTA_METRICS = ['entities', 'text', 'layers', 'blocks']
-const PANEL_DELTA_READ_TIMEOUT_MS = 20000
+// One probe may use at most this much time, and never more of the tool's budget
+// than is left: a successful write must not be pushed past the Host's tool
+// timeout by the summary that describes it. The worker's LISP inside the probe
+// gives up after 4 s so the worker (not the Host) reports the failure first.
+const PANEL_DELTA_READ_TIMEOUT_MS = 5000
+const PANEL_DELTA_PROBE_MIN_MS = 1500
+const PANEL_DELTA_BUDGET_RESERVE_MS = 1000
 // Ops whose arguments can also mean "read only": the action decides. A missing
 // action falls back to the tool's own default (all read-only defaults).
 const PANEL_DELTA_ACTION_RULES = {
@@ -3657,8 +3669,6 @@ const PANEL_DELTA_ACTION_RULES = {
   fonts: args => args?.fix === true,
   // `list` reads; bind/repair/pack change the drawing or its references.
   xref: args => ['bind', 'repair', 'pack'].includes(String(args?.action ?? 'list')),
-  // begin/commit touch no geometry; rollback restores whatever the edits removed.
-  transaction: args => String(args?.action ?? 'begin') === 'rollback',
 }
 const PANEL_DELTA_OPS = new Set([
   'draw', 'edit', 'clean', 'text', 'batch_attr', 'hatch', 'bom_apply', 'bom_table',
@@ -3683,6 +3693,13 @@ function panelDeltaSampling(op, args, exec) {
   if (typeof op !== 'string' || !PANEL_DELTA_OPS.has(op)) return false
   const routed = typeof args?.drawing === 'string' ? args.drawing.trim() : ''
   if (routed) return false
+  // A batch write edits DWG files (paths/drawings), not the active drawing the
+  // probe can see: two probes would only ever report "无变化".
+  if (Array.isArray(args?.paths) && args.paths.length > 0) return false
+  if (Array.isArray(args?.drawings) && args.drawings.length > 0) return false
+  // cad_command already names the read-only commands (ZOOM/REGEN...): nothing to
+  // measure, so the row must not pay for two probes.
+  if (args?.readOnly === true) return false
   if (args?.dryRun === true) return false
   if (exec?.suppressPanelRecord === true) return false
   if (exec?.readOnlyProbe === true) return false
@@ -3692,6 +3709,19 @@ function panelDeltaSampling(op, args, exec) {
   const rule = PANEL_DELTA_ACTION_RULES[op]
   if (!rule) return true
   try { return rule(args ?? {}) === true } catch { return false }
+}
+
+/**
+ * Timeout for one probe, or 0 when it must be skipped. The write call owns the
+ * tool's time budget (`toolBudgetMs` already keeps 10 s for the Host), so a probe
+ * may only use what is left of it minus a small reserve for recording the row.
+ */
+function panelDeltaProbeTimeout(op, started, now = Date.now()) {
+  const remaining = remainingToolBudgetMs(OP_TOOL_NAME[op] ?? null, started, now)
+  if (!Number.isFinite(remaining)) return PANEL_DELTA_READ_TIMEOUT_MS
+  const available = remaining - PANEL_DELTA_BUDGET_RESERVE_MS
+  if (available < PANEL_DELTA_PROBE_MIN_MS) return 0
+  return Math.min(PANEL_DELTA_READ_TIMEOUT_MS, available)
 }
 
 /** Mark the sampling window on the exec context (best effort, plain object). */
@@ -3731,11 +3761,13 @@ function panelDeltaSnapshot(value) {
 
 /**
  * Read one drawing summary (the active drawing — routed calls are never sampled).
- * A failure here must never fail the CAD call.
+ * A failure here must never fail the CAD call. The probe does not count as the
+ * tool's own worker work: it must not make a write tool look like it touched the
+ * worker when deciding whether to auto-rollback an open transaction.
  */
-async function readPanelDeltaSummary(exec) {
+async function readPanelDeltaSummary(exec, timeoutMs = PANEL_DELTA_READ_TIMEOUT_MS) {
   try {
-    const value = await callCadSilent('fingerprint', { counts: true }, exec, PANEL_DELTA_READ_TIMEOUT_MS)
+    const value = await callCadSilent('fingerprint', { counts: true }, exec, timeoutMs, false)
     return panelDeltaSnapshot(value)
   } catch {
     return null
@@ -3759,19 +3791,19 @@ function buildPanelDelta(before, after) {
   }
 }
 
-/** Keep only a well-formed delta when one is handed to the panel history. */
+/**
+ * Keep only a well-formed delta when one is handed to the panel history. The
+ * `change` block is always recomputed from the two readings: a record whose
+ * stored change disagrees with before/after (hand-edited state file, a future
+ * host) must not put a wrong number on the page.
+ */
 function normalizePanelDeltaRecord(delta) {
   if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return null
   const before = normalizePanelDeltaCounts(delta.before)
   const after = normalizePanelDeltaCounts(delta.after)
-  const rawChange = delta.change
-  if (!before || !after || !rawChange || typeof rawChange !== 'object') return null
+  if (!before || !after) return null
   const change = {}
-  for (const metric of PANEL_DELTA_METRICS) {
-    const value = rawChange[metric]
-    if (typeof value !== 'number' || !Number.isSafeInteger(value)) return null
-    change[metric] = value
-  }
+  for (const metric of PANEL_DELTA_METRICS) change[metric] = after[metric] - before[metric]
   return { before, after, change }
 }
 
@@ -15229,8 +15261,11 @@ export const __test = {
   buildPanelDelta,
   normalizePanelDeltaRecord,
   normalizePanelDeltaCounts,
+  panelDeltaProbeTimeout,
   panelDeltaMetrics: () => [...PANEL_DELTA_METRICS],
+  panelDeltaReadTimeoutMs: () => PANEL_DELTA_READ_TIMEOUT_MS,
   readPanelDeltaSummary,
+  workerCallSeqForTest: () => workerCallSeq,
   panelOperationsPayload,
   currentTask,
   // C2 panel environment health (pure builders; the AutoCAD probe itself needs

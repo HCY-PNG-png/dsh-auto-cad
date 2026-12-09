@@ -548,18 +548,24 @@ window.__ModuleLoader__.load({
         if (!Number.isFinite(change) || change === 0) continue
         const arrow = change > 0 ? '↑' : '↓'
         const amount = Math.abs(change)
+        const title = `${metric.label} ${delta.before[metric.key]} → ${delta.after[metric.key]}（${change > 0 ? '+' : ''}${change}）`
         chips.push({
           key: metric.key,
           label: `${metric.label} ${arrow}${amount}`,
-          title: `${metric.label} ${delta.before[metric.key]} → ${delta.after[metric.key]}（${change > 0 ? '+' : ''}${change}）`,
+          title,
+          // The visible chip only carries the delta; the value pair is in the
+          // tooltip, which a screen reader cannot open. Repeat it for them.
+          aria: title,
           zero: false,
         })
       }
       if (chips.length === 0) {
+        const title = '本次调用没有改变图元/文字/图层/块引用数量（改颜色、移动、改文字内容这类编辑不计入计数）'
         chips.push({
           key: 'zero',
           label: '无变化',
-          title: '本次调用没有改变图元/文字/图层/块引用数量（改颜色、移动、改文字内容这类编辑不计入计数）',
+          title,
+          aria: `无变化：${title}`,
           zero: true,
         })
       }
@@ -2282,6 +2288,7 @@ window.__ModuleLoader__.load({
             key: chip.key,
             className: chip.zero ? 'cadp-delta cadp-delta-zero' : 'cadp-delta',
             title: chip.title,
+            'aria-label': chip.aria,
           }, chip.label)),
           h('span', { className: 'cadp-row-summary', title: operation.summary }, operation.summary)),
         h('div', { className: 'cadp-row-end' },

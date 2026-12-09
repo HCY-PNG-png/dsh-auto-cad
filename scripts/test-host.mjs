@@ -3770,7 +3770,6 @@ try {
       ['dim', { action: 'text' }], ['dim', { action: 'update' }],
       ['standard', { action: 'apply' }], ['fonts', { fix: true }],
       ['xref', { action: 'bind' }], ['xref', { action: 'pack' }],
-      ['transaction', { action: 'rollback' }],
     ]
     for (const [op, args] of sampledOps) {
       check(`A2 变更摘要: sampled ${op} ${String(args.action ?? '')}`.trim(), __test.panelDeltaSampling(op, args, exec), true)
@@ -3785,7 +3784,14 @@ try {
       ['layer', { action: 'list' }], ['layer', {}], ['dim', { action: 'list' }], ['dim', {}],
       ['standard', { action: 'check' }], ['standard', {}], ['fonts', {}], ['fonts', { fix: false }],
       ['xref', { action: 'list' }], ['xref', {}],
+      // cad_transaction commit/rollback always pass `drawing: tx.document`, so the
+      // routed guard excludes the whole op: rollback can never be sampled.
       ['transaction', { action: 'begin' }], ['transaction', {}], ['transaction', { action: 'commit' }],
+      ['transaction', { action: 'rollback' }], ['transaction', { action: 'rollback', drawing: 'a.dwg' }],
+      // A read-only cad_command is already known to change nothing.
+      ['command', { commands: ['_.ZOOM _E'], readOnly: true }],
+      // Batch writes edit DWG files, not the active drawing the probe can see.
+      ['text', { paths: ['a.dwg'] }], ['text', { drawings: ['a.dwg'] }], ['batch_attr', { drawings: ['a.dwg'] }],
       // A dry run changes nothing, so there is nothing to measure.
       ['clean', { dryRun: true }], ['text', { dryRun: true }], ['batch_attr', { dryRun: true }],
       // An unknown op is never sampled (the panel timeline only knows cad_* ops).
@@ -3817,6 +3823,18 @@ try {
 
     // ---- Metrics: exactly the four documented counters, in a stable order.
     check('A2 变更摘要: four counters are advertised', __test.panelDeltaMetrics().join(','), 'entities,text,layers,blocks')
+
+    // ---- Probe budget: the probe may only use what is left of the tool budget,
+    // so a slow write can never be pushed past the Host tool timeout by its own
+    // summary. cad_draw's tool budget is 180 s - 10 s = 170 s.
+    const probeTimeoutMs = __test.panelDeltaReadTimeoutMs()
+    check('A2 变更摘要: a probe has a hard 5 s cap', probeTimeoutMs, 5000)
+    const probeNow = Date.now()
+    check('A2 变更摘要: a fresh call gets the full probe cap', __test.panelDeltaProbeTimeout('draw', probeNow, probeNow), 5000)
+    check('A2 变更摘要: a probe near the budget end is shortened', __test.panelDeltaProbeTimeout('draw', probeNow - 165500, probeNow), 3500)
+    check('A2 变更摘要: a spent budget skips the probe', __test.panelDeltaProbeTimeout('draw', probeNow - 168500, probeNow), 0)
+    check('A2 变更摘要: an overrun budget skips the after probe', __test.panelDeltaProbeTimeout('draw', probeNow - 200000, probeNow), 0)
+    check('A2 变更摘要: an unknown tool keeps the plain cap', __test.panelDeltaProbeTimeout('nope', probeNow - 200000, probeNow), 5000)
 
     // ---- Snapshot normalization: a worker answer becomes {key, counts} or null.
     const snapValue = { ok: true, name: 'Test.DWG', path: 'C:\\A\\test.dwg', counts: { entities: 10, text: 2, layers: 3, blocks: 1 } }
@@ -3852,11 +3870,17 @@ try {
     // ---- Record normalization: the delta that may enter the panel history.
     check('A2 变更摘要: a well-formed record is kept', JSON.stringify(__test.normalizePanelDeltaRecord(delta)), JSON.stringify(delta))
     check('A2 变更摘要: a malformed before is dropped', __test.normalizePanelDeltaRecord({ ...delta, before: { entities: 'x' } }), null)
-    check('A2 变更摘要: a malformed change is dropped', __test.normalizePanelDeltaRecord({ ...delta, change: { entities: 1.5 } }), null)
-    check('A2 变更摘要: a missing change is dropped', __test.normalizePanelDeltaRecord({ before: delta.before, after: delta.after }), null)
+    check('A2 变更摘要: a partial before is dropped', __test.normalizePanelDeltaRecord({ ...delta, before: { entities: 1 } }), null)
     check('A2 变更摘要: a null record stays null', __test.normalizePanelDeltaRecord(null), null)
     check('A2 变更摘要: an array is not a delta record', __test.normalizePanelDeltaRecord([delta]), null)
     check('A2 变更摘要: negative change values are allowed', __test.normalizePanelDeltaRecord(delta)?.change.entities, -2)
+    // The change block is always recomputed from the two readings, so a record
+    // whose stored change disagrees (hand-edited state file) cannot reach the page.
+    const tamperedDelta = __test.normalizePanelDeltaRecord({ ...delta, change: { entities: 99, text: 99, layers: 99, blocks: 99 } })
+    check('A2 变更摘要: a tampered change is recomputed', JSON.stringify(tamperedDelta.change), JSON.stringify({ entities: -2, text: 1, layers: 0, blocks: -1 }))
+    const changeOnlyDelta = __test.normalizePanelDeltaRecord({ before: delta.before, after: delta.after })
+    check('A2 变更摘要: a missing change is recomputed', JSON.stringify(changeOnlyDelta.change), JSON.stringify({ entities: -2, text: 1, layers: 0, blocks: -1 }))
+    check('A2 变更摘要: a malformed change is overwritten', JSON.stringify(__test.normalizePanelDeltaRecord({ ...delta, change: 'junk' }).change), JSON.stringify({ entities: -2, text: 1, layers: 0, blocks: -1 }))
 
     // ---- /panel operations slice: args stripped, delta re-validated, capped.
     const recordWithDelta = { id: 'a2-1', tool: 'cad_edit', ok: true, ms: 100, delta, args: { secret: true }, rerunable: true }

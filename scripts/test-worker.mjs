@@ -251,6 +251,28 @@ async function main() {
   const fingerprintCheap = await request('fingerprint', {})
   assert(fingerprintCheap.counts === undefined || fingerprintCheap.counts === null, 'fingerprint without counts must not pay for the counters')
   assert(fingerprintCheap.modelSpaceCount >= 2 && typeof fingerprintCheap.dbmod === 'number', 'plain fingerprint shape regressed')
+  // A block reference must move `blocks`, while the block DEFINITION's own line
+  // (not in any space) must not move `entities`: that is exactly the rule the panel
+  // reports, and the only place these counters are checked against real AutoCAD.
+  // ENTITY fixtures are easier to get wrong than they look (one missing paren is a
+  // "malformed list" from AutoCAD), so the balance guard runs first.
+  const blockCode = [
+    '(progn',
+    '  (entmakex (list (quote (0 . "BLOCK")) (quote (2 . "A2BLK")) (quote (70 . 0)) (quote (10 0.0 0.0 0.0))))',
+    '  (entmakex (list (quote (0 . "LINE")) (quote (8 . "0")) (quote (10 0.0 0.0 0.0)) (quote (11 5.0 5.0 0.0))))',
+    '  (entmakex (list (quote (0 . "ENDBLK")) (quote (8 . "0")) (quote (100 . "AcDbEntity")) (quote (100 . "AcDbBlockEnd"))))',
+    '  (if (entmakex (list (quote (0 . "INSERT")) (quote (2 . "A2BLK")) (quote (10 30.0 30.0 0.0)))) "OK" "FAIL"))',
+  ].join('\n')
+  assertLispBalanced('A2 block fixture', blockCode)
+  const blockCreated = await request('lisp', { code: blockCode }, 60000)
+  assert(String(blockCreated.result ?? '').includes('OK'), `could not create the block reference: ${JSON.stringify(blockCreated.result)}`)
+  const countsWithBlock = await request('fingerprint', { counts: true })
+  assert(countsWithBlock.counts.blocks >= 1, `fingerprint blocks ${countsWithBlock.counts.blocks} should count the inserted block reference`)
+  assert(
+    countsWithBlock.counts.entities === countsSummary.counts.entities + 1,
+    `fingerprint entities ${countsWithBlock.counts.entities} expected ${countsSummary.counts.entities} + 1 (the INSERT only, not the block definition's line)`,
+  )
+  assert(countsWithBlock.counts.text === countsSummary.counts.text, 'creating a block must not change the text counter')
   const review = await request('review', { layout: 'Model' })
   const reviewedEntities = Array.isArray(review.entities)
     ? review.entities.length

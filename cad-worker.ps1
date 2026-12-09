@@ -3074,7 +3074,10 @@ function Op-Fingerprint($app, $a) {
     "|" (itoa (dsh-sum-table "LAYER"))
     "|" (itoa (dsh-sum-count (quote ((0 . "INSERT")))))))
 '@
-        $invoke = Invoke-LispCode -Document $doc -Code $countsCode -TimeoutMs 10000
+        # 4 s: shorter than the host's probe timeout (5 s) so a huge drawing is
+        # reported by the worker as a clean error instead of leaving a LISP
+        # running after the host gave up on the request.
+        $invoke = Invoke-LispCode -Document $doc -Code $countsCode -TimeoutMs 4000
         $raw = ([string]$invoke.result).Trim()
         $parts = $raw.Split('|')
         if ($parts.Count -ne 4) { throw ('fingerprint counts: unexpected LISP result: ' + $raw) }
