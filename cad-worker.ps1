@@ -6531,9 +6531,12 @@ function Op-BatchPlot {
     }
 
     $requests = New-Object System.Collections.Generic.List[object]
+    # An EMPTY array for one of the two inputs is not an error: callers (and the
+    # host's cad_package) legitimately name only one side. The input contract is
+    # enforced at the tool entry (where an explicitly empty user array is rejected);
+    # here the final check below catches "nothing at all was provided".
     if ($null -ne $a.drawings) {
         $drawingValues = @($a.drawings)
-        if ($drawingValues.Count -eq 0) { throw 'drawings was empty; pass the names of open drawings, or omit it and pass paths' }
         foreach ($value in $drawingValues) {
             $name = ([string]$value).Trim()
             if ($name) { $requests.Add([ordered]@{ Kind = 'drawing'; Name = $name; Path = $null }) }
@@ -6541,7 +6544,6 @@ function Op-BatchPlot {
     }
     if ($null -ne $a.paths) {
         $pathValues = @($a.paths)
-        if ($pathValues.Count -eq 0) { throw 'paths was empty; pass DWG file paths, or omit it and pass drawings' }
         foreach ($value in $pathValues) {
             $name = ([string]$value).Trim()
             if ($name) { $requests.Add([ordered]@{ Kind = 'path'; Name = $name; Path = $name }) }

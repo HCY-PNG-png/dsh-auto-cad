@@ -126,7 +126,7 @@ Full parameters, examples and notes: **[docs/guide.md](docs/guide.md)**; all kno
 
 ## Panel
 
-The DSH Plugins page includes a panel showing a red/amber/green environment health bar, the current task, recent plots (embedded PDF preview; the title row can search drawing names/tasks), long-task progress and cancel, one-click rerun of common commands, **one-click version-snapshot rollback** (preview first, then confirm), and call statistics (failure rate / P50 / P95 / top error codes / 7-day trend).
+The DSH Plugins page includes a panel showing a red/amber/green environment health bar, the current task, recent plots (embedded PDF preview; the title row can search drawing names/tasks), a **deliverables file tree** (files under the current task's `交付/`, with inline PDF/image preview and one-click download for every file; `中间/` is folded by default), **one-click packaging** (bundles the top-level DWGs under `交付/` with a PDF, manifest and ZIP), long-task progress and cancel, one-click rerun of common commands, **one-click version-snapshot rollback** (preview first, then confirm), and call statistics (failure rate / P50 / P95 / top error codes / 7-day trend).
 Failed rows carry structured error codes (for example `BACKUP_FAILED`, `FILE_LOCKED`, `AUTOCAD_BUSY`), and "Export diagnostics" in the top-right downloads a JSON with environment, worker and recent-error details.
 After editing `client.js`, refresh the page (`Ctrl+R`) or reload the plugin to see the new UI.
 

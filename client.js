@@ -21,6 +21,9 @@ window.__ModuleLoader__.load({
     // route in the /panel payload (`snapshots.restoreEndpoint`); the constant is
     // the fallback for a stale payload.
     const SNAPSHOT_RESTORE_ENDPOINT = '/dsh-auto-cad/snapshot-restore'
+    // B3: one-click package of the current task; the host advertises the route in
+    // `deliverables.packageEndpoint` (constant = fallback for a stale payload).
+    const PACKAGE_TASK_ENDPOINT = '/dsh-auto-cad/package-task'
 
     // ---------------------------------------------------------- panel token
     // K2: the host mints a random token per plugin load and returns it in the
@@ -74,6 +77,9 @@ window.__ModuleLoader__.load({
       preview: '预览 PNG',
       batch: '批量出图 PDF',
       pdf: '单张 PDF',
+      // B1: deliverables are opened through the same preview dialog; the label
+      // tells the user this is a task file rather than a recorded plot.
+      deliverable: '交付文件',
     }
 
     // C2: health item status labels shown in the expanded bar.
@@ -269,6 +275,38 @@ window.__ModuleLoader__.load({
 .cadp-snap-restore[disabled]{opacity:.55;cursor:default}
 .cadp-snap-restore[disabled]:hover{background:transparent}
 .cadp-snap-note{margin:9px 0 11px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+/* Deliverable tree (B1): current task 交付/ plus the folded 中间/ list. One row
+   per file with a type badge, name/meta and preview/download actions; a file that
+   disappeared after the last poll shows its error on the row, not as a page error. */
+.cadp-dl-head-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.cadp-dl-note{margin:0 0 9px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-dl{margin-top:10px;padding:2px 13px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-1,#fff)}
+.cadp-dl-group{padding:3px 0}
+.cadp-dl-group + .cadp-dl-group{border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-dl-group-head{display:flex;align-items:baseline;gap:8px;padding:6px 0 2px;min-width:0}
+.cadp-dl-folder{min-width:0;font-size:11px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-dl-folder-root{font-weight:600;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-dl-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:9px;align-items:center;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-dl-row:last-child{border-bottom:0}
+.cadp-dl-badge{display:inline-flex;align-items:center;justify-content:center;min-width:34px;height:22px;padding:0 5px;border-radius:5px;font-size:9px;font-weight:700;letter-spacing:.02em;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);flex:0 0 auto}
+.cadp-dl-badge-pdf{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-dl-badge-image{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 8%,transparent)}
+.cadp-dl-badge-dwg,.cadp-dl-badge-dxf{color:var(--dsw-alias-state-business-primary,#2563eb);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2563eb) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2563eb) 8%,transparent)}
+.cadp-dl-badge-zip{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 8%,transparent)}
+.cadp-dl-badge-table{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 30%,transparent)}
+.cadp-dl-main{min-width:0}
+.cadp-dl-name{display:block;min-width:0;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cadp-dl-meta{margin-top:1px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-dl-error{margin-top:2px;font-size:11px;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
+.cadp-dl-row-error{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 5%,transparent)}
+.cadp-dl-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.cadp-dl-btn{appearance:none;-webkit-appearance:none;padding:3px 9px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;line-height:1.4;cursor:pointer;transition:background .15s ease,border-color .15s ease,opacity .15s ease}
+.cadp-dl-btn:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2,#d1d5db))}
+.cadp-dl-btn:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-dl-btn[disabled]{opacity:.55;cursor:default}
+.cadp-dl-toggle{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;gap:6px;margin-top:10px;padding:4px 10px;border-radius:999px;border:1px dashed var(--dsw-alias-border-l2,#d1d5db);background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font:inherit;font-size:11px;line-height:1.5;cursor:pointer;transition:background .15s ease,color .15s ease}
+.cadp-dl-toggle:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-dl-toggle:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:28px;background:rgba(6,9,20,.62);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
 .cadp-dialog{display:flex;flex-direction:column;width:min(1120px,94vw);max-height:90vh;border-radius:14px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2,var(--dsw-alias-border-l1,#e5e7eb));background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#fff));color:var(--dsw-alias-label-primary,#111827);box-shadow:0 28px 70px rgba(3,7,18,.5)}
 .cadp-dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
@@ -439,8 +477,64 @@ window.__ModuleLoader__.load({
 
     // Resource URLs go through `withPanelToken`: <img src> and download links
     // cannot carry the token header, so the host accepts the query parameter.
-    function fileUrl(id) {
-      return withPanelToken(`${FILE_ENDPOINT}?id=${encodeURIComponent(id)}`)
+    // A plot is addressed by its record id (`?id=`) and a task deliverable by its
+    // panel file id (`?file=d:…` / `t:…`); the host validates both.
+    function isDeliverableTarget(target) {
+      return Boolean(target && typeof target === 'object' && target.deliverable === true)
+    }
+
+    function fileUrl(target) {
+      const id = typeof target === 'string' ? target : String(target?.id ?? '')
+      const query = isDeliverableTarget(target) ? `file=${encodeURIComponent(id)}` : `id=${encodeURIComponent(id)}`
+      return withPanelToken(`${FILE_ENDPOINT}?${query}`)
+    }
+
+    function deliverableProbeUrl(id) {
+      return withPanelToken(`${FILE_ENDPOINT}?file=${encodeURIComponent(id)}&probe=1`)
+    }
+
+    function deliverableDownloadUrl(id) {
+      return withPanelToken(`${FILE_ENDPOINT}?file=${encodeURIComponent(id)}&download=1`)
+    }
+
+    // One probe round-trip for a deliverable row. Kept as a pure-ish helper (the
+    // fetch function is injected) so the success/404/403/500 branches and the
+    // "task switched" check can be covered offline. The host's 404 codes matter:
+    // FILE_NOT_FOUND means the file is gone, PANEL_TASK_* means the panel's task
+    // changed under the row — the two must not be reported with the same text.
+    async function fetchDeliverableProbe(id, fetchImpl, expectedTask, expectedWorkspaceToken) {
+      const response = await fetchImpl(deliverableProbeUrl(id), { cache: 'no-store', credentials: 'same-origin' })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        if (response.status === 404) {
+          const code = typeof payload?.code === 'string' ? payload.code : ''
+          const taskChanged = code === 'PANEL_TASK_UNKNOWN' || code === 'PANEL_WORKSPACE_AMBIGUOUS' || code === 'PANEL_WORKSPACE_UNKNOWN'
+          return {
+            ok: false,
+            message: taskChanged
+              ? '面板的当前任务已经变化（或无法定位工作区），请刷新面板后重试'
+              : '文件已不存在（可能已被删除或移动），刷新面板后会自动移除这一行',
+          }
+        }
+        return { ok: false, message: panelHttpError(response, payload, '读取文件失败') }
+      }
+      if (deliverableTaskMismatch(payload, expectedTask)) {
+        return {
+          ok: false,
+          message: '面板里的当前任务已经切换，这个文件可能属于旧任务；为免下载错文件已阻止，请刷新面板后重试',
+        }
+      }
+      // Same task name can exist in another workspace; the opaque token proves the
+      // probe resolved the workspace the panel was showing.
+      const expectedToken = typeof expectedWorkspaceToken === 'string' ? expectedWorkspaceToken : ''
+      const actualToken = typeof payload?.workspaceToken === 'string' ? payload.workspaceToken : ''
+      if (expectedToken && actualToken && actualToken !== expectedToken) {
+        return {
+          ok: false,
+          message: '面板里的当前任务/工作区已经切换，这个文件可能属于别的项目；为免下载错文件已阻止，请刷新面板后重试',
+        }
+      }
+      return { ok: true, payload }
     }
 
     // The host regenerates the current-drawing preview in the background, so a
@@ -460,9 +554,175 @@ window.__ModuleLoader__.load({
     }
 
     // PDF pages are rasterized by the host (WinRT) and cached per page/width;
-    // the URL is stable for a given file mtime, so <img> caching is safe.
-    function pdfPageUrl(id, page, width) {
-      return withPanelToken(`${PDF_PREVIEW_ENDPOINT}?id=${encodeURIComponent(id)}&page=${encodeURIComponent(page)}&width=${encodeURIComponent(width)}`)
+    // the URL is stable for a given file mtime, so <img> caching is safe. A
+    // deliverable carries the page count from its probe: pass it through so the
+    // host does not have to re-open the PDF on every page turn.
+    function pdfPageUrl(target, page, width) {
+      const id = typeof target === 'string' ? target : String(target?.id ?? '')
+      const deliverable = isDeliverableTarget(target)
+      const query = deliverable ? `file=${encodeURIComponent(id)}` : `id=${encodeURIComponent(id)}`
+      const pages = deliverable && Number.isFinite(Number(target?.pages)) && Number(target.pages) > 0
+        ? `&pages=${encodeURIComponent(Number(target.pages))}`
+        : ''
+      return withPanelToken(`${PDF_PREVIEW_ENDPOINT}?${query}&page=${encodeURIComponent(page)}&width=${encodeURIComponent(width)}${pages}`)
+    }
+
+    // B1: the 交付/中间 file tree. The host decides what is listed; the page only
+    // formats rows and turns one deliverable into the shared preview dialog's
+    // "plot-like" shape (kind/bytes/at/pages are read by plotMeta and the viewer).
+    const DELIVERABLE_KINDS = new Set(['pdf', 'image', 'dwg', 'dxf', 'zip', 'table', 'text'])
+
+    function deliverableKindValue(file) {
+      const kind = typeof file?.kind === 'string' ? file.kind : ''
+      return DELIVERABLE_KINDS.has(kind) ? kind : 'other'
+    }
+
+    function deliverableBadgeText(file) {
+      const ext = typeof file?.ext === 'string' && file.ext ? file.ext.replace(/^\./, '') : ''
+      const fallback = typeof file?.name === 'string' && file.name.includes('.') ? file.name.split('.').pop() : ''
+      const text = String(ext || fallback || 'file').toUpperCase()
+      const characters = Array.from(text)
+      return characters.length > 4 ? characters.slice(0, 4).join('') : text
+    }
+
+    function deliverableMeta(file) {
+      const meta = []
+      if (Number.isFinite(Number(file?.size)) && Number(file.size) > 0) meta.push(formatBytes(Number(file.size)))
+      if (file?.mtime) {
+        const text = formatTime(file.mtime)
+        if (text) meta.push(text)
+      }
+      return meta
+    }
+
+    function groupDeliverableFiles(files) {
+      const groups = []
+      const byDir = new Map()
+      for (const file of files) {
+        const dir = typeof file?.dir === 'string' ? file.dir : ''
+        let group = byDir.get(dir)
+        if (!group) {
+          group = { dir, files: [] }
+          byDir.set(dir, group)
+          groups.push(group)
+        }
+        group.files.push(file)
+      }
+      return groups
+    }
+
+    // A panel row can outlive the task it was rendered for: the panel history is
+    // shared by sessions and /panel is polled, so another session may switch the
+    // current task between the poll and the click. The host resolves ids against
+    // the CURRENT recorded task, so compare the probe's task with the payload's to
+    // avoid silently downloading a same-named file from the new task.
+    function deliverableTaskMismatch(payload, expectedTask) {
+      const task = typeof payload?.task === 'string' ? payload.task : ''
+      const expected = typeof expectedTask === 'string' ? expectedTask : ''
+      return Boolean(task && expected && task !== expected)
+    }
+
+    // Warning banners use the `⚠ ` prefix; keep the predicate in one place so a
+    // future copy change cannot silently downgrade a warning to a normal banner.
+    function isWarningNotice(text) {
+      return String(text ?? '').startsWith('⚠ ')
+    }
+
+    /**
+     * Why the one-click package button cannot run right now ('' = can run).
+     * Only the task the panel is showing is packaged; a missing task/route keeps
+     * the button hidden via `canPackage`. Pure so the offline suite can assert the
+     * whole mutual-exclusion matrix.
+     */
+    function packageTaskBlockReason(data, flags = {}) {
+      const current = data && data.deliverables && typeof data.deliverables === 'object'
+        ? data.deliverables
+        : null
+      const task = current && typeof current.task === 'string' ? current.task : ''
+      if (!task) return '没有可打包的当前任务：先在会话里调用一次 cad_* 工具或 cad_workspace {action:"begin"}。'
+      if (current && current.packageAvailable === false) {
+        return current.packageDisabledReason || '当前任务的工作区无法确认，暂不能打包；请刷新面板或重载插件后再试。'
+      }
+      if (current && current.packageBusy === true) return '已有打包任务在进行中，等它完成后再试。'
+      if (flags.activeJob === true) return '有长任务进行中，等它完成后再打包交付'
+      if (flags.toolActive === true) return '有 CAD 操作正在执行（多步工具/回滚），等它结束后再打包交付'
+      if (flags.deletingTask === true) return '正在删除任务，等删除完成后再打包交付'
+      if (flags.rerunning === true) return '有重跑请求进行中，等它完成后再打包交付'
+      if (flags.restoringSnapshot === true) return '正在处理快照请求，等它完成后再打包交付'
+      if (flags.reloading === true) return '正在重载插件，等它完成后刷新页面再打包交付'
+      return ''
+    }
+
+    /**
+     * One POST for the package button. Kept injectable (`fetchImpl`) so the offline
+     * suite asserts the request body/endpoint and the error text without a host.
+     */
+    async function requestPackageTask(endpoint, task, workspaceToken, fetchImpl) {
+      const token = typeof workspaceToken === 'string' ? workspaceToken : ''
+      const response = await fetchImpl(endpoint, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        // The page only confirms WHICH task/workspace it is showing; sources and
+        // options are the host's decision.
+        body: JSON.stringify(token ? { task, workspaceToken: token } : { task }),
+      })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        return {
+          ok: false,
+          message: panelHttpError(response, payload,
+            response.status === 404 ? '当前插件版本不支持一键打包' : '打包失败'),
+        }
+      }
+      return { ok: true, payload }
+    }
+
+    // Human summary of one package-task result for the notice line.
+    function packageResultText(payload) {
+      const value = payload && typeof payload === 'object' ? payload : {}
+      const folderName = typeof value.folderName === 'string' && value.folderName
+        ? value.folderName
+        : (typeof value.zip?.name === 'string' ? value.zip.name.replace(/\.zip$/i, '') : '交付包')
+      const parts = []
+      if (value.pdf) {
+        const pages = Number(value.pdf.pages)
+        parts.push(Number.isFinite(pages) && pages > 0 ? `PDF ${pages} 页` : 'PDF')
+      }
+      const counts = value.counts && typeof value.counts === 'object' ? value.counts : {}
+      if (Number(counts.dwg) > 0) parts.push(`DWG ${Number(counts.dwg)}`)
+      if (Number(counts.dxf) > 0) parts.push(`DXF ${Number(counts.dxf)}`)
+      if (value.zip) parts.push(Number(value.zip.files) > 0 ? `ZIP ${Number(value.zip.files)} 个文件` : 'ZIP')
+      const failures = Array.isArray(value.failures)
+        ? value.failures.map(item => String(item?.error ?? '').trim()).filter(Boolean)
+        : []
+      const sources = Array.isArray(value.sources) ? value.sources.filter(item => typeof item === 'string' && item) : []
+      const sourceText = value.sourceKind === 'active-drawing'
+        ? `已用当前图纸${sources.length > 0 ? `「${sources[0]}」` : ''}生成交付包`
+        : `已生成交付包`
+      const base = `${sourceText}「${folderName}」${parts.length > 0 ? `：${parts.join(' · ')}` : ''}`
+      const failureText = failures.length > 0
+        ? `；部分阶段失败：${failures.slice(0, 2).join('；')}${failures.length > 2 ? ` 等 ${failures.length} 项` : ''}`
+        : ''
+      return `${failures.length > 0 ? '⚠ ' : ''}${base}${failureText}；面板正在刷新交付文件树，可在下方下载。`
+    }
+
+    function deliverablePreviewTarget(file, probe) {
+      const size = Number(probe?.size)
+      const pages = Number(probe?.pages)
+      return {
+        id: file.id,
+        name: typeof probe?.name === 'string' && probe.name ? probe.name : file.name,
+        kind: 'deliverable',
+        deliverable: true,
+        thumbnail: file.preview === 'image',
+        bytes: Number.isFinite(size) ? size : (Number.isFinite(Number(file.size)) ? Number(file.size) : null),
+        at: typeof probe?.mtime === 'string' && probe.mtime ? probe.mtime : (file.mtime ?? null),
+        pages: Number.isFinite(pages) && pages > 0 ? pages : (Number.isFinite(Number(file.pages)) && Number(file.pages) > 0 ? Number(file.pages) : null),
+        dir: typeof file.dir === 'string' ? file.dir : '',
+        task: typeof file.task === 'string' ? file.task : null,
+      }
     }
 
     function plotMeta(plot) {
@@ -470,7 +730,8 @@ window.__ModuleLoader__.load({
       if (plot.width && plot.height) meta.push(`${plot.width}×${plot.height}`)
       if (plot.pages) meta.push(`${plot.pages} 页`)
       if (plot.bytes) meta.push(formatBytes(plot.bytes))
-      if (plot.layout) meta.push(plot.layout)
+      if (plot.layout && !plot.deliverable) meta.push(plot.layout)
+      if (plot.deliverable && plot.dir) meta.push(`目录 ${plot.dir}`)
       if (plot.cover) meta.push(`含封面/目录（${plot.frontPages ?? 2} 页前置）`)
       if (plot.task) meta.push(`任务 ${plot.task}`)
       return meta
@@ -541,6 +802,14 @@ window.__ModuleLoader__.load({
       // Last failed preview/confirm with a host error code; CadPanel closes the
       // confirm bar when the token went stale so the user cannot retry a dead plan.
       const [restoreFailure, setRestoreFailure] = React.useState(null)
+      // B1 deliverable tree: the row whose probe/download is in flight and the
+      // last per-row failure ({id, message}). A missing file is reported inline
+      // on that row (a plain download link cannot report a 404).
+      const [deliverableBusy, setDeliverableBusy] = React.useState(null)
+      const [deliverableError, setDeliverableError] = React.useState(null)
+      // B3: one-click package run in flight (the host also exposes packageBusy so
+      // a second tab sees the same disabled state on its next poll).
+      const [packaging, setPackaging] = React.useState(false)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -555,6 +824,9 @@ window.__ModuleLoader__.load({
       // One snapshot rollback at a time. The host enforces this too (409), but a
       // double click before the next render must not fire two confirm requests.
       const snapshotRestoreBusy = React.useRef(false)
+      // One deliverable probe/download at a time (same reason as above).
+      const deliverableBusyRef = React.useRef(false)
+      const packageBusyRef = React.useRef(false)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -581,6 +853,23 @@ window.__ModuleLoader__.load({
           setData(payload)
           setError('')
           setRefreshedAt(new Date())
+          // A stale inline deliverable error must not outlive its row: clear it
+          // when the refreshed payload no longer lists that id, or lists it with a
+          // different mtime (the file was re-created under the same name).
+          try {
+            const fresh = payload?.deliverables
+            const listed = [
+              ...(Array.isArray(fresh?.files) ? fresh.files : []),
+              ...(Array.isArray(fresh?.testFiles) ? fresh.testFiles : []),
+            ]
+            setDeliverableError(current => {
+              if (!current) return current
+              const row = listed.find(item => item && item.id === current.id)
+              if (!row) return null
+              if (current.mtime && typeof row.mtime === 'string' && row.mtime !== current.mtime) return null
+              return current
+            })
+          } catch { /* the error is advisory only */ }
           if (isManual) {
             setFlash(true)
             if (flashTimer.current) window.clearTimeout(flashTimer.current)
@@ -767,6 +1056,10 @@ window.__ModuleLoader__.load({
           setNotice('正在处理快照请求（预演/回滚），等它完成后再重跑')
           return
         }
+        if (packaging) {
+          setNotice('正在打包当前任务，等它完成后再重跑')
+          return
+        }
         rerunBusy.current = true
         setRerunning(operationId)
         try {
@@ -798,7 +1091,7 @@ window.__ModuleLoader__.load({
           rerunBusy.current = false
           setRerunning(null)
         }
-      }, [data, load])
+      }, [data, load, packaging])
 
       // Delete a task from the panel history. `deleteFiles` also removes the
       // task folder under CAD输出/<task>; the host enforces the path boundary.
@@ -819,6 +1112,10 @@ window.__ModuleLoader__.load({
         }
         if (snapshotRestoreBusy.current) {
           setNotice('正在处理快照请求（预演/回滚），等它完成后再删除任务')
+          return null
+        }
+        if (packaging) {
+          setNotice('正在打包当前任务（会写入 交付/），等它完成后再删除任务')
           return null
         }
         taskDeleteBusy.current = true
@@ -875,7 +1172,7 @@ window.__ModuleLoader__.load({
           taskDeleteBusy.current = false
           setDeletingTask(null)
         }
-      }, [data, load])
+      }, [data, load, packaging])
 
       // A1: roll a snapshot back. `dryRun !== false` only asks the host for the
       // plan + planToken (no file is touched); the confirm bar then calls again
@@ -902,6 +1199,10 @@ window.__ModuleLoader__.load({
         }
         if (data?.snapshots?.toolActive === true) {
           setNotice('有工具正在执行，等它结束后再回滚快照')
+          return null
+        }
+        if (packaging) {
+          setNotice('正在打包当前任务（会写入 交付/），等它完成后再回滚快照')
           return null
         }
         const endpoint = typeof data?.snapshots?.restoreEndpoint === 'string' && data.snapshots.restoreEndpoint
@@ -962,7 +1263,109 @@ window.__ModuleLoader__.load({
           setRestoringSnapshot('')
           setRestorePhase(null)
         }
-      }, [data, load])
+      }, [data, load, packaging])
+
+      // B1: one round-trip for a deliverable row. `mode === 'preview'` only
+      // probes the file (and returns the host's name/size/mtime/pages); a
+      // download probes first as well, then triggers a token-carrying <a>
+      // download. The probe is what turns a file deleted after the last poll into
+      // an inline row error instead of a blank page / silent no-op.
+      const probeDeliverable = React.useCallback(async (file, mode) => {
+        const id = typeof file?.id === 'string' ? file.id : ''
+        if (!id) return null
+        if (deliverableBusyRef.current) return null
+        const preview = mode === 'preview'
+        const expectedTask = data && data.deliverables && typeof data.deliverables.task === 'string'
+          ? data.deliverables.task
+          : ''
+        deliverableBusyRef.current = true
+        setDeliverableBusy({ id, mode: preview ? 'preview' : 'download' })
+        setDeliverableError(null)
+        const expectedWorkspaceToken = data && data.deliverables && typeof data.deliverables.workspaceToken === 'string'
+          ? data.deliverables.workspaceToken
+          : ''
+        try {
+          const result = await fetchDeliverableProbe(id, panelFetch, expectedTask, expectedWorkspaceToken)
+          if (!result.ok) {
+            throw new Error(result.message)
+          }
+          const payload = result.payload
+          if (!preview) {
+            const anchor = document.createElement('a')
+            anchor.href = deliverableDownloadUrl(id)
+            anchor.download = typeof payload?.name === 'string' && payload.name
+              ? payload.name
+              : (typeof file?.name === 'string' && file.name ? file.name : 'download')
+            anchor.rel = 'noreferrer'
+            document.body.appendChild(anchor)
+            anchor.click()
+            anchor.remove()
+            setNotice(`已开始下载：${anchor.download}`)
+          }
+          return payload
+        } catch (probeError) {
+          setDeliverableError({
+            id,
+            // Keep the file's mtime so a re-created same-named file can clear a
+            // stale "file no longer exists" error on the next refresh.
+            mtime: typeof file?.mtime === 'string' ? file.mtime : '',
+            message: String(probeError?.message || '读取文件失败'),
+          })
+          return null
+        } finally {
+          deliverableBusyRef.current = false
+          setDeliverableBusy(null)
+        }
+      }, [data])
+
+      // B3: package the current task from the panel. The page sends only the task
+      // it is showing; the host resolves the DWG sources, runs cad_package with
+      // `forceTask` and writes into that task's 交付/. Failures stay in the notice
+      // (the tree refresh afterwards shows whatever was actually produced).
+      const packageTask = React.useCallback(async () => {
+        if (packageBusyRef.current) return null
+        const current = data && data.deliverables && typeof data.deliverables === 'object'
+          ? data.deliverables
+          : null
+        const task = current && typeof current.task === 'string' ? current.task : ''
+        // One shared predicate for the button state and the click guard, so the two
+        // can never disagree. The refs cover a request that starts in the same tick
+        // as another panel action (state may lag one render).
+        const reason = packageTaskBlockReason(data, {
+          activeJob: Boolean(data?.activeJob),
+          toolActive: data?.snapshots?.toolActive === true,
+          deletingTask: Boolean(deletingTask) || taskDeleteBusy.current,
+          rerunning: Boolean(rerunning) || rerunBusy.current,
+          restoringSnapshot: Boolean(restoringSnapshot) || snapshotRestoreBusy.current,
+          reloading: Boolean(reloading),
+        })
+        if (reason) {
+          setNotice(reason)
+          return null
+        }
+        const endpoint = current && typeof current.packageEndpoint === 'string' && current.packageEndpoint
+          ? current.packageEndpoint
+          : PACKAGE_TASK_ENDPOINT
+        const workspaceToken = current && typeof current.workspaceToken === 'string' ? current.workspaceToken : ''
+        packageBusyRef.current = true
+        setPackaging(true)
+        setNotice('正在打包当前任务：收集 DWG → 出 PDF → 转换 DWG（/DXF）→ 打 ZIP；PDF 阶段可在上方进度卡片取消。')
+        try {
+          const result = await requestPackageTask(endpoint, task, workspaceToken, panelFetch)
+          if (!result.ok) throw new Error(result.message)
+          setNotice(packageResultText(result.payload))
+          // Refresh so the new folder/zip appears in the deliverable tree (and the
+          // operation shows up in the timeline).
+          load(true)
+          return result.payload
+        } catch (packageError) {
+          setNotice(`打包失败：${packageError?.message || '无法连接插件面板接口'}`)
+          return null
+        } finally {
+          packageBusyRef.current = false
+          setPackaging(false)
+        }
+      }, [data, load, deletingTask, rerunning, restoringSnapshot, reloading])
 
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
@@ -1002,7 +1405,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask }
     }
 
     function RefreshIcon({ spinning }) {
@@ -1366,7 +1769,7 @@ window.__ModuleLoader__.load({
               : null,
             h('img', {
               className: 'cadp-pdf-page',
-              src: pdfPageUrl(plot.id, page, 1600),
+              src: pdfPageUrl(plot, page, 1600),
               alt: `${plot.name} 第 ${page} 页`,
               style: loading ? { visibility: 'hidden' } : undefined,
               onLoad: () => setLoading(false),
@@ -1434,7 +1837,7 @@ window.__ModuleLoader__.load({
       const pdf = isPdfPlot(plot)
       const meta = [KIND_LABEL[plot.kind] || '出图', formatTime(plot.at)].concat(plotMeta(plot)).filter(Boolean)
       const noteText = broken
-        ? '图片加载失败，文件可能已被移动/删除，或位于任务输出目录之外（面板只预览任务目录内的出图）。'
+        ? '图片加载失败，文件可能已被移动/删除，或位于任务输出目录之外（面板只预览任务目录内的出图/交付文件）。'
         : '这个文件无法在面板内直接预览。'
       const noteHint = IS_DESKTOP_APP
         ? '用「下载」保存到本地后再打开。'
@@ -1465,7 +1868,7 @@ window.__ModuleLoader__.load({
           image
             ? h('img', {
               className: 'cadp-dialog-img',
-              src: fileUrl(plot.id),
+              src: fileUrl(plot),
               alt: plot.name,
               onError: () => setBroken(true),
             })
@@ -1476,8 +1879,8 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'cadp-dialog-note-main' }, noteText),
                 h('div', null, noteHint))),
         h('div', { className: 'cadp-dialog-foot' },
-          h('a', { className: 'cadp-btn cadp-btn-accent', href: `${fileUrl(plot.id)}&download=1`, download: plot.name }, '下载'),
-          IS_DESKTOP_APP ? null : h('a', { className: 'cadp-btn', href: fileUrl(plot.id), target: '_blank', rel: 'noreferrer' }, '在浏览器中打开'),
+          h('a', { className: 'cadp-btn cadp-btn-accent', href: `${fileUrl(plot)}&download=1`, download: plot.name }, '下载'),
+          IS_DESKTOP_APP ? null : h('a', { className: 'cadp-btn', href: fileUrl(plot), target: '_blank', rel: 'noreferrer' }, '在浏览器中打开'),
           h('button', { type: 'button', className: 'cadp-btn', onClick: onClose }, '关闭'))))
     }
 
@@ -1865,7 +2268,7 @@ window.__ModuleLoader__.load({
         }, applying ? '回滚中…' : '确认回滚'))
     }
 
-    function SnapshotSection({ snapshots, fallbackTask, activeJob, deletingTask, rerunning, restoringSnapshot, restorePhase, confirmRestore, onPreview, onConfirm, onCancel }) {
+    function SnapshotSection({ snapshots, fallbackTask, activeJob, deletingTask, rerunning, restoringSnapshot, restorePhase, confirmRestore, packaging, onPreview, onConfirm, onCancel }) {
       if (!snapshots || typeof snapshots !== 'object' || Array.isArray(snapshots)) return null
       const task = typeof snapshots.task === 'string' ? snapshots.task : ''
       const hint = typeof snapshots.hint === 'string' ? snapshots.hint : ''
@@ -1911,10 +2314,11 @@ window.__ModuleLoader__.load({
       // `busy` comes first: while a restore runs the tool window is also active,
       // and "another rollback is running" is the more precise reason.
       const lockReason = activeJob ? '有长任务进行中，暂不能回滚快照'
-        : deletingTask ? '正在删除任务，暂不能回滚快照'
-          : rerunning ? '有重跑请求进行中，暂不能回滚快照'
-            : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成'
-              : snapshots.toolActive === true ? '有工具正在执行，暂不能回滚快照' : ''
+        : packaging ? '正在打包当前任务，暂不能回滚快照'
+          : deletingTask ? '正在删除任务，暂不能回滚快照'
+            : rerunning ? '有重跑请求进行中，暂不能回滚快照'
+              : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成'
+                : snapshots.toolActive === true ? '有工具正在执行，暂不能回滚快照' : ''
       const rowDisabledReason = lockReason || busyReason
       const plan = confirmRestore && confirmRestore.plan && typeof confirmRestore.plan === 'object'
         ? confirmRestore.plan
@@ -1962,8 +2366,229 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'cadp-snap-note' }, `快照较多，只展开最近 ${records.length} 份；更早的用 cad_snapshot {action:"list"} 查看。`)
               : null))
     }
+
+    // B1: current-task deliverables (交付/) plus process files (中间/, folded by
+    // default). Presentational on purpose: the host payload decides what is
+    // listed (task/count/hint/truncation) and CadPanel owns the probe/preview flow.
+    function deliverableBadge(file) {
+      const kind = deliverableKindValue(file)
+      return h('span', {
+        className: `cadp-dl-badge cadp-dl-badge-${kind}`,
+        'aria-hidden': 'true',
+        title: deliverableBadgeText(file),
+      }, deliverableBadgeText(file))
+    }
+
+    function DeliverableRow({ file, busy, error, onPreview, onDownload }) {
+      const name = typeof file?.name === 'string' && file.name ? file.name : '未命名文件'
+      const dir = typeof file?.dir === 'string' ? file.dir : ''
+      const label = dir ? `${dir}/${name}` : name
+      const meta = deliverableMeta(file)
+      const previewable = file?.preview === 'pdf' || file?.preview === 'image'
+      const isBusy = Boolean(busy) && busy.id === file.id
+      const busyMode = isBusy ? busy.mode : ''
+      // The clicked row's buttons stay focusable while its own probe is in flight
+      // (a disabled focused button loses focus, so the preview dialog would restore
+      // focus to <body> instead of the row). deliverableBusyRef blocks re-entry;
+      // the other rows are disabled to prevent a second request.
+      const otherBusy = Boolean(busy) && !isBusy
+      return h('div', { className: error ? 'cadp-dl-row cadp-dl-row-error' : 'cadp-dl-row' },
+        deliverableBadge(file),
+        h('div', { className: 'cadp-dl-main' },
+          h('span', { className: 'cadp-dl-name', title: name }, name),
+          meta.length > 0 ? h('div', { className: 'cadp-dl-meta' }, meta.join(' · ')) : null,
+          error ? h('div', { className: 'cadp-dl-error', role: 'alert' }, error) : null),
+        h('div', { className: 'cadp-dl-actions' },
+          previewable
+            ? h('button', {
+              type: 'button',
+              className: 'cadp-dl-btn',
+              disabled: otherBusy,
+              title: file.preview === 'pdf' ? '在面板内预览 PDF（服务端逐页渲染）' : '在面板内预览图片',
+              'aria-label': `预览 ${label}`,
+              'aria-busy': isBusy && busyMode === 'preview' ? 'true' : undefined,
+              onClick: () => onPreview(file),
+            }, isBusy && busyMode === 'preview' ? '读取中…' : '预览')
+            : null,
+          h('button', {
+            type: 'button',
+            className: 'cadp-dl-btn',
+            disabled: otherBusy,
+            title: '下载到本地（保留原文件名）',
+            'aria-label': `下载 ${label}`,
+            'aria-busy': isBusy && busyMode === 'download' ? 'true' : undefined,
+            onClick: () => onDownload(file),
+          }, isBusy && busyMode === 'download' ? '下载中…' : '下载')))
+    }
+
+    function DeliverableGroup({ group, busy, error, onPreview, onDownload, folderBase }) {
+      const dir = typeof group?.dir === 'string' ? group.dir : ''
+      const files = Array.isArray(group?.files) ? group.files : []
+      const errorId = error && typeof error.id === 'string' ? error.id : ''
+      const base = folderBase === '中间' ? '中间' : '交付'
+      return h('div', { className: 'cadp-dl-group' },
+        h('div', { className: 'cadp-dl-group-head' },
+          h('span', {
+            className: dir ? 'cadp-dl-folder' : 'cadp-dl-folder cadp-dl-folder-root',
+            title: dir ? `${base}/${dir}/` : `${base}/ 根目录`,
+          }, dir ? `${dir}/` : `${base}/`)),
+        files.map(file => h(DeliverableRow, {
+          key: file.id,
+          file,
+          busy,
+          error: errorId && errorId === file.id ? error.message : '',
+          onPreview,
+          onDownload,
+        })))
+    }
+
+    // `Number(null) === 0` would turn a missing host field into a real zero and
+    // hide a non-empty tree behind the empty state; only real numbers count.
+    function deliverableCount(value, fallback) {
+      return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+    }
+
+    function DeliverablesSection({ deliverables, fallbackTask, busy, error, packaging, activeJob, packageLockReason, onPreview, onDownload, onPackage }) {
+      // 中间/ is folded by default: it holds process files, while the thing the
+      // user hands over is 交付/ (and backups live in the snapshot section). The
+      // host advertises the default (`testHiddenByDefault`); an older host field
+      // is treated as folded. The initializer covers a mount that already has the
+      // payload; the effect covers the real panel, where the first render has no
+      // data yet and the payload arrives a moment later. The user's manual toggle
+      // is never overwritten afterwards (the ref latches on the first payload).
+      const [showTest, setShowTest] = React.useState(deliverables && typeof deliverables === 'object'
+        ? deliverables.testHiddenByDefault === false
+        : false)
+      const hostDefaultApplied = React.useRef(Boolean(deliverables && typeof deliverables === 'object'))
+      React.useEffect(() => {
+        if (hostDefaultApplied.current) return
+        if (!deliverables || typeof deliverables !== 'object') return
+        hostDefaultApplied.current = true
+        if (deliverables.testHiddenByDefault === false) setShowTest(true)
+      }, [deliverables])
+      if (!deliverables || typeof deliverables !== 'object' || Array.isArray(deliverables)) return null
+      const task = typeof deliverables.task === 'string' ? deliverables.task : ''
+      const hint = typeof deliverables.hint === 'string' ? deliverables.hint : ''
+      const files = Array.isArray(deliverables.files)
+        ? deliverables.files.filter(file => file && typeof file.id === 'string' && file.id)
+        : []
+      const testFiles = Array.isArray(deliverables.testFiles)
+        ? deliverables.testFiles.filter(file => file && typeof file.id === 'string' && file.id)
+        : []
+      const count = deliverableCount(deliverables.count, files.length)
+      const testCount = deliverableCount(deliverables.testCount, testFiles.length)
+      const totalBytes = deliverableCount(deliverables.totalBytes, 0)
+      const testTotalBytes = deliverableCount(deliverables.testTotalBytes, 0)
+      const truncated = deliverables.truncated === true
+      const testTruncated = deliverables.testTruncated === true
+      // No recorded task: hide on a truly fresh panel, but when the header already
+      // shows a workspace task the host hint explains why the section is empty.
+      if (!task && count === 0 && testCount === 0 && !fallbackTask) return null
+      const groups = groupDeliverableFiles(files)
+      const testGroups = groupDeliverableFiles(testFiles)
+      const countText = [
+        task ? `任务「${task}」` : '',
+        count > 0 ? `${count} 个` : '',
+        totalBytes > 0 ? formatBytes(totalBytes) : '',
+        truncated ? '已截断' : '',
+      ].filter(Boolean).join(' · ')
+      const empty = count === 0 && testCount === 0
+      const testLabel = `中间文件 ${testCount} 个${testTotalBytes > 0 ? ` · ${formatBytes(testTotalBytes)}` : ''}${testTruncated ? ' · 已截断' : ''}`
+      // B3: the package button. The host advertises the route and how many
+      // top-level 交付/*.dwg will be packaged; with none it falls back to the
+      // saved active drawing, which the title/empty hint says explicitly.
+      const packageSources = Array.isArray(deliverables.packageSources)
+        ? deliverables.packageSources.filter(item => typeof item === 'string' && item)
+        : []
+      const packageSourceCount = deliverableCount(deliverables.packageSourceCount, packageSources.length)
+      const packageSourcesTruncated = deliverables.packageSourcesTruncated === true
+      const packageEndpoint = typeof deliverables.packageEndpoint === 'string' ? deliverables.packageEndpoint : ''
+      const packageFallback = deliverables.packageFallback === 'active-drawing'
+      const packageLocked = packaging === true || Boolean(packageLockReason)
+      const canPackage = Boolean(task) && Boolean(packageEndpoint)
+      const packageDwgVersionText = deliverables.packageDwgVersion === 'native'
+        ? 'DWG'
+        : `DWG ${deliverables.packageDwgVersion ?? '2013'}`
+      const showActiveDrawingTitle = packageFallback || (packageSourceCount === 0 && !packageSourcesTruncated)
+      const packageTitle = !canPackage
+        ? '没有可打包的当前任务'
+        : packaging
+          ? '正在打包…（PDF 阶段可在上方进度卡片取消）'
+          : packageLockReason
+            ? packageLockReason
+            : packageSourcesTruncated
+              ? `交付/ 根目录的 DWG 超过 ${deliverables.packageSourceLimit ?? 500} 张，一键打包会提示分批`
+              : showActiveDrawingTitle
+                ? `交付/ 根目录没有 DWG：将打包 AutoCAD 当前已保存的图纸（PDF + ${packageDwgVersionText} + ZIP）`
+                : `把 交付/ 根目录下的 ${packageSourceCount} 张 DWG 打成交付包（PDF + ${packageDwgVersionText} + ZIP）`
+      return h('div', { className: 'cadp-section' },
+        h('div', { className: 'cadp-section-head' },
+          h('div', { className: 'cadp-section-titles' },
+            h('h2', { className: 'cadp-h2' }, '交付文件'),
+            countText ? h('span', { className: 'cadp-count', 'aria-live': 'polite' }, countText) : null),
+          canPackage
+            ? h('div', { className: 'cadp-dl-head-actions' },
+              h('button', {
+                type: 'button',
+                className: 'cadp-btn cadp-btn-accent',
+                disabled: packageLocked,
+                title: packageTitle,
+                'aria-label': `打包当前任务「${task}」的交付物`,
+                'aria-busy': packaging === true ? 'true' : undefined,
+                onClick: onPackage,
+              },
+              packaging === true ? h(RefreshIcon, { spinning: true }) : null,
+              h('span', null, packaging === true ? '打包中…' : '打包交付')))
+            : null),
+        empty
+          ? h(EmptyState, { text: hint || '当前任务还没有交付文件。' })
+          : h(React.Fragment, null,
+            // On truncation the host hint is the "more files exist" note; the
+            // header already says 已截断, so it is still worth showing once.
+            hint ? h('div', { className: 'cadp-dl-note' }, hint) : null,
+            count > 0 && groups.length > 0
+              ? h('div', { className: 'cadp-dl' }, groups.map(group => h(DeliverableGroup, {
+                // A real folder cannot contain ":" on Windows, so "dir::root" can
+                // never collide with a user-created folder named "__root__".
+                key: group.dir ? `dir:${group.dir}` : 'dir::root',
+                group,
+                busy,
+                error,
+                folderBase: '交付',
+                onPreview,
+                onDownload,
+              })))
+              : null),
+        testCount > 0
+          ? h(React.Fragment, null,
+            h('button', {
+              type: 'button',
+              className: 'cadp-dl-toggle',
+              onClick: () => setShowTest(value => !value),
+              'aria-expanded': showTest ? 'true' : 'false',
+              'aria-controls': 'cadp-dl-test-files',
+              title: showTest
+                ? '收起中间文件'
+                : '展开 中间/ 里的过程文件（预览 PNG、出图中间文件、临时副本等）；快照备份见上方「版本快照」',
+            }, showTest
+              ? `▾ 收起 ${testLabel}`
+              : `▸ 展开 ${testLabel}（过程产物，默认折叠）`),
+            showTest
+              ? h('div', { className: 'cadp-dl', id: 'cadp-dl-test-files' }, testGroups.map(group => h(DeliverableGroup, {
+                key: group.dir ? `tdir:${group.dir}` : 'tdir::root',
+                group,
+                busy,
+                error,
+                folderBase: '中间',
+                onPreview,
+                onDownload,
+              })))
+              : null)
+          : null)
+    }
+
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -1985,6 +2610,30 @@ window.__ModuleLoader__.load({
       const snapshots = data && data.snapshots && typeof data.snapshots === 'object' && !Array.isArray(data.snapshots)
         ? data.snapshots
         : null
+      // Host-advertised B1 slice (current task 交付/ + 中间/). Older host: hidden.
+      const deliverables = data && data.deliverables && typeof data.deliverables === 'object' && !Array.isArray(data.deliverables)
+        ? data.deliverables
+        : null
+      // B1 click flow: probe first (so a file deleted after the last poll reports
+      // on its row), then either open the shared preview dialog or download.
+      const openDeliverablePreview = React.useCallback(async (file) => {
+        const probe = await probeDeliverable(file, 'preview')
+        if (!probe) return
+        setPreview(deliverablePreviewTarget(file, probe))
+      }, [probeDeliverable])
+      const downloadDeliverable = React.useCallback((file) => {
+        probeDeliverable(file, 'download')
+      }, [probeDeliverable])
+      // B3 button state: one shared predicate with usePanelData's click guard, so
+      // the button cannot look clickable while the host would refuse it.
+      const packageLockReason = packageTaskBlockReason(data, {
+        activeJob: Boolean(data?.activeJob),
+        toolActive: data?.snapshots?.toolActive === true,
+        deletingTask: Boolean(deletingTask),
+        rerunning: Boolean(rerunning),
+        restoringSnapshot: Boolean(restoringSnapshot),
+        reloading: Boolean(reloading),
+      })
       // The 当前图纸 preview is only useful next to a history. With nothing
       // recorded (fresh panel, or the last task was deleted) it would be a big
       // blank card, so the whole section is dropped instead of rendered empty.
@@ -2032,16 +2681,17 @@ window.__ModuleLoader__.load({
       }, [canRerun, taskCommands, taskFilter])
       // Chips and row buttons are disabled while a long job runs: a rerun queues
       // another worker call, and stacking it behind a batch would only fight for
-      // AutoCAD. A task delete or a snapshot restore in flight also blocks reruns
-      // (and vice versa in usePanelData): those rewrite the same files/folders.
-      const commandsLocked = Boolean(data?.activeJob)
+      // AutoCAD. A task delete, a snapshot restore or a one-click package in flight
+      // also blocks reruns (and vice versa in usePanelData): those write the same
+      // files/folders.
+      const commandsLocked = Boolean(data?.activeJob) || packaging
       const rerunBusy = Boolean(rerunning)
       const restoreInFlight = Boolean(restoringSnapshot)
       const snapshotBusyLabel = restoreInFlight
         ? (restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照')
         : ''
       const timelineLockReason = commandsLocked
-        ? '有长任务进行中，暂不能重跑'
+        ? (packaging ? '正在打包当前任务，暂不能重跑' : '有长任务进行中，暂不能重跑')
         : deletingTask ? '正在删除任务，暂不能重跑'
           : restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑` : ''
       const plotGroups = React.useMemo(() => {
@@ -2090,11 +2740,11 @@ window.__ModuleLoader__.load({
       }, [confirmDeleteTask, taskFilter, tasks])
       const selectedTask = taskFilter !== TASK_FILTER_ALL && tasks.includes(taskFilter) ? taskFilter : null
       // Deleting is a destructive, irreversible operation on the output folder;
-      // it must not race a long job, a rerun, a snapshot restore or another
-      // delete request.
-      const deleteDisabled = Boolean(data?.activeJob) || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
+      // it must not race a long job, a rerun, a snapshot restore, a package run or
+      // another delete request.
+      const deleteDisabled = Boolean(data?.activeJob) || packaging || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
       const deleteTitle = commandsLocked
-        ? '有长任务进行中，暂不能删除任务'
+        ? (packaging ? '正在打包当前任务，暂不能删除任务' : '有长任务进行中，暂不能删除任务')
         : rerunning ? '有重跑请求进行中，暂不能删除任务'
           : restoringSnapshot ? `${restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照'}，暂不能删除任务`
             : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
@@ -2148,7 +2798,7 @@ window.__ModuleLoader__.load({
       // A delete can succeed while the host reports warnings (output folder or
       // workspace current-task cleanup failed); those notices start with ⚠ and
       // are rendered on the warning surface instead of a neutral success banner.
-      const noticeIsWarning = notice.startsWith('⚠ ')
+      const noticeIsWarning = isWarningNotice(notice)
 
       // Keep the list behind the preview from scrolling under the dialog.
       React.useEffect(() => {
@@ -2208,12 +2858,14 @@ window.__ModuleLoader__.load({
                   // snapshot rollback is closing/reopening a drawing that could
                   // leave the file half-written, so it is disabled here too (the
                   // host also refuses with 409).
-                  disabled: reloading || Boolean(restoringSnapshot),
+                  disabled: reloading || Boolean(restoringSnapshot) || packaging,
                   title: confirming
-                    ? '会先检查：有长任务/工具正在执行或回滚快照时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
-                    : restoringSnapshot
-                      ? `${snapshotBusyLabel}，等它完成后再重载插件`
-                      : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
+                    ? '会先检查：有长任务/工具正在执行、回滚快照或打包任务时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
+                    : packaging
+                      ? '正在打包当前任务，等它完成后再重载插件'
+                      : restoringSnapshot
+                        ? `${snapshotBusyLabel}，等它完成后再重载插件`
+                        : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
             h(HealthBar, { health: data?.health }),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
@@ -2331,9 +2983,23 @@ window.__ModuleLoader__.load({
               restoringSnapshot,
               restorePhase,
               confirmRestore,
+              packaging,
               onPreview: requestRestorePreview,
               onConfirm: applyRestore,
               onCancel: cancelRestore,
+            }),
+            h(DeliverablesSection, {
+              deliverables,
+              fallbackTask: data?.currentTask ?? '',
+              busy: deliverableBusy,
+              error: deliverableError,
+              packaging,
+              activeJob: Boolean(data?.activeJob),
+              packageLockReason,
+              packageSourcesTruncated: deliverables?.packageSourcesTruncated === true,
+              onPreview: openDeliverablePreview,
+              onDownload: downloadDeliverable,
+              onPackage: packageTask,
             }),
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
@@ -2463,8 +3129,33 @@ window.__ModuleLoader__.load({
       },
       // Test-only surface for scripts/test-catalog.mjs: the offline suite renders
       // CadPanel with a fake React to assert the DOM nesting the string checks
-      // cannot see (e.g. sections accidentally placed outside .cadp-wrap).
-      __test: { CadPanel, StatsSection, HealthBar, SnapshotSection, formatMilliseconds, formatPercent },
+      // cannot see (e.g. sections accidentally placed outside .cadp-wrap), checks
+      // the B1 URL builders / probe branches, and renders the preview dialog.
+      __test: {
+        CadPanel,
+        StatsSection,
+        HealthBar,
+        SnapshotSection,
+        DeliverablesSection,
+        DeliverableGroup,
+        DeliverableRow,
+        PreviewDialog,
+        formatMilliseconds,
+        formatPercent,
+        deliverablePreviewTarget,
+        deliverableBadgeText,
+        deliverableTaskMismatch,
+        packageResultText,
+        packageTaskBlockReason,
+        requestPackageTask,
+        isWarningNotice,
+        fileUrl,
+        pdfPageUrl,
+        deliverableProbeUrl,
+        deliverableDownloadUrl,
+        fetchDeliverableProbe,
+        setPanelTokenForTest: value => { panelToken = typeof value === 'string' ? value : '' },
+      },
     }
   },
 })

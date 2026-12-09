@@ -7,7 +7,7 @@
  * any CAD/PowerShell work stay untouched.
  */
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
@@ -180,6 +180,8 @@ const panelPaths = __test.panelRoutePaths()
   // A1: the snapshot rollback route is a POST route like reload/rerun/delete (it
   // owns its request body and its own JSON response).
   check('panel snapshot restore owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/snapshot-restore')?.handler, 'function')
+  // B3: the one-click package route is a POST route with its own body/response.
+  check('panel package task owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/package-task')?.handler, 'function')
   check('panel routes are disposed with the injection', effects.length, 1)
   effects[0]()
   check('disposing the injection removes every route', carrier.routes.length, 0)
@@ -1688,10 +1690,684 @@ try {
     check('K2: /thumb with a token has no thumbnail yet', thumbWithToken.status, 404)
     // The streaming implementation must not read the whole file into memory.
     const hostSource = readFileSync(path.resolve(import.meta.dirname, '..', 'index.js'), 'utf8')
-    checkTrue('K2: /file streams through createReadStream', hostSource.includes('createReadStream(plot.path)') && hostSource.includes('Readable.toWeb'))
+    checkTrue('K2: /file streams through createReadStream', hostSource.includes('createReadStream(filePath)') && hostSource.includes('Readable.toWeb'))
     checkTrue('K2: /file no longer readFileSyncs the plot', !/function panelFileResponse[\s\S]{0,2000}readFileSync\(plot\.path\)/.test(hostSource))
   } finally {
     __test.panelStateForTest().plots = savedPanelPlots
+  }
+
+  // ------------------------------------------------ B1 panel deliverable tree
+  // The panel lists the CURRENT recorded task's 交付/ (deliverables) and 中间/
+  // (process files). The /file and /pdf-preview routes must serve only files
+  // inside those two folders, re-validated on every request from an opaque
+  // page-facing id — the page never sends a path.
+  {
+    const b1Ws = tempWorkspace('dsh-cad-b1-')
+    const b1TaskDir = path.join(b1Ws, 'CAD输出', '任务')
+    const b1Deliver = path.join(b1TaskDir, '交付')
+    const b1Test = path.join(b1TaskDir, '中间')
+    const b1Pkg = path.join(b1Deliver, '交付包-20261209')
+    mkdirSync(path.join(b1Pkg, 'DWG'), { recursive: true })
+    mkdirSync(path.join(b1Pkg, 'DXF'), { recursive: true })
+    mkdirSync(path.join(b1Test, '备份'), { recursive: true })
+    writeFileSync(path.join(b1Deliver, '交付包-20261209.zip'), 'PK-zip', 'utf8')
+    writeFileSync(path.join(b1Deliver, '明细表.xlsx'), 'xlsx-bytes', 'utf8')
+    // AutoCAD/Office transient lock files are not deliverables.
+    writeFileSync(path.join(b1Deliver, '验收图.dwl'), 'lock', 'utf8')
+    writeFileSync(path.join(b1Deliver, '验收图.dwl2'), 'lock', 'utf8')
+    writeFileSync(path.join(b1Deliver, '~$明细表.xlsx'), 'lock', 'utf8')
+    writeFileSync(path.join(b1Pkg, '交付包-20261209.pdf'), twoPagePdf)
+    writeFileSync(path.join(b1Pkg, '清单.txt'), 'name,count\n', 'utf8')
+    writeFileSync(path.join(b1Pkg, 'DWG', '装配图.dwg'), 'dwg-bytes', 'utf8')
+    writeFileSync(path.join(b1Pkg, 'DXF', '装配图.dxf'), 'dxf-bytes', 'utf8')
+    writeFileSync(path.join(b1Test, '预览-20261209.png'), 'png-bytes', 'utf8')
+    writeFileSync(path.join(b1Test, '出图对比.html'), '<html></html>', 'utf8')
+    writeFileSync(path.join(b1Test, '备份', '装配图-20261209.dwg'), 'snapshot', 'utf8')
+    // Reachable through neither folder: a file in the task folder itself, a
+    // workspace file, and a file completely outside the workspace.
+    const b1TaskNote = path.join(b1TaskDir, '任务笔记.txt')
+    writeFileSync(b1TaskNote, 'private', 'utf8')
+    writeFileSync(path.join(b1Ws, 'CAD输出', '.dsh-cad-workspace.json'), JSON.stringify({ current: '任务' }), 'utf8')
+    writeFileSync(path.join(b1Ws, '外部.txt'), 'outside', 'utf8')
+    const b1State = {
+      currentTask: '任务',
+      currentWorkspace: b1Ws,
+      operations: [{ id: 'b1-op', task: '任务', tool: 'cad_package', workspaceDir: b1Ws }],
+      plots: [],
+    }
+
+    const b1Roots = __test.panelDeliverableRoots('任务', b1State)
+    check('B1 交付文件树: roots resolve inside the task folder', b1Roots.reason, 'ok')
+    check('B1 交付文件树: deliverable root is 交付/', b1Roots.deliverDir, b1Deliver)
+    check('B1 交付文件树: process root is 中间/', b1Roots.testDir, b1Test)
+    check('B1 交付文件树: no task resolves no roots', __test.panelDeliverableRoots('', b1State).reason, 'no-task')
+    check('B1 交付文件树: an unknown workspace resolves no roots', __test.panelDeliverableRoots('别的', { operations: [], plots: [] }).reason, 'unknown-workspace')
+    check('B1 交付文件树: two workspaces for one task are ambiguous', __test.panelDeliverableRoots('任务', {
+      currentTask: '任务',
+      currentWorkspace: null,
+      operations: [
+        { id: 'a', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('C:\\ws-a') },
+        { id: 'b', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('D:\\ws-b') },
+      ],
+      plots: [],
+    }).reason, 'ambiguous-workspace')
+    check('B1 交付文件树: the listing task never falls back to the workspace/cwd', __test.panelSnapshotTask({ currentTask: null }), '')
+
+    const b1Payload = __test.panelDeliverablesPayload(b1State)
+    check('B1 交付文件树: payload names the current task', b1Payload.task, '任务')
+    check('B1 交付文件树: payload lists 交付 files', b1Payload.count, 6)
+    check('B1 交付文件树: payload folds 中间 files by default flag', b1Payload.testHiddenByDefault, true)
+    check('B1 交付文件树: payload lists 中间 process files separately', b1Payload.testCount, 2)
+    check('B1 交付文件树: 中间/备份 stays in the snapshot section', b1Payload.testFiles.some(file => file.name === '装配图-20261209.dwg'), false)
+    check('B1 交付文件树: AutoCAD lock files are not deliverables', b1Payload.files.some(file => /\.dwl2?$/.test(file.name)), false)
+    check('B1 交付文件树: Office lock files are not deliverables', b1Payload.files.some(file => file.name.startsWith('~$')), false)
+    check('B1 交付文件树: payload does not leak absolute paths', JSON.stringify(b1Payload).includes(b1Ws), false)
+    check('B1 交付文件树: deliverable ids are relative d: ids', b1Payload.files.every(file => /^d:/.test(file.id)), true)
+    check('B1 交付文件树: process ids are relative t: ids', b1Payload.testFiles.every(file => /^t:/.test(file.id)), true)
+    const b1Zip = b1Payload.files.find(file => file.name === '交付包-20261209.zip')
+    const b1Pdf = b1Payload.files.find(file => file.name === '交付包-20261209.pdf')
+    const b1Xlsx = b1Payload.files.find(file => file.name === '明细表.xlsx')
+    const b1Dwg = b1Payload.files.find(file => file.name === '装配图.dwg')
+    const b1Dxf = b1Payload.files.find(file => file.name === '装配图.dxf')
+    const b1Txt = b1Payload.files.find(file => file.name === '清单.txt')
+    const b1Png = b1Payload.testFiles.find(file => file.name === '预览-20261209.png')
+    check('B1 交付文件树: zip is listed from 交付/', Boolean(b1Zip), true)
+    check('B1 交付文件树: zip kind', b1Zip?.kind, 'zip')
+    check('B1 交付文件树: zip is download-only', b1Zip?.preview, null)
+    check('B1 交付文件树: xlsx is a table', b1Xlsx?.kind, 'table')
+    check('B1 交付文件树: dwg kind', b1Dwg?.kind, 'dwg')
+    check('B1 交付文件树: dxf kind', b1Dxf?.kind, 'dxf')
+    check('B1 交付文件树: txt is text', b1Txt?.kind, 'text')
+    check('B1 交付文件树: pdf preview is inline pdf', b1Pdf?.preview, 'pdf')
+    // /panel polls every ~5 s: the payload scan must not open PDFs (the probe and
+    // the preview route read the page count only when a PDF is actually opened).
+    check('B1 交付文件树: the payload does not read PDF page counts', Object.keys(b1Pdf ?? {}).includes('pages'), false)
+    check('B1 交付文件树: png preview is inline image', b1Png?.preview, 'image')
+    check('B1 交付文件树: nested 交付 files keep their folder', b1Pdf?.dir, '交付包-20261209')
+    check('B1 交付文件树: nested 交付 files carry a nested dir', b1Dwg?.dir, '交付包-20261209/DWG')
+    check('B1 交付文件树: files have a numeric size', b1Zip?.size, Buffer.byteLength('PK-zip'))
+    check('B1 交付文件树: mtime is an ISO timestamp', Number.isNaN(new Date(b1Zip?.mtime).getTime()), false)
+    check('B1 交付文件树: total bytes is the sum of the listed files', b1Payload.totalBytes, b1Payload.files.reduce((sum, file) => sum + file.size, 0))
+    check('B1 交付文件树: per-entry task is set', b1Pdf?.task, '任务')
+    check('B1 交付文件树: entries do not expose a path', Object.keys(b1Pdf ?? {}).includes('path'), false)
+    // Bounded output: tiny limits truncate instead of returning everything.
+    const b1Limited = __test.panelDeliverablesPayload(b1State, { deliverLimit: 2, testLimit: 1 })
+    check('B1 交付文件树: deliverable limit truncates', b1Limited.count, 2)
+    check('B1 交付文件树: deliverable limit reports truncation', b1Limited.truncated, true)
+    check('B1 交付文件树: test limit truncates', b1Limited.testCount, 1)
+    check('B1 交付文件树: test limit reports truncation', b1Limited.testTruncated, true)
+    const b1ScanLimited = __test.panelDeliverablesPayload(b1State, { maxDirs: 1 })
+    check('B1 交付文件树: a scan-bound truncation is reported', b1ScanLimited.truncated, true)
+    check('B1 交付文件树: a scan-bound truncation does not claim a file limit', /结构过大/.test(b1ScanLimited.hint), true)
+    check('B1 交付文件树: the limits are exposed for docs/tests', __test.panelDeliverableLimits().deliver, 200)
+    // A pathological tree must be bounded even when it has few files: the scan
+    // stops after maxDirs/maxEntries and reports truncation instead of blocking
+    // /panel on a network share with thousands of empty folders.
+    const b1WideRoot = path.join(b1Deliver, '宽目录')
+    for (let index = 0; index < 8; index += 1) mkdirSync(path.join(b1WideRoot, `d${index}`), { recursive: true })
+    const b1WideScan = __test.listDeliverableFiles(b1Deliver, { maxDirs: 2 })
+    check('B1 交付文件树: a directory-count bound truncates the scan', b1WideScan.truncated, true)
+    check('B1 交付文件树: a directory-count bound limits the visited directories', b1WideScan.scannedDirs <= 2, true)
+    const b1EntryScan = __test.listDeliverableFiles(b1Deliver, { maxEntries: 3 })
+    check('B1 交付文件树: an entry-count bound truncates the scan', b1EntryScan.truncated, true)
+    check('B1 交付文件树: an entry-count bound limits the visited entries', b1EntryScan.scannedEntries <= 3, true)
+    check('B1 交付文件树: scan bounds are documented/tested', typeof __test.panelDeliverableLimits().maxDirs, 'number')
+    // Depth bound: 交付/<包>/DWG/… 是支持的，再往下的深层目录不继续展开。
+    mkdirSync(path.join(b1Deliver, '浅', '一'), { recursive: true })
+    writeFileSync(path.join(b1Deliver, '浅', '一', '可见.txt'), 'v', 'utf8')
+    mkdirSync(path.join(b1Deliver, '深', 'a', 'b', 'c', 'd', 'e'), { recursive: true })
+    writeFileSync(path.join(b1Deliver, '深', 'a', 'b', 'c', 'd', 'e', '过深.txt'), 'x', 'utf8')
+    const b1Depth = __test.panelDeliverablesPayload(b1State)
+    check('B1 交付文件树: a supported nested file is listed', b1Depth.files.some(file => file.name === '可见.txt'), true)
+    check('B1 交付文件树: the depth bound stops a pathological tree', b1Depth.files.some(file => file.name === '过深.txt'), false)
+    // A junction inside 交付/ must not turn the listing (or the route) into a read
+    // of arbitrary disk content. Creating a junction needs no admin on Windows.
+    const b1OutsideDir = path.join(b1Ws, '外部目录')
+    mkdirSync(b1OutsideDir, { recursive: true })
+    writeFileSync(path.join(b1OutsideDir, '泄漏.txt'), 'secret', 'utf8')
+    let b1Junction = false
+    try {
+      symlinkSync(b1OutsideDir, path.join(b1Deliver, '链接目录'), 'junction')
+      b1Junction = true
+    } catch (junctionError) {
+      console.log(`skip - B1 交付文件树: junction test (cannot create one: ${junctionError.message})`)
+    }
+    if (b1Junction) {
+      check('B1 交付文件树: a junction inside 交付 is not listed', __test.panelDeliverablesPayload(b1State).files.some(file => file.id.includes('链接目录')), false)
+      check('B1 交付文件树: a junction target is refused by the route resolver', __test.resolvePanelDeliverablePath('d:链接目录/泄漏.txt', b1State).status, 403)
+    }
+    // Empty / missing folders and unusable workspaces give a hint, never a throw.
+    const b1EmptyWs = tempWorkspace('dsh-cad-b1-empty-')
+    const b1EmptyState = {
+      currentTask: '空任务',
+      currentWorkspace: b1EmptyWs,
+      operations: [{ id: 'e1', task: '空任务', tool: 'cad_package', workspaceDir: b1EmptyWs }],
+      plots: [],
+    }
+    const b1Empty = __test.panelDeliverablesPayload(b1EmptyState)
+    check('B1 交付文件树: a task without folders lists nothing', b1Empty.count, 0)
+    check('B1 交付文件树: a task without folders explains what creates files', /cad_package/.test(b1Empty.hint), true)
+    const b1NoTask = __test.panelDeliverablesPayload({ currentTask: null, currentWorkspace: null, operations: [], plots: [] })
+    check('B1 交付文件树: no recorded task lists nothing', b1NoTask.count, 0)
+    check('B1 交付文件树: no recorded task keeps the task null', b1NoTask.task, null)
+    check('B1 交付文件树: no recorded task explains how to start', /还没有记录当前任务/.test(b1NoTask.hint), true)
+    const b1Ambiguous = __test.panelDeliverablesPayload({
+      currentTask: '任务',
+      currentWorkspace: null,
+      operations: [
+        { id: 'a', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('C:\\ws-a') },
+        { id: 'b', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('D:\\ws-b') },
+      ],
+      plots: [],
+    })
+    check('B1 交付文件树: an ambiguous workspace refuses to list', b1Ambiguous.count, 0)
+    check('B1 交付文件树: an ambiguous workspace is flagged', b1Ambiguous.ambiguous, true)
+    check('B1 交付文件树: an ambiguous workspace explains why', /多个工作区/.test(b1Ambiguous.hint), true)
+
+    // ---- page-facing id validation (the page never names a path)
+    const b1Resolved = __test.resolvePanelDeliverablePath('d:交付包-20261209/清单.txt', b1State)
+    check('B1 交付文件树: a deliverable id resolves', b1Resolved.status, 200)
+    check('B1 交付文件树: a deliverable id keeps the basename', b1Resolved.name, '清单.txt')
+    check('B1 交付文件树: a deliverable id is scoped to 交付', b1Resolved.scope, 'd')
+    check('B1 交付文件树: a resolve result never accepts an outside path', __test.pathInside(b1Deliver, b1Resolved.path), true)
+    check('B1 交付文件树: a process id resolves inside 中间', __test.resolvePanelDeliverablePath('t:预览-20261209.png', b1State).status, 200)
+    for (const badId of ['d:../任务笔记.txt', 'd:..\\任务笔记.txt', 'd:C:/Windows/win.ini', 'd:/etc/passwd', 'd:', 'x:清单.txt', 'd:交付包-20261209/../../任务笔记.txt', 'd:交付包-20261209/./清单.txt', '']) {
+      check(`B1 交付文件树: rejects id ${JSON.stringify(badId)}`, __test.resolvePanelDeliverablePath(badId, b1State).status, 400)
+    }
+    check('B1 交付文件树: a note in the task folder is unreachable from 交付/', __test.resolvePanelDeliverablePath('d:../任务笔记.txt', b1State).code, 'INVALID_FILE_ID')
+    check('B1 交付文件树: a same-named file inside 交付 is what the id means', __test.resolvePanelDeliverablePath('d:任务笔记.txt', b1State).status, 404)
+    check('B1 交付文件树: a missing deliverable is a 404', __test.resolvePanelDeliverablePath('d:不存在.txt', b1State).status, 404)
+    check('B1 交付文件树: a missing deliverable carries FILE_NOT_FOUND', __test.resolvePanelDeliverablePath('d:不存在.txt', b1State).code, 'FILE_NOT_FOUND')
+    check('B1 交付文件树: a folder is not a downloadable file', __test.resolvePanelDeliverablePath('d:交付包-20261209', b1State).status, 404)
+    check('B1 交付文件树: resolving without a recorded task is a 404', __test.resolvePanelDeliverablePath('d:清单.txt', { currentTask: null, operations: [], plots: [] }).code, 'PANEL_TASK_UNKNOWN')
+    check('B1 交付文件树: 中间/备份 is not reachable as a deliverable id', __test.resolvePanelDeliverablePath('t:备份/装配图-20261209.dwg', b1State).status, 404)
+    check('B1 交付文件树: the id segment limit matches the scan depth', __test.panelDeliverableLimits().maxSegments, 6)
+    check('B1 交付文件树: an id deeper than the scan depth is rejected', __test.resolvePanelDeliverablePath('d:a/b/c/d/e/f/g.txt', b1State).status, 400)
+    // An ambiguous history can still be read when the persisted current
+    // workspace corroborates the task (read-only listing only; A1 keeps refusing).
+    const b1WsA = tempWorkspace('dsh-cad-b1-ws-a-')
+    const b1WsB = tempWorkspace('dsh-cad-b1-ws-b-')
+    for (const workspace of [b1WsA, b1WsB]) {
+      mkdirSync(path.join(workspace, 'CAD输出', '任务', '交付'), { recursive: true })
+      writeFileSync(path.join(workspace, 'CAD输出', '任务', '交付', '同名.txt'), workspace === b1WsA ? 'a' : 'b', 'utf8')
+    }
+    __test.writeWorkspaceState(path.join(b1WsB, 'CAD输出'), { version: 1, current: '任务', tasks: {} })
+    const b1AmbiguousState = {
+      currentTask: '任务',
+      currentWorkspace: b1WsB,
+      operations: [
+        { id: 'wa', task: '任务', tool: 'cad_package', workspaceDir: b1WsA },
+        { id: 'wb', task: '任务', tool: 'cad_package', workspaceDir: b1WsB },
+      ],
+      plots: [],
+    }
+    check('B1 交付文件树: an ambiguous task uses the corroborated current workspace', __test.panelDeliverableRoots('任务', b1AmbiguousState).workspace, b1WsB)
+    check('B1 交付文件树: the corroborated workspace lists its own file', __test.panelDeliverablesPayload(b1AmbiguousState).files.some(file => file.name === '同名.txt'), true)
+    __test.writeWorkspaceState(path.join(b1WsB, 'CAD输出'), { version: 1, current: '别的任务', tasks: {} })
+    check('B1 交付文件树: a mismatched workspace marker keeps the ambiguity', __test.panelDeliverableRoots('任务', b1AmbiguousState).reason, 'ambiguous-workspace')
+    check('B1 交付文件树: kind mapping covers the hand-over formats', `${__test.panelDeliverableKind('a.pdf')}|${__test.panelDeliverableKind('a.PNG')}|${__test.panelDeliverableKind('a.dwg')}|${__test.panelDeliverableKind('a.zip')}|${__test.panelDeliverableKind('a.xlsx')}|${__test.panelDeliverableKind('a.xyz')}`, 'pdf|image|dwg|zip|table|other')
+    check('B1 交付文件树: preview mapping only covers safe inline formats', `${__test.panelDeliverablePreview('a.pdf')}|${__test.panelDeliverablePreview('a.png')}|${__test.panelDeliverablePreview('a.svg')}|${__test.panelDeliverablePreview('a.dwg')}`, 'pdf|image|null|null')
+
+    // ---- HTTP: /file?file=… (serve + probe + download) and /pdf-preview?file=…
+    const b1LiveState = __test.panelStateForTest()
+    const b1Saved = {
+      currentTask: b1LiveState.currentTask,
+      currentWorkspace: b1LiveState.currentWorkspace,
+      operations: b1LiveState.operations,
+      plots: b1LiveState.plots,
+    }
+    b1LiveState.currentTask = '任务'
+    b1LiveState.currentWorkspace = b1Ws
+    b1LiveState.operations = b1State.operations
+    b1LiveState.plots = []
+    try {
+      const b1DeliverableQuery = value => encodeURIComponent(value)
+      const b1FileReq = query => panelReq({ pathName: `/dsh-auto-cad/file?${query}` })
+      const b1ZipQuery = `file=${b1DeliverableQuery('d:交付包-20261209.zip')}`
+      const b1NoTokenFile = __test.panelFileResponse(panelReq({ pathName: `/dsh-auto-cad/file?${b1ZipQuery}`, tokenValue: '' }))
+      check('B1 交付文件树: /file refuses a missing token', b1NoTokenFile.status, 403)
+      const b1ZipRes = __test.panelFileResponse(b1FileReq(b1ZipQuery))
+      check('B1 交付文件树: /file serves a deliverable', b1ZipRes.status, 200)
+      check('B1 交付文件树: /file streams the right bytes', await b1ZipRes.text(), 'PK-zip')
+      check('B1 交付文件树: /file reports the content length', b1ZipRes.headers.get('content-length'), String(Buffer.byteLength('PK-zip')))
+      check('B1 交付文件树: /file sets the zip content type', b1ZipRes.headers.get('content-type'), 'application/zip')
+      check('B1 交付文件树: /file is inline by default', /^inline/.test(b1ZipRes.headers.get('content-disposition')), true)
+      const b1DlRes = __test.panelFileResponse(b1FileReq(`${b1ZipQuery}&download=1`))
+      check('B1 交付文件树: /file?download=1 is an attachment', /^attachment/.test(b1DlRes.headers.get('content-disposition')), true)
+      check('B1 交付文件树: /file encodes a Chinese filename', b1DlRes.headers.get('content-disposition').includes(encodeURIComponent('交付包-20261209.zip')), true)
+      check('B1 交付文件树: the download header has an ASCII fallback', /attachment; filename="[^"]+"; filename\*=UTF-8''/.test(b1DlRes.headers.get('content-disposition')), true)
+      // RFC 5987 attr-char: encodeURIComponent leaves ' ( ) * alone, the ext-value
+      // encoder must escape them so odd names still download with the right name.
+      const b1OddName = "O'Brien(清单).txt"
+      writeFileSync(path.join(b1Deliver, b1OddName), 'odd-name', 'utf8')
+      const b1OddRes = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery(`d:${b1OddName}`)}&download=1`))
+      check('B1 交付文件树: an odd file name still resolves', b1OddRes.status, 200)
+      check('B1 交付文件树: the odd file name is RFC 5987 escaped', b1OddRes.headers.get('content-disposition').includes("filename*=UTF-8''O%27Brien%28"), true)
+      check('B1 交付文件树: the odd file name has an ASCII fallback', /filename="[^"]+"/.test(b1OddRes.headers.get('content-disposition')), true)
+      const b1XlsxRes = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:明细表.xlsx')}`))
+      check('B1 交付文件树: /file sets the xlsx content type', b1XlsxRes.headers.get('content-type'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+      // Script-capable files must never render on the panel origin (the loopback
+      // origin accepts the panel token): forced attachment + nosniff.
+      const b1HtmlRes = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('t:出图对比.html')}`))
+      check('B1 交付文件树: script-capable files are forced to download', /^attachment/.test(b1HtmlRes.headers.get('content-disposition')), true)
+      check('B1 交付文件树: served files are nosniff', b1HtmlRes.headers.get('x-content-type-options'), 'nosniff')
+      const b1ProbeRes = __test.panelFileResponse(b1FileReq(`${b1ZipQuery}&probe=1`))
+      const b1Probe = await b1ProbeRes.json()
+      check('B1 交付文件树: probe is 200 JSON', b1ProbeRes.status, 200)
+      check('B1 交付文件树: probe returns the file name', b1Probe.name, '交付包-20261209.zip')
+      check('B1 交付文件树: probe returns the size', b1Probe.size, Buffer.byteLength('PK-zip'))
+      check('B1 交付文件树: probe returns the kind', b1Probe.kind, 'zip')
+      check('B1 交付文件树: probe returns mtime', Number.isNaN(new Date(b1Probe.mtime).getTime()), false)
+      const b1PdfProbe = await __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:交付包-20261209/交付包-20261209.pdf')}&probe=1`)).json()
+      check('B1 交付文件树: probe reports PDF pages', b1PdfProbe.pages, 2)
+      const b1MissingProbe = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:不存在.txt')}&probe=1`))
+      check('B1 交付文件树: a missing file is a 404 probe', b1MissingProbe.status, 404)
+      check('B1 交付文件树: a missing file carries an actionable error', /不存在|no longer exists/.test((await b1MissingProbe.json()).error), true)
+      // Only PDFs carry a page count; a text probe must not touch the PDF reader.
+      const b1TxtProbe = await __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:交付包-20261209/清单.txt')}&probe=1`)).json()
+      check('B1 交付文件树: a non-PDF probe has no page count', Object.keys(b1TxtProbe).includes('pages'), false)
+      // Harness boundaries: without a recorded task / with an ambiguous workspace
+      // the routes must refuse with the same codes the resolver reports.
+      const b1RouteState = __test.panelStateForTest()
+      const b1RouteSaved = {
+        currentTask: b1RouteState.currentTask,
+        currentWorkspace: b1RouteState.currentWorkspace,
+        operations: b1RouteState.operations,
+        plots: b1RouteState.plots,
+      }
+      try {
+        b1RouteState.currentTask = null
+        b1RouteState.currentWorkspace = null
+        b1RouteState.operations = []
+        const b1NoTaskRoute = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:清单.txt')}&probe=1`))
+        check('B1 交付文件树: /file refuses without a recorded task', b1NoTaskRoute.status, 404)
+        check('B1 交付文件树: the no-task route code', (await b1NoTaskRoute.json()).code, 'PANEL_TASK_UNKNOWN')
+        const b1NoTaskPdf = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?file=${b1DeliverableQuery('d:x.pdf')}` }))
+        check('B1 交付文件树: /pdf-preview refuses without a recorded task', b1NoTaskPdf.status, 404)
+        b1RouteState.currentTask = '任务'
+        b1RouteState.operations = [
+          { id: 'b1-wa', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('C:\\ws-a') },
+          { id: 'b1-wb', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('D:\\ws-b') },
+        ]
+        const b1AmbiguousRoute = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:清单.txt')}&probe=1`))
+        check('B1 交付文件树: /file refuses an ambiguous workspace', b1AmbiguousRoute.status, 409)
+        check('B1 交付文件树: the ambiguous route code', (await b1AmbiguousRoute.json()).code, 'PANEL_WORKSPACE_AMBIGUOUS')
+      } finally {
+        b1RouteState.currentTask = b1RouteSaved.currentTask
+        b1RouteState.currentWorkspace = b1RouteSaved.currentWorkspace
+        b1RouteState.operations = b1RouteSaved.operations
+        b1RouteState.plots = b1RouteSaved.plots
+      }
+      // The deliverable PDF page success path: seed the page cache so the test
+      // never spawns the Windows renderer, then assert the cached PNG is served.
+      const b1SeedPdf = path.join(b1Deliver, 'seed.pdf')
+      writeFileSync(b1SeedPdf, twoPagePdf)
+      const b1SeedStat = statSync(b1SeedPdf)
+      const b1CacheDir = __test.panelPdfCacheDir()
+      mkdirSync(b1CacheDir, { recursive: true })
+      const b1CachePng = path.join(b1CacheDir, `${__test.pdfPreviewCacheKey(b1SeedPdf, b1SeedStat, 1, 800)}.png`)
+      const b1PngBytes = Buffer.from('89504e470d0a1a0a', 'hex')
+      writeFileSync(b1CachePng, b1PngBytes)
+      try {
+        const b1Rendered = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?file=${b1DeliverableQuery('d:seed.pdf')}&page=1&width=800` }))
+        check('B1 交付文件树: a deliverable PDF page is served', b1Rendered.status, 200)
+        check('B1 交付文件树: the deliverable PDF page is a PNG', b1Rendered.headers.get('content-type'), 'image/png')
+        check('B1 交付文件树: the cached page bytes are streamed', Buffer.from(await b1Rendered.arrayBuffer()).equals(b1PngBytes), true)
+      } finally {
+        try { rmSync(b1CachePng, { force: true }) } catch { /* cache only */ }
+        try { rmSync(b1SeedPdf, { force: true }) } catch { /* fixture only */ }
+      }
+      // A page-named path is never served, even if it exists elsewhere on disk.
+      const b1Traversal = __test.panelFileResponse(b1FileReq(`file=${b1DeliverableQuery('d:../任务笔记.txt')}`))
+      check('B1 交付文件树: /file refuses a traversal id', b1Traversal.status, 400)
+      check('B1 交付文件树: a note in the task folder cannot be downloaded', (await b1Traversal.json()).code, 'INVALID_FILE_ID')
+      // /pdf-preview validates the deliverable id and the page before rendering.
+      const b1PdfQuery = `file=${b1DeliverableQuery('d:交付包-20261209/交付包-20261209.pdf')}`
+      const b1PdfPage = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?${b1PdfQuery}&page=99` }))
+      check('B1 交付文件树: /pdf-preview reports out-of-range pages for a deliverable', b1PdfPage.status, 404)
+      const b1PdfPageBody = await b1PdfPage.json()
+      check('B1 交付文件树: the out-of-range reply knows the real page count', b1PdfPageBody.pages, 2)
+      check('B1 交付文件树: the out-of-range reply echoes the requested page', b1PdfPageBody.requestedPage, 99)
+      const b1NotPdf = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?file=${b1DeliverableQuery('d:交付包-20261209/清单.txt')}` }))
+      check('B1 交付文件树: /pdf-preview refuses a non-PDF deliverable', b1NotPdf.status, 400)
+      const b1PdfMissing = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?file=${b1DeliverableQuery('d:不存在.pdf')}` }))
+      check('B1 交付文件树: /pdf-preview reports a missing deliverable', b1PdfMissing.status, 404)
+      const b1PdfNoToken = await __test.panelPdfPreviewResponse(panelReq({ pathName: `/dsh-auto-cad/pdf-preview?${b1PdfQuery}`, tokenValue: '' }))
+      check('B1 交付文件树: /pdf-preview refuses a missing token', b1PdfNoToken.status, 403)
+      // Legacy plot serving still works through the same route after the refactor.
+      const b1LegacyPlot = path.join(b1Deliver, 'legacy.png')
+      writeFileSync(b1LegacyPlot, 'legacy-png', 'utf8')
+      b1LiveState.plots = [{ id: 'b1-legacy', path: b1LegacyPlot, workspaceDir: b1Ws, task: '任务' }]
+      const b1LegacyRes = __test.panelFileResponse(panelReq({ pathName: '/dsh-auto-cad/file?id=b1-legacy' }))
+      check('B1 交付文件树: the legacy plot path still serves', b1LegacyRes.status, 200)
+      check('B1 交付文件树: the legacy plot keeps its PNG content type', b1LegacyRes.headers.get('content-type'), 'image/png')
+      check('B1 交付文件树: the legacy plot body is intact', await b1LegacyRes.text(), 'legacy-png')
+    } finally {
+      b1LiveState.currentTask = b1Saved.currentTask
+      b1LiveState.currentWorkspace = b1Saved.currentWorkspace
+      b1LiveState.operations = b1Saved.operations
+      b1LiveState.plots = b1Saved.plots
+    }
+  }
+
+  // ---------------------------------------------- B3 panel one-click package
+  // The route reuses cad_package (stubbed here) and must only ever package the
+  // recorded task's own top-level 交付/*.dwg files, falling back to the active
+  // drawing when there are none. The page confirms which task it was showing and
+  // can never hand over a path.
+  {
+    const b3Ws = tempWorkspace('dsh-cad-b3-')
+    const b3TaskDir = path.join(b3Ws, 'CAD输出', '任务')
+    const b3Deliver = path.join(b3TaskDir, '交付')
+    mkdirSync(path.join(b3Deliver, '旧交付包', 'DWG-2013'), { recursive: true })
+    writeFileSync(path.join(b3Deliver, '图纸A.dwg'), 'dwg-a')
+    writeFileSync(path.join(b3Deliver, '图纸B.DWG'), 'dwg-b')
+    writeFileSync(path.join(b3Deliver, '说明.txt'), 'txt')
+    writeFileSync(path.join(b3Deliver, '图纸A.dwl'), 'lock')
+    writeFileSync(path.join(b3Deliver, '旧交付包', 'DWG-2013', '图纸A-2013.dwg'), 'nested')
+    const b3State = {
+      currentTask: '任务',
+      currentWorkspace: b3Ws,
+      operations: [{ id: 'b3-op', task: '任务', tool: 'cad_package', workspaceDir: b3Ws }],
+      plots: [],
+    }
+    const b3Sources = __test.panelPackageSourceFiles('任务', b3State)
+    check('B3 一键打包: only top-level DWGs are package sources', b3Sources.files.length, 2)
+    check('B3 一键打包: nested package copies are not re-ingested', b3Sources.files.some(file => file.name === '图纸A-2013.dwg'), false)
+    check('B3 一键打包: lock files are not sources', b3Sources.files.some(file => file.name.endsWith('.dwl')), false)
+    check('B3 一键打包: non-DWG deliverables are not sources', b3Sources.files.some(file => file.name === '说明.txt'), false)
+    const b3Unique1 = __test.panelPackageUniqueName(b3Deliver)
+    check('B3 一键打包: the default name is 交付包-<timestamp>', /^交付包-\d{8}-\d{6}$/.test(b3Unique1), true)
+    mkdirSync(path.join(b3Deliver, b3Unique1))
+    const b3Unique2 = __test.panelPackageUniqueName(b3Deliver)
+    check('B3 一键打包: an existing package folder is not overwritten', b3Unique2 !== b3Unique1, true)
+    check('B3 一键打包: a colliding name gets a suffix', /-2$/.test(b3Unique2), true)
+    // The source scan must be DWG-only and independent of the 200-file display
+    // budget: non-DWG deliverables can never hide the DWGs or force a fallback.
+    const b3LimitedSources = __test.panelPackageSourceFiles('任务', b3State, { limit: 1 })
+    check('B3 一键打包: non-DWG files do not consume the source budget', b3LimitedSources.files.length, 1)
+    check('B3 一键打包: a source-limit cut is reported', b3LimitedSources.truncated, true)
+    check('B3 一键打包: the first source is a DWG', /\.dwg$/i.test(b3LimitedSources.files[0]?.name ?? ''), true)
+    const b3EntryLimitedSources = __test.panelPackageSourceFiles('任务', b3State, { limit: 500, maxEntries: 3 })
+    check('B3 一键打包: a folder-tree cut reports the scan reason', b3EntryLimitedSources.truncatedBy, 'entries')
+    // A task with more than 500 DWGs is refused, not silently truncated.
+    const b3BigDeliver = path.join(b3Ws, 'CAD输出', '大量DWG', '交付')
+    mkdirSync(b3BigDeliver, { recursive: true })
+    for (let index = 0; index < 501; index += 1) {
+      writeFileSync(path.join(b3BigDeliver, `图-${String(index).padStart(3, '0')}.dwg`), 'x', 'utf8')
+    }
+    const b3BigState = {
+      currentTask: '大量DWG',
+      currentWorkspace: b3Ws,
+      operations: [{ id: 'b3-big-op', task: '大量DWG', tool: 'cad_package', workspaceDir: b3Ws }],
+      plots: [],
+    }
+    const b3BigSources = __test.panelPackageSourceFiles('大量DWG', b3BigState)
+    check('B3 一键打包: the source scan is capped at 500 DWGs', b3BigSources.files.length, 500)
+    check('B3 一键打包: >500 DWGs is flagged as truncated', b3BigSources.truncated, true)
+    const b3BigPayload = __test.panelDeliverablesPayload(b3BigState)
+    check('B3 一键打包: the payload caps the advertised source count', b3BigPayload.packageSourceCount, 500)
+    check('B3 一键打包: the payload flags the source truncation', b3BigPayload.packageSourcesTruncated, true)
+    check('B3 一键打包: a truncated source list does not claim the active-drawing fallback', b3BigPayload.packageFallback, null)
+    const b3Payload = __test.panelDeliverablesPayload(b3State)
+    check('B3 一键打包: the payload advertises the route', b3Payload.packageEndpoint, '/dsh-auto-cad/package-task')
+    check('B3 一键打包: the payload counts package sources', b3Payload.packageSourceCount, 2)
+    check('B3 一键打包: the payload lists package sources', b3Payload.packageSources.length, 2)
+    check('B3 一键打包: the payload reports the default DWG version', b3Payload.packageDwgVersion, '2013')
+    check('B3 一键打包: the payload reports no active packaging', b3Payload.packageBusy, false)
+    check('B3 一键打包: the payload advertises a workspace token', /^[0-9a-f]{32}$/.test(b3Payload.workspaceToken), true)
+    check('B3 一键打包: the payload is packageable when resolvable', b3Payload.packageAvailable, true)
+    check('B3 一键打包: another task gets no workspace token', __test.panelDeliverablesPayload({
+      currentTask: '任务',
+      currentWorkspace: null,
+      operations: [
+        { id: 'wa', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('C:\\ws-a') },
+        { id: 'wb', task: '任务', tool: 'cad_package', workspaceDir: path.normalize('D:\\ws-b') },
+      ],
+      plots: [],
+    }).workspaceToken, '')
+    const b3EmptyDeliver = path.join(b3Ws, 'CAD输出', '空任务', '交付')
+    mkdirSync(b3EmptyDeliver, { recursive: true })
+    writeFileSync(path.join(b3EmptyDeliver, '说明.txt'), 'x')
+    check('B3 一键打包: a task without DWG flags the active-drawing fallback', __test.panelDeliverablesPayload({
+      currentTask: '空任务',
+      currentWorkspace: b3Ws,
+      operations: [{ id: 'b3-empty', task: '空任务', tool: 'cad_package', workspaceDir: b3Ws }],
+      plots: [],
+    }).packageFallback, 'active-drawing')
+    // Host-internal forceTask: cad_package must write into the recorded task even
+    // when the workspace marker points elsewhere (and must not rewrite the marker).
+    const b3Forced = await __test.currentTask(b3Ws, { forceTask: '强制任务' })
+    check('B3 一键打包: forceTask targets the recorded task', b3Forced.task, '强制任务')
+    check('B3 一键打包: forceTask creates both task folders', existsSync(path.join(b3Ws, 'CAD输出', '强制任务', '交付'))
+      && existsSync(path.join(b3Ws, 'CAD输出', '强制任务', '中间')), true)
+    check('B3 一键打包: forceTask does not rewrite the workspace marker', __test.readWorkspaceState(path.join(b3Ws, 'CAD输出')), null)
+    __test.writeWorkspaceState(path.join(b3Ws, 'CAD输出'), { version: 1, current: '别的任务', tasks: {} })
+    await __test.currentTask(b3Ws, { forceTask: '强制任务' })
+    check('B3 一键打包: forceTask keeps an existing workspace marker intact', __test.readWorkspaceState(path.join(b3Ws, 'CAD输出'))?.current, '别的任务')
+
+    const b3Live = __test.panelStateForTest()
+    const b3Saved = {
+      currentTask: b3Live.currentTask,
+      currentWorkspace: b3Live.currentWorkspace,
+      operations: b3Live.operations,
+      plots: b3Live.plots,
+    }
+    const b3PkgTool = __test.findTool('cad_package')
+    const b3StatusTool = __test.findTool('cad_status')
+    const b3RealPkg = b3PkgTool.execute
+    const b3RealStatus = b3StatusTool.execute
+    b3Live.currentTask = '任务'
+    b3Live.currentWorkspace = b3Ws
+    b3Live.operations = b3State.operations
+    b3Live.plots = []
+    try {
+      b3Live.currentTask = null
+      const b3NoTask = await __test.panelPackageTaskResponse({})
+      check('B3 一键打包: refuses without a recorded task', b3NoTask.status, 404)
+      check('B3 一键打包: the no-task code', b3NoTask.payload.code, 'PANEL_TASK_UNKNOWN')
+      b3Live.currentTask = '任务'
+      const b3Stale = await __test.panelPackageTaskResponse({ task: '别的任务' })
+      check('B3 一键打包: refuses a stale page task', b3Stale.status, 409)
+      check('B3 一键打包: the stale-task code', b3Stale.payload.code, 'PANEL_TASK_CHANGED')
+      const b3WorkspaceStale = await __test.panelPackageTaskResponse({ task: '任务', workspaceToken: '0'.repeat(32) })
+      check('B3 一键打包: refuses a stale page workspace', b3WorkspaceStale.status, 409)
+      check('B3 一键打包: the stale-workspace code', b3WorkspaceStale.payload.code, 'PANEL_WORKSPACE_CHANGED')
+      const b3BadVersion = await __test.panelPackageTaskResponse({ task: '任务', dwgVersion: '2015' })
+      check('B3 一键打包: rejects an unknown DWG version', b3BadVersion.status, 400)
+      check('B3 一键打包: the version error is structured', b3BadVersion.payload.code, 'INVALID_ARGUMENT')
+      const b3BadDxf = await __test.panelPackageTaskResponse({ task: '任务', dxf: 'yes' })
+      check('B3 一键打包: rejects a non-boolean dxf', b3BadDxf.status, 400)
+      const b3BadZip = await __test.panelPackageTaskResponse({ task: '任务', zip: 'yes' })
+      check('B3 一键打包: rejects a non-boolean zip', b3BadZip.status, 400)
+      const b3BadTask = await __test.panelPackageTaskResponse({ task: 123 })
+      check('B3 一键打包: rejects a non-string task', b3BadTask.status, 400)
+      const b3BadVersionType = await __test.panelPackageTaskResponse({ task: '任务', dwgVersion: 2013 })
+      check('B3 一键打包: rejects a non-string dwgVersion', b3BadVersionType.status, 400)
+      const b3ArrayVersion = await __test.panelPackageTaskResponse({ task: '任务', dwgVersion: ['2013'] })
+      check('B3 一键打包: rejects an array dwgVersion', b3ArrayVersion.status, 400)
+      const b3ArrayBody = await __test.panelPackageTaskResponse([1, 2])
+      check('B3 一键打包: rejects a non-object body', b3ArrayBody.status, 400)
+      // More than 500 source DWGs: refuse instead of packaging a silent subset.
+      b3Live.currentTask = '大量DWG'
+      b3Live.operations = [...b3State.operations, { id: 'b3-big-op', task: '大量DWG', tool: 'cad_package', workspaceDir: b3Ws }]
+      let b3BigToolCalled = false
+      b3PkgTool.execute = async () => { b3BigToolCalled = true; return { ok: true } }
+      const b3TooMany = await __test.panelPackageTaskResponse({ task: '大量DWG' })
+      check('B3 一键打包: refuses more than 500 source DWGs', b3TooMany.status, 409)
+      check('B3 一键打包: the too-many code', b3TooMany.payload.code, 'PACKAGE_TOO_MANY_SOURCES')
+      check('B3 一键打包: a truncated source list never runs cad_package', b3BigToolCalled, false)
+      b3Live.currentTask = '任务'
+      b3Live.operations = b3State.operations
+      __test.setPanelPackageTaskBusyForTest(true)
+      const b3PackBusy = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: refuses while another package runs', b3PackBusy.status, 409)
+      check('B3 一键打包: the package-busy code', b3PackBusy.payload.code, 'PACKAGE_BUSY')
+      // The reverse guards: while a package runs, a snapshot restore / task delete
+      // must refuse too (they would race the 交付/ writes).
+      const b3PackRestoreGuard = await __test.panelSnapshotRestoreResponse({ snapshot: '任意快照.dwg' })
+      check('B3 一键打包: snapshot restore refuses while packaging', b3PackRestoreGuard.status, 409)
+      check('B3 一键打包: the restore guard code', b3PackRestoreGuard.payload.code, 'PACKAGE_BUSY')
+      const b3PackDeleteGuard = await __test.panelTaskDeleteResponse('任务', false, b3State)
+      check('B3 一键打包: task delete refuses while packaging', b3PackDeleteGuard.status, 409)
+      const b3RerunOp = {
+        id: 'b3-pack-rerun',
+        at: new Date().toISOString(),
+        tool: 'cad_query',
+        task: '任务',
+        workspaceDir: b3Ws,
+        ok: true,
+        ms: 1,
+        summary: '查询 status',
+        rerunable: true,
+        args: { what: 'status' },
+      }
+      b3Live.operations = [b3RerunOp, ...b3State.operations]
+      const b3PackRerunGuard = await __test.panelRerunResponse('b3-pack-rerun')
+      check('B3 一键打包: rerun refuses while packaging', b3PackRerunGuard.status, 409)
+      check('B3 一键打包: the rerun guard explains why', /正在打包/.test(b3PackRerunGuard.payload?.error ?? ''), true)
+      b3Live.operations = b3State.operations
+      __test.setPanelPackageTaskBusyForTest(false)
+      const b3Job = __test.startActiveJob('b3-test', 1, 'x')
+      const b3JobBusy = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: refuses during a long job', b3JobBusy.status, 409)
+      check('B3 一键打包: the long-job code', b3JobBusy.payload.code, 'AUTOCAD_BUSY')
+      __test.finishActiveJob(b3Job)
+      __test.setSnapshotRestoreBusyForTest(true)
+      const b3RestoreBusy = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: refuses during a snapshot restore', b3RestoreBusy.status, 409)
+      __test.setSnapshotRestoreBusyForTest(false)
+      // A multi-step tool in flight (tool window) also blocks packaging.
+      let releaseB3Slow = null
+      const b3SlowGate = new Promise(resolve => { releaseB3Slow = resolve })
+      const b3SlowRun = __test.runTool({
+        name: 'cad_fake_slow_b3',
+        execute: async () => { await b3SlowGate; return { ok: true } },
+      }, {}, {})
+      await new Promise(resolve => setTimeout(resolve, 20))
+      const b3ToolBusy = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: refuses while a multi-step tool runs', b3ToolBusy.status, 409)
+      const b3DeleteDuringTool = await __test.panelTaskDeleteResponse('任务', false, b3State)
+      check('B3 一键打包: task delete refuses while a multi-step tool runs', b3DeleteDuringTool.status, 409)
+      releaseB3Slow()
+      await b3SlowRun
+      // Successful run: cad_package is stubbed, the route must pass the recorded
+      // task's DWGs, the default options and the forced task, and summarize output.
+      let b3Captured = null
+      let b3WindowActive = false
+      b3PkgTool.execute = async (args, exec) => {
+        b3Captured = { args, exec }
+        b3WindowActive = __test.toolExecutionActive()
+        const folder = path.join(b3Deliver, args.name)
+        return {
+          ok: true,
+          name: args.name,
+          folder,
+          pdf: { path: path.join(folder, `${args.name}.pdf`), pages: 3, bytes: 100 },
+          ...(args.zip === false ? {} : { zip: { path: path.join(b3Deliver, `${args.name}.zip`), bytes: 200, files: 4 } }),
+          counts: { pdf: 1, dwg: args.paths.length, dxf: 0 },
+          failures: [],
+          elapsedMs: 42,
+        }
+      }
+      const b3Ok = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: packages the recorded task', b3Ok.status, 200)
+      check('B3 一键打包: sources are the delivered DWGs', b3Ok.payload.sourceKind, 'deliverable')
+      check('B3 一键打包: both DWGs are packaged', b3Ok.payload.sources.length, 2)
+      check('B3 一键打包: the package folder is returned', /^交付包-\d{8}-\d{6}/.test(b3Ok.payload.folderName), true)
+      check('B3 一键打包: the zip summary is returned', b3Ok.payload.zip.files, 4)
+      check('B3 一键打包: the pdf summary is returned', b3Ok.payload.pdf.pages, 3)
+      check('B3 一键打包: the counts summary is returned', b3Ok.payload.counts.dwg, 2)
+      check('B3 一键打包: the dxf count is returned', b3Ok.payload.dxf, 0)
+      check('B3 一键打包: failures is always an array', Array.isArray(b3Ok.payload.failures), true)
+      check('B3 一键打包: elapsedMs is a number', typeof b3Ok.payload.elapsedMs, 'number')
+      // A null/absent JSON body is treated as "use all defaults".
+      const b3NullBody = await __test.panelPackageTaskResponse(null)
+      check('B3 一键打包: a null body uses defaults', b3NullBody.status, 200)
+      check('B3 一键打包: the run is attributed to the recorded task', b3Captured?.exec?.forceTask, '任务')
+      check('B3 一键打包: cad_package receives both DWG paths', b3Captured?.args?.paths?.length, 2)
+      check('B3 一键打包: all source paths are absolute', (b3Captured?.args?.paths ?? []).every(item => path.isAbsolute(item)), true)
+      check('B3 一键打包: all source paths are inside 交付/', (b3Captured?.args?.paths ?? []).every(item => __test.pathInside(b3Deliver, item)), true)
+      check('B3 一键打包: the default version is 2013', b3Captured?.args?.dwgVersion, '2013')
+      check('B3 一键打包: DXF is off by default', b3Captured?.args?.dxf, false)
+      check('B3 一键打包: ZIP is on by default', b3Captured?.args?.zip, true)
+      check('B3 一键打包: the run holds the tool window', b3WindowActive, true)
+      check('B3 一键打包: the busy flag is released after success', __test.panelPackageTaskBusyForTest(), false)
+      const b3ProbeBody = await __test.panelFileResponse(panelReq({
+        pathName: `/dsh-auto-cad/file?file=${encodeURIComponent('d:图纸A.dwg')}&probe=1`,
+      })).json()
+      check('B3 一键打包: probe carries the same workspace token', b3ProbeBody.workspaceToken, b3Payload.workspaceToken)
+      const b3Options = await __test.panelPackageTaskResponse({ task: '任务', dwgVersion: 'native', dxf: true, zip: false })
+      check('B3 一键打包: options are passed through', b3Options.status, 200)
+      check('B3 一键打包: the version override reaches cad_package', b3Captured?.args?.dwgVersion, 'native')
+      check('B3 一键打包: the dxf override reaches cad_package', b3Captured?.args?.dxf, true)
+      check('B3 一键打包: the zip override reaches cad_package', b3Captured?.args?.zip, false)
+      check('B3 一键打包: zip:false yields no zip in the summary', b3Options.payload.zip, null)
+      b3PkgTool.execute = async (args) => ({
+        ok: true,
+        name: args.name,
+        folder: path.join(b3Deliver, args.name),
+        pdf: { path: path.join(b3Deliver, args.name, `${args.name}.pdf`), pages: 2, bytes: 10 },
+        counts: { pdf: 1, dwg: 1, dxf: 0 },
+        failures: [{ stage: 'pdf', error: '一张图出图失败' }, { stage: 'dwg', error: '字体缺失' }],
+        elapsedMs: 5,
+      })
+      const b3Partial = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: a partial failure is still a 200', b3Partial.status, 200)
+      check('B3 一键打包: partial failures are summarized', b3Partial.payload.failures.length, 2)
+      check('B3 一键打包: partial failures keep their stage', b3Partial.payload.failures[0].stage, 'pdf')
+      check('B3 一键打包: the summary keeps the produced pdf', b3Partial.payload.pdf.pages, 2)
+      b3PkgTool.execute = async () => { throw new Error('fake package exploded') }
+      const b3Fail = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: a failed package is a 500', b3Fail.status, 500)
+      check('B3 一键打包: the failure names the stage', /打包失败/.test(b3Fail.payload.error), true)
+      check('B3 一键打包: the busy flag is released after failure', __test.panelPackageTaskBusyForTest(), false)
+      // No delivered DWG -> package the active drawing instead.
+      try { rmSync(path.join(b3Deliver, '图纸A.dwg'), { force: true }) } catch { /* fixture */ }
+      try { rmSync(path.join(b3Deliver, '图纸B.DWG'), { force: true }) } catch { /* fixture */ }
+      const b3ActivePath = path.join(b3Ws, '当前图纸.dwg')
+      writeFileSync(b3ActivePath, 'active', 'utf8')
+      let b3StatusCaptured = null
+      b3StatusTool.execute = async (args, exec) => {
+        b3StatusCaptured = { args, exec }
+        return { document: { name: '当前图纸.dwg', path: b3ActivePath, saved: true } }
+      }
+      b3PkgTool.execute = async (args, exec) => {
+        b3Captured = { args, exec }
+        return { ok: true, name: args.name, folder: path.join(b3Deliver, args.name), counts: { pdf: 1, dwg: 1, dxf: 0 }, failures: [] }
+      }
+      const b3Fallback = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: falls back to the active drawing', b3Fallback.status, 200)
+      check('B3 一键打包: the fallback is labelled', b3Fallback.payload.sourceKind, 'active-drawing')
+      check('B3 一键打包: the fallback source is the active drawing', b3Fallback.payload.sources.join(','), '当前图纸.dwg')
+      check('B3 一键打包: the fallback path is passed to cad_package', b3Captured?.args?.paths?.join(','), path.normalize(b3ActivePath))
+      check('B3 一键打包: the status probe is attributed to the recorded task', b3StatusCaptured?.exec?.forceTask, '任务')
+      b3StatusTool.execute = async () => ({ document: { name: 'Drawing1.dwg', path: '', saved: false } })
+      const b3Unsaved = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: refuses an unsaved active drawing', b3Unsaved.status, 409)
+      check('B3 一键打包: the no-source code', b3Unsaved.payload.code, 'NO_PACKAGE_SOURCE')
+      b3StatusTool.execute = async () => { throw new Error('no active document') }
+      const b3StatusError = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B3 一键打包: reports a status probe failure', b3StatusError.status, 500)
+      check('B3 一键打包: the status failure is explained', /读取 AutoCAD 当前图纸失败/.test(b3StatusError.payload.error), true)
+    } finally {
+      b3PkgTool.execute = b3RealPkg
+      b3StatusTool.execute = b3RealStatus
+      b3Live.currentTask = b3Saved.currentTask
+      b3Live.currentWorkspace = b3Saved.currentWorkspace
+      b3Live.operations = b3Saved.operations
+      b3Live.plots = b3Saved.plots
+    }
+  }
+
+  // A reload/dispose must not leave the package busy flag latched for the next
+  // plugin lifetime (a package that is really in flight is still covered by the
+  // tool window / activeJob checks).
+  {
+    __test.setPanelPackageTaskBusyForTest(true)
+    check('B3 一键打包: the busy flag can be latched for the reset check', __test.panelPackageTaskBusyForTest(), true)
+    __test.resetRuntimeStateForReload()
+    check('B3 一键打包: a reload clears the package busy flag', __test.panelPackageTaskBusyForTest(), false)
   }
 
   // =====================================================================

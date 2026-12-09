@@ -331,9 +331,379 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   check('statistics formatter handles null', `${test.formatMilliseconds(null)}/${test.formatPercent(null)}`, '—/—')
   check('statistics formatter handles empty values', `${test.formatMilliseconds('')}/${test.formatPercent(undefined)}`, '—/—')
   check('statistics formatter formats real values', `${test.formatMilliseconds(0)}|${test.formatMilliseconds(1500)}|${test.formatPercent(0)}|${test.formatPercent(0.5)}`, '0 ms|1.5 s|0%|50.0%')
+
+  // B1: the deliverable tree must render inside the same panel container, fold
+  // 中间/ by default and keep preview/download actions per row. A misplaced
+  // closing paren here would put the whole section outside the scroll container —
+  // exactly what this fake-React gate exists to catch.
+  const deliverableSectionNodes = collectByType(panelTree, node => node.type === test.DeliverablesSection)
+  check('the deliverable tree is rendered once', deliverableSectionNodes.length, 1)
+  check('the deliverable tree stays inside the panel container', deliverableSectionNodes[0]?.ancestors.includes('cadp-wrap') && deliverableSectionNodes[0]?.ancestors.includes('cadp-root'), true)
+  const collectClass = (node, className) => collectByType(node, item => item.props && item.props.className === className)
+  const collectClassStarts = (node, prefix) => collectByType(node, item => item.props && typeof item.props.className === 'string' && item.props.className.startsWith(prefix))
+  const sampleDeliverables = {
+    task: '任务',
+    count: 2,
+    totalBytes: 5120,
+    truncated: false,
+    testCount: 1,
+    testTotalBytes: 10,
+    testTruncated: false,
+    testHiddenByDefault: true,
+    files: [
+      { id: 'd:pkg/图.pdf', name: '图.pdf', dir: 'pkg', ext: 'pdf', kind: 'pdf', size: 4096, mtime: '2026-12-09T02:00:00.000Z', preview: 'pdf', pages: 3 },
+      { id: 'd:包.zip', name: '包.zip', dir: '', ext: 'zip', kind: 'zip', size: 1024, mtime: '2026-12-09T02:00:00.000Z', preview: null },
+    ],
+    testFiles: [{ id: 't:预览.png', name: '预览.png', dir: '', ext: 'png', kind: 'image', size: 10, mtime: '2026-12-09T02:00:00.000Z', preview: 'image' }],
+  }
+  let deliverableRenderError = null
+  let deliverableTree = null
+  try {
+    deliverableTree = test.DeliverablesSection({
+      deliverables: sampleDeliverables,
+      fallbackTask: '任务',
+      busy: null,
+      error: null,
+      onPreview: () => {},
+      onDownload: () => {},
+    })
+  } catch (error) { deliverableRenderError = error }
+  check('the deliverable tree renders with a payload', deliverableRenderError, null)
+  check('the deliverable tree is a panel section', collectClass(deliverableTree, 'cadp-section').length, 1)
+  check('the deliverable tree groups files into folder cards', collectClass(deliverableTree, 'cadp-dl').length >= 1, true)
+  check('the deliverable tree renders the 中间 fold toggle', collectClass(deliverableTree, 'cadp-dl-toggle').length, 1)
+  check('the deliverable tree hides 中间 rows while folded', collectClass(deliverableTree, 'cadp-dl').length, 1)
+  const rowTree = test.DeliverableRow({
+    file: sampleDeliverables.files[0],
+    busy: null,
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  const rowNodes = collectClass(rowTree, 'cadp-dl-row')
+  check('a deliverable row renders', rowNodes.length, 1)
+  const badgeNodes = collectClassStarts(rowTree, 'cadp-dl-badge')
+  check('a deliverable row shows a type badge', badgeNodes.length, 1)
+  check('the type badge prints the extension', badgeNodes[0]?.node.children[0], 'PDF')
+  check('a previewable deliverable offers preview and download', collectClass(rowTree, 'cadp-dl-btn').length, 2)
+  const zipRowTree = test.DeliverableRow({
+    file: sampleDeliverables.files[1],
+    busy: null,
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('a non-previewable deliverable only offers download', collectClass(zipRowTree, 'cadp-dl-btn').length, 1)
+  const busyRowTree = test.DeliverableRow({
+    file: sampleDeliverables.files[0],
+    busy: { id: 'd:pkg/图.pdf', mode: 'preview' },
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  // The clicked row stays focusable while its own probe runs (a disabled focused
+  // button would drop focus to <body> before the dialog can restore it); the
+  // other rows are the ones that get disabled.
+  check('an in-flight row keeps its actions focusable', collectClass(busyRowTree, 'cadp-dl-btn').filter(item => item.node.props.disabled === true).length, 0)
+  const busyElsewhereTree = test.DeliverableRow({
+    file: sampleDeliverables.files[1],
+    busy: { id: 'd:pkg/图.pdf', mode: 'preview' },
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('another in-flight row disables its actions', collectClass(busyElsewhereTree, 'cadp-dl-btn').filter(item => item.node.props.disabled === true).length, 1)
+  const errorRowTree = test.DeliverableRow({
+    file: sampleDeliverables.files[1],
+    busy: null,
+    error: '文件已不存在（可能已被删除或移动）',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('a deleted deliverable reports on its row', collectClass(errorRowTree, 'cadp-dl-error').length, 1)
+  const groupTree = test.DeliverableGroup({
+    group: { dir: 'pkg', files: [sampleDeliverables.files[0]] },
+    busy: null,
+    error: null,
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('a deliverable folder card renders its header', collectClass(groupTree, 'cadp-dl-group-head').length, 1)
+  check('a nested deliverable folder shows its path', collectClass(groupTree, 'cadp-dl-folder')[0]?.node.children[0], 'pkg/')
+  check('the deliverable badge text is normalized', `${test.deliverableBadgeText({ ext: 'zip' })}|${test.deliverableBadgeText({ ext: 'xlsx', name: 'a.xlsx' })}|${test.deliverableBadgeText({ name: '说明.md' })}`, 'ZIP|XLSX|MD')
+  const previewTarget = test.deliverablePreviewTarget(
+    { id: 'd:pkg/图.pdf', name: '图.pdf', preview: 'pdf', size: 1, mtime: '2026-12-09T02:00:00.000Z', pages: 2, dir: 'pkg', task: '任务' },
+    { name: '图.pdf', size: 4096, mtime: '2026-12-09T03:00:00.000Z', pages: 3 },
+  )
+  check('a deliverable preview target is dialog-compatible', `${previewTarget.deliverable}|${previewTarget.kind}|${previewTarget.thumbnail}|${previewTarget.pages}|${previewTarget.bytes}`, 'true|deliverable|false|3|4096')
+  const imageTarget = test.deliverablePreviewTarget({ id: 'd:预览.png', name: '预览.png', preview: 'image', size: 10 }, null)
+  check('an image deliverable preview is an inline image', imageTarget.thumbnail, true)
+  // The panel history is shared and the current task can change between a poll
+  // and a click: the probe's task must match the payload's before downloading.
+  check('a deliverable task switch is detected', `${test.deliverableTaskMismatch({ task: 'A' }, 'B')}|${test.deliverableTaskMismatch({ task: 'A' }, 'A')}`, 'true|false')
+  check('a deliverable task check ignores missing tasks', `${test.deliverableTaskMismatch({}, 'A')}|${test.deliverableTaskMismatch({ task: 'A' }, '')}|${test.deliverableTaskMismatch(null, 'A')}`, 'false|false|false')
+
+  // ---- B1 URL builders: token placement, file= vs id=, page hint, encoding
+  test.setPanelTokenForTest('tok123')
+  check('deliverable probe URL carries file=, probe and token', test.deliverableProbeUrl('d:pkg/图.pdf'), `/dsh-auto-cad/file?file=${encodeURIComponent('d:pkg/图.pdf')}&probe=1&token=tok123`)
+  check('deliverable download URL carries file=, download and token', test.deliverableDownloadUrl('d:pkg/图.pdf'), `/dsh-auto-cad/file?file=${encodeURIComponent('d:pkg/图.pdf')}&download=1&token=tok123`)
+  check('a deliverable file URL uses file= and the token', test.fileUrl({ id: 'd:pkg/图.pdf', deliverable: true }), `/dsh-auto-cad/file?file=${encodeURIComponent('d:pkg/图.pdf')}&token=tok123`)
+  check('a plot file URL still uses id=', test.fileUrl('plot-1'), '/dsh-auto-cad/file?id=plot-1&token=tok123')
+  check('a deliverable PDF page URL passes the page count', test.pdfPageUrl({ id: 'd:pkg/图.pdf', deliverable: true, pages: 3 }, 2, 800), `/dsh-auto-cad/pdf-preview?file=${encodeURIComponent('d:pkg/图.pdf')}&page=2&width=800&pages=3&token=tok123`)
+  check('a plot PDF page URL stays on id=', test.pdfPageUrl('plot-1', 2, 800), '/dsh-auto-cad/pdf-preview?id=plot-1&page=2&width=800&token=tok123')
+  test.setPanelTokenForTest('')
+  check('URL builders omit the token when the host did not advertise one', `${test.fileUrl('plot-1')}|${test.deliverableProbeUrl('d:x')}`, '/dsh-auto-cad/file?id=plot-1|/dsh-auto-cad/file?file=d%3Ax&probe=1')
+  test.setPanelTokenForTest('tok123')
+
+  // ---- B1 probe branches (injected fetch): success / file deleted / task gone /
+  // task switched / 403 token. These are the executable assertions the old static
+  // string checks could not provide.
+  const responseLike = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  })
+  const probeSuccess = await test.fetchDeliverableProbe('d:x', async () => responseLike(200, { ok: true, name: 'x.pdf', task: '任务' }), '任务')
+  check('a deliverable probe returns the host payload', `${probeSuccess.ok}|${probeSuccess.payload.name}`, 'true|x.pdf')
+  const probeDeleted = await test.fetchDeliverableProbe('d:x', async () => responseLike(404, { ok: false, error: 'file no longer exists', code: 'FILE_NOT_FOUND' }), '任务')
+  check('a deleted deliverable reports a row-level file error', `${probeDeleted.ok}|${/文件已不存在/.test(probeDeleted.message)}`, 'false|true')
+  const probeTaskGone = await test.fetchDeliverableProbe('d:x', async () => responseLike(404, { ok: false, code: 'PANEL_TASK_UNKNOWN' }), '任务')
+  check('a lost current task is not reported as a deleted file', `${probeTaskGone.ok}|${/当前任务已经变化/.test(probeTaskGone.message)}`, 'false|true')
+  const probeSwitched = await test.fetchDeliverableProbe('d:x', async () => responseLike(200, { ok: true, name: 'x', task: '别的任务' }), '任务')
+  const probeWorkspaceSwitched = await test.fetchDeliverableProbe('d:x', async () => responseLike(200, { ok: true, name: 'x', task: '任务', workspaceToken: 'other' }), '任务', 'expected')
+  check('a same-named task from another workspace is blocked', /工作区已经切换/.test(probeWorkspaceSwitched.message), true)
+  check('a switched task blocks the download', `${probeSwitched.ok}|${/当前任务已经切换/.test(probeSwitched.message)}`, 'false|true')
+  const probeForbidden = await test.fetchDeliverableProbe('d:x', async () => responseLike(403, { ok: false, error: 'invalid panel token' }), '任务')
+  check('a stale token is explained by the probe', `${probeForbidden.ok}|${/token 失效/.test(probeForbidden.message)}`, 'false|true')
+
+  // ---- B1 preview dialog branches: deliverable PDF -> page viewer, deliverable
+  // image -> inline img, download link keeps the token and download flag.
+  const pdfPreviewTree = test.PreviewDialog({
+    plot: test.deliverablePreviewTarget(
+      { id: 'd:pkg/图.pdf', name: '图.pdf', preview: 'pdf', pages: 3, dir: 'pkg', task: '任务' },
+      { name: '图.pdf', size: 4096, pages: 3, mtime: '2026-12-09T02:00:00.000Z' },
+    ),
+    onClose: () => {},
+  })
+  check('a deliverable PDF opens the host page viewer', collectByType(pdfPreviewTree, node => componentName(node.type) === 'PdfPageViewer').length, 1)
+  const dialogDownload = collectByType(pdfPreviewTree, node => node.type === 'a' && node.props && typeof node.props.href === 'string' && node.props.href.includes('download=1'))[0]
+  check('the preview dialog download link keeps the deliverable URL', Boolean(dialogDownload) && dialogDownload.node.props.href.includes('?file='), true)
+  const imagePreviewTree = test.PreviewDialog({
+    plot: test.deliverablePreviewTarget({ id: 'd:预览.png', name: '预览.png', preview: 'image' }, { name: '预览.png', size: 10 }),
+    onClose: () => {},
+  })
+  const dialogImage = collectByType(imagePreviewTree, node => node.type === 'img' && node.props && typeof node.props.src === 'string')[0]
+  check('a deliverable image opens inline', Boolean(dialogImage) && dialogImage.node.props.src.includes('?file='), true)
+
+  // ---- B1 section branches: folded by default, expanded host flag, empty hint,
+  // null counts (Number(null) trap) and truncation text.
+  const treeText = node => {
+    if (typeof node === 'string') return node
+    if (typeof node === 'number') return String(node)
+    if (node === null || node === undefined || typeof node !== 'object') return ''
+    if (Array.isArray(node)) return node.map(treeText).join('')
+    return (node.children ?? []).map(treeText).join('')
+  }
+  const foldedTree = test.DeliverablesSection({ deliverables: sampleDeliverables, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} })
+  check('the deliverable tree is folded by default', collectClass(foldedTree, 'cadp-dl').length, 1)
+  const expandedTree = test.DeliverablesSection({ deliverables: { ...sampleDeliverables, testHiddenByDefault: false }, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} })
+  check('a host default of visible 中间 expands the tree', collectClass(expandedTree, 'cadp-dl').length, 2)
+  check('the expanded toggle says collapse', treeText(collectClass(expandedTree, 'cadp-dl-toggle')[0]?.node).includes('收起'), true)
+  const truncatedTree = test.DeliverablesSection({ deliverables: { ...sampleDeliverables, truncated: true }, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} })
+  check('a truncated payload is marked in the header', treeText(truncatedTree).includes('已截断'), true)
+  const nullCountTree = test.DeliverablesSection({ deliverables: { ...sampleDeliverables, count: null, totalBytes: null }, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} })
+  check('a null count does not hide a non-empty tree', collectClass(nullCountTree, 'cadp-dl').length, 1)
+  const emptyTree = test.DeliverablesSection({ deliverables: { task: '任务', count: 0, testCount: 0, files: [], testFiles: [], hint: '还没有交付文件' }, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} })
+  const emptyStateNode = collectByType(emptyTree, node => componentName(node.type) === 'EmptyState')[0]
+  check('an empty deliverable payload shows the hint state', Boolean(emptyStateNode), true)
+  check('the empty deliverable state keeps the hint', String(emptyStateNode?.node.props?.text ?? '').includes('还没有交付文件'), true)
+  check('a null deliverable payload renders nothing', test.DeliverablesSection({ deliverables: null, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} }), null)
+
+  // ---- B3 one-click package: the button appears when the host advertises the
+  // route, is disabled while locked, and the result summary must not lose warnings.
+  const packagePayload = {
+    ...sampleDeliverables,
+    packageEndpoint: '/dsh-auto-cad/package-task',
+    packageBusy: false,
+    packageDwgVersion: '2013',
+    packageSourceCount: 2,
+    packageSources: ['图纸A.dwg', '图纸B.dwg'],
+    packageSourcesTruncated: false,
+    packageFallback: null,
+  }
+  const renderDeliverablesSection = overrides => test.DeliverablesSection({
+    deliverables: packagePayload,
+    fallbackTask: '任务',
+    busy: null,
+    error: null,
+    packaging: false,
+    activeJob: false,
+    packageLockReason: '',
+    packageSourcesTruncated: false,
+    onPreview: () => {},
+    onDownload: () => {},
+    onPackage: () => {},
+    ...overrides,
+  })
+  const packageButtonOf = tree => collectByType(tree, node => node.type === 'button' && String(node.props?.className ?? '').includes('cadp-btn-accent'))[0]
+  const idlePackageTree = renderDeliverablesSection({})
+  const idlePackageButton = packageButtonOf(idlePackageTree)
+  check('the deliverable tree offers one-click packaging', Boolean(idlePackageButton), true)
+  check('the package button is enabled when idle', idlePackageButton?.node.props?.disabled, false)
+  check('the package button explains what it packages', String(idlePackageButton?.node.props?.title ?? '').includes('2 张 DWG'), true)
+  check('the package button says what it does', treeText(idlePackageTree).includes('打包交付'), true)
+  // A dead button is the classic regression this check exists for: clicking the
+  // real element must call onPackage exactly once.
+  let packageClicks = 0
+  const clickTree = renderDeliverablesSection({ onPackage: () => { packageClicks += 1 } })
+  const clickButton = packageButtonOf(clickTree)
+  clickButton?.node.props?.onClick?.()
+  check('clicking the package button calls onPackage', packageClicks, 1)
+  const packagingTree = renderDeliverablesSection({ packaging: true })
+  const packagingButton = packageButtonOf(packagingTree)
+  check('the package button is disabled while packaging', packagingButton?.node.props?.disabled, true)
+  check('the package button shows progress text', treeText(packagingTree).includes('打包中'), true)
+  check('the package button marks aria-busy', packagingButton?.node.props?.['aria-busy'], 'true')
+  check('the package button is disabled during a long job', packageButtonOf(renderDeliverablesSection({ packageLockReason: '有长任务进行中，等它完成后再打包交付' }))?.node.props?.disabled, true)
+  check('the package button explains the lock reason', String(packageButtonOf(renderDeliverablesSection({ packageLockReason: '正在删除任务，等删除完成后再打包交付' }))?.node.props?.title ?? '').includes('正在删除任务'), true)
+  check('the package button is disabled while another tab packages', packageButtonOf(renderDeliverablesSection({ deliverables: { ...packagePayload, packageBusy: true }, packageLockReason: '已有打包任务在进行中，等它完成后再试。' }))?.node.props?.disabled, true)
+  const fallbackPackageTree = renderDeliverablesSection({ deliverables: { ...packagePayload, packageFallback: 'active-drawing', packageSourceCount: 0, packageSources: [] } })
+  check('the package button explains the active-drawing fallback', String(packageButtonOf(fallbackPackageTree)?.node.props?.title ?? '').includes('当前已保存的图纸'), true)
+  check('the active-drawing fallback title keeps the default version', String(packageButtonOf(fallbackPackageTree)?.node.props?.title ?? '').includes('DWG 2013'), true)
+  const truncatedPackageTree = renderDeliverablesSection({ deliverables: { ...packagePayload, packageSourceCount: 500, packageSourcesTruncated: true } })
+  check('the package button warns about the 500-source ceiling', String(packageButtonOf(truncatedPackageTree)?.node.props?.title ?? '').includes('超过 500 张'), true)
+  const unavailablePackageTree = renderDeliverablesSection({
+    deliverables: { ...packagePayload, packageAvailable: false, packageDisabledReason: '无法确认任务的工作区，暂不能打包' },
+    packageLockReason: '无法确认任务的工作区，暂不能打包',
+  })
+  check('the package button is disabled when the workspace cannot be resolved', packageButtonOf(unavailablePackageTree)?.node.props?.disabled, true)
+  check('the package button explains an unresolved workspace', String(packageButtonOf(unavailablePackageTree)?.node.props?.title ?? '').includes('无法确认任务的工作区'), true)
+  const noRoutePackageTree = renderDeliverablesSection({ deliverables: { ...sampleDeliverables } })
+  check('an older host without the route shows no package button', packageButtonOf(noRoutePackageTree), undefined)
+
+  // ---- B3 client behavior: request shape, guard matrix, summary and wiring.
+  const packageFetchCalls = []
+  const packageFetchImpl = async (url, options) => {
+    packageFetchCalls.push({ url, options })
+    return { ok: true, status: 200, json: async () => ({ ok: true, folderName: '交付包-1', zip: { files: 3 }, pdf: { pages: 2 }, counts: { dwg: 1, dxf: 0 } }) }
+  }
+  const packageRequest = await test.requestPackageTask('/dsh-auto-cad/package-task', '任务', 'wstoken', packageFetchImpl)
+  check('the package request succeeds', packageRequest.ok, true)
+  check('the package request binds the task and workspace token', packageFetchCalls[0]?.options?.body, JSON.stringify({ task: '任务', workspaceToken: 'wstoken' }))
+  check('the package request uses the advertised endpoint', packageFetchCalls[0]?.url, '/dsh-auto-cad/package-task')
+  check('the package request is same-origin JSON', `${packageFetchCalls[0]?.options?.method}|${packageFetchCalls[0]?.options?.credentials}|${packageFetchCalls[0]?.options?.headers?.['Content-Type']}`, 'POST|same-origin|application/json')
+  await test.requestPackageTask('/dsh-auto-cad/package-task', '任务', '', packageFetchImpl)
+  check('an older payload without a workspace token keeps the old body', packageFetchCalls[1]?.options?.body, JSON.stringify({ task: '任务' }))
+  const packageFailImpl = async () => ({ ok: false, status: 409, json: async () => ({ ok: false, code: 'PACKAGE_BUSY', error: '已有打包任务在进行中' }) })
+  const packageFail = await test.requestPackageTask('/dsh-auto-cad/package-task', '任务', 'wstoken', packageFailImpl)
+  check('the package request surfaces the host error', `${packageFail.ok}|${packageFail.message.includes('已有打包任务')}`, 'false|true')
+  const packageOldHostImpl = async () => ({ ok: false, status: 404, json: async () => null })
+  const packageOldHost = await test.requestPackageTask('/dsh-auto-cad/package-task', '任务', 'wstoken', packageOldHostImpl)
+  check('the package request explains an older host', `${packageOldHost.ok}|${/不支持一键打包/.test(packageOldHost.message)}`, 'false|true')
+  const packageBlockCases = [
+    ['no task', {}, {}],
+    ['workspace unavailable', { deliverables: { task: '任务', packageAvailable: false, packageDisabledReason: 'x' } }, {}],
+    ['another tab', { deliverables: { task: '任务', packageBusy: true } }, {}],
+    ['long job', { deliverables: { task: '任务' } }, { activeJob: true }],
+    ['multi-step tool', { deliverables: { task: '任务' } }, { toolActive: true }],
+    ['task delete', { deliverables: { task: '任务' } }, { deletingTask: true }],
+    ['rerun', { deliverables: { task: '任务' } }, { rerunning: true }],
+    ['snapshot restore', { deliverables: { task: '任务' } }, { restoringSnapshot: true }],
+    ['plugin reload', { deliverables: { task: '任务' } }, { reloading: true }],
+  ]
+  for (const [label, data, flags] of packageBlockCases) {
+    check(`the package guard blocks: ${label}`, test.packageTaskBlockReason(data, flags) !== '', true)
+  }
+  check('the package guard allows an idle panel', test.packageTaskBlockReason({ deliverables: { task: '任务', packageBusy: false } }, {}), '')
+  check('the warning predicate matches the banner prefix', `${test.isWarningNotice('⚠ 失败')}|${test.isWarningNotice('成功')}`, 'true|false')
+  check('the package summary lists the produced artifacts', test.packageResultText({
+    folderName: '交付包-1', pdf: { pages: 3 }, counts: { dwg: 2, dxf: 1 }, zip: { files: 4 },
+  }), '已生成交付包「交付包-1」：PDF 3 页 · DWG 2 · DXF 1 · ZIP 4 个文件；面板正在刷新交付文件树，可在下方下载。')
+  check('the package summary surfaces partial failures', /^⚠ .*boom/.test(test.packageResultText({ folderName: 'x', failures: [{ stage: 'pdf', error: 'boom' }] })), true)
+  check('the package summary names the active drawing fallback', test.packageResultText({
+    sourceKind: 'active-drawing', sources: ['当前图纸.dwg'], folderName: '交付包-2', pdf: { pages: 1 },
+  }).includes('已用当前图纸「当前图纸.dwg」'), true)
+  check('the package summary counts more than two failures', test.packageResultText({
+    folderName: 'x', failures: [{ error: 'a' }, { error: 'b' }, { error: 'c' }],
+  }).includes('等 3 项'), true)
+
+  // ---- CadPanel wiring: the section must receive the package callback and read
+  // the payload (packaging false, lock reason computed) inside the panel container.
+  {
+    const wiringPayload = {
+      ok: true,
+      version: '0.39.0',
+      currentTask: '任务',
+      daemon: 'idle',
+      tasks: ['任务'],
+      operations: [],
+      plots: [],
+      stats: null,
+      health: null,
+      activeJob: null,
+      snapshots: null,
+      drawingThumb: null,
+      deliverables: packagePayload,
+    }
+    let wiringStateCalls = 0
+    const wiringReact = {
+      createElement: fakeCreateElement,
+      Fragment: 'fragment',
+      useState(initial) {
+        wiringStateCalls += 1
+        if (wiringStateCalls === 1) return [wiringPayload, () => {}]
+        return [typeof initial === 'function' ? initial() : initial, () => {}]
+      },
+      useRef: initial => ({ current: initial ?? null }),
+      useEffect: () => {},
+      useMemo: compute => compute(),
+      useCallback: fn => fn,
+    }
+    const wiringModule = factory(() => wiringReact)
+    let wiringTree = null
+    let wiringError = null
+    try { wiringTree = wiringModule.__test.CadPanel() } catch (error) { wiringError = error }
+    check('the panel renders with an injected payload', wiringError, null)
+    const wiringSections = collectByType(wiringTree, node => node.type === wiringModule.__test.DeliverablesSection)
+    check('the panel passes the package callback to the deliverable tree', typeof wiringSections[0]?.node.props?.onPackage, 'function')
+    check('the panel passes the packaging flag to the deliverable tree', wiringSections[0]?.node.props?.packaging, false)
+    check('the deliverable tree stays inside the panel container with a payload', wiringSections[0]?.ancestors.includes('cadp-wrap'), true)
+  }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
+// B1 deliverables: host payload + bounded scan + page-facing ids, and the client
+// tree (folded 中间/, inline preview, row-level download errors).
+checkTrue('host builds the panel deliverable payload', source.includes('deliverables: panelDeliverablesPayload()') && source.includes('function panelDeliverablesPayload'))
+checkTrue('deliverable listing is bounded and skips snapshot backups', source.includes('const PANEL_DELIVERABLE_LIMIT = 200') && source.includes('const PANEL_TESTFILE_LIMIT = 100') && source.includes("PANEL_TESTFILE_SKIP_DIRS = new Set(['备份'])"))
+checkTrue('deliverable ids are validated against the recorded task folders', source.includes('function resolvePanelDeliverablePath') && source.includes("code: 'PANEL_WORKSPACE_UNKNOWN'") && source.includes("code: 'FILE_OUTSIDE_ROOT'"))
+checkTrue('the deliverable scan never follows symlinks or junctions', source.includes('entry.isSymbolicLink()') && source.includes('realpathSync') && source.includes('if (!pathInside(realRoot, realChild)) continue'))
+checkTrue('/file serves deliverables and answers a probe', source.includes("const fileId = (url.searchParams.get('file') ?? '').trim()") && source.includes("url.searchParams.get('probe') === '1'"))
+checkTrue('/pdf-preview shares one page renderer for plots and deliverables', source.includes('function panelPdfPageResponse') && source.includes("error: 'not a PDF file'"))
+checkTrue('panel renders the deliverable tree', clientSource.includes('function DeliverablesSection') && clientSource.includes('cadp-dl-badge'))
+checkTrue('the deliverable tree folds 中间 by default', clientSource.includes('testHiddenByDefault') && clientSource.includes('（过程产物，默认折叠）'))
+checkTrue('deliverable downloads probe first so a deleted file reports inline', clientSource.includes('deliverableProbeUrl') && clientSource.includes('文件已不存在（可能已被删除或移动）'))
+checkTrue('deliverable downloads refuse a file from a switched task', clientSource.includes('deliverableTaskMismatch') && clientSource.includes('面板里的当前任务已经切换'))
+checkTrue('deliverable previews reuse the PDF page viewer and image dialog', clientSource.includes('function deliverablePreviewTarget') && clientSource.includes('pdfPageUrl(plot, page, 1600)'))
+checkTrue('guide documents the deliverable tree', guideSource.includes('交付文件树'))
+checkTrue('limits document the deliverable tree boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('B1 交付文件树'))
+checkTrue('README advertises the deliverable tree', readme.includes('交付文件'))
+// B3 one-click package: new POST route reusing cad_package with host-resolved
+// sources, a forced task (no page path), and panel button/payload wiring.
+checkTrue('host implements the one-click package route', source.includes('packageTask:') && source.includes('function panelPackageTaskResponse') && source.includes('function panelPackageUniqueName'))
+checkTrue('the package route packages the recorded task, not a page path', source.includes('forceTask: recordedTask') && source.includes('function panelPackageSourceFiles') && source.includes('typeof exec?.forceTask'))
+checkTrue('the package route is mutually exclusive with other panel writes', source.includes("code: 'PACKAGE_BUSY'") && source.includes('panelPackageTaskBusy'))
+checkTrue('the package payload advertises sources and endpoint', source.includes('packageEndpoint: PANEL_ROUTES.packageTask') && source.includes('packageSourceCount'))
+checkTrue('the package source scan is DWG-only and refuses to silently truncate', source.includes('const PANEL_PACKAGE_SOURCE_LIMIT = 500') && source.includes('matchExt: PANEL_PACKAGE_SOURCE_EXT') && source.includes('PACKAGE_TOO_MANY_SOURCES') && source.includes('PACKAGE_SOURCE_SCAN_TRUNCATED'))
+checkTrue('the package endpoint matches the route table', source.includes("packageTask: '/dsh-auto-cad/package-task'") && clientSource.includes("const PACKAGE_TASK_ENDPOINT = '/dsh-auto-cad/package-task'"))
+checkTrue('panel renders the one-click package button', clientSource.includes('function packageResultText') && clientSource.includes('打包交付') && clientSource.includes('PACKAGE_TASK_ENDPOINT'))
+checkTrue('the package click path is shared and testable', clientSource.includes('function packageTaskBlockReason') && clientSource.includes('function requestPackageTask') && clientSource.includes('isWarningNotice'))
+checkTrue('the package button and probe are bound to the workspace token', source.includes('function panelDeliverableWorkspaceToken') && source.includes('code: \'PANEL_WORKSPACE_CHANGED\'') && clientSource.includes('expectedWorkspaceToken') && clientSource.includes('workspaceToken: token'))
+checkTrue('the package button and click guard share one predicate', clientSource.includes('const packageLockReason = packageTaskBlockReason(data') && clientSource.includes('const reason = packageTaskBlockReason(data'))
+checkTrue('guide documents one-click packaging', guideSource.includes('一键打包'))
+checkTrue('guide documents the fixed package defaults gap', guideSource.includes('只暴露默认值') && guideSource.includes('PACKAGE_TOO_MANY_SOURCES'))
+checkTrue('limits document one-click packaging', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('B3 一键打包'))
+checkTrue('README advertises one-click packaging', readme.includes('一键打包'))
 
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')
@@ -350,6 +720,17 @@ checkTrue('worker loads dump.lsp', workerText.includes("Join-Path $PSScriptRoot 
 checkTrue('package files list includes dump.lsp', (packageJson.files ?? []).includes('dump.lsp'))
 checkTrue('README mentions dump.lsp', readme.includes('dump.lsp'))
 check('cad-worker.ps1 is ASCII-only', workerBytes.every(byte => byte < 128), true)
+// v0.40.0 regression fix: a batch plot that names only drawings OR only paths must
+// not be rejected for the other (host-internal) side being an empty array. The
+// host omits the unused side and the worker only rejects "nothing provided";
+// the tool-entry contract still rejects an explicitly empty user array.
+checkTrue('batch plot sends only the named input side',
+  source.includes('...(drawings.length > 0 ? { drawings } : {})') && source.includes('...(paths.length > 0 ? { paths } : {})'))
+checkTrue('batch plot no longer rejects an empty unused input array',
+  !workerText.includes("if ($drawingValues.Count -eq 0) { throw 'drawings was empty")
+  && !workerText.includes("if ($pathValues.Count -eq 0) { throw 'paths was empty"))
+checkTrue('batch plot still rejects an empty request',
+  workerText.includes("if ($requests.Count -eq 0) { throw 'pass drawings (names of open drawings) or paths (DWG files) to plot' }"))
 checkTrue('COM describe helpers stay removed from the worker', !workerText.includes('function Describe-Entity'))
 
 // ----------------------------------------- architecture appendix consistency

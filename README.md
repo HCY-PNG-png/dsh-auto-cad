@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.39.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.40.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.39.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.40.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -124,7 +124,7 @@ cad_standard {action:"apply"}
 
 ## 面板
 
-DSH 插件页自带一个面板，显示当前任务、环境健康条（红黄绿）、最近出图（可内嵌预览 PDF，标题行可搜索图名/任务）、长任务进度与取消、常用命令重跑、**版本快照一键回滚**（先预演再二次确认）、调用统计（失败率/P50/P95/错误码 Top/7 天趋势）；
+DSH 插件页自带一个面板，显示当前任务、环境健康条（红黄绿）、最近出图（可内嵌预览 PDF，标题行可搜索图名/任务）、**交付文件树**（当前任务 `交付/` 的文件，PDF 与常见位图内嵌预览、所有文件可下载，`中间/` 默认折叠）、**一键打包交付**（把 `交付/` 根目录的 DWG 连同 PDF/清单打成交付包）、长任务进度与取消、常用命令重跑、**版本快照一键回滚**（先预演再二次确认）、调用统计（失败率/P50/P95/错误码 Top/7 天趋势）；
 失败行会带结构化错误码（如 `BACKUP_FAILED`、`FILE_LOCKED`、`AUTOCAD_BUSY`），右上角「导出诊断」可下载环境/worker/最近错误的 JSON。
 改完 `client.js` 后刷新页面（`Ctrl+R`）或重载插件即可看到新界面。
 
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.39.0**（2026-12）
+- 当前版本：**v0.40.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.40.0**：面板「交付文件树（B1）」与「一键打包交付（B3）」发布——当前任务 `交付/` 的文件可在面板内预览/下载（`中间/` 默认折叠）；标题右侧「打包交付」一键生成 PDF+DWG+ZIP 交付包（支持当前图纸回退、来源/工作区绑定、与其它面板操作互斥）。面板路由 11→12，工具/worker op 数不变；另修复 `cad_batch_plot`/`cad_package` 只传 paths 时的 v0.36.0 回归；详见 CHANGELOG。
 - **v0.39.0**：面板三件套发布——**版本快照一键回滚（A1）**（列当前任务快照、先预演再二次确认、planToken 绑定预览与确认）、**环境健康条（C2）**（标题下一行红黄绿，六项检查与可操作建议，AutoCAD 侧后台缓存探测）、**调用统计（D1）**（最近 100 条操作的失败率/P50/P95/错误码 Top/7 天趋势）。面板路由 10→11，工具/worker op 数不变；详见 CHANGELOG。
 - **v0.38.5**：纯文档/测试补丁：修正 v0.38.4 文档中 save=false 与 hint 的口径（hint 只在请求保存但没落盘时出现），收紧 LISP/safearray 静态护栏的匹配方式，加固集成夹具健壮性。
 - **v0.38.4**：`cad_plot_style` 保存失败改为结构化返回（`saved:false` + `saveErrors` + 逐图结果保留，宿主补中文提示）；4 个 LISP 行文件生成器重构（`vl-catch-all-apply` + 无条件 `close`，用户值里的 `__OUT__` 等字面量原样写入）；`cad_batch_attr` 首次进入集成覆盖。
