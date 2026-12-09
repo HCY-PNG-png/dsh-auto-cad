@@ -3674,9 +3674,9 @@ const PANEL_DELTA_OPS = new Set([
  * every read-only op.
  * Calls routed to a background drawing (`args.drawing`) are excluded too: the
  * probes would have to switch documents twice more per call on a path that is
- * already the worker's flakiest (the same rotate/activate sequence that
- * occasionally reports "no open drawing matches"), and a wrong delta is worse
- * than no delta.
+ * already the worker's flakiest (the same activate/restore sequence that
+ * occasionally reports "no open drawing matches"), and no delta is better than a
+ * write that fails because we wanted a nicer row.
  */
 function panelDeltaSampling(op, args, exec) {
   if (process.env.DSH_AUTO_CAD_NO_PANEL_DELTA === '1') return false
