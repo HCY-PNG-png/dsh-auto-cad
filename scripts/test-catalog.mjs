@@ -669,6 +669,239 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     check('the panel passes the packaging flag to the deliverable tree', wiringSections[0]?.node.props?.packaging, false)
     check('the deliverable tree stays inside the panel container with a payload', wiringSections[0]?.ancestors.includes('cadp-wrap'), true)
   }
+
+  // ---- B2 交付体检: the section renders the checklist the host returns, offers
+  // one run button, one fix button per actionable row, and a progress line while
+  // a run is in flight. Statuses are the host's; the component must not invent one.
+  const samplePreflight = {
+    task: '任务',
+    endpoint: '/dsh-auto-cad/preflight',
+    busy: false,
+    rules: 1,
+    total: 9,
+    steps: [],
+    state: null,
+    last: null,
+    available: true,
+    disabledReason: '',
+    workspaceToken: 'token',
+  }
+  const samplePreflightResult = {
+    ok: true,
+    task: '任务',
+    drawing: '图纸.dwg',
+    layout: 'Model',
+    rules: 1,
+    at: '2026-12-09T10:00:00.000Z',
+    elapsedMs: 12345,
+    summary: { total: 3, ok: 1, warn: 1, fail: 1, verdict: 'blocked' },
+    items: [
+      { id: 'drawing', label: '当前图纸', status: 'ok', detail: '图纸.dwg · 模型空间 1495 个图元', hints: [], fix: null, tool: 'cad_status', ms: 30 },
+      { id: 'fonts', label: '字体', status: 'warn', detail: '2 个文字样式缺字体', hints: ['cad_fonts {fix:true} 可回退为 simplex'], fix: { label: '让 AI 修', prompt: '请用 cad_fonts {fix:true} 修复缺失字体' }, tool: 'cad_fonts', ms: 820 },
+      { id: 'deliverables', label: '交付产物', status: 'fail', detail: '交付/ 里还没有产物', hints: [], fix: { label: '让 AI 修', prompt: '请用 cad_package 打包当前任务' }, tool: null, ms: 2 },
+    ],
+  }
+  const renderPreflightSection = overrides => test.PreflightSection({
+    preflight: samplePreflight,
+    result: samplePreflightResult,
+    running: false,
+    progress: null,
+    lockReason: '',
+    onRun: () => {},
+    onCopy: () => {},
+    ...overrides,
+  })
+  const preflightButtonOf = tree => collectByType(tree, node => node.type === 'button' && String(node.props?.className ?? '').includes('cadp-btn-accent'))[0]
+  const preflightTree = renderPreflightSection({})
+  check('the preflight section renders its title', treeText(preflightTree).includes('交付体检'), true)
+  check('the preflight section shows the verdict', treeText(preflightTree).includes('还不能交付'), true)
+  check('the preflight section counts the rows', treeText(preflightTree).includes('通过 1') && treeText(preflightTree).includes('建议 1') && treeText(preflightTree).includes('阻断 1'), true)
+  check('the preflight section renders every row', collectClassStarts(preflightTree, 'cadp-pf-item').length, 3)
+  check('the preflight section labels each status', treeText(preflightTree).includes('阻断'), true)
+  check('only actionable rows offer a fix button', collectClass(preflightTree, 'cadp-pf-fix').length, 2)
+  check('a row keeps its detail', treeText(preflightTree).includes('2 个文字样式缺字体'), true)
+  check('a row keeps its hint', treeText(preflightTree).includes('cad_fonts {fix:true} 可回退为 simplex'), true)
+  check('a row shows the check duration', treeText(preflightTree).includes('820 ms'), true)
+  check('the button explains what it runs', String(preflightButtonOf(preflightTree)?.node.props?.title ?? '').includes('9 项只读检查'), true)
+  check('the preflight button is enabled when idle', preflightButtonOf(preflightTree)?.node.props?.disabled, false)
+  let preflightRuns = 0
+  const preflightRunTree = renderPreflightSection({ onRun: () => { preflightRuns += 1 } })
+  preflightButtonOf(preflightRunTree)?.node.props?.onClick?.()
+  check('clicking 开始体检 calls onRun once', preflightRuns, 1)
+  let preflightCopies = 0
+  let preflightCopied = ''
+  const preflightCopyTree = renderPreflightSection({ onCopy: fix => { preflightCopies += 1; preflightCopied = fix.prompt } })
+  const preflightFixButtons = collectClass(preflightCopyTree, 'cadp-pf-fix')
+  preflightFixButtons[0]?.node.props?.onClick?.()
+  check('clicking 让 AI 修 copies the host prompt', `${preflightCopies}|${preflightCopied}`, '1|请用 cad_fonts {fix:true} 修复缺失字体')
+  const preflightRunningTree = renderPreflightSection({ running: true, progress: { stepLabel: '字体', done: 2, total: 9 } })
+  check('the preflight button is disabled while running', preflightButtonOf(preflightRunningTree)?.node.props?.disabled, true)
+  check('the running button marks aria-busy', preflightButtonOf(preflightRunningTree)?.node.props?.['aria-busy'], 'true')
+  check('the progress line names the running check', treeText(preflightRunningTree).includes('正在检查：字体（第 3 项 / 共 9 项）'), true)
+  check('the progress header reports finished checks', treeText(preflightRunningTree).includes('已检查 2/9'), true)
+  check('the progress bar fills from finished checks only', collectClass(preflightRunningTree, 'cadp-pf-bar-fill')[0]?.node.props?.style?.width, '22%')
+  check('a zero total still renders a usable progress line', treeText(renderPreflightSection({ running: true, progress: { stepLabel: '字体', done: 0, total: 0 } })).includes('共 9 项'), true)
+  const preflightLockedTree = renderPreflightSection({ lockReason: '有长任务进行中，等它完成后再做交付体检' })
+  check('the preflight button is disabled by a lock reason', preflightButtonOf(preflightLockedTree)?.node.props?.disabled, true)
+  check('the locked empty state shows the reason', treeText(renderPreflightSection({ result: null, lockReason: '正在打包当前任务，等它完成后再做交付体检' })).includes('正在打包当前任务'), true)
+  const preflightEmptyTree = renderPreflightSection({ result: null })
+  check('the empty state explains what will be checked', treeText(preflightEmptyTree).includes('只读体检'), true)
+  check('no verdict banner is rendered without a result', collectClassStarts(preflightEmptyTree, 'cadp-pf-summary').length, 0)
+  check('an older host without the endpoint disables the button', preflightButtonOf(renderPreflightSection({ preflight: { ...samplePreflight, endpoint: '' } }))?.node.props?.disabled, true)
+  check('an older host without the endpoint explains why', String(preflightButtonOf(renderPreflightSection({ preflight: { ...samplePreflight, endpoint: '' } }))?.node.props?.title ?? '').includes('不支持交付体检'), true)
+  check('no recorded task hides the section', renderPreflightSection({ preflight: { ...samplePreflight, task: '' }, result: null }), null)
+  check('a missing preflight slice hides the section', renderPreflightSection({ preflight: null }), null)
+  check('a ready checklist says so', treeText(renderPreflightSection({ result: { ...samplePreflightResult, summary: { total: 3, ok: 3, warn: 0, fail: 0, verdict: 'ready' }, items: samplePreflightResult.items.slice(0, 1) } })).includes('可以交付'), true)
+  // The banner must count what is on screen, not a summary that could disagree
+  // with the rows (e.g. malformed rows filtered out by the host or the page).
+  const pfMismatchTree = renderPreflightSection({
+    result: {
+      ...samplePreflightResult,
+      summary: { total: 9, ok: 9, warn: 0, fail: 0, verdict: 'ready' },
+      items: [
+        { id: 'a', label: 'A', status: 'fail', detail: 'boom' },
+        { id: 'b', label: 'B', status: 'warn', detail: 'x' },
+      ],
+    },
+  })
+  check('the banner counts the rendered rows, not the summary', treeText(pfMismatchTree).includes('还不能交付：2 项中 0 通过 · 1 条建议 · 1 项阻断'), true)
+  // A disabled button is not focusable, so a lock reason must also be readable
+  // when a checklist is already on screen.
+  check('a locked panel with rows still shows the reason', treeText(renderPreflightSection({ lockReason: '正在打包当前任务，等它完成后再做交付体检' })).includes('正在打包当前任务'), true)
+  // H1/M1/M2: which copy is shown (local POST result vs host `last`).
+  const pfClock = (at, verdict, extra) => ({
+    ok: true,
+    task: '任务',
+    workspaceToken: 'TOK',
+    at,
+    summary: { total: 1, ok: 1, warn: 0, fail: 0, verdict },
+    items: [{ id: 'fonts', label: '字体', status: 'ok', detail: 'x' }],
+    ...(extra ?? {}),
+  })
+  check('a local result is used when task and workspace match', test.selectPreflightResult(pfClock('2026-12-09T10:00:00Z', 'ready'), null, { task: '任务', workspaceToken: 'TOK' })?.summary?.verdict, 'ready')
+  check('a local result from another workspace is rejected', test.selectPreflightResult({ ...pfClock('2026-12-09T10:00:00Z', 'ready'), workspaceToken: 'OTHER' }, null, { task: '任务', workspaceToken: 'TOK' }), null)
+  check('a local result from another task is rejected', test.selectPreflightResult({ ...pfClock('2026-12-09T10:00:00Z', 'ready'), task: '别的' }, null, { task: '任务', workspaceToken: 'TOK' }), null)
+  check('a newer host result wins over a stale local one', test.selectPreflightResult(pfClock('2026-12-09T09:00:00Z', 'review'), pfClock('2026-12-09T11:00:00Z', 'ready'), { task: '任务', workspaceToken: 'TOK' })?.summary?.verdict, 'ready')
+  check('a newer local result wins over an older host one', test.selectPreflightResult(pfClock('2026-12-09T12:00:00Z', 'blocked'), pfClock('2026-12-09T11:00:00Z', 'ready'), { task: '任务', workspaceToken: 'TOK' })?.summary?.verdict, 'blocked')
+  check('no current task hides both copies', test.selectPreflightResult(pfClock('2026-12-09T10:00:00Z', 'ready'), pfClock('2026-12-09T11:00:00Z', 'ready'), { task: '' }), null)
+  check('an older host without a token still matches', test.selectPreflightResult({ ...pfClock('2026-12-09T10:00:00Z', 'ready'), workspaceToken: '' }, null, { task: '任务', workspaceToken: 'TOK' })?.summary?.verdict, 'ready')
+  check('a host copy from another workspace is ignored', test.selectPreflightResult(null, { ...pfClock('2026-12-09T10:00:00Z', 'ready'), workspaceToken: 'OTHER' }, { task: '任务', workspaceToken: 'TOK' }), null)
+
+  // ---- B2 client behavior: verdict normalisation, guard matrix, request shape
+  // and the notice text.
+  check('the client normalises a missing verdict', test.preflightVerdictOf({ total: 2, ok: 1, warn: 1, fail: 0 }).verdict, 'review')
+  check('the client normalises a blocked verdict', test.preflightVerdictOf({ fail: 1 }).verdict, 'blocked')
+  check('the client normalises an all-green verdict', test.preflightVerdictOf({ total: 2, ok: 2 }).verdict, 'ready')
+  check('an unknown status is treated as advisory', test.preflightStatusOf('weird'), 'warn')
+  check('a known status survives', test.preflightStatusOf('fail'), 'fail')
+  // A panel slice with every host-advertised field, so each negative case only
+  // changes the one thing it is about.
+  const pfPanel = overrides => ({
+    preflight: {
+      task: '任务',
+      endpoint: '/dsh-auto-cad/preflight',
+      workspaceToken: 'TOK',
+      available: true,
+      busy: false,
+      ...(overrides ?? {}),
+    },
+  })
+  const preflightGuardCases = [
+    ['missing slice', {}, {}],
+    ['missing endpoint', pfPanel({ endpoint: '' }), {}],
+    ['no task', pfPanel({ task: '' }), {}],
+    ['unavailable workspace', pfPanel({ available: false, disabledReason: '工作区无法确认' }), {}],
+    ['another tab', pfPanel({ busy: true }), {}],
+    ['another tab packages', { ...pfPanel(), deliverables: { task: '任务', packageBusy: true } }, {}],
+    ['another tab restores', { ...pfPanel(), snapshots: { task: '任务', busy: true } }, {}],
+    ['long job', pfPanel(), { activeJob: true }],
+    ['multi-step tool', pfPanel(), { toolActive: true }],
+    ['packaging', pfPanel(), { packaging: true }],
+    ['task delete', pfPanel(), { deletingTask: true }],
+    ['rerun', pfPanel(), { rerunning: true }],
+    ['snapshot restore', pfPanel(), { restoringSnapshot: true }],
+    ['plugin reload', pfPanel(), { reloading: true }],
+  ]
+  for (const [label, data, flags] of preflightGuardCases) {
+    check(`the preflight guard blocks: ${label}`, test.preflightBlockReason(data, flags) !== '', true)
+  }
+  check('the preflight guard allows an idle panel', test.preflightBlockReason(pfPanel(), {}), '')
+  check('the preflight guard explains a running check', test.preflightBlockReason(pfPanel({ busy: true }), {}).includes('等它完成'), true)
+  check('the preflight guard explains a missing endpoint', test.preflightBlockReason(pfPanel({ endpoint: '' }), {}).includes('不支持交付体检'), true)
+  check('the package guard also blocks while 体检 runs', test.packageTaskBlockReason({ deliverables: { task: '任务' }, preflight: { busy: true } }, {}) !== '', true)
+  const preflightFetchCalls = []
+  const preflightFetchImpl = async (url, options) => {
+    preflightFetchCalls.push({ url, options })
+    return { ok: true, status: 200, json: async () => ({ ok: true, task: '任务', items: [], summary: { total: 0, ok: 0, warn: 0, fail: 0, verdict: 'ready' } }) }
+  }
+  const preflightRequest = await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightFetchImpl)
+  check('the preflight request succeeds', preflightRequest.ok, true)
+  check('the preflight request binds the task and workspace token', preflightFetchCalls[0]?.options?.body, JSON.stringify({ task: '任务', workspaceToken: 'wstoken' }))
+  check('the preflight request uses the advertised endpoint', preflightFetchCalls[0]?.url, '/dsh-auto-cad/preflight')
+  check('the preflight request is same-origin JSON', `${preflightFetchCalls[0]?.options?.method}|${preflightFetchCalls[0]?.options?.credentials}|${preflightFetchCalls[0]?.options?.headers?.['Content-Type']}`, 'POST|same-origin|application/json')
+  await test.requestPreflight('/dsh-auto-cad/preflight', '任务', '', preflightFetchImpl)
+  check('an older payload without a workspace token keeps the old body', preflightFetchCalls[1]?.options?.body, JSON.stringify({ task: '任务' }))
+  const preflightFailImpl = async () => ({ ok: false, status: 409, json: async () => ({ ok: false, code: 'PREFLIGHT_BUSY', error: '已有一次交付体检正在进行' }) })
+  const preflightFail = await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightFailImpl)
+  check('the preflight request surfaces the host error', `${preflightFail.ok}|${preflightFail.message.includes('已有一次交付体检')}`, 'false|true')
+  const preflightOldHostImpl = async () => ({ ok: false, status: 404, json: async () => null })
+  const preflightOldHost = await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightOldHostImpl)
+  check('the preflight request explains an older host', `${preflightOldHost.ok}|${/不支持交付体检/.test(preflightOldHost.message)}`, 'false|true')
+  // A 200 with no/partial body must not render as "0 项通过".
+  const preflightEmptyImpl = async () => ({ ok: true, status: 200, json: async () => ({ ok: true }) })
+  const preflightEmptyBody = await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightEmptyImpl)
+  check('a 200 without a checklist is a failure', `${preflightEmptyBody.ok}|${/数据不完整/.test(preflightEmptyBody.message)}`, 'false|true')
+  const preflightNullImpl = async () => ({ ok: true, status: 200, json: async () => null })
+  check('a 200 without a body is a failure', (await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightNullImpl)).ok, false)
+  check('the preflight notice lists the counts', test.preflightResultText({ summary: { total: 9, ok: 6, warn: 3, fail: 0, verdict: 'review' }, elapsedMs: 12400 }), '交付体检：9 项中 6 通过 · 3 条建议（12.4 s）；不影响交付，建议逐条看一下。')
+  check('a blocked preflight becomes a warning banner', /^⚠ 交付体检：.*先处理阻断项/.test(test.preflightResultText({ summary: { total: 3, ok: 1, warn: 1, fail: 1, verdict: 'blocked' }, elapsedMs: 900 })), true)
+  check('a clean preflight says it can be delivered', test.preflightResultText({ summary: { total: 9, ok: 9, warn: 0, fail: 0, verdict: 'ready' }, elapsedMs: 900 }).includes('可以交付。'), true)
+
+  // ---- B2 wiring: the section is rendered inside the panel container and gets
+  // the runner + the live progress slice from the payload.
+  {
+    const preflightPanelPayload = {
+      ok: true,
+      version: '0.41.0',
+      currentTask: '任务',
+      daemon: 'idle',
+      tasks: ['任务'],
+      operations: [],
+      plots: [],
+      stats: null,
+      health: null,
+      activeJob: null,
+      snapshots: null,
+      drawingThumb: null,
+      deliverables: null,
+      preflight: { ...samplePreflight },
+    }
+    let preflightStateCalls = 0
+    const preflightReact = {
+      createElement: fakeCreateElement,
+      Fragment: 'fragment',
+      useState(initial) {
+        preflightStateCalls += 1
+        if (preflightStateCalls === 1) return [preflightPanelPayload, () => {}]
+        return [typeof initial === 'function' ? initial() : initial, () => {}]
+      },
+      useRef: initial => ({ current: initial ?? null }),
+      useEffect: () => {},
+      useMemo: compute => compute(),
+      useCallback: fn => fn,
+    }
+    const preflightModule = factory(() => preflightReact)
+    let preflightPanelTree = null
+    let preflightPanelError = null
+    try { preflightPanelTree = preflightModule.__test.CadPanel() } catch (error) { preflightPanelError = error }
+    check('the panel renders with a preflight payload', preflightPanelError, null)
+    const preflightSections = collectByType(preflightPanelTree, node => node.type === preflightModule.__test.PreflightSection)
+    check('the panel renders the preflight section once', preflightSections.length, 1)
+    check('the preflight section stays inside .cadp-wrap', preflightSections[0]?.ancestors.includes('cadp-wrap'), true)
+    check('the panel passes the runner to the preflight section', typeof preflightSections[0]?.node.props?.onRun, 'function')
+    check('the panel passes no progress for an idle run', preflightSections[0]?.node.props?.progress, null)
+    check('the panel passes the running flag', preflightSections[0]?.node.props?.running, false)
+  }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
@@ -704,6 +937,31 @@ checkTrue('guide documents one-click packaging', guideSource.includes('一键打
 checkTrue('guide documents the fixed package defaults gap', guideSource.includes('只暴露默认值') && guideSource.includes('PACKAGE_TOO_MANY_SOURCES'))
 checkTrue('limits document one-click packaging', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('B3 一键打包'))
 checkTrue('README advertises one-click packaging', readme.includes('一键打包'))
+// B2 交付体检: one POST route running five read-only tools plus three host-side
+// folder checks, an advisory/versioned rule table, progress in /panel, and the
+// client checklist with copyable fix prompts (no AI dialog by design).
+checkTrue('host implements the delivery preflight route', source.includes("preflight: '/dsh-auto-cad/preflight'") && source.includes('function panelPreflightResponse') && source.includes('function panelPreflightRun'))
+checkTrue('the preflight endpoint matches the route table and the client', source.includes("preflight: '/dsh-auto-cad/preflight'") && clientSource.includes("const PREFLIGHT_ENDPOINT = '/dsh-auto-cad/preflight'"))
+checkTrue('the preflight runs every drawing check read-only',
+  source.includes("runPreflightTool('cad_fonts', { fix: false }")
+  && source.includes("runPreflightTool('cad_standard', { action: 'check' }")
+  && source.includes("runPreflightTool('cad_plot_style', { action: 'check' }")
+  && source.includes("runPreflightTool('cad_plot_style', { action: 'list' }")
+  && source.includes("runPreflightTool('cad_xref', { action: 'list' }"))
+checkTrue('the preflight never records its internal tool calls', source.includes('if (exec?.suppressPanelRecord === true) return') && source.includes('suppressPanelRecord: true'))
+checkTrue('the preflight is mutually exclusive with other panel work', source.includes("code: 'PREFLIGHT_BUSY'") && source.includes('panelPreflightBusy'))
+checkTrue('the preflight payload advertises progress and the last checklist', source.includes('preflight: panelPreflightPayload()') && source.includes('preflight: panelPreflightPayload(),'))
+checkTrue('the preflight thresholds are advisory and versioned', source.includes('const PANEL_PREFLIGHT_RULES_VERSION = 1') && source.includes("'blocked' : counts.warn > 0 ? 'review' : 'ready'"))
+checkTrue('the preflight status probe skips the GB template installer', source.includes('async function panelPreflightStatus') && source.includes("callCadSilent('status', {}, exec, PANEL_PREFLIGHT_STATUS_TIMEOUT_MS)"))
+checkTrue('the preflight reuses the recorded task, never a page path', source.includes('panelPreflightRun(recordedTask, roots)') && source.includes('panelDeliverableWorkspaceToken(recordedTask, roots.workspace)'))
+checkTrue('panel renders the delivery checklist', clientSource.includes('function PreflightSection') && clientSource.includes('交付体检') && clientSource.includes('cadp-pf-'))
+checkTrue('the checklist button and click guard share one predicate', clientSource.includes('const preflightLockReason = preflightBlockReason(data') && clientSource.includes('const reason = preflightBlockReason(data'))
+checkTrue('the fix prompt is copied instead of opening an AI dialog', clientSource.includes('function copyPromptText') && clientSource.includes('navigator.clipboard'))
+checkTrue('the panel polls faster while a preflight runs', clientSource.includes('activeJobId || preflightRunning ? 1000 : 5000'))
+checkTrue('guide documents the delivery preflight', guideSource.includes('交付体检'))
+checkTrue('guide documents the advisory thresholds', guideSource.includes('建议级'))
+checkTrue('limits document the delivery preflight boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('B2 交付体检'))
+checkTrue('README advertises the delivery preflight', readme.includes('交付体检'))
 
 // ------------------------------------------------- dump.lsp packaging
 const dumpPath = path.join(root, 'dump.lsp')

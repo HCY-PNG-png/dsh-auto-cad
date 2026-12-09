@@ -299,7 +299,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **长任务进度**：`cad_batch_plot` 运行期间面板顶部出现进度卡片——进度条、`done/total`、百分比、当前图名、已用时间，旁边是「取消」按钮；取消在当前这张图出完后生效，已完成的 PDF 仍会裁切合并。
 - **重载插件**：第一次点会变成「确认重载？」，5 秒内再点一次才执行——它会先检查：有长任务、有工具正在执行或正在回滚快照时直接拒绝（409，避免把 worker 杀在半路）；空闲时短暂停用 `dsh-auto-cad`（正在执行的 CAD 调用会中断），随后停用再启用并自动刷新页面，用来让改过的 `client.js` 或脚本生效；如果页面没有自动刷新，按 `Ctrl+R` 手动刷新。
 - 面板颜色全部取自 DSH 主题 token（`--dsw-alias-*`），跟随皮肤与明暗主题；文字不再压在品牌色实心上，不会出现白底白字。
-- 数据存在 `%LOCALAPPDATA%\dsh-auto-cad\panel-state.json`，只保留最近 100 条操作和 40 条出图；HTTP 接口为 `/dsh-auto-cad/panel`、`/dsh-auto-cad/file?id=…`（出图）/`/dsh-auto-cad/file?file=…`（交付文件）、`POST /dsh-auto-cad/reload`。
+- 数据存在 `%LOCALAPPDATA%\dsh-auto-cad\panel-state.json`，只保留最近 100 条操作和 40 条出图；HTTP 接口为 `/dsh-auto-cad/panel`、`/dsh-auto-cad/file?id=…`（出图）/`/dsh-auto-cad/file?file=…`（交付文件）、`POST /dsh-auto-cad/reload`；交付相关的 `POST /dsh-auto-cad/package-task`（一键打包）与 `POST /dsh-auto-cad/preflight`（交付体检）见下文。
 - 这些 HTTP 路由挂在 Host 的 Web 载体服务（`webServer`）上。该服务是异步启动的 Cordis Service，所以面板路由必须等它就绪再注册（v0.28.1 起用 `ctx.inject(['webServer'])`，载体重建时会自动重挂）；路由注册结果写在 `%LOCALAPPDATA%\dsh-auto-cad\panel-routes.json`，面板报「HTTP 404」时先看这个文件。
 - 面板只在 Web GUI（浏览器页面）里可用；如果启用后侧边栏没出现 CAD，刷新一次页面即可。面板数据是本地缓存，删掉 JSON 不会影响图纸。
 
@@ -324,7 +324,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **中间文件**：`CAD输出/<任务>/中间/` 里的预览 PNG、出图中间文件、临时副本等默认**折叠**（点「▸ 展开 中间文件 N 个」才有），避免过程垃圾淹没交付物；`中间/备份/` 里的版本快照不在这里重复列出，仍看上方「版本快照」。
 - **只读当前任务**：和版本快照一样，只读面板历史里记录的当前任务——面板历史还没有记录当前任务时区块只给提示（不会去读进程 cwd 或别的项目的目录）；任务在多个工作区里都有记录时，若面板缓存的当前工作区标记能确认该任务，就按这个工作区只读显示，无法确认时只给提示、不显示文件。文件列表最多 200 条（`中间/` 最多 100 条），另有目录数/条目数上限（500 个目录 / 5000 个条目）防止超宽目录树卡住面板，超出时区块会提示「只扫描了一部分」；更多文件请直接到资源管理器打开任务目录查看。交付文件树与版本快照一样固定为「当前任务」视图，**不随上方任务筛选变化**（任务筛选只影响「最近出图」与「操作时间线」）。
 - **安全边界**：页面只能传不透明 id（`d:…` = 交付、`t:…` = 中间），**不能传路径**；宿主每次请求都按当前记录任务重新校验，绝对路径、盘符、`..`、反斜杠、指向任务目录之外的 junction 一律拒绝，任务目录之外的文件（包括工作区的其它文件）不会被下载。交付文件树不会变成通用文件浏览器。
-- 接口：`/file?file=<id>` 下载/内嵌、`/file?file=<id>&probe=1` 查存在性（返回 `name/size/mtime/kind/preview/pages/scope/task`，`pages` 仅 PDF）、`/pdf-preview?file=<id>&page=N` 渲染 PDF 页（B1 本身不新增路由；B3 加入 `POST /dsh-auto-cad/package-task` 后面板路由共 12 条）。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
+- 接口：`/file?file=<id>` 下载/内嵌、`/file?file=<id>&probe=1` 查存在性（返回 `name/size/mtime/kind/preview/pages/scope/task`，`pages` 仅 PDF）、`/pdf-preview?file=<id>&page=N` 渲染 PDF 页（B1 本身不新增路由；B3 加入 `POST /dsh-auto-cad/package-task`、B2 加入 `POST /dsh-auto-cad/preflight` 后面板路由共 13 条）。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
 ### 面板一键打包交付（v0.40.0，B3）
 
@@ -335,6 +335,28 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **进度与取消**：打包期间按钮显示「打包中…」并禁用；PDF 出图阶段沿用现有长任务进度卡片（可取消，取消在当前这张图完成后生效）。打包期间删除任务、重跑、回滚快照、重载插件等互斥操作会被禁用/拒绝（409）；另一个标签页发起第二次打包也会被拒绝（`PACKAGE_BUSY`）。
 - **安全边界**：页面提交它当时显示的任务名 + `/panel` 下发的**不透明工作区指纹**（不含路径），宿主两者都核对一致后才开始打包（任务切换 409 `PANEL_TASK_CHANGED`、工作区切换 409 `PANEL_WORKSPACE_CHANGED`，都提示刷新）；来源 DWG 由宿主在记录的当前任务 `交付/` 里解析，**页面不能传路径**；输出目录固定落在该任务的 `交付/`（不会因为别的会话切换了工作区当前任务而写错项目）。工作区无法确认时 payload `packageAvailable:false`，按钮禁用并说明原因。
 - **接口**：`POST /dsh-auto-cad/package-task`，body `{task?, dwgVersion?:"native|2018|2013|2000", dxf?:boolean, zip?:boolean}`，默认 DWG 2013、DXF 关、ZIP 开；返回 `{ok, task, sourceKind, sources, folder, folderName, zip, pdf, counts, dxf, failures, elapsedMs}` 供面板提示。**面板按钮只暴露默认值**（DWG 2013、不含 DXF、带 ZIP 与封面/目录）；需要其它 DWG 版本或含 DXF 时回对话用 `cad_package` 指定参数。`交付/` 根目录的 DWG 超过 **500** 张时一键打包会拒绝（`PACKAGE_TOO_MANY_SOURCES`），请分批或直接用 `cad_package` 指定 `paths`。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
+
+### 面板交付体检（v0.41.0，B2）
+
+「交付文件」下面新增「交付体检」区块：交付前一次点击，把现在只能逐个工具问的事变成一张清单。检查全部只读，**不会修改图纸**，也不需要先打包。
+
+- **9 项检查**（按顺序）：
+  1. **当前图纸** — `status` 读取活动图纸的名字、图元/图层/布局数、AutoCAD 版本；图纸没保存过或有未保存修改时给建议；
+  2. **字体** — `cad_fonts {fix:false}`：缺字体的文字样式、缺失文件名、受影响文字数、`FONTALT`；
+  3. **GB 图层/样式** — `cad_standard {action:"check"}`：缺哪个 GB 图层、颜色/线型/线宽不符、标注样式哪一项数值不对（按 1:1 期望值对比）、文字样式字体；
+  4. **标题栏图名** — `cad_title`：识别到的图名与来源（块属性 / 文字推断）；
+  5. **图幅/打印样式** — `cad_plot_style {action:"check"}` + `{action:"list"}`：活动布局的 `canonicalMediaName`（派生 A0–A4 判断）、打印样式表是否设置、本机 `CTB/STB` 目录里有没有这个样式；
+  6. **外部参照** — `cad_xref {action:"list"}`：丢失的参照（网络路径按设计不探测，单独提示「未检查」）；
+  7. **交付产物** — `交付/` 里有没有文件（数量、体积、类型）；
+  8. **版本快照** — `中间/备份/` 里有几份快照；
+  9. **明细表** — `交付/` 里有没有导出过 CSV/XLSX。
+- **结论**：顶部一条横幅给出「可以交付 / 可以交付（有建议）/ 还不能交付」，并显示时间。每行显示彩色圆点 + 「通过 / 建议 / 阻断」标签（文字与颜色都来自宿主返回的 `status`，面板只在宿主缺字段时兜底）；失败的检查会显示「无法检查：<原因>」，不会让整次体检失败。
+- **阈值（建议级，规则版本 1）**：**只有 `交付/` 为空算 `fail`（阻断）**；缺字体、GB 样式不符、没识别到图名、图幅不是 A 系列、xref 丢失、图纸未保存、没有快照、没有明细表都是 `warn`（建议），不影响交付。这套阈值故意先按「建议级」发布，跑一段时间再收紧；改动会同时改 `PANEL_PREFLIGHT_RULES_VERSION` 和 `docs/limits.md`。
+- **让 AI 修**：可执行的行右侧有「让 AI 修」按钮，把宿主生成的一段中文提示词复制到剪贴板（面板不内置 AI 对话框，避免和主对话抢上下文），粘贴到对话里即可让 Agent 按提示修复。
+- **进度**：一次体检通常 3–30 秒（1 次静默状态读取 + 6 次只读工具调用，共 7 次串行 worker 调用 + 3 次文件夹扫描；空图实测约 2 秒，大图/多布局会更久）。运行中按钮变「体检中…」，下方显示「正在检查：字体（第 3 项 / 共 9 项）」和进度条（运行期间面板自动切到 1 秒轮询；标题旁显示「已检查 2/9」）；结束后结果保留在 `/panel` 里，**刷新页面仍能看到上一次结论**（仅同一进程、同一任务 + 同一工作区）。宿主侧有 180 秒总预算，超出后剩余检查显示「已跳过」。
+- **互斥**：有长任务、正在打包、正在回滚快照、正在删除任务、重跑中、重载插件中都会禁用按钮并说明原因；体检运行期间打包、回滚、删除、重跑、重载都会被拒绝（409；打包与快照回滚带 `PREFLIGHT_BUSY` 错误码，其余只给中文原因），快照回滚按钮同时禁用；反过来，另一个标签页已在打包/回滚时，「开始体检」也会禁用（payload 里的 `packageBusy`/`snapshots.busy`）。
+- **不污染时间线**：体检内部那 6 次工具调用带 `suppressPanelRecord`，不会写进「操作时间线 / 常用命令」（否则一次点击会多出 6 条可重跑的记录），也不计入调用统计；体检结果本身就是记录。
+- **接口**：`POST /dsh-auto-cad/preflight`，body `{task?, workspaceToken?}`；返回 `{ok, task, workspaceToken, drawing, layout, rules, items[], summary, elapsedMs, at}`，每项含 `{id, label, status:"ok|warn|fail", detail, hints[], fix:{label,prompt}|null, tool, ms}`。检查对象固定是 **AutoCAD 当前活动图纸**（页面上不能指定图纸/路径）；AutoCAD 不可用或没有打开图纸时返回 409（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`），不返回空清单。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
 ## 批量重命名（`cad_rename`）
 

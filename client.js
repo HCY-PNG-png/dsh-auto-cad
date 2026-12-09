@@ -24,6 +24,9 @@ window.__ModuleLoader__.load({
     // B3: one-click package of the current task; the host advertises the route in
     // `deliverables.packageEndpoint` (constant = fallback for a stale payload).
     const PACKAGE_TASK_ENDPOINT = '/dsh-auto-cad/package-task'
+    // B2: 交付体检 (read-only checklist of the active drawing + this task's
+    // folders). The host advertises the route in `preflight.endpoint`.
+    const PREFLIGHT_ENDPOINT = '/dsh-auto-cad/preflight'
 
     // ---------------------------------------------------------- panel token
     // K2: the host mints a random token per plugin load and returns it in the
@@ -418,6 +421,39 @@ window.__ModuleLoader__.load({
 .cadp-day-count{font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);font-variant-numeric:tabular-nums;white-space:nowrap}
 .cadp-day-failed{font-size:10px;color:var(--dsw-alias-state-error-primary,#dc2626);font-variant-numeric:tabular-nums;white-space:nowrap}
 .cadp-stats-note{margin-top:10px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-pf-note{font-size:11px;line-height:1.6;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-pf-progress{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.cadp-pf-progress-text{font-size:11px;font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-pf-bar{height:4px;border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 16%,transparent);overflow:hidden}
+.cadp-pf-bar-fill{height:100%;border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 55%,var(--dsw-alias-label-primary,#111827));transition:width .2s linear}
+.cadp-pf-summary{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-top:8px;padding:7px 10px;border-radius:9px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);font-size:12px;font-weight:600;background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-pf-summary-ready{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 7%,transparent)}
+.cadp-pf-summary-review{border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 7%,transparent)}
+.cadp-pf-summary-blocked{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 7%,transparent)}
+.cadp-pf-meta{margin-left:auto;font-size:10px;font-weight:400;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
+.cadp-pf-list{margin-top:6px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-pf-item{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
+.cadp-pf-item:last-child{border-bottom:0}
+.cadp-pf-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;margin-top:5px;background:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-pf-dot-ok{background:var(--dsw-alias-state-success-primary,#16a34a)}
+.cadp-pf-dot-warn{background:var(--dsw-alias-state-warning-primary,#b45309)}
+.cadp-pf-dot-fail{background:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-pf-body{min-width:0;flex:1 1 auto}
+.cadp-pf-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.cadp-pf-label{font-size:12px;font-weight:600}
+.cadp-pf-chip{padding:0 5px;border-radius:4px;border:1px solid transparent;font-size:10px;font-weight:600;white-space:nowrap}
+.cadp-pf-chip-ok{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 8%,transparent)}
+.cadp-pf-chip-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 8%,transparent)}
+.cadp-pf-chip-fail{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-pf-tool,.cadp-pf-ms{font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);font-variant-numeric:tabular-nums;white-space:nowrap}
+.cadp-pf-detail{margin-top:1px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-pf-hints{margin:4px 0 0;padding-left:16px;font-size:11px;color:var(--dsw-alias-label-primary,#111827);overflow-wrap:anywhere}
+.cadp-pf-hints li{margin-top:2px}
+.cadp-pf-actions{flex:0 0 auto;display:flex;gap:6px}
+.cadp-pf-fix{appearance:none;-webkit-appearance:none;padding:2px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 45%,var(--dsw-alias-border-l1,#e5e7eb));background:transparent;color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}
+.cadp-pf-fix:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 10%,transparent)}
+.cadp-pf-fix:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:1px}
+@media (prefers-reduced-motion:reduce){.cadp-pf-bar-fill{transition:none}}
 `
 
     function formatTime(value) {
@@ -644,6 +680,11 @@ window.__ModuleLoader__.load({
         return current.packageDisabledReason || '当前任务的工作区无法确认，暂不能打包；请刷新面板或重载插件后再试。'
       }
       if (current && current.packageBusy === true) return '已有打包任务在进行中，等它完成后再试。'
+      // B2: a running preflight reads the same drawing and the same 交付/ folder;
+      // the host refuses the overlap with 409 PREFLIGHT_BUSY, so the button must
+      // look refused too.
+      if (data?.preflight && data.preflight.busy === true) return '正在做交付体检，等它完成后再打包交付。'
+      if (flags.preflighting === true) return '正在做交付体检，等它完成后再打包交付。'
       if (flags.activeJob === true) return '有长任务进行中，等它完成后再打包交付'
       if (flags.toolActive === true) return '有 CAD 操作正在执行（多步工具/回滚），等它结束后再打包交付'
       if (flags.deletingTask === true) return '正在删除任务，等删除完成后再打包交付'
@@ -706,6 +747,188 @@ window.__ModuleLoader__.load({
         ? `；部分阶段失败：${failures.slice(0, 2).join('；')}${failures.length > 2 ? ` 等 ${failures.length} 项` : ''}`
         : ''
       return `${failures.length > 0 ? '⚠ ' : ''}${base}${failureText}；面板正在刷新交付文件树，可在下方下载。`
+    }
+
+    // ------------------------------------------------ B2 交付体检 (preflight)
+    // The host runs nine read-only checks and returns one checklist; the panel
+    // only formats it and never re-derives a status. `warn` is advisory
+    // ("建议级" rules) and only `fail` blocks a delivery.
+    const PREFLIGHT_STATUS_TEXT = { ok: '通过', warn: '建议', fail: '阻断' }
+    // One request budget: the host's own run budget is 3 min, so a response later
+    // than this means the route is hung rather than the CAD work being slow.
+    const PREFLIGHT_REQUEST_TIMEOUT_MS = 240000
+    const PREFLIGHT_VERDICT_TEXT = {
+      ready: '可以交付',
+      review: '可以交付（有建议）',
+      blocked: '还不能交付',
+    }
+
+    /** One status value from the host, normalized to the three known states. */
+    function preflightStatusOf(value) {
+      return typeof value === 'string' && PREFLIGHT_STATUS_TEXT[value] ? value : 'warn'
+    }
+
+    /** Aggregate verdict of one checklist; the host's value wins when present. */
+    function preflightVerdictOf(summary) {
+      const value = summary && typeof summary === 'object' ? summary : {}
+      const counts = {
+        total: Number.isFinite(Number(value.total)) ? Number(value.total) : 0,
+        ok: Number.isFinite(Number(value.ok)) ? Number(value.ok) : 0,
+        warn: Number.isFinite(Number(value.warn)) ? Number(value.warn) : 0,
+        fail: Number.isFinite(Number(value.fail)) ? Number(value.fail) : 0,
+      }
+      const verdict = typeof value.verdict === 'string' && PREFLIGHT_VERDICT_TEXT[value.verdict]
+        ? value.verdict
+        : counts.fail > 0 ? 'blocked' : (counts.warn > 0 || counts.ok === 0 ? 'review' : 'ready')
+      return { ...counts, verdict }
+    }
+
+    /**
+     * Pick the checklist to render: this tab's own POST result or the host's
+     * `last`, whichever is newer and actually belongs to the panel's current
+     * (task, workspace). The host binds its copy to both; the local one has to be
+     * checked the same way, otherwise a result from a same-named task in another
+     * workspace would be shown as this project's verdict (review H1/M1/M2).
+     * Pure so the offline suite can assert the matrix.
+     */
+    function selectPreflightResult(local, hostLast, preflight) {
+      const task = preflight && typeof preflight.task === 'string' ? preflight.task : ''
+      if (!task) return null
+      const token = typeof preflight.workspaceToken === 'string' ? preflight.workspaceToken : ''
+      const usable = candidate => {
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false
+        if (typeof candidate.task !== 'string' || candidate.task !== task) return false
+        const candidateToken = typeof candidate.workspaceToken === 'string' ? candidate.workspaceToken : ''
+        // An older host/response without a token still works; when both sides carry
+        // one they must agree (that is what separates two same-named projects).
+        return !(token && candidateToken) || candidateToken === token
+      }
+      const localOk = usable(local)
+      const hostOk = usable(hostLast)
+      if (!localOk) return hostOk ? hostLast : null
+      if (!hostOk) return local
+      const localAt = Date.parse(local.at)
+      const hostAt = Date.parse(hostLast.at)
+      return Number.isFinite(hostAt) && Number.isFinite(localAt) && hostAt > localAt ? hostLast : local
+    }
+
+    /**
+     * Why the 体检 button cannot run right now ('' = can run). Shared by the
+     * button state and the click guard so the two can never disagree.
+     */
+    function preflightBlockReason(data, flags = {}) {
+      const current = data && data.preflight && typeof data.preflight === 'object'
+        ? data.preflight
+        : null
+      if (!current) return '当前插件版本不支持交付体检：刷新页面或重载插件后再试。'
+      if (typeof current.endpoint !== 'string' || !current.endpoint) {
+        return '当前插件版本不支持交付体检（缺少接口）：刷新页面或重载插件后再试。'
+      }
+      const task = typeof current.task === 'string' ? current.task : ''
+      if (!task) return '没有可体检的当前任务：先在会话里调用一次 cad_* 工具或 cad_workspace {action:"begin"}。'
+      if (current.available === false) {
+        return current.disabledReason || '当前任务的工作区无法确认，暂不能体检；请刷新面板或重载插件后再试。'
+      }
+      if (current.busy === true) return '已有一次交付体检在进行中，等它完成后看结果。'
+      // The host refuses the overlap with both flags, so the button must too: a
+      // second tab's package/restore is invisible in local state (review M3).
+      if (data?.deliverables && data.deliverables.packageBusy === true) return '已有打包任务在进行中，等它完成后再做交付体检。'
+      if (data?.snapshots && data.snapshots.busy === true) return '正在回滚快照，等它完成后再做交付体检。'
+      if (flags.activeJob === true) return '有长任务进行中，等它完成后再做交付体检'
+      if (flags.toolActive === true) return '有 CAD 操作正在执行（多步工具/回滚快照），等它结束后再体检'
+      if (flags.packaging === true) return '正在打包当前任务，等它完成后再做交付体检'
+      if (flags.deletingTask === true) return '正在删除任务，等删除完成后再做交付体检'
+      if (flags.rerunning === true) return '有重跑请求进行中，等它完成后再做交付体检'
+      if (flags.restoringSnapshot === true) return '正在处理快照请求，等它完成后再做交付体检'
+      if (flags.reloading === true) return '正在重载插件，等它完成后刷新页面再做交付体检'
+      return ''
+    }
+
+    /**
+     * One POST for the 体检 button. Kept injectable (`fetchImpl`) so the offline
+     * suite asserts the request body/endpoint and the error text without a host.
+     */
+    async function requestPreflight(endpoint, task, workspaceToken, fetchImpl) {
+      const token = typeof workspaceToken === 'string' ? workspaceToken : ''
+      const options = {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        // The page only confirms WHICH task/workspace it is showing; the drawing
+        // and the folders are the host's decision.
+        body: JSON.stringify(token ? { task, workspaceToken: token } : { task }),
+      }
+      // The host budget is 3 min; a hung fetch/route must not keep the button
+      // "体检中…" (and the 1 s poll) alive forever (review L5).
+      try {
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+          options.signal = AbortSignal.timeout(PREFLIGHT_REQUEST_TIMEOUT_MS)
+        }
+      } catch { /* older shell: rely on the host budget */ }
+      const response = await fetchImpl(endpoint, options)
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        return {
+          ok: false,
+          message: panelHttpError(response, payload,
+            response.status === 404 ? '当前插件版本不支持交付体检' : '交付体检失败'),
+        }
+      }
+      // A 200 with an empty/foreign body must not render as "0 项通过" (review L4).
+      if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items) || !payload.summary) {
+        return { ok: false, message: '交付体检返回的数据不完整（插件版本过旧或接口异常）；刷新页面或重载插件后再试。' }
+      }
+      return { ok: true, payload }
+    }
+
+    // Notice line after one 体检 run. A blocked verdict is a warning banner (⚠).
+    function preflightResultText(result) {
+      const value = result && typeof result === 'object' ? result : {}
+      const verdict = preflightVerdictOf(value.summary)
+      const elapsed = formatMilliseconds(value.elapsedMs)
+      const timeText = elapsed === '—' ? '' : `（${elapsed}）`
+      const parts = [`${verdict.total || 0} 项中 ${verdict.ok} 通过`]
+      if (verdict.warn > 0) parts.push(`${verdict.warn} 条建议`)
+      if (verdict.fail > 0) parts.push(`${verdict.fail} 项阻断`)
+      const bodyText = `交付体检：${parts.join(' · ')}${timeText}`
+      if (verdict.verdict === 'blocked') return `⚠ ${bodyText}；先处理阻断项再交付（详情见「交付体检」区块）。`
+      if (verdict.verdict === 'review') return `${bodyText}；不影响交付，建议逐条看一下。`
+      return `${bodyText}；可以交付。`
+    }
+
+    /**
+     * Copy a fix prompt to the clipboard (the panel deliberately has no AI
+     * dialog). navigator.clipboard needs a secure context — the panel is served
+     * from loopback, which qualifies — and the textarea path is the fallback for
+     * a desktop shell that blocks it.
+     */
+    async function copyPromptText(text) {
+      const value = String(text ?? '')
+      if (!value) return false
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(value)
+          return true
+        }
+      } catch { /* fall through to the textarea path */ }
+      try {
+        if (typeof document === 'undefined' || !document.createElement) return false
+        const area = document.createElement('textarea')
+        area.value = value
+        area.setAttribute('readonly', 'readonly')
+        area.style.position = 'fixed'
+        area.style.top = '-1000px'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        try {
+          area.select()
+          return typeof document.execCommand === 'function' && document.execCommand('copy') === true
+        } finally {
+          // A throwing execCommand must not leave the hidden textarea behind.
+          area.remove()
+        }
+      } catch { return false }
     }
 
     function deliverablePreviewTarget(file, probe) {
@@ -810,6 +1033,11 @@ window.__ModuleLoader__.load({
       // B3: one-click package run in flight (the host also exposes packageBusy so
       // a second tab sees the same disabled state on its next poll).
       const [packaging, setPackaging] = React.useState(false)
+      // B2: 交付体检 run in flight + the checklist returned by the last POST. The
+      // host keeps its own copy (`preflight.last`) for a page refresh; this one
+      // makes the result appear the instant the request returns.
+      const [preflighting, setPreflighting] = React.useState(false)
+      const [preflightResult, setPreflightResult] = React.useState(null)
       const flashTimer = React.useRef(0)
       const confirmTimer = React.useRef(0)
       const loadSeq = React.useRef(0)
@@ -827,6 +1055,9 @@ window.__ModuleLoader__.load({
       // One deliverable probe/download at a time (same reason as above).
       const deliverableBusyRef = React.useRef(false)
       const packageBusyRef = React.useRef(false)
+      // One 交付体检 at a time (same reason as above: a double click before the
+      // next render must not fire two requests).
+      const preflightBusyRef = React.useRef(false)
       // Poll faster only while a long job is live. The job id (not the whole
       // payload) is the dependency: ordinary data updates keep the same id and
       // must not rebuild the interval and reset its cadence.
@@ -898,6 +1129,9 @@ window.__ModuleLoader__.load({
       // 1 s while a long job streams progress, 5 s when idle. Only an actual
       // start/end of `activeJob` flips the cadence; a plain poll result with the
       // same job id leaves this effect (and the running timer) untouched.
+      // B2: a preflight run has no `activeJob`, but its progress line needs the
+      // same 1 s cadence while the POST is still open.
+      const preflightRunning = preflighting || data?.preflight?.busy === true
       React.useEffect(() => {
         const timer = setInterval(() => {
           // No polling while the page is hidden (a background tab or a sleeping
@@ -907,9 +1141,9 @@ window.__ModuleLoader__.load({
             if (document.visibilityState === 'hidden') return
           } catch { /* document may be unavailable in a test harness */ }
           load(false)
-        }, activeJobId ? 1000 : 5000)
+        }, activeJobId || preflightRunning ? 1000 : 5000)
         return () => clearInterval(timer)
-      }, [load, activeJobId])
+      }, [load, activeJobId, preflightRunning])
 
       // A pending cancel only applies to the job it was sent for: once the host
       // stops reporting that job, drop a "cancel requested" banner that would
@@ -1338,6 +1572,7 @@ window.__ModuleLoader__.load({
           rerunning: Boolean(rerunning) || rerunBusy.current,
           restoringSnapshot: Boolean(restoringSnapshot) || snapshotRestoreBusy.current,
           reloading: Boolean(reloading),
+          preflighting: preflighting === true || preflightBusyRef.current,
         })
         if (reason) {
           setNotice(reason)
@@ -1366,6 +1601,63 @@ window.__ModuleLoader__.load({
           setPackaging(false)
         }
       }, [data, load, deletingTask, rerunning, restoringSnapshot, reloading])
+
+      // B2: run the 交付体检 checklist. The page sends only the task + workspace
+      // token it is showing; the host resolves the drawing (active document) and
+      // the task folders, then returns the checklist.
+      const runPreflight = React.useCallback(async () => {
+        if (preflightBusyRef.current) return null
+        const reason = preflightBlockReason(data, {
+          activeJob: Boolean(data?.activeJob),
+          toolActive: data?.snapshots?.toolActive === true,
+          packaging: packaging === true || packageBusyRef.current,
+          deletingTask: Boolean(deletingTask) || taskDeleteBusy.current,
+          rerunning: Boolean(rerunning) || rerunBusy.current,
+          restoringSnapshot: Boolean(restoringSnapshot) || snapshotRestoreBusy.current,
+          reloading: Boolean(reloading),
+        })
+        if (reason) {
+          setNotice(reason)
+          return null
+        }
+        const current = data && data.preflight && typeof data.preflight === 'object' ? data.preflight : null
+        const task = current && typeof current.task === 'string' ? current.task : ''
+        const endpoint = current && typeof current.endpoint === 'string' && current.endpoint
+          ? current.endpoint
+          : PREFLIGHT_ENDPOINT
+        const workspaceToken = current && typeof current.workspaceToken === 'string' ? current.workspaceToken : ''
+        preflightBusyRef.current = true
+        setPreflighting(true)
+        setNotice('正在做交付体检：9 项只读检查（字体 / GB 样式 / 标题栏 / 图幅 / 外部参照 / 交付物 / 快照 / 明细表）…')
+        try {
+          const result = await requestPreflight(endpoint, task, workspaceToken, panelFetch)
+          if (!result.ok) throw new Error(result.message)
+          setPreflightResult(result.payload)
+          setNotice(preflightResultText(result.payload))
+          // Refresh so the host's `preflight.busy` (still true in the last poll)
+          // clears and its copy of the checklist lines up with the local one.
+          load(true)
+          return result.payload
+        } catch (preflightError) {
+          setNotice(`体检失败：${preflightError?.message || '无法连接插件面板接口'}`)
+          return null
+        } finally {
+          preflightBusyRef.current = false
+          setPreflighting(false)
+        }
+      }, [data, load, packaging, deletingTask, rerunning, restoringSnapshot, reloading])
+
+      // B2: the "让 AI 修" button copies the host's ready-made prompt. The panel
+      // deliberately has no AI dialog (it would fight the conversation for
+      // context), so the prompt goes to the clipboard instead.
+      const copyPreflightPrompt = React.useCallback(async (fix) => {
+        const prompt = fix && typeof fix.prompt === 'string' ? fix.prompt : ''
+        if (!prompt) return
+        const copied = await copyPromptText(prompt)
+        setNotice(copied
+          ? '已复制修复提示词：粘贴到对话里让 AI 按提示处理。'
+          : '复制失败：浏览器拒绝了剪贴板写入。请在对话里直接说明要修哪一项（例如「体检里字体缺 gbenor.shx」），让 AI 用对应工具修复。')
+      }, [])
 
       const reloadPlugin = React.useCallback(async () => {
         setConfirming(false)
@@ -1405,7 +1697,7 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask }
+      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt }
     }
 
     function RefreshIcon({ spinning }) {
@@ -2318,7 +2610,8 @@ window.__ModuleLoader__.load({
           : deletingTask ? '正在删除任务，暂不能回滚快照'
             : rerunning ? '有重跑请求进行中，暂不能回滚快照'
               : snapshots.busy === true ? '另一次快照回滚正在进行，等它完成'
-                : snapshots.toolActive === true ? '有工具正在执行，暂不能回滚快照' : ''
+                : snapshots.preflightBusy === true ? '正在做交付体检，暂不能回滚快照'
+                  : snapshots.toolActive === true ? '有工具正在执行，暂不能回滚快照' : ''
       const rowDisabledReason = lockReason || busyReason
       const plan = confirmRestore && confirmRestore.plan && typeof confirmRestore.plan === 'object'
         ? confirmRestore.plan
@@ -2587,8 +2880,140 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    /**
+     * B2: 交付体检 checklist. The host owns every status; this component only
+     * renders the nine rows, the verdict banner, the live progress of a running
+     * check and the "让 AI 修" copy button (the panel has no AI dialog).
+     */
+    function PreflightSection({ preflight, result, running, progress, lockReason, onRun, onCopy }) {
+      if (!preflight || typeof preflight !== 'object' || Array.isArray(preflight)) return null
+      const task = typeof preflight.task === 'string' ? preflight.task : ''
+      const progressRef = React.useRef(null)
+      const items = result && Array.isArray(result.items)
+        ? result.items.filter(item => item && typeof item.id === 'string' && typeof item.label === 'string')
+        : []
+      // A fresh panel with neither a task nor a checklist hides the block; a
+      // recorded task shows it with a disabled button and the reason.
+      if (!task && items.length === 0) return null
+      const endpointMissing = typeof preflight.endpoint !== 'string' || !preflight.endpoint
+      const total = Number.isFinite(Number(preflight.total)) && Number(preflight.total) > 0
+        ? Number(preflight.total)
+        : 9
+      // Counts come from the rows that are actually rendered, never from a summary
+      // whose numbers could disagree with them (review L10).
+      const counts = { ok: 0, warn: 0, fail: 0 }
+      for (const item of items) counts[preflightStatusOf(item.status)] += 1
+      const summaryVerdict = preflightVerdictOf(result?.summary).verdict
+      const verdict = items.length > 0
+        ? (counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready')
+        : summaryVerdict
+      const runningTotal = progress && Number.isFinite(Number(progress.total)) && Number(progress.total) > 0
+        ? Number(progress.total)
+        : total
+      const runningDone = progress && Number.isFinite(Number(progress.done)) ? Math.max(0, Number(progress.done)) : 0
+      // One convention for the header, the line and the bar: `done` checks have
+      // finished, the current one is number done+1 (review L1).
+      const currentIndex = Math.min(runningDone + 1, runningTotal)
+      const progressText = `正在检查：${(progress && progress.stepLabel) || '准备中'}（第 ${currentIndex} 项 / 共 ${runningTotal} 项）`
+      const headCount = running
+        ? `已检查 ${Math.min(runningDone, runningTotal)}/${runningTotal}`
+        : items.length > 0
+          ? `${items.length} 项 · 通过 ${counts.ok} · 建议 ${counts.warn} · 阻断 ${counts.fail}`
+          : `${total} 项只读检查`
+      const buttonTitle = endpointMissing
+        ? '当前插件版本不支持交付体检（缺少 preflight 接口）：刷新页面或重载插件'
+        : running
+          ? '正在体检…'
+          : lockReason || `对当前图纸跑 ${total} 项只读检查（不会修改图纸）`
+      const buttonLabel = running ? '体检中…' : '开始体检'
+      const percent = Math.min(100, Math.round((Math.min(runningDone, runningTotal) / runningTotal) * 100))
+      // The button disables itself while running, so it loses focus; move focus to
+      // the progress region instead of dropping the keyboard user on <body>.
+      React.useEffect(() => {
+        if (!running) return
+        try { progressRef.current?.focus?.() } catch { /* older shells */ }
+      }, [running])
+      return h('div', { className: 'cadp-section' },
+        h('div', { className: 'cadp-section-head' },
+          h('div', { className: 'cadp-section-titles' },
+            h('h2', { className: 'cadp-h2' }, '交付体检'),
+            // Only the progress region is live: two live regions announcing two
+            // numbers for the same block is noise for a screen reader (review L2).
+            h('span', { className: 'cadp-count' }, headCount)),
+          h('div', { className: 'cadp-dl-head-actions' },
+            h('button', {
+              type: 'button',
+              className: 'cadp-btn cadp-btn-accent',
+              disabled: running || Boolean(lockReason) || endpointMissing,
+              title: buttonTitle,
+              'aria-label': running ? '正在做交付体检' : '对当前图纸做交付体检',
+              'aria-busy': running ? 'true' : undefined,
+              onClick: onRun,
+            },
+            running ? h(RefreshIcon, { spinning: true }) : null,
+            h('span', null, buttonLabel)))),
+        running
+          ? h('div', {
+            className: 'cadp-pf-progress',
+            role: 'status',
+            'aria-live': 'polite',
+            tabIndex: -1,
+            ref: progressRef,
+          },
+          h('span', { className: 'cadp-pf-progress-text' }, progressText),
+          h('div', { className: 'cadp-pf-bar', 'aria-hidden': 'true' },
+            h('div', { className: 'cadp-pf-bar-fill', style: { width: `${percent}%` } })))
+          : null,
+        items.length === 0
+          ? h('div', { className: 'cadp-pf-note' },
+            lockReason || '交付前跑一遍只读体检：当前图纸本身与它的字体、GB 图层/样式、标题栏图名、图幅/打印样式、外部参照，'
+              + '加上本任务的交付产物、版本快照与明细表。检查不会修改图纸，通常 3–30 秒。')
+          : h(React.Fragment, null,
+            // A blocked button whose reason only lives in `title` is unreachable by
+            // keyboard/SR: repeat the reason in the body when rows are shown.
+            lockReason ? h('div', { className: 'cadp-pf-note', role: 'status' }, lockReason) : null,
+            h('div', { className: `cadp-pf-summary cadp-pf-summary-${verdict}`, role: 'status' },
+              h('span', {
+                className: `cadp-pf-dot cadp-pf-dot-${verdict === 'blocked' ? 'fail' : verdict === 'review' ? 'warn' : 'ok'}`,
+                'aria-hidden': 'true',
+              }),
+              h('span', null, `${PREFLIGHT_VERDICT_TEXT[verdict]}：${items.length} 项中 ${counts.ok} 通过`
+                + `${counts.warn > 0 ? ` · ${counts.warn} 条建议` : ''}${counts.fail > 0 ? ` · ${counts.fail} 项阻断` : ''}`),
+              result && result.at ? h('span', { className: 'cadp-pf-meta' }, formatTime(result.at)) : null),
+            h('div', { className: 'cadp-pf-list' }, items.map(item => {
+              const status = preflightStatusOf(item.status)
+              const hints = Array.isArray(item.hints)
+                ? item.hints.filter(hint => typeof hint === 'string' && hint)
+                : []
+              const fix = item.fix && typeof item.fix.prompt === 'string' && item.fix.prompt ? item.fix : null
+              const ms = Number(item.ms)
+              return h('div', { key: item.id, className: 'cadp-pf-item' },
+                h('span', { className: `cadp-pf-dot cadp-pf-dot-${status}`, 'aria-hidden': 'true' }),
+                h('div', { className: 'cadp-pf-body' },
+                  h('div', { className: 'cadp-pf-head' },
+                    h('span', { className: 'cadp-pf-label' }, item.label),
+                    h('span', { className: `cadp-pf-chip cadp-pf-chip-${status}` }, PREFLIGHT_STATUS_TEXT[status]),
+                    typeof item.tool === 'string' && item.tool ? h('span', { className: 'cadp-pf-tool' }, item.tool) : null,
+                    Number.isFinite(ms) && ms > 0 ? h('span', { className: 'cadp-pf-ms' }, formatMilliseconds(ms)) : null),
+                  h('div', { className: 'cadp-pf-detail' }, String(item.detail ?? '')),
+                  hints.length > 0
+                    ? h('ul', { className: 'cadp-pf-hints' }, hints.map((hint, index) => h('li', { key: index }, hint)))
+                    : null),
+                fix
+                  ? h('div', { className: 'cadp-pf-actions' },
+                    h('button', {
+                      type: 'button',
+                      className: 'cadp-pf-fix',
+                      title: '复制修复提示词，粘贴到对话里让 AI 处理',
+                      'aria-label': `复制「${item.label}」的修复提示词`,
+                      onClick: () => onCopy(fix),
+                    }, fix.label || '让 AI 修'))
+                  : null)
+            }))))
+    }
+
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -2614,6 +3039,21 @@ window.__ModuleLoader__.load({
       const deliverables = data && data.deliverables && typeof data.deliverables === 'object' && !Array.isArray(data.deliverables)
         ? data.deliverables
         : null
+      // Host-advertised B2 slice (交付体检). Older host: hidden.
+      const preflight = data && data.preflight && typeof data.preflight === 'object' && !Array.isArray(data.preflight)
+        ? data.preflight
+        : null
+      // A preflight may be running in ANOTHER tab: trust the host flag for the
+      // button state, the progress line and the mutual exclusions (review M4/L6).
+      const preflightBusy = preflighting === true || (preflight && preflight.busy === true)
+      // The POST response is the checklist the user just ran; the host keeps the
+      // last finished one in memory so a page refresh still shows a verdict. Both
+      // are bound to (task, workspace token) — see selectPreflightResult().
+      const localPreflight = preflightResult && typeof preflightResult === 'object' ? preflightResult : null
+      const effectivePreflight = selectPreflightResult(localPreflight, preflight && preflight.last, preflight)
+      const preflightProgress = preflight && preflight.state && typeof preflight.state === 'object'
+        ? preflight.state
+        : null
       // B1 click flow: probe first (so a file deleted after the last poll reports
       // on its row), then either open the shared preview dialog or download.
       const openDeliverablePreview = React.useCallback(async (file) => {
@@ -2629,6 +3069,17 @@ window.__ModuleLoader__.load({
       const packageLockReason = packageTaskBlockReason(data, {
         activeJob: Boolean(data?.activeJob),
         toolActive: data?.snapshots?.toolActive === true,
+        deletingTask: Boolean(deletingTask),
+        rerunning: Boolean(rerunning),
+        restoringSnapshot: Boolean(restoringSnapshot),
+        reloading: Boolean(reloading),
+        preflighting: preflighting === true,
+      })
+      // B2 button state: same shared predicate as usePanelData's click guard.
+      const preflightLockReason = preflightBlockReason(data, {
+        activeJob: Boolean(data?.activeJob),
+        toolActive: data?.snapshots?.toolActive === true,
+        packaging: packaging === true,
         deletingTask: Boolean(deletingTask),
         rerunning: Boolean(rerunning),
         restoringSnapshot: Boolean(restoringSnapshot),
@@ -2684,14 +3135,14 @@ window.__ModuleLoader__.load({
       // AutoCAD. A task delete, a snapshot restore or a one-click package in flight
       // also blocks reruns (and vice versa in usePanelData): those write the same
       // files/folders.
-      const commandsLocked = Boolean(data?.activeJob) || packaging
+      const commandsLocked = Boolean(data?.activeJob) || packaging || preflightBusy
       const rerunBusy = Boolean(rerunning)
       const restoreInFlight = Boolean(restoringSnapshot)
       const snapshotBusyLabel = restoreInFlight
         ? (restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照')
         : ''
       const timelineLockReason = commandsLocked
-        ? (packaging ? '正在打包当前任务，暂不能重跑' : '有长任务进行中，暂不能重跑')
+        ? (packaging ? '正在打包当前任务，暂不能重跑' : preflightBusy ? '正在做交付体检，暂不能重跑' : '有长任务进行中，暂不能重跑')
         : deletingTask ? '正在删除任务，暂不能重跑'
           : restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑` : ''
       const plotGroups = React.useMemo(() => {
@@ -2742,9 +3193,9 @@ window.__ModuleLoader__.load({
       // Deleting is a destructive, irreversible operation on the output folder;
       // it must not race a long job, a rerun, a snapshot restore, a package run or
       // another delete request.
-      const deleteDisabled = Boolean(data?.activeJob) || packaging || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
+      const deleteDisabled = Boolean(data?.activeJob) || packaging || preflightBusy || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
       const deleteTitle = commandsLocked
-        ? (packaging ? '正在打包当前任务，暂不能删除任务' : '有长任务进行中，暂不能删除任务')
+        ? (packaging ? '正在打包当前任务，暂不能删除任务' : preflightBusy ? '正在做交付体检，暂不能删除任务' : '有长任务进行中，暂不能删除任务')
         : rerunning ? '有重跑请求进行中，暂不能删除任务'
           : restoringSnapshot ? `${restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照'}，暂不能删除任务`
             : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
@@ -2858,7 +3309,7 @@ window.__ModuleLoader__.load({
                   // snapshot rollback is closing/reopening a drawing that could
                   // leave the file half-written, so it is disabled here too (the
                   // host also refuses with 409).
-                  disabled: reloading || Boolean(restoringSnapshot) || packaging,
+                  disabled: reloading || Boolean(restoringSnapshot) || packaging || preflightBusy,
                   title: confirming
                     ? '会先检查：有长任务/工具正在执行、回滚快照或打包任务时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
                     : packaging
@@ -3000,6 +3451,17 @@ window.__ModuleLoader__.load({
               onPreview: openDeliverablePreview,
               onDownload: downloadDeliverable,
               onPackage: packageTask,
+            }),
+            h(PreflightSection, {
+              preflight,
+              result: effectivePreflight,
+              // A run started in another tab / before a refresh only shows up in
+              // the host payload — rendering it keeps the progress line honest.
+              running: preflightBusy,
+              progress: preflightProgress,
+              lockReason: preflightLockReason,
+              onRun: runPreflight,
+              onCopy: copyPreflightPrompt,
             }),
             h('div', { className: 'cadp-section' },
               h('div', { className: 'cadp-section-head' },
@@ -3148,6 +3610,15 @@ window.__ModuleLoader__.load({
         packageResultText,
         packageTaskBlockReason,
         requestPackageTask,
+        // B2: 交付体检 checklist (render, guard matrix, request shape, summary).
+        PreflightSection,
+        selectPreflightResult,
+        preflightBlockReason,
+        requestPreflight,
+        preflightResultText,
+        preflightVerdictOf,
+        preflightStatusOf,
+        copyPromptText,
         isWarningNotice,
         fileUrl,
         pdfPageUrl,

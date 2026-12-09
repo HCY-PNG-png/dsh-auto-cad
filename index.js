@@ -1135,6 +1135,14 @@ function resetRuntimeStateForReload() {
   // from another cause must not leave these latched for the next lifetime.
   snapshotRestoreBusy = false
   panelPackageTaskBusy = false
+  // B2: a preflight from the previous plugin lifetime must not stay "running"
+  // (the worker it was talking to is gone) or keep showing a stale checklist.
+  panelPreflightBusy = false
+  panelPreflightState = null
+  panelPreflightLast = null
+  // Test-only injection point: clearing it here keeps a forgotten probe from
+  // leaking into the next lifetime (production never sets it).
+  panelPreflightStatusProbe = null
 }
 
 function ensureDaemon() {
@@ -1787,7 +1795,7 @@ async function withTransactionGuard(tool, args, exec) {
       // argument checks before any worker call, did not touch the drawing:
       // rolling back would throw away edits the user still wants. Keep the
       // transaction open and say so.
-      if (!shouldRollbackTransaction(tool.name, workerTouched)) {
+      if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true)) {
         error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
         error.transactionStillOpen = true
       } else {
@@ -1815,8 +1823,14 @@ async function withTransactionGuard(tool, args, exec) {
 /**
  * Decide whether a failed tool call should auto-rollback the open transaction.
  * Only tools that can modify the drawing AND that already reached the worker do.
+ * A host-internal read-only probe (the panel's 交付体检) opts out entirely: its
+ * tool calls carry read-only arguments (`action:"check"`, `fix:false`, …) but
+ * three of those tools are also write-capable, so a failed check would otherwise
+ * roll back the user's uncommitted edits — the one thing a preflight must never
+ * do (review H1).
  */
-function shouldRollbackTransaction(toolName, workerTouched) {
+function shouldRollbackTransaction(toolName, workerTouched, readOnlyProbe = false) {
+  if (readOnlyProbe === true) return false
   return workerTouched === true && toolModifiesDrawing(toolName)
 }
 
@@ -2225,6 +2239,7 @@ const PANEL_ROUTES = {
   diagnostics: '/dsh-auto-cad/diagnostics',
   snapshotRestore: '/dsh-auto-cad/snapshot-restore',
   packageTask: '/dsh-auto-cad/package-task',
+  preflight: '/dsh-auto-cad/preflight',
 }
 
 let pluginVersion = 'unknown'
@@ -2329,6 +2344,14 @@ function startActiveJob(kind, total, label = '') {
   // the old job's finishActiveJob() would clear the new one.
   if (activeJob) {
     const error = new Error(`已有长任务进行中（${activeJob.kind}，${activeJob.done}/${activeJob.total}）；请等它完成或先在面板取消。`)
+    error.code = 'AUTOCAD_BUSY'
+    throw error
+  }
+  // A preflight reads the ACTIVE drawing between its steps; a long job started
+  // mid-run could switch documents and leave the checklist describing another
+  // drawing (review M4). The exclusion is two-way, like every other panel action.
+  if (panelPreflightBusy) {
+    const error = new Error('正在做交付体检（会读取当前图纸），等它完成后再启动长任务。')
     error.code = 'AUTOCAD_BUSY'
     throw error
   }
@@ -3553,9 +3576,48 @@ function panelTaskName(exec) {
   }
 }
 
+/**
+ * One panel preflight ("交付体检") run at a time. The route is reachable from
+ * more than one tab and the run makes seven serial worker calls (one silent status probe plus six read-only tool calls); two overlapping
+ * runs would only fight for AutoCAD and produce interleaved checklists.
+ */
+let panelPreflightBusy = false
+
+/**
+ * Live progress of the running preflight, published in `/panel` so the page can
+ * show which check is in flight while the POST is still open. In memory only:
+ * the finished checklist (`panelPreflightLast`) is what survives.
+ */
+let panelPreflightState = null
+
+/**
+ * Last finished checklist, kept in memory (process lifetime) so a page refresh
+ * still shows the verdict. Purely additive to /panel; the page falls back to its
+ * own copy from the POST response when this is null.
+ */
+let panelPreflightLast = null
+
+/**
+ * Drop the cached checklist when its task is deleted: a task re-created under the
+ * same name must not inherit a verdict that was never produced for it. Separate
+ * from `removePanelRecordsForTask` so the rule is testable without touching the
+ * panel state file.
+ * @returns {boolean} whether a cached checklist was dropped
+ */
+function clearPanelPreflightLastForTask(task) {
+  const wanted = String(task ?? '')
+  if (!wanted || !panelPreflightLast || panelPreflightLast.task !== wanted) return false
+  panelPreflightLast = null
+  return true
+}
+
 function recordPanelOperation(op, args, ok, elapsedMs, value, error, exec) {
   try {
     if (op === 'ping') return
+    // B2: a preflight runs six read-only tool calls on the user's behalf. They
+    // must not push six replayable rows into 操作时间线 / 常用命令 (nor into the
+    // 100-record statistics window) on every click: the checklist is the record.
+    if (exec?.suppressPanelRecord === true) return
     const task = panelTaskName(exec)
     let workspaceDir = null
     try {
@@ -3743,6 +3805,9 @@ async function panelRerunResponse(operationId) {
   if (panelPackageTaskBusy) {
     return { status: 409, payload: { ok: false, error: '正在打包当前任务，等它完成后再重跑' } }
   }
+  if (panelPreflightBusy) {
+    return { status: 409, payload: { ok: false, error: '正在做交付体检，等它完成后再重跑' } }
+  }
   // A panel snapshot restore closes/reopens a drawing; a rerun in between would
   // interleave its own worker calls with that document swap.
   if (snapshotRestoreBusy) {
@@ -3796,6 +3861,9 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   }
   if (panelPackageTaskBusy) {
     return { status: 409, payload: { ok: false, error: '正在打包当前任务（会写入 交付/），等它完成后再删除任务目录' } }
+  }
+  if (panelPreflightBusy) {
+    return { status: 409, payload: { ok: false, error: '正在做交付体检（会读取交付目录），等它完成后再删除任务目录' } }
   }
   // The restore closes/reopens a drawing and writes a pre-restore backup into the
   // task folder; deleting that folder at the same time would race both.
@@ -3925,6 +3993,9 @@ function pruneMissingPanelPlots() {
  */
 function removePanelRecordsForTask(task) {
   const wanted = String(task ?? '')
+  // A deleted task must not keep showing its 交付体检 verdict: a re-created task
+  // with the same name would inherit a "可以交付" that was never checked for it.
+  clearPanelPreflightLastForTask(wanted)
   return withPanelStateLock((state) => {
     state.operations = state.operations.filter(item => item.task !== wanted)
     state.plots = state.plots.filter(item => item.task !== wanted)
@@ -4052,6 +4123,9 @@ function panelSnapshotPayload(state = panelState) {
     // `activeJob` is null; the rollback route refuses then, so the buttons must
     // reflect that state instead of failing on click.
     toolActive,
+    // B2: a preflight reads the same drawing; the rollback route refuses while it
+    // runs (409 PREFLIGHT_BUSY), so the row buttons must be disabled too.
+    preflightBusy: panelPreflightBusy,
   }
   if (!task) {
     payload.hint = '面板历史里还没有记录当前任务（进程刚启动或任务记录被清空）；先在会话里调用一次 cad_* 工具或 cad_workspace {action:"begin"}，快照会显示在这里。'
@@ -4104,7 +4178,7 @@ function panelSnapshotPayload(state = panelState) {
   }))
   payload.truncated = records.length > PANEL_SNAPSHOT_LIMIT
   payload.canRestore = records.some(record => Boolean(snapshotRestoreTarget(record)))
-    && !snapshotRestoreBusy && !activeJob && !toolActive
+    && !snapshotRestoreBusy && !activeJob && !toolActive && !panelPreflightBusy
   if (records.length === 0) {
     payload.hint = '当前任务还没有快照：写操作（cad_edit、cad_draw、cad_clean 等）执行前会自动拍一份，也可以调用 cad_snapshot {action:"capture", label:"改图前"} 手动拍。'
   } else if (payload.truncated) {
@@ -4163,6 +4237,9 @@ async function panelSnapshotRestoreResponse(body = {}) {
   }
   if (panelPackageTaskBusy) {
     return { status: 409, payload: { ok: false, error: '正在打包当前任务（会写入 交付/），等它完成后再回滚快照', code: 'PACKAGE_BUSY' } }
+  }
+  if (panelPreflightBusy) {
+    return { status: 409, payload: { ok: false, error: '正在做交付体检（会读取当前图纸），等它完成后再回滚快照', code: 'PREFLIGHT_BUSY' } }
   }
   if (snapshotRestoreBusy) {
     return { status: 409, payload: { ok: false, error: '已有一次快照回滚在进行中，请等它完成', code: 'SNAPSHOT_BUSY' } }
@@ -4820,6 +4897,9 @@ async function panelPackageTaskResponse(body = {}) {
   if (panelPackageTaskBusy) {
     return { status: 409, payload: { ok: false, code: 'PACKAGE_BUSY', error: '已有打包任务在进行中，等它完成后再试' } }
   }
+  if (panelPreflightBusy) {
+    return { status: 409, payload: { ok: false, code: 'PREFLIGHT_BUSY', error: '正在做交付体检（会读取当前图纸与交付目录），等它完成后再打包交付' } }
+  }
   if (activeJob) {
     return { status: 409, payload: { ok: false, code: 'AUTOCAD_BUSY', error: '有长任务进行中，等它完成后再打包交付' } }
   }
@@ -5000,6 +5080,831 @@ async function panelPackageTaskResponse(body = {}) {
   }
 }
 
+// ---------------------------------------------------------- panel preflight (B2)
+// "交付体检": one click runs the read-only checks a delivery needs — missing
+// fonts, GB layer/dim/text styles, title block, plot setup, external references —
+// and adds the three host-side facts (交付/ 产物、版本快照、明细表). In the chat
+// this is five separate tool calls; here it is one checklist with a verdict.
+//
+// Contract and safety (same rules as B3):
+// - the page only names the task + workspace token it is showing; it never sends
+//   a path. Every drawing check runs against the ACTIVE AutoCAD document (the
+//   drawing being delivered) with read-only arguments: the tools are called with
+//   `fix:false` / `action:"check"` / `action:"list"`, so nothing is opened,
+//   closed, saved or modified;
+// - the tool calls carry `suppressPanelRecord`, so a run does not push five
+//   replayable rows into 操作时间线 / 常用命令 (nor into the 100-record statistics
+//   window). The checklist itself is the record, with its own timestamp;
+// - one run at a time, mutually exclusive with a long job, packaging, a snapshot
+//   restore, a task delete, a rerun and a plugin reload (both directions);
+// - progress is published in `/panel` (`preflight.state`) so the page can show
+//   which check is running while the POST is still open, and the last finished
+//   checklist stays in memory for a page refresh.
+//
+// Thresholds are ADVISORY by design ("建议级", rules version 1): a `warn` never
+// blocks a delivery — it is a suggestion. Only an empty 交付/ is `fail`, and an
+// unusable AutoCAD / no open drawing is refused before the run starts. Tighten
+// the rules together with docs/limits.md, not by editing one branch here.
+const PANEL_PREFLIGHT_RULES_VERSION = 1
+const PANEL_PREFLIGHT_DETAIL_MAX = 600
+const PANEL_PREFLIGHT_HINT_MAX = 4
+const PANEL_PREFLIGHT_FIX_MAX = 1200
+const PANEL_PREFLIGHT_STATUS_TIMEOUT_MS = 60000
+// Overall budget for one run. The per-op worker timeouts are deliberately generous
+// (up to ~10 min for plot_style), so without a ceiling a stuck AutoCAD could latch
+// panelPreflightBusy — and therefore every panel write — for a very long time
+// (review M5). Past the budget the remaining checks are skipped instead of waiting.
+const PANEL_PREFLIGHT_BUDGET_MS = 180000
+// BOM detection reuses the deliverable scan with an extension filter: an exported
+// table is a real file in 交付/, while a panel-history row cannot tell an extract
+// from a write-back (the worker op records no `action`).
+const PANEL_PREFLIGHT_TABLE_EXT = new Set(['.csv', '.xlsx', '.xls', '.xlsm'])
+const PANEL_PREFLIGHT_DIM_LABELS = {
+  textHeight: '字高',
+  arrowSize: '箭头',
+  extension: '延伸线',
+  gap: '间距',
+}
+// Every check the button runs, in display order. `total` is advertised to the
+// page from this list so the progress line ("第 3/9 项") cannot drift from it.
+const PANEL_PREFLIGHT_STEPS = [
+  { id: 'drawing', label: '当前图纸', tool: null },
+  { id: 'fonts', label: '字体', tool: 'cad_fonts' },
+  { id: 'standard', label: 'GB 图层/样式', tool: 'cad_standard' },
+  { id: 'title', label: '标题栏图名', tool: 'cad_title' },
+  { id: 'plot', label: '图幅/打印样式', tool: 'cad_plot_style' },
+  { id: 'xref', label: '外部参照', tool: 'cad_xref' },
+  { id: 'deliverables', label: '交付产物', tool: null },
+  { id: 'snapshot', label: '版本快照', tool: null },
+  { id: 'bom', label: '明细表', tool: null },
+]
+
+/** Small byte formatter for checklist details (the panel formats its own). */
+function panelPreflightBytes(bytes) {
+  const value = Number(bytes)
+  if (!Number.isFinite(value) || value <= 0) return '0 B'
+  if (value < 1024) return `${Math.round(value)} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
+/** A4-family paper name derived from one AutoCAD media name, or '' (advice only). */
+function panelPreflightPaperName(media) {
+  const match = /(?:^|[^A-Za-z0-9])A([0-4])(?![0-9])/.exec(String(media ?? ''))
+  return match ? `A${match[1]}` : ''
+}
+
+/** A run-level refusal (not a checklist item): no AutoCAD, no drawing, … */
+function preflightAbort(httpStatus, code, message) {
+  const error = new Error(message)
+  error.code = code
+  error.httpStatus = httpStatus
+  return error
+}
+
+/** Clip one string to `max` characters, marking the cut (a cut prompt must not look whole). */
+function preflightClip(text, max) {
+  const value = String(text ?? '')
+  return value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value
+}
+
+/**
+ * One checklist row. `fix.prompt` is a ready-to-paste conversation prompt (the
+ * panel has no AI dialog by design), `hints` are short actionable notes.
+ * @returns {{id:string,label:string,status:string,detail:string,hints:string[],fix:object|null,tool:string|null,ms:number|null}}
+ */
+function preflightItem(id, label, status, detail, options = {}) {
+  const hints = Array.isArray(options.hints)
+    ? options.hints.map(item => String(item ?? '').trim()).filter(Boolean).slice(0, PANEL_PREFLIGHT_HINT_MAX)
+    : []
+  const prompt = options.fix && typeof options.fix.prompt === 'string' ? options.fix.prompt.trim() : ''
+  return {
+    id,
+    label,
+    status: ['ok', 'warn', 'fail'].includes(status) ? status : 'warn',
+    detail: preflightClip(detail, PANEL_PREFLIGHT_DETAIL_MAX),
+    hints,
+    fix: prompt
+      ? {
+        label: typeof options.fix.label === 'string' && options.fix.label ? options.fix.label : '让 AI 修',
+        prompt: preflightClip(prompt, PANEL_PREFLIGHT_FIX_MAX),
+      }
+      : null,
+    tool: typeof options.tool === 'string' && options.tool ? options.tool : null,
+    ms: Number.isFinite(options.ms) ? Math.max(0, Math.round(options.ms)) : null,
+  }
+}
+
+/** Aggregate verdict of one checklist (the page renders the same three words). */
+function preflightVerdict(items) {
+  const list = Array.isArray(items) ? items : []
+  const counts = { total: list.length, ok: 0, warn: 0, fail: 0 }
+  for (const item of list) {
+    if (item?.status === 'ok') counts.ok += 1
+    else if (item?.status === 'fail') counts.fail += 1
+    else counts.warn += 1
+  }
+  return {
+    ...counts,
+    // blocked = do not deliver yet; review = can deliver with suggestions;
+    // ready = every check passed.
+    verdict: counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready',
+  }
+}
+
+/**
+ * Strip absolute paths (drive-letter and UNC) out of worker error text before it
+ * can reach `/panel`, which is a token-free bootstrap route. The panel payloads
+ * deliberately never carry absolute paths (B1/B3 rule); the raw error stays in the
+ * POST response, but the row detail is also stored in `preflight.last` and polled.
+ */
+function preflightScrubPaths(text) {
+  return String(text ?? '')
+    .replace(/[A-Za-z]:\\[^\s'"<>|,;，；、（）()]*/g, '…')
+    .replace(/\\\\[^\s'"<>|,;，；、（）()]*/g, '…')
+    .replace(/…{2,}/g, '…')
+    .trim()
+}
+
+/**
+ * A check whose tool call threw. It is a `warn` on purpose: a failed check means
+ * "unknown", not "broken drawing", and the advisory thresholds must not turn a
+ * timeout into a blocked delivery. The detail says what to re-run.
+ */
+function preflightUnknownItem(id, label, tool, error, ms) {
+  const reason = preflightScrubPaths(String(error?.message ?? error ?? '').replace(/^\[[A-Z_]+\]\s*/, ''))
+  return preflightItem(id, label, 'warn', `无法检查：${reason || '未知错误'}。可以单独运行 ${tool ?? '对应工具'} 复核。`, {
+    tool,
+    ms,
+    hints: ['可能是 AutoCAD 忙、图纸正在被编辑或该检查超时；保存图纸后重试。'],
+  })
+}
+
+// ---------------------------------------------------------- preflight check rows
+// Each builder is pure: the route runs the tool, the builder turns the documented
+// return shape into one row. Keeping them separate is what lets the offline suite
+// assert every threshold without AutoCAD.
+
+/** 0. Current drawing: the thing every other check looks at. */
+function preflightDrawingItem(statusValue, ms) {
+  const document = statusValue?.document ?? null
+  const name = typeof document?.name === 'string' ? document.name : ''
+  const docPath = typeof document?.path === 'string' ? document.path : ''
+  const appVersion = typeof statusValue?.appVersion === 'string' ? statusValue.appVersion : ''
+  const facts = []
+  if (Number.isFinite(Number(document?.modelSpaceCount))) facts.push(`模型空间 ${Number(document.modelSpaceCount)} 个图元`)
+  if (Array.isArray(document?.layouts) && document.layouts.length > 0) facts.push(`${document.layouts.length} 个布局`)
+  if (Number.isFinite(Number(document?.layers))) facts.push(`${Number(document.layers)} 个图层`)
+  const label = name || panelBaseName(docPath) || '当前图纸'
+  const base = `${label}${facts.length > 0 ? ` · ${facts.join(' · ')}` : ''}${appVersion ? ` · AutoCAD ${appVersion}` : ''}`
+  if (!docPath) {
+    return preflightItem('drawing', '当前图纸', 'warn', `${base}；图纸还没有保存路径（没保存过）。`, {
+      tool: null,
+      ms,
+      hints: ['交付包与出图都需要已保存的 DWG：先 cad_file {action:"save"} 再交付。'],
+      fix: { prompt: `当前图纸「${label}」还没有保存路径。请用 cad_file {action:"save"} 把它保存到当前任务的交付目录，然后再做交付体检。` },
+    })
+  }
+  if (document?.saved === false) {
+    return preflightItem('drawing', '当前图纸', 'warn', `${base}；有未保存的修改。`, {
+      tool: null,
+      ms,
+      hints: ['先保存图纸，交付包和出图才是最新内容。'],
+      fix: { prompt: `当前图纸「${label}」有未保存的修改。请先 cad_file {action:"save"} 保存，再重新做交付体检或打包。` },
+    })
+  }
+  return preflightItem('drawing', '当前图纸', 'ok', base, { tool: null, ms })
+}
+
+/** 1. Missing fonts (cad_fonts {fix:false}). */
+function preflightFontsItem(value, ms) {
+  const styles = Array.isArray(value?.styles) ? value.styles : []
+  const missing = styles.filter(style => style?.missing === true)
+  const missingCount = Number.isFinite(Number(value?.missingCount)) ? Number(value.missingCount) : missing.length
+  if (missingCount === 0) {
+    return preflightItem('fonts', '字体', 'ok', `${styles.length} 个文字样式的字体都在本机找到`, { tool: 'cad_fonts', ms })
+  }
+  const examples = missing.slice(0, 3).map(style => {
+    const files = Array.isArray(style?.missingFiles) ? style.missingFiles.filter(Boolean) : []
+    const used = Number(style?.usedBy)
+    return `${style?.name || '未命名'}（${files.join('/') || '字体缺失'}${Number.isFinite(used) && used > 0 ? `，影响 ${used} 处` : ''}）`
+  })
+  const alt = typeof value?.fontAlt === 'string' && value.fontAlt ? `；FONTALT=${value.fontAlt}` : ''
+  const more = missing.length > examples.length ? ` 等 ${missing.length} 项` : ''
+  return preflightItem('fonts', '字体', 'warn', `${missingCount} 个文字样式缺字体：${examples.join('、')}${more}${alt}`, {
+    tool: 'cad_fonts',
+    ms,
+    hints: ['cad_fonts {fix:true} 可回退为 simplex / simsun / gbcbig（改前自动备份）。'],
+    fix: { prompt: `当前图纸有 ${missingCount} 个文字样式缺字体（${examples.join('；')}）。请用 cad_fonts {fix:true} 修复，优先回退为 simplex / simsun / gbcbig，改前会备份。` },
+  })
+}
+
+/** 2. GB layer / dim style / text style compliance (cad_standard {action:"check"}). */
+function preflightStandardItem(value, ms) {
+  const layers = Array.isArray(value?.layers) ? value.layers : []
+  const badLayers = layers.filter(layer => layer?.ok !== true)
+  const dimStyle = value?.dimStyle ?? null
+  const dimOk = dimStyle?.ok !== false
+  const textStyles = Array.isArray(value?.textStyles) ? value.textStyles : []
+  const badText = textStyles.filter(style => style?.ok !== true)
+  const scaleText = typeof value?.scale === 'string' && value.scale ? value.scale : '1:1'
+  if (value?.overallOk === true && badLayers.length === 0 && dimOk && badText.length === 0) {
+    return preflightItem('standard', 'GB 图层/样式', 'ok', `${layers.length} 个 GB 图层、标注样式与文字样式都符合模板（按 ${scaleText}）`, { tool: 'cad_standard', ms })
+  }
+  const layerText = badLayers.slice(0, 3).map(layer => {
+    if (layer?.exists === false) return `${layer.name || '?'}（未创建）`
+    const bits = []
+    const color = Number.isFinite(Number(layer?.colorAbs)) ? Number(layer.colorAbs) : Number(layer?.color)
+    if (Number.isFinite(color) && color !== Number(layer?.expectedColor)) bits.push(`颜色 ${color}≠${layer.expectedColor}`)
+    if (String(layer?.linetype ?? '') !== String(layer?.expectedLinetype ?? '')) bits.push(`线型 ${layer?.linetype || '空'}≠${layer?.expectedLinetype}`)
+    if (Number(layer?.lineweight) !== Number(layer?.expectedLineweight)) bits.push(`线宽 ${layer?.lineweight ?? '?'}≠${layer?.expectedLineweight}`)
+    return `${layer?.name || '?'}（${bits.join('，') || '不符合'}）`
+  })
+  const dimKeys = Array.isArray(dimStyle?.mismatches) ? dimStyle.mismatches : []
+  const dimActual = dimStyle?.actual && typeof dimStyle.actual === 'object' ? dimStyle.actual : null
+  const dimExpected = dimStyle?.expected && typeof dimStyle.expected === 'object' ? dimStyle.expected : null
+  const dimBits = dimKeys.map(key => {
+    const label = PANEL_PREFLIGHT_DIM_LABELS[key] ?? key
+    const actual = Number(dimActual?.[key])
+    const expected = Number(dimExpected?.[key])
+    const round = value => Math.round(value * 1000) / 1000
+    return Number.isFinite(actual) && Number.isFinite(expected) ? `${label} ${round(actual)}≠${round(expected)}` : label
+  })
+  // A missing DIMSTYLE reports ok:false with an empty `mismatches` (there is no
+  // record to compare), so "数值不符" would be a misleading reason — say it is
+  // not created instead (verified against a real empty drawing).
+  const dimReason = dimStyle?.exists === false
+    ? '未创建'
+    : (dimBits.join('、') || '数值无法读取')
+  const dimText = dimOk ? '' : `标注样式 ${dimStyle?.name || 'GB'}：${dimReason}`
+  const textText = badText.slice(0, 2).map(style => (style?.exists === false
+    ? `${style?.name || '?'}（未创建）`
+    : `${style?.name || '?'}（字体 ${style?.fontFile || '空'}≠${style?.expectedFont || '?'}）`)).join('、')
+  const parts = [
+    badLayers.length > 0
+      // A fresh drawing has none of the eight GB layers; listing three "未创建"
+      // then "…" reads worse than one sentence.
+      ? (layers.length > 0 && badLayers.length === layers.length && badLayers.every(layer => layer?.exists === false)
+        ? `图层 ${badLayers.length} 项都未创建`
+        : `图层 ${badLayers.length} 项：${layerText.join('、')}${badLayers.length > 3 ? '…' : ''}`)
+      : '',
+    dimText,
+    badText.length > 0 ? `文字样式：${textText}` : '',
+  ].filter(Boolean)
+  if (parts.length === 0) parts.push('模板项目不符合（GB 模板可能未套用）')
+  return preflightItem('standard', 'GB 图层/样式', 'warn', `${parts.join('；')}（按 ${scaleText} 的期望值对比）`, {
+    tool: 'cad_standard',
+    ms,
+    hints: [
+      'cad_standard {action:"apply"} 会按 GB 模板修正图层/标注/文字样式并保存（改前自动备份）。',
+      '本图不是 1:1 时，用 cad_standard {action:"check", scale:"1:2"} 复核标注尺寸。',
+    ],
+    fix: { prompt: `当前图纸不符合 GB 模板：${parts.join('；')}。请用 cad_standard {action:"apply", scale:"${scaleText}"} 修正并保存。` },
+  })
+}
+
+/** 3. Title block title recognition (cad_title). */
+function preflightTitleItem(value, ms) {
+  const title = typeof value?.title === 'string' ? value.title.trim() : ''
+  const sourceLabels = { 'block-attr': '块属性', 'text-heuristic': '文字推断' }
+  const source = sourceLabels[value?.titleSource] ?? (typeof value?.titleSource === 'string' ? value.titleSource : '')
+  if (title) {
+    return preflightItem('title', '标题栏图名', 'ok', `识别到图名「${title}」${source ? `（来源：${source}）` : ''}`, { tool: 'cad_title', ms })
+  }
+  const candidates = Array.isArray(value?.titleCandidates) ? value.titleCandidates.length : 0
+  return preflightItem('title', '标题栏图名', 'warn',
+    `没有识别到标题栏图名${candidates > 0 ? `（${candidates} 个候选值都不足采信）` : ''}；出 PDF 目录会回退到文件名。`, {
+      tool: 'cad_title',
+      ms,
+      hints: ['标题栏是块属性时，可用 cad_title {tag:"TITLE"} 指定属性名。', '也可以在 cad_package 里用 titleMap 指定目录图名。'],
+      fix: { prompt: '当前图纸没有识别到标题栏图名。请用 cad_title 复核（必要时用 tag 指定块属性）；如果确实没有标题栏，请帮我在图框右下角补一个，或在 cad_package 里用 titleMap 指定图名。' },
+    })
+}
+
+/**
+ * 4. Sheet size / plot style (cad_plot_style {action:"check"} plus {action:"list"}
+ * for the CTB/STB inventory). The worker reports `canonicalMediaName` and the
+ * layout style sheet; it has no paper-size or scale field, so the A-series advice
+ * is derived from the media name and stays advisory.
+ */
+function preflightPlotItem(value, catalog, activeLayout, ms) {
+  const files = Array.isArray(value?.files) ? value.files : []
+  const file = files[0] ?? null
+  const layouts = Array.isArray(file?.layouts) ? file.layouts : []
+  const active = layouts.find(layout => layout?.name === activeLayout) ?? layouts[0] ?? null
+  const styleName = typeof active?.style === 'string' ? active.style.trim() : ''
+  const media = typeof active?.canonicalMediaName === 'string' ? active.canonicalMediaName.trim() : ''
+  const paper = panelPreflightPaperName(media)
+  const known = new Set()
+  const catalogStyles = catalog?.styles && typeof catalog.styles === 'object' ? catalog.styles : null
+  for (const key of ['ctb', 'stb']) {
+    const list = Array.isArray(catalogStyles?.[key]) ? catalogStyles[key] : []
+    for (const item of list) {
+      const text = String(item ?? '').trim().toLowerCase()
+      if (text) known.add(text)
+    }
+  }
+  const problems = []
+  if (files.length === 0) problems.push('没有读到当前图纸的页面设置')
+  else {
+    if (!media) problems.push('活动布局没有图纸尺寸（页面设置未配置）')
+    else if (!paper) problems.push(`图纸尺寸是「${media}」，不是 A0–A4 国标系列`)
+    // An empty StyleSheet is the AutoCAD default (most drawings never assign one)
+    // — worth a suggestion, but phrased as a consequence, not as "broken".
+    if (!styleName) problems.push('没有指定打印样式表（CTB/STB），打印可能不是统一线宽/黑白')
+    else if (known.size > 0 && !known.has(styleName.toLowerCase())) problems.push(`打印样式「${styleName}」在本机打印样式目录里找不到`)
+  }
+  // If the CTB/STB inventory could not be read, the style name was NOT verified —
+  // say so instead of letting a bare "样式 x" look checked (review nit).
+  const catalogNote = known.size === 0 && styleName ? '（本机样式目录未读取，未核对样式文件）' : ''
+  if (problems.length === 0) {
+    return preflightItem('plot', '图幅/打印样式', 'ok',
+      `${paper || media || '未命名尺寸'}${styleName ? ` · 样式 ${styleName}` : ''} · ${layouts.length} 个布局${catalogNote}`, { tool: 'cad_plot_style', ms })
+  }
+  return preflightItem('plot', '图幅/打印样式', 'warn',
+    `${active?.name ? `布局 ${active.name}：` : ''}${problems.join('；')}${catalogNote}`, {
+      tool: 'cad_plot_style',
+      ms,
+      hints: [
+        'cad_plot_style {action:"check"} 可看每个布局的尺寸/样式；{action:"apply", style:"monochrome.ctb"} 可统一成黑白打印。',
+        '页面设置（图纸尺寸/比例）要在布局里改；GB 图框可用 cad_frame 生成 A0–A4。',
+      ],
+      fix: { prompt: `当前布局的页面设置有问题：${problems.join('；')}。请用 cad_plot_style {action:"check"} 复核，并帮我改成 A 系列图纸 + monochrome.ctb 黑白打印样式。` },
+    })
+}
+
+/** 5. External references (cad_xref {action:"list"}). */
+function preflightXrefItem(value, ms) {
+  const xrefs = Array.isArray(value?.xrefs) ? value.xrefs : []
+  const count = Number.isFinite(Number(value?.count)) ? Number(value.count) : xrefs.length
+  if (count === 0 && xrefs.length === 0) {
+    return preflightItem('xref', '外部参照', 'ok', '没有外部参照', { tool: 'cad_xref', ms })
+  }
+  // The worker's `unverified` flag covers BOTH remote paths and any non-local path
+  // it could not resolve, so it cannot be read as "network". `pathKind`/`remote` is
+  // what separates "not checked by design" from "really broken" (review M3).
+  const emptyPath = []
+  const unchecked = []
+  const missing = []
+  for (const xref of xrefs) {
+    if (xref?.resolved === true) continue
+    const kind = String(xref?.pathKind ?? '')
+    if (kind === 'empty' || (!String(xref?.path ?? '').trim() && !kind)) {
+      emptyPath.push(xref)
+      continue
+    }
+    if (xref?.remote === true || kind === 'unc' || kind === 'network') {
+      unchecked.push(xref)
+      continue
+    }
+    missing.push(xref)
+  }
+  // Only a file name: `xref.path` is the stored DXF group-1 path, usually absolute.
+  const xrefLabel = xref => {
+    const name = xref?.name || '?'
+    const kind = String(xref?.pathKind ?? '')
+    if (kind === 'relative') return `${name}（相对路径，图纸未保存时无法解析）`
+    const base = panelBaseName(String(xref?.path ?? ''))
+    return base ? `${name}（${base}）` : name
+  }
+  const problems = []
+  if (missing.length > 0) {
+    problems.push(`${missing.length} 个外部参照找不到文件：${missing.slice(0, 3).map(xrefLabel).join('、')}${missing.length > 3 ? ` 等 ${missing.length} 个` : ''}`)
+  }
+  if (emptyPath.length > 0) {
+    problems.push(`${emptyPath.length} 个参照路径为空：${emptyPath.slice(0, 3).map(xref => xref?.name || '?').join('、')}${emptyPath.length > 3 ? '…' : ''}`)
+  }
+  if (unchecked.length > 0) {
+    problems.push(`${unchecked.length} 个网络/UNC 路径参照未检查存在性（按设计不探测 SMB）`)
+  }
+  const fixable = missing.length + emptyPath.length > 0
+  if (problems.length === 0) {
+    const viaSupport = Number.isFinite(Number(value?.viaSupportPath)) ? Number(value.viaSupportPath) : 0
+    return preflightItem('xref', '外部参照', 'ok',
+      `${count || xrefs.length} 个外部参照全部找到${viaSupport > 0 ? `（${viaSupport} 个通过支持路径解析）` : ''}`, { tool: 'cad_xref', ms })
+  }
+  return preflightItem('xref', '外部参照', 'warn', problems.join('；'), {
+    tool: 'cad_xref',
+    ms,
+    hints: fixable
+      ? ['cad_xref {action:"pack"} 会把参照复制到 DWG 同目录并重指向。', '也可以 {action:"repair", mapping:{参照名:"新路径"}} 逐个改路径。']
+      : ['交付前请确认这些网络路径在收件人机器上可达，或先 pack 到本地。'],
+    fix: fixable
+      ? { prompt: `当前图纸的外部参照有问题：${missing.length > 0 ? `${missing.length} 个找不到文件（${missing.slice(0, 3).map(xrefLabel).join('；')}）` : ''}${emptyPath.length > 0 ? `${emptyPath.length} 个路径为空` : ''}。请用 cad_xref {action:"pack"} 把参照收进 DWG 同目录，或告诉我参照文件应该在哪，我用 repair 改路径。` }
+      : null,
+  })
+}
+
+/** 6. Deliverables exist (host-side). An empty 交付/ is the only `fail`. */
+function preflightDeliverablesItem(scan, ms) {
+  const files = Array.isArray(scan?.files) ? scan.files : []
+  if (files.length === 0) {
+    return preflightItem('deliverables', '交付产物', 'fail', '交付/ 里还没有产物（PDF / DWG / 清单 / ZIP）。', {
+      tool: null,
+      ms,
+      hints: ['点上方「打包交付」一键生成交付包，或用 cad_package 指定图纸。', 'cad_file {action:"export_pdf"}、cad_bom {action:"extract"} 的输出也会落在 交付/。'],
+      fix: { prompt: '当前任务的交付目录还是空的。请用 cad_package 把当前任务要交付的 DWG 打包（PDF + DWG 2013 + 清单 + ZIP），或告诉我先出哪张图。' },
+    })
+  }
+  const bytes = files.reduce((sum, file) => sum + (Number(file?.size) || 0), 0)
+  const kinds = new Map()
+  for (const file of files) {
+    // `listDeliverableFiles` returns the raw scan entry (name/rel/size/mtimeMs) —
+    // the kind bucket is derived from the file name, exactly like B1's tree does
+    // (review M1: reading `file.kind` here always fell back to "其它").
+    const kind = panelDeliverableKind(String(file?.name ?? ''))
+    kinds.set(kind, (kinds.get(kind) || 0) + 1)
+  }
+  const kindLabels = { pdf: 'PDF', dwg: 'DWG', dxf: 'DXF', zip: 'ZIP', table: '表格', image: '图片', text: '文本', other: '其它' }
+  const kindText = [...kinds.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([kind, n]) => `${kindLabels[kind] ?? kind} ${n}`)
+    .join(' · ')
+  // A bounded scan must not present its cap as the folder total.
+  const truncatedNote = scan?.truncated === true ? `（交付文件较多，只统计前 ${files.length} 个）` : ''
+  return preflightItem('deliverables', '交付产物', 'ok',
+    `${files.length} 个文件 · ${panelPreflightBytes(bytes)}${kindText ? `（${kindText}）` : ''}${truncatedNote}`, { tool: null, ms })
+}
+
+/** 7. A version snapshot exists (host-side). */
+function preflightSnapshotItem(records, ms) {
+  const list = Array.isArray(records) ? records : []
+  if (list.length === 0) {
+    return preflightItem('snapshot', '版本快照', 'warn', '当前任务还没有版本快照。', {
+      tool: null,
+      ms,
+      hints: ['交付前拍一份：写操作会自动拍，也可以手动 cad_snapshot {action:"capture"}。'],
+      fix: { prompt: '交付前先给当前图纸拍一份版本快照：请调用 cad_snapshot {action:"capture", label:"交付前"}。' },
+    })
+  }
+  const bytes = list.reduce((sum, record) => sum + (Number(record?.bytes) || 0), 0)
+  const drawings = new Set(list.map(record => snapshotGroupKey(record))).size
+  return preflightItem('snapshot', '版本快照', 'ok',
+    `${list.length} 份快照 · ${panelPreflightBytes(bytes)}${drawings > 1 ? ` · 覆盖 ${drawings} 张图纸` : ''}`, { tool: null, ms })
+}
+
+/** 8. A BOM/table file exists in 交付/ (host-side). */
+function preflightBomItem(scan, ms) {
+  const files = Array.isArray(scan?.files) ? scan.files : []
+  if (files.length === 0) {
+    return preflightItem('bom', '明细表', 'warn', '交付/ 里还没有明细表（CSV / XLSX）。', {
+      tool: null,
+      ms,
+      hints: ['装配图通常需要明细表；单件图可忽略这条。', 'cad_bom {action:"extract"} 可导出到 交付/（xlsx 支持 GB 表头）。'],
+      fix: { prompt: '如果需要明细表，请用 cad_bom {action:"extract", format:"xlsx"} 导出当前图纸的明细表到交付目录（装配图通常需要）。' },
+    })
+  }
+  const names = files.slice(0, 3).map(file => panelBaseName(String(file?.name ?? ''))).filter(Boolean)
+  return preflightItem('bom', '明细表', 'ok',
+    `已导出${files.length > 1 ? ` ${files.length} 个` : ''}：${names.join('、')}${files.length > names.length ? '…' : ''}`, { tool: null, ms })
+}
+
+/**
+ * Drawing precondition of one preflight run. `status` is called through
+ * `callCadSilent` instead of the cad_status tool on purpose: the tool also runs
+ * the GB template installer (a write into the AutoCAD support folders), and a
+ * read-only checklist must not repair the environment behind the user's back.
+ *
+ * The seam exists for `scripts/test-host.mjs`: without it the offline suite would
+ * spawn a real PowerShell worker just to learn the active drawing. It is only ever
+ * set by tests (`setPanelPreflightStatusProbeForTest`).
+ */
+let panelPreflightStatusProbe = null
+
+async function panelPreflightStatus(exec) {
+  if (typeof panelPreflightStatusProbe === 'function') return panelPreflightStatusProbe(exec)
+  return callCadSilent('status', {}, exec, PANEL_PREFLIGHT_STATUS_TIMEOUT_MS)
+}
+
+/** A check skipped because the whole run ran out of its time budget. */
+function preflightSkippedItem(id, label) {
+  return preflightItem(id, label, 'warn',
+    `已跳过：体检总时长超过 ${Math.round(PANEL_PREFLIGHT_BUDGET_MS / 1000)} 秒（AutoCAD 可能正忙或图纸过大），稍后重试。`, { ms: 0 })
+}
+
+/**
+ * Run every check in series. The worker serializes COM calls anyway, so a
+ * `Promise.all` would not be faster; it would only interleave the progress line.
+ * A failing check never aborts the run: it becomes an "无法检查" row.
+ * @returns {Promise<{drawing:string, layout:string, items:object[], summary:object}>}
+ */
+async function panelPreflightRun(task, roots) {
+  // One overall deadline for the run: the per-op timeouts are generous, so a stuck
+  // AutoCAD would otherwise keep `panelPreflightBusy` (and every panel write it
+  // blocks) latched for many minutes. Aborting is the same cancel path a long job
+  // uses: the worker is reset and the next call recovers it.
+  const controller = new AbortController()
+  const runStartedAt = Date.now()
+  const budgetTimer = setTimeout(() => {
+    try { controller.abort() } catch { /* already aborted */ }
+  }, PANEL_PREFLIGHT_BUDGET_MS)
+  if (typeof budgetTimer.unref === 'function') budgetTimer.unref()
+  const outOfBudget = () => controller.signal.aborted || Date.now() - runStartedAt > PANEL_PREFLIGHT_BUDGET_MS
+  const exec = {
+    signal: controller.signal,
+    workspaceDir: roots.workspace,
+    forceTask: task,
+    suppressPanelRecord: true,
+    // `cad_standard` / `cad_plot_style` / `cad_title` are write-capable tools; a
+    // failed *check* must never roll back the user's open cad_transaction (the
+    // guard would otherwise treat "reached the worker" as "modified the drawing").
+    readOnlyProbe: true,
+  }
+  const runPreflightTool = async (name, args) => {
+    const tool = findTool(name)
+    if (!tool || typeof tool.execute !== 'function') {
+      const error = new Error(`工具 ${name} 不存在或不可调用`)
+      error.code = 'TOOL_UNAVAILABLE'
+      throw error
+    }
+    return runTool(tool, args, exec)
+  }
+  // Precondition: a preflight checks the drawing the user is about to deliver, so
+  // "no AutoCAD / no drawing" is a refusal with a clear next step, not nine red
+  // rows. `status` is called silently: the tool would also auto-install GB
+  // templates, and a read-only checklist must not write anything.
+  let statusValue = null
+  const statusStartedAt = Date.now()
+  try {
+    statusValue = await panelPreflightStatus(exec)
+  } catch (raw) {
+    // The budget timer is unref'd and aborting a finished run is a no-op, so the
+    // refusal paths below only clear it to keep the process tidy.
+    clearTimeout(budgetTimer)
+    const error = classifyCadError(raw)
+    throw preflightAbort(409, 'AUTOCAD_UNAVAILABLE', `AutoCAD 当前不可用，无法开始交付体检：${error.message}`)
+  }
+  const document = statusValue?.connected === true ? (statusValue?.document ?? null) : null
+  if (!document?.name) {
+    clearTimeout(budgetTimer)
+    throw preflightAbort(409, 'NO_ACTIVE_DOC', 'AutoCAD 里没有打开的图纸；先打开或新建要交付的图纸，再点「开始体检」。')
+  }
+  const items = []
+  const pushItem = item => {
+    items.push(item)
+    if (panelPreflightState) panelPreflightState.done = items.length
+  }
+  const step = async (id, label, tool, run, build) => {
+    if (panelPreflightState) {
+      panelPreflightState.step = id
+      panelPreflightState.stepLabel = label
+    }
+    // Past the overall budget the remaining checks are skipped instead of waiting:
+    // the user gets a checklist that says which checks did not run.
+    if (outOfBudget()) {
+      pushItem(preflightSkippedItem(id, label))
+      return
+    }
+    const startedAt = Date.now()
+    try {
+      const value = await run()
+      pushItem(build(value, Date.now() - startedAt))
+    } catch (raw) {
+      if (controller.signal.aborted) {
+        pushItem(preflightSkippedItem(id, label))
+        return
+      }
+      pushItem(preflightUnknownItem(id, label, tool, classifyCadError(raw), Date.now() - startedAt))
+    }
+  }
+  // 0. The drawing itself (already fetched above).
+  if (panelPreflightState) {
+    panelPreflightState.step = 'drawing'
+    panelPreflightState.stepLabel = '当前图纸'
+  }
+  pushItem(preflightDrawingItem(statusValue, Date.now() - statusStartedAt))
+  // 1-5. Drawing checks, all read-only.
+  await step('fonts', '字体', 'cad_fonts', () => runPreflightTool('cad_fonts', { fix: false }, exec), preflightFontsItem)
+  await step('standard', 'GB 图层/样式', 'cad_standard', () => runPreflightTool('cad_standard', { action: 'check' }, exec), preflightStandardItem)
+  await step('title', '标题栏图名', 'cad_title', () => runPreflightTool('cad_title', {}, exec), preflightTitleItem)
+  await step('plot', '图幅/打印样式', 'cad_plot_style', async () => {
+    const value = await runPreflightTool('cad_plot_style', { action: 'check' }, exec)
+    // The CTB/STB inventory needs its own call; a failure there only drops the
+    // "style file exists?" advice, it must not fail the whole plot check.
+    let catalog = null
+    try { catalog = await runPreflightTool('cad_plot_style', { action: 'list' }, exec) } catch { catalog = null }
+    return { value, catalog }
+  }, (packet, ms) => preflightPlotItem(packet?.value ?? null, packet?.catalog ?? null, document.activeLayout, ms))
+  await step('xref', '外部参照', 'cad_xref', () => runPreflightTool('cad_xref', { action: 'list' }, exec), preflightXrefItem)
+  // 6-8. Host-side facts about the task's own folders.
+  {
+    if (panelPreflightState) {
+      panelPreflightState.step = 'deliverables'
+      panelPreflightState.stepLabel = '交付产物'
+    }
+    const startedAt = Date.now()
+    const scan = listDeliverableFiles(roots.deliverDir, { limit: PANEL_DELIVERABLE_LIMIT, maxDepth: PANEL_DELIVERABLE_MAX_DEPTH })
+    pushItem(preflightDeliverablesItem(scan, Date.now() - startedAt))
+  }
+  {
+    if (panelPreflightState) {
+      panelPreflightState.step = 'snapshot'
+      panelPreflightState.stepLabel = '版本快照'
+    }
+    const startedAt = Date.now()
+    const backupDir = path.join(roots.testDir, '备份')
+    const records = pathInside(roots.taskDir, backupDir) ? listSnapshotRecordsCached(backupDir) : []
+    pushItem(preflightSnapshotItem(records, Date.now() - startedAt))
+  }
+  {
+    if (panelPreflightState) {
+      panelPreflightState.step = 'bom'
+      panelPreflightState.stepLabel = '明细表'
+    }
+    const startedAt = Date.now()
+    const scan = listDeliverableFiles(roots.deliverDir, {
+      limit: 20,
+      maxDepth: PANEL_DELIVERABLE_MAX_DEPTH,
+      matchExt: PANEL_PREFLIGHT_TABLE_EXT,
+    })
+    pushItem(preflightBomItem(scan, Date.now() - startedAt))
+  }
+  clearTimeout(budgetTimer)
+  return {
+    drawing: panelBaseName(document.path) || String(document.name),
+    layout: typeof document.activeLayout === 'string' ? document.activeLayout : '',
+    items,
+    summary: preflightVerdict(items),
+  }
+}
+
+/**
+ * POST /dsh-auto-cad/preflight body `{task?, workspaceToken?}`.
+ * The page may only confirm WHICH recorded task it is looking at (a mismatch means
+ * a stale panel and is refused instead of checking another project); the drawing
+ * is always the ACTIVE AutoCAD document and the folder checks use the host's own
+ * resolution of the recorded task.
+ * @returns {{status:number, payload:object}}
+ */
+async function panelPreflightResponse(body = {}) {
+  if (body !== undefined && body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+    return { status: 400, payload: { ok: false, code: 'INVALID_ARGUMENT', error: '请求体必须是 JSON 对象' } }
+  }
+  if (body?.task !== undefined && body.task !== null && typeof body.task !== 'string') {
+    return { status: 400, payload: { ok: false, code: 'INVALID_ARGUMENT', error: 'task 必须是字符串' } }
+  }
+  if (body?.workspaceToken !== undefined && body.workspaceToken !== null && typeof body.workspaceToken !== 'string') {
+    return { status: 400, payload: { ok: false, code: 'INVALID_ARGUMENT', error: 'workspaceToken 必须是字符串' } }
+  }
+  if (panelPreflightBusy) {
+    return { status: 409, payload: { ok: false, code: 'PREFLIGHT_BUSY', error: '已有一次交付体检正在进行，等它完成后看结果' } }
+  }
+  if (activeJob) {
+    return { status: 409, payload: { ok: false, code: 'AUTOCAD_BUSY', error: '有长任务进行中，等它完成后再做交付体检' } }
+  }
+  if (panelPackageTaskBusy || snapshotRestoreBusy || toolExecutionActive()) {
+    return { status: 409, payload: { ok: false, code: 'AUTOCAD_BUSY', error: '有 CAD 操作正在执行（打包/回滚快照/多步工具），等它结束后再做交付体检' } }
+  }
+  const recordedTask = panelSnapshotTask()
+  if (!recordedTask) {
+    return {
+      status: 404,
+      payload: {
+        ok: false,
+        code: 'PANEL_TASK_UNKNOWN',
+        error: '面板历史里还没有记录当前任务，无法做交付体检；先在会话里调用一次 cad_* 工具或 cad_workspace {action:"begin"} 后再刷新面板。',
+      },
+    }
+  }
+  const pageTask = typeof body?.task === 'string' ? body.task.trim() : ''
+  if (pageTask && pageTask !== recordedTask) {
+    return {
+      status: 409,
+      payload: {
+        ok: false,
+        code: 'PANEL_TASK_CHANGED',
+        error: `面板里的当前任务是「${pageTask}」，但宿主记录的是「${recordedTask}」；任务已切换，请刷新面板后再体检。`,
+      },
+    }
+  }
+  const roots = panelDeliverableRoots(recordedTask)
+  if (!roots.workspace || !roots.deliverDir) {
+    return {
+      status: roots.ambiguous ? 409 : 404,
+      payload: {
+        ok: false,
+        code: roots.ambiguous ? 'PANEL_WORKSPACE_AMBIGUOUS' : 'PANEL_WORKSPACE_UNKNOWN',
+        error: roots.ambiguous
+          ? `任务「${recordedTask}」在多个工作区里都有记录且无法确认，不能体检（避免读到别的项目的交付目录）。`
+          : `无法定位当前任务「${recordedTask}」的交付目录（面板历史里没有它的绝对工作区）。`,
+      },
+    }
+  }
+  // Bind the checklist to (recorded task, workspace), not just the task name: the
+  // panel history is process-wide and a default task name can exist in two
+  // projects. The page echoes the token it was shown; a mismatch means a stale tab.
+  const workspaceToken = panelDeliverableWorkspaceToken(recordedTask, roots.workspace)
+  const pageWorkspaceToken = typeof body?.workspaceToken === 'string' ? body.workspaceToken.trim() : ''
+  if (pageWorkspaceToken && (!workspaceToken || pageWorkspaceToken !== workspaceToken)) {
+    return {
+      status: 409,
+      payload: {
+        ok: false,
+        code: 'PANEL_WORKSPACE_CHANGED',
+        error: '面板里的当前任务/工作区已经切换（另一个会话或页面已过期）；为避免读错项目，请刷新面板后再体检。',
+      },
+    }
+  }
+  panelPreflightBusy = true
+  panelPreflightState = {
+    running: true,
+    startedAt: new Date().toISOString(),
+    task: recordedTask,
+    step: '',
+    stepLabel: '',
+    done: 0,
+    total: PANEL_PREFLIGHT_STEPS.length,
+  }
+  const started = Date.now()
+  try {
+    const result = await panelPreflightRun(recordedTask, roots)
+    const payload = {
+      ok: true,
+      task: recordedTask,
+      // The same opaque fingerprint `/panel` publishes; the page compares it so a
+      // result from another workspace's same-named task is never shown as this
+      // project's verdict (review H2). It reveals no path.
+      workspaceToken,
+      drawing: result.drawing,
+      layout: result.layout,
+      rules: PANEL_PREFLIGHT_RULES_VERSION,
+      items: result.items,
+      summary: result.summary,
+      elapsedMs: Date.now() - started,
+      at: new Date().toISOString(),
+    }
+    panelPreflightLast = payload
+    return { status: 200, payload }
+  } catch (error) {
+    const refused = Number.isInteger(error?.httpStatus)
+    return {
+      status: refused ? error.httpStatus : 500,
+      payload: {
+        ok: false,
+        code: error?.code ?? 'PREFLIGHT_FAILED',
+        error: refused ? String(error?.message ?? error) : `交付体检失败：${error?.message ?? error}`,
+      },
+    }
+  } finally {
+    panelPreflightBusy = false
+    panelPreflightState = null
+  }
+}
+
+/**
+ * Panel payload slice: the 交付体检 entry point, live progress and the last
+ * finished checklist (only when it belongs to the recorded task). Additive field:
+ * an older client ignores it, a new client hides the block when it is missing.
+ */
+function panelPreflightPayload(state = panelState) {
+  const task = panelSnapshotTask(state)
+  const roots = panelDeliverableRoots(task, state)
+  const payload = {
+    task: task || null,
+    endpoint: PANEL_ROUTES.preflight,
+    busy: panelPreflightBusy,
+    rules: PANEL_PREFLIGHT_RULES_VERSION,
+    total: PANEL_PREFLIGHT_STEPS.length,
+    // Progress only while a run is live; `done` counts finished checks.
+    state: panelPreflightBusy && panelPreflightState
+      ? {
+        startedAt: panelPreflightState.startedAt,
+        step: panelPreflightState.step,
+        stepLabel: panelPreflightState.stepLabel,
+        done: panelPreflightState.done,
+        total: panelPreflightState.total,
+      }
+      : null,
+    // A checklist from another task OR another workspace must not look like this
+    // task's verdict: the default task name is a documented cross-project collision,
+    // so the workspace fingerprint has to match too (review H2). Set below once the
+    // workspace is resolved; until then this stays null.
+    last: null,
+    available: false,
+    disabledReason: '',
+    workspaceToken: '',
+  }
+  if (!task) {
+    payload.disabledReason = '面板历史里还没有记录当前任务，无法体检'
+    return payload
+  }
+  if (!roots.workspace || !roots.deliverDir) {
+    payload.disabledReason = roots.ambiguous
+      ? `任务「${task}」在多个工作区里都有记录且无法确认，暂不能体检`
+      : '无法确认任务的工作区，暂不能体检'
+    return payload
+  }
+  payload.available = true
+  payload.workspaceToken = panelDeliverableWorkspaceToken(task, roots.workspace)
+  if (panelPreflightLast
+    && panelPreflightLast.task === task
+    && panelPreflightLast.workspaceToken === payload.workspaceToken) {
+    payload.last = panelPreflightLast
+  }
+  return payload
+}
+
 function panelPayload() {
   pruneMissingPanelPlots()
   // The panel hides the 当前图纸 preview when it has nothing recorded, so skip the
@@ -5029,6 +5934,9 @@ function panelPayload() {
     // page). Additive: an older client ignores it, a new client hides the block
     // when the field is missing.
     deliverables: panelDeliverablesPayload(),
+    // B2: 交付体检 entry point + live progress + the last finished checklist.
+    // Additive; an older client ignores it.
+    preflight: panelPreflightPayload(),
     activeJob: panelActiveJob(),
     drawingThumb: hasRecords ? panelThumbPayload() : null,
     // Additive (low #98): lets the client show why no thumbnail arrived instead
@@ -5568,6 +6476,9 @@ async function panelReloadResponse() {
     if (panelPackageTaskBusy || snapshotRestoreBusy || toolExecutionActive()) {
       return panelJson({ ok: false, error: '有 CAD 操作正在执行（打包任务/回滚快照/多步工具），等它结束后再重载插件' }, 409)
     }
+    if (panelPreflightBusy) {
+      return panelJson({ ok: false, error: '正在做交付体检（会读取当前图纸），等它结束后再重载插件' }, 409)
+    }
     const manager = pluginCtx?.get?.('pluginManager') ?? pluginCtx?.pluginManager
     if (!manager?.setBundleEnabled) return panelJson({ ok: false, error: 'pluginManager service is not available' }, 501)
     const disabled = await manager.setBundleEnabled('dsh-auto-cad', false)
@@ -5806,6 +6717,27 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板一键打包路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.preflight,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'preflight')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
+            return
+          }
+          try {
+            const body = await readRequestJson(request)
+            const result = await panelPreflightResponse(body)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板交付体检路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -14077,6 +15009,39 @@ export const __test = {
   panelPackageUniqueName,
   panelPackageTaskBusyForTest: () => panelPackageTaskBusy,
   setPanelPackageTaskBusyForTest: value => { panelPackageTaskBusy = value === true },
+  // B2 panel preflight (offline: pure per-check row builders, the verdict table,
+  // the route guards and the /panel slice; the drawing checks themselves are
+  // covered by stubbed tool results, the live run by the manual checklist).
+  panelPreflightResponse,
+  panelPreflightPayload,
+  panelPreflightRun,
+  preflightItem,
+  preflightVerdict,
+  preflightDrawingItem,
+  preflightFontsItem,
+  preflightStandardItem,
+  preflightTitleItem,
+  preflightPlotItem,
+  preflightXrefItem,
+  preflightDeliverablesItem,
+  preflightSnapshotItem,
+  preflightBomItem,
+  panelPreflightPaperName,
+  panelPreflightSteps: () => PANEL_PREFLIGHT_STEPS.map(step => ({ id: step.id, label: step.label, tool: step.tool })),
+  panelPreflightRulesVersion: () => PANEL_PREFLIGHT_RULES_VERSION,
+  panelPreflightBusyForTest: () => panelPreflightBusy,
+  setPanelPreflightBusyForTest: value => { panelPreflightBusy = value === true },
+  panelPreflightStateForTest: () => panelPreflightState,
+  setPanelPreflightStateForTest: value => { panelPreflightState = value ?? null },
+  panelPreflightLastForTest: () => panelPreflightLast,
+  setPanelPreflightLastForTest: value => { panelPreflightLast = value ?? null },
+  clearPanelPreflightLastForTask,
+  setPanelPreflightStatusProbeForTest: value => { panelPreflightStatusProbe = typeof value === 'function' ? value : null },
+  preflightScrubPaths,
+  preflightUnknownItem,
+  preflightSkippedItem,
+  panelPreflightBudgetMs: () => PANEL_PREFLIGHT_BUDGET_MS,
+  recordPanelOperation,
   currentTask,
   // C2 panel environment health (pure builders; the AutoCAD probe itself needs
   // the worker and is covered by the live verification checklist).

@@ -182,6 +182,8 @@ const panelPaths = __test.panelRoutePaths()
   check('panel snapshot restore owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/snapshot-restore')?.handler, 'function')
   // B3: the one-click package route is a POST route with its own body/response.
   check('panel package task owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/package-task')?.handler, 'function')
+  // B2: the delivery preflight is a POST route with its own body/response too.
+  check('panel preflight owns its response', typeof carrier.routes.find(route => route.path === '/dsh-auto-cad/preflight')?.handler, 'function')
   check('panel routes are disposed with the injection', effects.length, 1)
   effects[0]()
   check('disposing the injection removes every route', carrier.routes.length, 0)
@@ -3249,6 +3251,505 @@ try {
     }, { action: 'apply' })
     check('P5 plot: an explicit saved=true is not overwritten by files[]', explicitSaved.saved, true)
     check('P5 plot: an explicit saved=true adds no warning', (explicitSaved.warnings ?? []).length, 0)
+  }
+
+  // ---------------------------------------------- B2 panel 交付体检 (preflight)
+  // The route runs six read-only tool calls (plus one silent status probe) and
+  // three host-side folder checks. Offline the drawing probe and the six tools are
+  // stubbed (exec replaced on the live tool objects, the real runTool/
+  // withTransactionGuard chain still runs), so every rule, guard, payload field and
+  // the exact call arguments are asserted without AutoCAD.
+  {
+    // ---- Rule table: the pure row builders are what the thresholds live in.
+    const pfItem = __test.preflightItem('fonts', '字体', 'ok', 'x', { tool: 'cad_fonts', ms: 12 })
+    check('B2 交付体检: an item keeps id/label/status', `${pfItem.id}|${pfItem.label}|${pfItem.status}`, 'fonts|字体|ok')
+    check('B2 交付体检: an item keeps the elapsed ms', pfItem.ms, 12)
+    check('B2 交付体检: an item names the tool', pfItem.tool, 'cad_fonts')
+    check('B2 交付体检: an unknown status degrades to warn', __test.preflightItem('x', 'y', 'weird', '').status, 'warn')
+    check('B2 交付体检: a null detail becomes an empty string', __test.preflightItem('x', 'y', 'ok', null).detail, '')
+    check('B2 交付体检: a null ms stays null', __test.preflightItem('x', 'y', 'ok', 'd').ms, null)
+    const pfFixItem = __test.preflightItem('x', 'y', 'warn', 'd', { fix: { prompt: '  修一下  ' } })
+    check('B2 交付体检: a fix prompt is trimmed and labelled', `${pfFixItem.fix.label}|${pfFixItem.fix.prompt}`, '让 AI 修|修一下')
+    check('B2 交付体检: a blank fix prompt is dropped', __test.preflightItem('x', 'y', 'ok', 'd', { fix: { prompt: '   ' } }).fix, null)
+    check('B2 交付体检: hints are capped at four', __test.preflightItem('x', 'y', 'ok', 'd', { hints: ['a', 'b', 'c', 'd', 'e'] }).hints.length, 4)
+    check('B2 交付体检: blank hints are dropped', JSON.stringify(__test.preflightItem('x', 'y', 'ok', 'd', { hints: ['a', ' ', ''] }).hints), JSON.stringify(['a']))
+    // A clipped prompt must not look complete (it is meant to be pasted verbatim).
+    const pfLongDetail = __test.preflightItem('x', 'y', 'ok', 'a'.repeat(700)).detail
+    check('B2 交付体检: a clipped detail is marked', `${pfLongDetail.length}|${pfLongDetail.endsWith('…')}`, '600|true')
+    const pfLongPrompt = __test.preflightItem('x', 'y', 'ok', 'd', { fix: { prompt: 'b'.repeat(2000) } }).fix.prompt
+    check('B2 交付体检: a clipped fix prompt is marked', `${pfLongPrompt.length}|${pfLongPrompt.endsWith('…')}`, '1200|true')
+    check('B2 交付体检: all green is ready', __test.preflightVerdict([{ status: 'ok' }, { status: 'ok' }]).verdict, 'ready')
+    check('B2 交付体检: a suggestion is review', __test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }]).verdict, 'review')
+    check('B2 交付体检: a blocker is blocked', __test.preflightVerdict([{ status: 'warn' }, { status: 'fail' }]).verdict, 'blocked')
+    check('B2 交付体检: the verdict counts every row', JSON.stringify(__test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }, { status: 'fail' }])), JSON.stringify({ total: 3, ok: 1, warn: 1, fail: 1, verdict: 'blocked' }))
+    check('B2 交付体检: the rules version is advertised', __test.panelPreflightRulesVersion(), 1)
+    check('B2 交付体检: nine checks are advertised', __test.panelPreflightSteps().length, 9)
+    check('B2 交付体检: the run has an overall budget', __test.panelPreflightBudgetMs(), 180000)
+    check('B2 交付体检: a skipped check explains the budget', __test.preflightSkippedItem('fonts', '字体').detail.includes('已跳过'), true)
+    check('B2 交付体检: a skipped check claims no tool', __test.preflightSkippedItem('fonts', '字体').tool, null)
+    // H1: a read-only probe must never auto-rollback an open transaction.
+    check('B2 交付体检: a write tool that reached the worker normally rolls back', __test.shouldRollbackTransaction('cad_standard', true), true)
+    check('B2 交付体检: a read-only probe never rolls back an open transaction', __test.shouldRollbackTransaction('cad_standard', true, true), false)
+    check('B2 交付体检: a plain read never rolls back', __test.shouldRollbackTransaction('cad_query', true, false), false)
+    // M2: worker error text can contain absolute paths; /panel is token-free.
+    check('B2 交付体检: drive-letter paths are scrubbed from a failed check', __test.preflightScrubPaths('无法打开 C:\\项目甲\\图.dwg 失败').includes('项目甲'), false)
+    check('B2 交付体检: UNC paths are scrubbed from a failed check', __test.preflightScrubPaths('丢失 \\\\srv\\share\\a.dwg').includes('srv'), false)
+    const pfScrubbed = __test.preflightUnknownItem('fonts', '字体', 'cad_fonts', new Error('[FILE_LOCKED] C:\\项目甲\\图.dwg is locked'), 10)
+    check('B2 交付体检: an unknown row keeps the reason but not the path', `${pfScrubbed.detail.includes('locked')}|${/[A-Za-z]:\\/.test(pfScrubbed.detail)}`, 'true|false')
+
+    // ---- Per-check parsers: what each worker result shape must turn into.
+    const pfFontsOk = __test.preflightFontsItem({ ok: true, styles: [{ name: 'GB', missing: false }], missingCount: 0, fontAlt: 'simplex.shx' }, 8)
+    check('B2 交付体检: fonts pass when nothing is missing', pfFontsOk.status, 'ok')
+    check('B2 交付体检: fonts pass mentions the style count', pfFontsOk.detail.includes('1 个文字样式'), true)
+    const pfFontsWarn = __test.preflightFontsItem({
+      styles: [
+        { name: 'GB', missing: true, missingFiles: ['gbenor.shx'], usedBy: 12 },
+        { name: 'SONG', missing: true, missingFiles: [], usedBy: 0 },
+      ],
+      missingCount: 2,
+      fontAlt: 'simplex.shx',
+    }, 9)
+    check('B2 交付体检: missing fonts are advisory', pfFontsWarn.status, 'warn')
+    check('B2 交付体检: missing fonts name the styles and the usage', pfFontsWarn.detail.includes('GB（gbenor.shx，影响 12 处）'), true)
+    check('B2 交付体检: missing fonts keep FONTALT', pfFontsWarn.detail.includes('FONTALT=simplex.shx'), true)
+    check('B2 交付体检: missing fonts offer a fix prompt', pfFontsWarn.fix.prompt.includes('cad_fonts {fix:true}'), true)
+
+    const pfStdOk = __test.preflightStandardItem({
+      ok: true, scale: '1:1', overallOk: true, layers: [{ name: 'OUTLINE', ok: true }],
+      dimStyle: { name: 'GB', ok: true, mismatches: [] }, textStyles: [{ name: 'GB', ok: true }],
+    }, 11)
+    check('B2 交付体检: a GB-compliant drawing passes', pfStdOk.status, 'ok')
+    const pfStdWarn = __test.preflightStandardItem({
+      ok: true,
+      scale: '1:1',
+      overallOk: false,
+      layers: [
+        { name: 'OUTLINE', exists: true, ok: false, colorAbs: 3, expectedColor: 7, linetype: 'Continuous', expectedLinetype: 'Continuous', lineweight: 50, expectedLineweight: 50 },
+        { name: 'HATCH', exists: false, ok: false },
+      ],
+      dimStyle: { name: 'GB', ok: false, mismatches: ['textHeight'], actual: { textHeight: 2.5 }, expected: { textHeight: 3.5 } },
+      textStyles: [{ name: 'GB', ok: false, fontFile: 'txt.shx', expectedFont: 'gbenor.shx' }],
+    }, 12)
+    check('B2 交付体检: GB non-compliance is advisory', pfStdWarn.status, 'warn')
+    check('B2 交付体检: the layer mismatch names both colours', pfStdWarn.detail.includes('OUTLINE（颜色 3≠7）'), true)
+    check('B2 交付体检: a missing layer is reported as not created', pfStdWarn.detail.includes('HATCH（未创建）'), true)
+    check('B2 交付体检: the dim mismatch names both values', pfStdWarn.detail.includes('字高 2.5≠3.5'), true)
+    check('B2 交付体检: the text style mismatch is named', pfStdWarn.detail.includes('文字样式：GB（字体 txt.shx≠gbenor.shx）'), true)
+    check('B2 交付体检: the standard row states the comparison scale', pfStdWarn.detail.includes('按 1:1'), true)
+    // Real empty drawings: a missing DIMSTYLE/text style has no numbers to compare,
+    // so the row must say 未创建 instead of claiming a value mismatch.
+    const pfStdMissing = __test.preflightStandardItem({
+      ok: true,
+      scale: '1:1',
+      overallOk: false,
+      layers: [{ name: 'FRAME', exists: false, ok: false }],
+      dimStyle: { name: 'GB', exists: false, ok: false, mismatches: [], actual: null },
+      textStyles: [{ name: 'GB', exists: false, ok: false, fontFile: '', expectedFont: 'gbenor.shx' }],
+    }, 9)
+    check('B2 交付体检: a missing dim style says 未创建', pfStdMissing.detail.includes('标注样式 GB：未创建'), true)
+    check('B2 交付体检: a missing text style says 未创建', pfStdMissing.detail.includes('文字样式：GB（未创建）'), true)
+    check('B2 交付体检: a missing dim style never claims a value mismatch', pfStdMissing.detail.includes('数值不符'), false)
+    const pfStdEmpty = __test.preflightStandardItem({
+      ok: true,
+      scale: '1:1',
+      overallOk: false,
+      layers: [{ name: 'FRAME', exists: false, ok: false }, { name: 'OUTLINE', exists: false, ok: false }],
+      dimStyle: { name: 'GB', exists: false, ok: false, mismatches: [] },
+      textStyles: [{ name: 'GB', exists: false, ok: false, fontFile: '', expectedFont: 'gbenor.shx' }],
+    }, 5)
+    check('B2 交付体检: a drawing with no GB layers says so in one sentence', pfStdEmpty.detail.includes('图层 2 项都未创建'), true)
+
+    check('B2 交付体检: a recognised title passes', __test.preflightTitleItem({ title: ' 减速器装配图 ', titleSource: 'block-attr' }, 3).status, 'ok')
+    check('B2 交付体检: the title source is translated', __test.preflightTitleItem({ title: '装配图', titleSource: 'block-attr' }, 3).detail.includes('来源：块属性'), true)
+    const pfTitleWarn = __test.preflightTitleItem({ title: '', titleSource: '', titleCandidates: [] }, 4)
+    check('B2 交付体检: a missing title is advisory', pfTitleWarn.status, 'warn')
+    check('B2 交付体检: a missing title offers a fix prompt', pfTitleWarn.fix.prompt.includes('cad_title'), true)
+
+    const pfPlotOk = __test.preflightPlotItem(
+      { files: [{ layouts: [{ name: 'Model', style: 'monochrome.ctb', canonicalMediaName: 'ISO_A3_(420.00_x_297.00_MM)' }] }] },
+      { styles: { ctb: ['monochrome.ctb'], stb: [] } },
+      'Model',
+      5,
+    )
+    check('B2 交付体检: an A-series layout passes', pfPlotOk.status, 'ok')
+    check('B2 交付体检: the paper name is derived from the media name', pfPlotOk.detail.includes('A3'), true)
+    const pfPlotWarn = __test.preflightPlotItem(
+      { files: [{ layouts: [{ name: 'Layout1', style: 'nope.ctb', canonicalMediaName: 'ANSI_A_(8.50_x_11.00_INCH)' }] }] },
+      { styles: { ctb: ['monochrome.ctb'], stb: [] } },
+      'Layout1',
+      6,
+    )
+    check('B2 交付体检: a non A-series sheet is advisory', pfPlotWarn.status, 'warn')
+    check('B2 交付体检: the non A-series media is quoted', pfPlotWarn.detail.includes('ANSI_A_(8.50_x_11.00_INCH)'), true)
+    check('B2 交付体检: an unknown plot style is reported', pfPlotWarn.detail.includes('打印样式「nope.ctb」'), true)
+    check('B2 交付体检: the layout name is included', pfPlotWarn.detail.startsWith('布局 Layout1：'), true)
+    check('B2 交付体检: an empty page setup is advisory', __test.preflightPlotItem({ files: [] }, null, 'Model', 7).status, 'warn')
+    // A real empty drawing reports an unassigned StyleSheet for every layout; that
+    // is a suggestion ("prints may not be uniform"), not a broken page setup.
+    const pfPlotNoStyle = __test.preflightPlotItem(
+      { files: [{ layouts: [{ name: 'Model', style: '', canonicalMediaName: 'ISO_A4_(210.00_x_297.00_MM)' }] }] },
+      { styles: { ctb: ['monochrome.ctb'], stb: [] } },
+      'Model',
+      4,
+    )
+    check('B2 交付体检: an unassigned plot style is advisory', pfPlotNoStyle.status, 'warn')
+    check('B2 交付体检: an unassigned plot style explains the consequence', pfPlotNoStyle.detail.includes('打印可能不是统一线宽/黑白'), true)
+    check('B2 交付体检: an A4 page setup is not reported as non-A-series', pfPlotNoStyle.detail.includes('不是 A0–A4'), false)
+    check('B2 交付体检: the media parser accepts a bare A4', __test.panelPreflightPaperName('A4'), 'A4')
+    check('B2 交付体检: the media parser rejects ANSI_A', __test.panelPreflightPaperName('ANSI_A_(8.50_x_11.00_INCH)'), '')
+    check('B2 交付体检: the media parser reads ISO_A3', __test.panelPreflightPaperName('ISO_A3_(420.00_x_297.00_MM)'), 'A3')
+
+    check('B2 交付体检: no xrefs passes', __test.preflightXrefItem({ count: 0, xrefs: [] }, 2).status, 'ok')
+    check('B2 交付体检: resolved xrefs pass', __test.preflightXrefItem({ count: 2, xrefs: [{ name: 'A', resolved: true }, { name: 'B', resolved: true }], viaSupportPath: 1 }, 2).detail.includes('2 个外部参照全部找到'), true)
+    const pfXrefWarn = __test.preflightXrefItem({
+      count: 2,
+      xrefs: [
+        { name: 'A', path: 'C:\\项目甲\\引用\\a.dwg', resolved: false, remote: false, pathKind: 'local' },
+        { name: 'B', path: '\\\\srv\\share\\b.dwg', resolved: false, remote: true, unverified: true, pathKind: 'unc' },
+      ],
+    }, 2)
+    check('B2 交付体检: a missing xref is advisory', pfXrefWarn.status, 'warn')
+    check('B2 交付体检: only the non-remote missing xref is counted', pfXrefWarn.detail.startsWith('1 个外部参照找不到文件'), true)
+    // The stored path is usually absolute; only the base name may reach the panel.
+    check('B2 交付体检: a missing xref hides the absolute path', pfXrefWarn.detail.includes('项目甲'), false)
+    check('B2 交付体检: a missing xref keeps the base name', pfXrefWarn.detail.includes('A（a.dwg）'), true)
+    check('B2 交付体检: a missing xref offers a fix prompt', pfXrefWarn.fix.prompt.includes('cad_xref {action:"pack"}'), true)
+    check('B2 交付体检: a missing xref fix prompt hides the path', pfXrefWarn.fix.prompt.includes('项目甲'), false)
+    check('B2 交付体检: the network reference is reported separately', pfXrefWarn.detail.includes('1 个网络/UNC 路径参照未检查存在性'), true)
+    const pfXrefRemote = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'B', path: '\\\\srv\\b.dwg', resolved: false, remote: true, unverified: true, pathKind: 'unc' }] }, 2)
+    check('B2 交付体检: a network-only xref is advisory, not missing', `${pfXrefRemote.status}|${pfXrefRemote.detail.includes('网络/UNC 路径')}`, 'warn|true')
+    check('B2 交付体检: an unchecked network xref offers no fix prompt', pfXrefRemote.fix, null)
+    // `unverified` alone is NOT "network": the worker also sets it for a relative
+    // path on an unsaved drawing and for an empty path (review M3).
+    const pfXrefRelative = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'C', path: 'refs\\c.dwg', resolved: false, remote: false, unverified: true, pathKind: 'relative' }] }, 2)
+    check('B2 交付体检: an unresolved relative xref is reported as missing', pfXrefRelative.detail.includes('外部参照找不到文件'), true)
+    check('B2 交付体检: an unresolved relative xref explains why', pfXrefRelative.detail.includes('相对路径，图纸未保存时无法解析'), true)
+    const pfXrefEmpty = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'D', path: '', resolved: false, remote: false, unverified: true, pathKind: 'empty' }] }, 2)
+    check('B2 交付体检: an empty xref path is its own problem', pfXrefEmpty.detail.includes('1 个参照路径为空：D'), true)
+
+    check('B2 交付体检: an empty 交付/ blocks delivery', __test.preflightDeliverablesItem({ files: [] }, 1).status, 'fail')
+    // Real scan entries only carry name/rel/size/mtimeMs — the kind must be derived
+    // from the name, not read from a nonexistent `kind` field (review M1).
+    const pfDeliverOk = __test.preflightDeliverablesItem({
+      files: [
+        { name: '图纸.pdf', rel: '图纸.pdf', size: 1024 },
+        { name: '图纸.dwg', rel: '图纸.dwg', size: 2048 },
+        { name: '清单.txt', rel: '清单.txt', size: 10 },
+      ],
+    }, 1)
+    check('B2 交付体检: deliverables pass with a size summary', `${pfDeliverOk.status}|${pfDeliverOk.detail.includes('3 个文件 · 3.0 KB')}`, 'ok|true')
+    check('B2 交付体检: deliverables derive the kind from the file name', pfDeliverOk.detail.includes('PDF 1 · DWG 1 · 文本 1'), true)
+    const pfDeliverCut = __test.preflightDeliverablesItem({ files: [{ name: 'a.pdf', size: 1 }], truncated: true }, 1)
+    check('B2 交付体检: a truncated scan says it is partial', pfDeliverCut.detail.includes('只统计前 1 个'), true)
+    check('B2 交付体检: host-side rows do not claim a tool ran', pfDeliverOk.tool, null)
+    check('B2 交付体检: no snapshot is advisory', __test.preflightSnapshotItem([], 1).status, 'warn')
+    const pfSnapOk = __test.preflightSnapshotItem([{ bytes: 2048, source: 'C:/a.dwg' }, { bytes: 1024, source: 'C:/a.dwg' }], 1)
+    check('B2 交付体检: snapshots pass with a count', `${pfSnapOk.status}|${pfSnapOk.detail.includes('2 份快照')}`, 'ok|true')
+    check('B2 交付体检: no BOM is advisory', __test.preflightBomItem({ files: [] }, 1).status, 'warn')
+    check('B2 交付体检: an exported BOM passes', __test.preflightBomItem({ files: [{ name: '明细表-1.xlsx' }] }, 1).detail.includes('明细表-1.xlsx'), true)
+    const pfDrawingOk = __test.preflightDrawingItem({ connected: true, appVersion: '26.0s', document: { name: 'a.dwg', path: 'C:/x/a.dwg', saved: true, modelSpaceCount: 1495, layouts: ['Model'], layers: 12 } }, 0)
+    check('B2 交付体检: a saved drawing passes', pfDrawingOk.status, 'ok')
+    check('B2 交付体检: the drawing row reports the entity count', pfDrawingOk.detail.includes('模型空间 1495 个图元'), true)
+    const pfDrawingUnsaved = __test.preflightDrawingItem({ connected: true, document: { name: 'Drawing1.dwg', path: '', saved: true } }, 0)
+    check('B2 交付体检: an unsaved drawing is advisory', pfDrawingUnsaved.status, 'warn')
+    check('B2 交付体检: an unsaved drawing offers a fix prompt', pfDrawingUnsaved.fix.prompt.includes('cad_file {action:"save"}'), true)
+    const pfDrawingDirty = __test.preflightDrawingItem({ connected: true, document: { name: 'a.dwg', path: 'C:/x/a.dwg', saved: false } }, 0)
+    check('B2 交付体检: unsaved modifications are advisory', `${pfDrawingDirty.status}|${pfDrawingDirty.detail.includes('未保存')}`, 'warn|true')
+
+    // ---- The /panel slice: task binding, progress, last checklist, no paths.
+    const pfWs = tempWorkspace('dsh-cad-b2-')
+    const pfTaskDir = path.join(pfWs, 'CAD输出', '任务')
+    const pfDeliver = path.join(pfTaskDir, '交付')
+    const pfBackup = path.join(pfTaskDir, '中间', '备份')
+    mkdirSync(pfDeliver, { recursive: true })
+    mkdirSync(pfBackup, { recursive: true })
+    writeFileSync(path.join(pfDeliver, '图纸.dwg'), 'dwg')
+    writeFileSync(path.join(pfDeliver, '图纸.pdf'), 'pdf')
+    writeFileSync(path.join(pfDeliver, '明细表-1.xlsx'), 'xlsx')
+    writeFileSync(path.join(pfBackup, '图纸-20260101-010101.dwg'), 'snap')
+    writeFileSync(path.join(pfBackup, '图纸-20260101-010101.json'), JSON.stringify({
+      drawing: '图纸',
+      source: path.join(pfDeliver, '图纸.dwg'),
+      label: 'cad_edit',
+      savedAt: new Date().toISOString(),
+    }))
+    const pfState = {
+      currentTask: '任务',
+      currentWorkspace: pfWs,
+      operations: [{ id: 'b2-op', task: '任务', tool: 'cad_package', workspaceDir: pfWs }],
+      plots: [],
+    }
+    const pfPayload = __test.panelPreflightPayload(pfState)
+    check('B2 交付体检: the payload names the recorded task', pfPayload.task, '任务')
+    check('B2 交付体检: the payload advertises the route', pfPayload.endpoint, '/dsh-auto-cad/preflight')
+    check('B2 交付体检: the payload advertises nine checks', pfPayload.total, 9)
+    check('B2 交付体检: the payload no longer ships a duplicate step list', pfPayload.steps, undefined)
+    check('B2 交付体检: the payload is available for a recorded task', pfPayload.available, true)
+    check('B2 交付体检: the payload carries an opaque workspace token', /^[0-9a-f]{32}$/.test(pfPayload.workspaceToken), true)
+    check('B2 交付体检: the payload leaks no absolute path', JSON.stringify(pfPayload).includes(pfWs), false)
+    check('B2 交付体检: a fresh panel has no checklist yet', pfPayload.last, null)
+    check('B2 交付体检: no run is in progress', `${pfPayload.busy}|${pfPayload.state}`, 'false|null')
+    const pfNoTaskPayload = __test.panelPreflightPayload({ currentTask: null, currentWorkspace: null, operations: [], plots: [] })
+    check('B2 交付体检: no recorded task is unavailable', `${pfNoTaskPayload.available}|${pfNoTaskPayload.workspaceToken}`, 'false|')
+    check('B2 交付体检: no recorded task explains why', pfNoTaskPayload.disabledReason.includes('还没有记录当前任务'), true)
+    const pfAmbiguousPayload = __test.panelPreflightPayload({
+      currentTask: '任务',
+      currentWorkspace: null,
+      operations: [{ task: '任务', workspaceDir: path.join(pfWs, 'a') }, { task: '任务', workspaceDir: path.join(pfWs, 'b') }],
+      plots: [],
+    })
+    check('B2 交付体检: an ambiguous workspace is unavailable', `${pfAmbiguousPayload.available}|${pfAmbiguousPayload.disabledReason.includes('无法确认')}`, 'false|true')
+    __test.setPanelPreflightLastForTest({ task: '别的任务', workspaceToken: pfPayload.workspaceToken, items: [], summary: { total: 0, ok: 0, warn: 0, fail: 0, verdict: 'ready' } })
+    check('B2 交付体检: another task keeps its checklist out of this payload', __test.panelPreflightPayload(pfState).last, null)
+    const pfStoredLast = {
+      ok: true,
+      task: '任务',
+      workspaceToken: pfPayload.workspaceToken,
+      items: [{ id: 'fonts', label: '字体', status: 'ok', detail: 'x', hints: [], fix: null, tool: 'cad_fonts', ms: 3 }],
+      summary: { total: 1, ok: 1, warn: 0, fail: 0, verdict: 'ready' },
+      at: new Date().toISOString(),
+    }
+    __test.setPanelPreflightLastForTest(pfStoredLast)
+    check('B2 交付体检: the recorded task keeps its checklist after a refresh', __test.panelPreflightPayload(pfState).last?.summary?.verdict, 'ready')
+    // H2: the same task name in ANOTHER workspace must not inherit this verdict —
+    // the default task name is a documented cross-project collision.
+    __test.setPanelPreflightLastForTest({ ...pfStoredLast, workspaceToken: 'f'.repeat(32) })
+    check('B2 交付体检: a checklist from another workspace is not shown', __test.panelPreflightPayload(pfState).last, null)
+    __test.setPanelPreflightLastForTest({ ...pfStoredLast, workspaceToken: '' })
+    check('B2 交付体检: a checklist without a workspace binding is not shown', __test.panelPreflightPayload(pfState).last, null)
+    // Deleting the task drops the verdict so a re-created task cannot inherit it.
+    __test.setPanelPreflightLastForTest(pfStoredLast)
+    check('B2 交付体检: deleting another task keeps this checklist', __test.clearPanelPreflightLastForTask('别的任务'), false)
+    check('B2 交付体检: the checklist survives a different task delete', __test.panelPreflightLastForTest()?.task, '任务')
+    check('B2 交付体检: deleting the recorded task clears its checklist', __test.clearPanelPreflightLastForTask('任务'), true)
+    check('B2 交付体检: the cleared checklist is gone', __test.panelPreflightLastForTest(), null)
+    __test.setPanelPreflightLastForTest(null)
+    // A running preflight must disable the snapshot rollback (same drawing).
+    check('B2 交付体检: the snapshot slice can roll back when idle', __test.panelSnapshotPayload(pfState).canRestore, true)
+    __test.setPanelPreflightBusyForTest(true)
+    const pfSnapBusyPayload = __test.panelSnapshotPayload(pfState)
+    check('B2 交付体检: a running preflight disables snapshot rollback', pfSnapBusyPayload.canRestore, false)
+    check('B2 交付体检: the snapshot slice advertises the preflight lock', pfSnapBusyPayload.preflightBusy, true)
+    __test.setPanelPreflightBusyForTest(false)
+    check('B2 交付体检: the snapshot slice clears the lock', __test.panelSnapshotPayload(pfState).preflightBusy, false)
+
+    // ---- The route: guards, then a stubbed full run.
+    const pfLive = __test.panelStateForTest()
+    const pfSaved = {
+      currentTask: pfLive.currentTask,
+      currentWorkspace: pfLive.currentWorkspace,
+      operations: pfLive.operations,
+      plots: pfLive.plots,
+    }
+    const pfToolNames = ['cad_fonts', 'cad_standard', 'cad_title', 'cad_plot_style', 'cad_xref']
+    const pfToolObjects = new Map(pfToolNames.map(name => [name, __test.findTool(name)]))
+    const pfRealExecute = new Map(pfToolNames.map(name => [name, pfToolObjects.get(name).execute]))
+    pfLive.currentTask = '任务'
+    pfLive.currentWorkspace = pfWs
+    pfLive.operations = pfState.operations
+    pfLive.plots = []
+    try {
+      pfLive.currentTask = null
+      const pfNoTaskRoute = await __test.panelPreflightResponse({})
+      check('B2 交付体检: refuses without a recorded task', pfNoTaskRoute.status, 404)
+      check('B2 交付体检: the no-task code', pfNoTaskRoute.payload.code, 'PANEL_TASK_UNKNOWN')
+      pfLive.currentTask = '任务'
+      const pfStaleTask = await __test.panelPreflightResponse({ task: '别的任务' })
+      check('B2 交付体检: refuses a stale page task', pfStaleTask.status, 409)
+      check('B2 交付体检: the stale-task code', pfStaleTask.payload.code, 'PANEL_TASK_CHANGED')
+      const pfStaleWorkspace = await __test.panelPreflightResponse({ task: '任务', workspaceToken: '0'.repeat(32) })
+      check('B2 交付体检: refuses a stale page workspace', pfStaleWorkspace.status, 409)
+      check('B2 交付体检: the stale-workspace code', pfStaleWorkspace.payload.code, 'PANEL_WORKSPACE_CHANGED')
+      check('B2 交付体检: a non-object body is refused', (await __test.panelPreflightResponse([])).status, 400)
+      check('B2 交付体检: a non-string task is refused', (await __test.panelPreflightResponse({ task: 3 })).status, 400)
+      check('B2 交付体检: a non-string workspace token is refused', (await __test.panelPreflightResponse({ task: '任务', workspaceToken: 3 })).status, 400)
+      const pfSavedOps = pfLive.operations
+      pfLive.operations = [
+        { task: '任务', workspaceDir: path.join(pfWs, 'a') },
+        { task: '任务', workspaceDir: path.join(pfWs, 'b') },
+      ]
+      const pfAmbiguousRoute = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: refuses an ambiguous workspace', pfAmbiguousRoute.status, 409)
+      check('B2 交付体检: the ambiguous-workspace code', pfAmbiguousRoute.payload.code, 'PANEL_WORKSPACE_AMBIGUOUS')
+      pfLive.operations = pfSavedOps
+      __test.setPanelPreflightBusyForTest(true)
+      const pfBusyRoute = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: refuses a second run', `${pfBusyRoute.status}|${pfBusyRoute.payload.code}`, '409|PREFLIGHT_BUSY')
+      // The mutex is two-way: the other panel writes must refuse while it runs.
+      const pfBusyPackage = await __test.panelPackageTaskResponse({ task: '任务' })
+      check('B2 交付体检: packaging refuses while a preflight runs', `${pfBusyPackage.status}|${pfBusyPackage.payload.code}`, '409|PREFLIGHT_BUSY')
+      const pfBusyRestore = await __test.panelSnapshotRestoreResponse({ snapshot: '图纸-20260101-010101.dwg', dryRun: true })
+      check('B2 交付体检: a snapshot restore refuses while a preflight runs', `${pfBusyRestore.status}|${pfBusyRestore.payload.code}`, '409|PREFLIGHT_BUSY')
+      const pfBusyDelete = await __test.panelTaskDeleteResponse('任务', false)
+      check('B2 交付体检: deleting a task refuses while a preflight runs', pfBusyDelete.status, 409)
+      // A long job must not start mid-run either (it could switch the active
+      // drawing under the checklist, review M4).
+      let pfJobBlocked = ''
+      try {
+        __test.startActiveJob('preview', 1, 'during-preflight')
+      } catch (error) {
+        pfJobBlocked = error?.message ?? String(error)
+      }
+      check('B2 交付体检: a long job cannot start during a preflight', pfJobBlocked.includes('交付体检'), true)
+      __test.setPanelPreflightBusyForTest(false)
+      const pfJob = __test.startActiveJob('preview', 1, 'test')
+      const pfJobRoute = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: refuses while a long job runs', `${pfJobRoute.status}|${pfJobRoute.payload.code}`, '409|AUTOCAD_BUSY')
+      __test.finishActiveJob(pfJob)
+      __test.setPanelPackageTaskBusyForTest(true)
+      check('B2 交付体检: refuses while packaging', (await __test.panelPreflightResponse({ task: '任务' })).payload.code, 'AUTOCAD_BUSY')
+      __test.setPanelPackageTaskBusyForTest(false)
+      __test.setSnapshotRestoreBusyForTest(true)
+      check('B2 交付体检: refuses during a snapshot restore', (await __test.panelPreflightResponse({ task: '任务' })).status, 409)
+      __test.setSnapshotRestoreBusyForTest(false)
+      // The /panel slice must publish the live progress while a run is in flight.
+      __test.setPanelPreflightBusyForTest(true)
+      __test.setPanelPreflightStateForTest({ running: true, startedAt: new Date().toISOString(), task: '任务', step: 'fonts', stepLabel: '字体', done: 2, total: 9 })
+      const pfStatePayload = __test.panelPreflightPayload(pfState)
+      check('B2 交付体检: /panel publishes the running check', `${pfStatePayload.busy}|${pfStatePayload.state?.step}|${pfStatePayload.state?.stepLabel}`, 'true|fonts|字体')
+      check('B2 交付体检: /panel publishes the progress count', `${pfStatePayload.state?.done}|${pfStatePayload.state?.total}`, '2|9')
+      check('B2 交付体检: /panel hides the last verdict while running', pfStatePayload.last, null)
+      __test.setPanelPreflightStateForTest(null)
+      __test.setPanelPreflightBusyForTest(false)
+      __test.setPanelPreflightStatusProbeForTest(async () => ({ ok: true, connected: true, document: null }))
+      const pfNoDrawing = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: refuses without an open drawing', `${pfNoDrawing.status}|${pfNoDrawing.payload.code}`, '409|NO_ACTIVE_DOC')
+      __test.setPanelPreflightStatusProbeForTest(async () => { throw new Error('AutoCAD is installed but not running') })
+      const pfNoAcad = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: refuses when AutoCAD is unavailable', `${pfNoAcad.status}|${pfNoAcad.payload.code}`, '409|AUTOCAD_UNAVAILABLE')
+      check('B2 交付体检: the AutoCAD refusal is not double-prefixed', pfNoAcad.payload.error.startsWith('交付体检失败'), false)
+      check('B2 交付体检: a refusal releases the busy flag', __test.panelPreflightBusyForTest(), false)
+      check('B2 交付体检: a refusal leaves no live progress', __test.panelPreflightStateForTest(), null)
+
+      // Full run with stubbed read-only tools.
+      const pfDocument = {
+        name: '图纸.dwg',
+        path: path.join(pfDeliver, '图纸.dwg'),
+        saved: true,
+        activeLayout: 'Layout1',
+        modelSpaceCount: 1495,
+        layers: 12,
+        layouts: ['Model', 'Layout1'],
+      }
+      __test.setPanelPreflightStatusProbeForTest(async () => ({ ok: true, connected: true, appVersion: '26.0s', document: pfDocument }))
+      const pfCalls = []
+      let pfProgressSeen = null
+      const pfOutputs = {
+        cad_fonts: () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: false }], missingCount: 0, fontAlt: 'simplex.shx' }),
+        cad_standard: () => ({ ok: true, action: 'check', scale: '1:1', overallOk: true, layers: [{ name: 'OUTLINE', ok: true }], dimStyle: { name: 'GB', ok: true, mismatches: [] }, textStyles: [{ name: 'GB', ok: true }] }),
+        cad_title: () => ({ ok: true, title: '减速器装配图', titleSource: 'block-attr', titleCandidates: [] }),
+        cad_plot_style: args => (args.action === 'list'
+          ? { ok: true, action: 'list', styles: { dirs: [], ctb: ['monochrome.ctb'], stb: [] } }
+          : { ok: true, action: 'check', files: [{ name: '图纸.dwg', layouts: [{ name: 'Layout1', style: 'monochrome.ctb', canonicalMediaName: 'ISO_A3_(420.00_x_297.00_MM)' }] }] }),
+        cad_xref: () => ({ ok: true, action: 'list', count: 1, xrefs: [{ name: 'X', path: 'X.dwg', resolved: true }] }),
+      }
+      for (const name of pfToolNames) {
+        pfToolObjects.get(name).execute = async (args, exec) => {
+          pfCalls.push({ name, args: { ...args }, exec })
+          if (name === 'cad_fonts') {
+            const live = __test.panelPreflightStateForTest()
+            pfProgressSeen = live ? { ...live } : null
+          }
+          return pfOutputs[name](args)
+        }
+      }
+      // Every refusal path above ran with the tools stubbed and never invoked one.
+      check('B2 交付体检: a refused run calls no tool at all', pfCalls.length, 0)
+      // Two overlapping POSTs (no await in between) must not both start: the
+      // check-and-set of the busy flag is the only thing serializing them.
+      const pfOverlap = await Promise.all([
+        __test.panelPreflightResponse({ task: '任务' }),
+        __test.panelPreflightResponse({ task: '任务' }),
+      ])
+      check('B2 交付体检: two overlapping runs start only one', pfOverlap.filter(result => result.status === 200).length, 1)
+      check('B2 交付体检: the overlapping run is refused', pfOverlap.some(result => result.payload?.code === 'PREFLIGHT_BUSY'), true)
+      pfCalls.length = 0
+      const pfRun = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: the stubbed run succeeds', pfRun.status, 200)
+      check('B2 交付体检: every check produced a row', pfRun.payload.items?.length, 9)
+      check('B2 交付体检: the rows keep the documented order', (pfRun.payload.items ?? []).map(item => item.id).join(','), 'drawing,fonts,standard,title,plot,xref,deliverables,snapshot,bom')
+      check('B2 交付体检: a clean delivery is ready', pfRun.payload.summary?.verdict, 'ready')
+      check('B2 交付体检: the whole checklist passed', `${pfRun.payload.summary?.ok}|${pfRun.payload.summary?.warn}|${pfRun.payload.summary?.fail}`, '9|0|0')
+      check('B2 交付体检: the run is attributed to the recorded task', pfRun.payload.task, '任务')
+      check('B2 交付体检: the drawing name is a basename', pfRun.payload.drawing, '图纸.dwg')
+      check('B2 交付体检: the active layout is reported', pfRun.payload.layout, 'Layout1')
+      check('B2 交付体检: the rules version is returned', pfRun.payload.rules, 1)
+      check('B2 交付体检: the run reports an elapsed time', typeof pfRun.payload.elapsedMs, 'number')
+      check('B2 交付体检: the run reports when it finished', typeof pfRun.payload.at, 'string')
+      check('B2 交付体检: the response leaks no absolute path', JSON.stringify(pfRun.payload).includes(pfWs), false)
+      check('B2 交付体检: fonts are checked read-only', JSON.stringify(pfCalls.find(call => call.name === 'cad_fonts')?.args), JSON.stringify({ fix: false }))
+      check('B2 交付体检: the GB check is read-only', JSON.stringify(pfCalls.find(call => call.name === 'cad_standard')?.args), JSON.stringify({ action: 'check' }))
+      check('B2 交付体检: the title scan passes no arguments', JSON.stringify(pfCalls.find(call => call.name === 'cad_title')?.args), JSON.stringify({}))
+      check('B2 交付体检: the xref list is read-only', JSON.stringify(pfCalls.find(call => call.name === 'cad_xref')?.args), JSON.stringify({ action: 'list' }))
+      check('B2 交付体检: the plot check runs before the style inventory', pfCalls.filter(call => call.name === 'cad_plot_style').map(call => call.args.action).join(','), 'check,list')
+      check('B2 交付体检: every tool call is bound to the recorded workspace', pfCalls.every(call => call.exec?.workspaceDir === pfWs), true)
+      check('B2 交付体检: every tool call is forced to the recorded task', pfCalls.every(call => call.exec?.forceTask === '任务'), true)
+      check('B2 交付体检: every tool call suppresses the panel timeline', pfCalls.every(call => call.exec?.suppressPanelRecord === true), true)
+      check('B2 交付体检: live progress is published while a check runs', `${pfProgressSeen?.step}|${pfProgressSeen?.stepLabel}|${pfProgressSeen?.done}|${pfProgressSeen?.total}`, 'fonts|字体|1|9')
+      check('B2 交付体检: the progress also names the task', pfProgressSeen?.task, '任务')
+      check('B2 交付体检: the run clears the busy flag', __test.panelPreflightBusyForTest(), false)
+      check('B2 交付体检: the run clears the live progress', __test.panelPreflightStateForTest(), null)
+      check('B2 交付体检: the finished checklist survives for a refresh', __test.panelPreflightLastForTest()?.summary?.verdict, 'ready')
+      check('B2 交付体检: the panel payload exposes the finished checklist', __test.panelPreflightPayload(pfState).last?.task, '任务')
+      const pfRows = new Map((pfRun.payload.items ?? []).map(item => [item.id, item]))
+      check('B2 交付体检: the fonts row is green', pfRows.get('fonts')?.status, 'ok')
+      check('B2 交付体检: the title row quotes the recognised title', pfRows.get('title')?.detail.includes('减速器装配图'), true)
+      check('B2 交付体检: the plot row quotes the derived paper', pfRows.get('plot')?.detail.includes('A3'), true)
+      check('B2 交付体检: the deliverables row counts the files', pfRows.get('deliverables')?.detail.includes('3 个文件'), true)
+      check('B2 交付体检: the snapshot row counts the snapshots', pfRows.get('snapshot')?.detail.includes('1 份快照'), true)
+      check('B2 交付体检: the BOM row names the exported file', pfRows.get('bom')?.detail.includes('明细表-1.xlsx'), true)
+      check('B2 交付体检: no row advertises a fix when everything passed', (pfRun.payload.items ?? []).every(item => item.fix === null), true)
+      // Host-side rows must not pretend a tool ran (they are folder scans).
+      check('B2 交付体检: host-side rows name no tool', ['drawing', 'deliverables', 'snapshot', 'bom'].every(id => (pfRows.get(id)?.tool ?? null) === null), true)
+      check('B2 交付体检: tool-backed rows still name their tool', ['fonts', 'standard', 'title', 'plot', 'xref'].every(id => typeof pfRows.get(id)?.tool === 'string'), true)
+
+      // A suppressed internal call must not reach the panel history at all.
+      const pfOpsBefore = pfLive.operations.length
+      __test.recordPanelOperation('fonts', {}, true, 5, {}, null, { suppressPanelRecord: true, workspaceDir: pfWs, forceTask: '任务' })
+      check('B2 交付体检: a suppressed internal call adds no timeline row', pfLive.operations.length, pfOpsBefore)
+      check('B2 交付体检: a suppressed call does not change the recorded task', __test.panelSnapshotTask(), '任务')
+
+      // A failing check becomes an advisory row instead of aborting the run.
+      pfToolObjects.get('cad_fonts').execute = async () => { throw new Error('[NO_ACTIVE_DOC] no active document') }
+      const pfPartial = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: a failing check still returns a checklist', pfPartial.status, 200)
+      const pfFontsRow = (pfPartial.payload.items ?? []).find(item => item.id === 'fonts')
+      check('B2 交付体检: an unknown result is advisory', pfFontsRow?.status, 'warn')
+      check('B2 交付体检: the unknown result explains itself', /无法检查/.test(pfFontsRow?.detail ?? ''), true)
+      check('B2 交付体检: the unknown result names the tool to re-run', pfFontsRow?.tool, 'cad_fonts')
+      check('B2 交付体检: the unknown result strips the error code', (pfFontsRow?.detail ?? '').includes('[NO_ACTIVE_DOC]'), false)
+      check('B2 交付体检: the unknown result has no fix prompt', pfFontsRow?.fix, null)
+
+      // Empty 交付/ is the one blocking finding.
+      rmSync(pfDeliver, { recursive: true, force: true })
+      mkdirSync(pfDeliver, { recursive: true })
+      pfToolObjects.get('cad_fonts').execute = pfRealExecute.get('cad_fonts')
+      const pfBlocked = await __test.panelPreflightResponse({ task: '任务' })
+      check('B2 交付体检: an empty 交付/ blocks the delivery', pfBlocked.payload.summary?.verdict, 'blocked')
+      const pfDeliverRow = (pfBlocked.payload.items ?? []).find(item => item.id === 'deliverables')
+      check('B2 交付体检: the deliverables row is the blocker', pfDeliverRow?.status, 'fail')
+      check('B2 交付体检: the blocker offers a fix prompt', pfDeliverRow?.fix?.prompt.includes('cad_package'), true)
+      check('B2 交付体检: the blocked run still reports every row', pfBlocked.payload.summary?.total, 9)
+    } finally {
+      for (const name of pfToolNames) pfToolObjects.get(name).execute = pfRealExecute.get(name)
+      __test.setPanelPreflightStatusProbeForTest(null)
+      __test.setPanelPreflightBusyForTest(false)
+      __test.setPanelPreflightLastForTest(null)
+      pfLive.currentTask = pfSaved.currentTask
+      pfLive.currentWorkspace = pfSaved.currentWorkspace
+      pfLive.operations = pfSaved.operations
+      pfLive.plots = pfSaved.plots
+    }
+  }
+
+  // B2: a reload must not leave the checklist/run latched for the next lifetime.
+  {
+    __test.setPanelPreflightBusyForTest(true)
+    __test.setPanelPreflightLastForTest({ task: '任务' })
+    __test.resetRuntimeStateForReload()
+    check('B2 交付体检: a reload clears the busy flag', __test.panelPreflightBusyForTest(), false)
+    check('B2 交付体检: a reload clears the live progress', __test.panelPreflightStateForTest(), null)
+    check('B2 交付体检: a reload clears the last checklist', __test.panelPreflightLastForTest(), null)
   }
 } finally {
   for (const dir of tempWorkspaces) {

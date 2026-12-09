@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.40.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.41.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.40.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.41.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.40.0**（2026-12）
+- 当前版本：**v0.41.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.41.0**：面板「交付体检（B2）」——一次点击串跑 9 项只读检查（当前图纸、字体、GB 图层/标注/文字样式、标题栏图名、图幅/打印样式、外部参照，加上本任务的交付产物、版本快照与明细表），给出「可以交付 / 有建议 / 还不能交付」的结论与逐条修复提示词（复制给 AI 即可），检查不修改图纸、不写时间线。阈值先按「建议级」：只有 `交付/` 为空算阻断。面板路由 12→13，工具/worker op 数不变；详见 CHANGELOG。
 - **v0.40.0**：面板「交付文件树（B1）」与「一键打包交付（B3）」发布——当前任务 `交付/` 的文件可在面板内预览/下载（`中间/` 默认折叠）；标题右侧「打包交付」一键生成 PDF+DWG+ZIP 交付包（支持当前图纸回退、来源/工作区绑定、与其它面板操作互斥）。面板路由 11→12，工具/worker op 数不变；另修复 `cad_batch_plot`/`cad_package` 只传 paths 时的 v0.36.0 回归；详见 CHANGELOG。
 - **v0.39.0**：面板三件套发布——**版本快照一键回滚（A1）**（列当前任务快照、先预演再二次确认、planToken 绑定预览与确认）、**环境健康条（C2）**（标题下一行红黄绿，六项检查与可操作建议，AutoCAD 侧后台缓存探测）、**调用统计（D1）**（最近 100 条操作的失败率/P50/P95/错误码 Top/7 天趋势）。面板路由 10→11，工具/worker op 数不变；详见 CHANGELOG。
 - **v0.38.5**：纯文档/测试补丁：修正 v0.38.4 文档中 save=false 与 hint 的口径（hint 只在请求保存但没落盘时出现），收紧 LISP/safearray 静态护栏的匹配方式，加固集成夹具健壮性。
