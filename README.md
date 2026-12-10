@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.42.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.43.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.42.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.43.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,7 +160,7 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.42.0**（2026-12）
+- 当前版本：**v0.43.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
