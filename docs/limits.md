@@ -230,3 +230,10 @@
 - **可整体关闭**：设 `DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 恢复 v0.42.0 的行为——忙时重跑直接 409（错误文案与旧版一致；payload 会多带一个 `code` 字段，属 additive），`/panel` 的 `commands.available:false` 且带 `disabledReason`，面板不显示队列区块、重跑按钮在忙时重新禁用。该变量要在 **DSH 进程启动前**设置（进程环境在启动后不再跟着系统环境变化，重载插件不会重新读取它），改完需要重启 DSH；离线测试会在运行中临时切换它来对照新旧行为。
 - **接口与兼容性**：新增 `POST /dsh-auto-cad/queue-cancel`（body `{commandId}`，只接受队首；走 `panelPostRequestGuard` 同源/token 校验）；`/panel` 新增 `commands:{available, disabledReason, endpoint, cancelEndpoint, limit, count, running, pending[], last}`（只读派生字段）。**面板 HTTP 路由 14→15 条**。旧宿主没有 `commands` 字段时新页面不显示队列区块并回落到旧的「忙时禁用重跑」；旧页面忽略新字段。CSS/交互变化刷新页面即可，host 改动（index.js）要重载插件。
 - **测试口径**：队列语义（入队/位次/取消队首/上限/删除清空/重载拒绝/env 开关/去重/脱敏/失败 `lastFailure`）在 `test-host` 有离线断言；真实 `runTool` + 假 worker 的端到端（3 条 `cad_preview` + 1 条 `cad_batch_plot` 依次执行、取消队首、删除清空）在 `test-host-safety`；队列区块渲染、`requestQueueCancel` 请求形状与 CadPanel 接线在 `test-catalog` 有 fake-React 门禁。改队列规则时三处一起改，并同步 `docs/guide.md` 的「面板命令队列」小节。
+
+## v0.43.1 C1 收口（无行为变化）
+
+v0.43.1 是**文档/测试补丁**：面板命令队列的行为、路由、限制与 v0.43.0 完全一致；本版只把发版后补做的真机 UI 验收留档，并补独立复审遗留的三处 Low 测试缺口。
+
+- **真机 UI 验收留档**：见 [verification/c1-ui-acceptance.md](verification/c1-ui-acceptance.md)。验收口径是独立**同源 harness**（真实 Chrome + 真实 `client.js` + 真实面板路由 + 真实 AutoCAD），**不是完整 DSH 外壳**：侧栏会话/输入框等外壳交互不在覆盖范围；深色截图使用 DSH 深色 token 的近似值（harness 读不到应用内主题变量），布局/交互/文案为真实渲染。该记录证明「忙时重跑入队、位次与等待原因、只队首可取消、取消后重新编号、长任务进度不受影响、跑干后时间线落记录且无失败误报」在真实浏览器 + 真实宿主 + 真实 AutoCAD 下成立。
+- **仅测试/可维护性，不改行为**：`queue-cancel` 路由 handler 增加端到端断言（真实 POST guard + body 解析 + 409/400/200 分支）；新增被动等待 helper（只观察、不驱动 pump）与丢定时器模拟，覆盖「删除清空队首 / 取消队首后的重新 arm」；`test-host-safety` 的 `%TEMP%` 残留扫描只比对裸 `dsh-cad-<6 位>` 一次性 worker 目录，避免与并行套件冲突。详见 CHANGELOG。

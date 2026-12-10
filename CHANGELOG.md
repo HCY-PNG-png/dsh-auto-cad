@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.43.1 C1 收口（真机 UI 验收留档 + 3 个测试缺口）
+
+本版是**文档/测试补丁，无产品行为变化**（37 个工具、40 个 worker op、15 条面板路由均与 v0.43.0 一致），把 v0.43.0「C1 面板命令队列」发版后补做的**真机 UI 验收**与独立复审遗留的三处 **Low 测试缺口**彻底收口。
+
+- **真机 UI 验收留档**：验收记录与证据随包发布，见 [`docs/verification/c1-ui-acceptance.md`](docs/verification/c1-ui-acceptance.md)（浅色/深色/取消后 3 张真实渲染截图 + 原始场景 JSON，带 SHA256）。结论：**通过、未发现缺陷、无需 hotfix**。口径：真实 Chrome 加载真实 `client.js`，经同源代理打到真实 `/panel`/`rerun`/`queue-cancel` 路由，长任务由真实 AutoCAD 2026 执行真实 `cad_batch_plot`；DSH Web GUI 需要 `dsh web` 打印的访问 token，因此没有操作桌面窗口（避免抢焦点/干扰会话），harness 只替换 DSH 外壳与主题 token。验收覆盖：忙时重跑入队、位次/等待原因、只队首可取消、取消后重新编号、长任务进度不受影响、跑干后时间线落记录且无失败误报。
+- **测试缺口 1（`queue-cancel` 路由 handler 端到端）**：此前只有 `panelQueueCancelResponse` 单函数测试与静态字符串门禁，没有走真实注册路由。`test-host` 新增 11 条：真实注册 + `panelPostRequestGuard`（GET 405 / 缺 token 403 / 跨源 403）+ 坏 JSON 400 + 缺 `commandId` 400 + 两条排队命令 + 非队首 409 `QUEUE_HEAD_ONLY` + 队首 200 且返回剩余 1 条、与 `/panel.commands` 一致。
+- **测试缺口 2（丢唤醒回归不能由测试自己 pump 掩盖）**：旧 `waitPanelCommandQueueIdleForTest` 会自己调用 `pumpPanelCommandQueue()`，即使生产定时器没有重新 arm 也能排空。新增 `waitPanelCommandQueueIdlePassiveForTest`（只观察、不驱动）与 `disarmPanelCommandQueueTimerForTest`（模拟 H1 式丢定时器），补「删除任务清空队首后重新 arm」「取消队首后重新 arm」两条被动等待回归（`test-host` 新增 13 条）；顺带把测试 helper 的 sleep 定时器从 `unref` 改成 ref——unref 的定时器不保活事件循环，顶层 await 在无其它 handle 时会以 exit 13 静默退出。
+- **测试缺口 3（`test-host-safety` 并行 flake）**：`%TEMP%` 残留扫描原来匹配所有 `dsh-cad-*`，嵌套跑其它套件时会把它自己创建的目录误判成泄漏。现在只比对**裸 `dsh-cad-<6 位随机>` 目录**（`mkdtempSync(path.join(tmpdir(), 'dsh-cad-'))` 的一次性 worker 请求目录），并行套件用的 `dsh-cad-host-safety-*`/`dsh-cad-package-*` 等长前缀不再命中；已用「`test-host` 与 `test-host-safety` 并行跑」验证。
+- **测试与文档**：`test-host` **1727 条**（其中 C1 192 条，+24）、`test-host-safety` **247 条**、`test-catalog` **608 条**（+9：验收记录/截图 PNG 魔数/原始场景 JSON/CHANGELOG 与 limits 门禁）；`docs/limits.md` 增加 v0.43.1 段落，README 版本号同步；离线 12 套件 `npm test` 全绿；AutoCAD 集成测试（`DSH_AUTO_CAD_IT=1 DSH_AUTO_CAD_IT_NO_PLOT=1`）`ALL WORKER INTEGRATION TESTS PASSED`，`cad_selftest` 7/7 通过。改 `index.js` 后需重载插件才能生效。
+
 ## v0.43.0 面板命令队列（C1）
 
 侧边栏规划 P5 的 **C1「命令队列（替代 409）」**，也是规划里唯一一个「改调度语义」的项。以前 AutoCAD 忙（长任务、打包、交付体检、快照回滚、另一条重跑还在跑）时，面板「常用命令」chips 或时间线 ↻ 点下去只会收到 409「等它完成后再重跑」；现在重跑会进入**进程级 FIFO 命令队列**，面板实时显示位次、等待时长并在队首提供取消，空闲后按位次依次执行。

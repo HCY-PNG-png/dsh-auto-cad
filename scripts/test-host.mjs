@@ -1666,8 +1666,146 @@ try {
         c1State.operations = c1SavedOperations
       }
     }
+    // (w) The queue-cancel ROUTE (not just the response builder): real handler with
+    // the shared POST guard, request-body parsing and the JSON response. Review Low:
+    // the HTTP entry point had only a static string gate before.
+    {
+      const carrier = fakeCarrier()
+      __test.registerPanelRoutes({ get: () => carrier })
+      const route = carrier.routes.find(item => item.path === '/dsh-auto-cad/queue-cancel')
+      check('C1 取消路由: the route is registered with a handler', typeof route?.handler, 'function')
+      const token = __test.panelToken()
+      const post = async ({ method = 'POST', body = '{}', headers = {}, tokenValue = token } = {}) => {
+        const request = new EventEmitter()
+        request.method = method
+        request.url = `http://127.0.0.1:63811/dsh-auto-cad/queue-cancel?token=${encodeURIComponent(tokenValue)}`
+        request.headers = {
+          host: '127.0.0.1:63811',
+          origin: 'http://127.0.0.1:63811',
+          'sec-fetch-site': 'same-origin',
+          ...(tokenValue ? { 'x-dsh-cad-token': tokenValue } : {}),
+          ...headers,
+        }
+        request.setEncoding = () => {}
+        setImmediate(() => {
+          if (body !== null) request.emit('data', body)
+          request.emit('end')
+        })
+        const response = {
+          writeHead(status) { this.status = status },
+          end(text) { this.body = String(text ?? '') },
+        }
+        await route.handler(request, response)
+        let payload = null
+        try { payload = JSON.parse(response.body) } catch { payload = null }
+        return { status: response.status, payload }
+      }
+      let routeJob = null
+      const stub = c1StubTool('cad_query')
+      c1State.operations = [
+        c1Operation('c1-w-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-w-b', 'cad_query', { what: 'count' }),
+      ]
+      try {
+        const getResult = await post({ method: 'GET' })
+        check('C1 取消路由: a GET is rejected before the token check', `${getResult.status}|${getResult.payload?.error}`, '405|POST required')
+        const noToken = await post({ tokenValue: '' })
+        check('C1 取消路由: a missing token is rejected', `${noToken.status}|${noToken.payload?.error}`, '403|invalid panel token')
+        const crossOrigin = await post({ headers: { origin: 'http://evil.example:63811' } })
+        check('C1 取消路由: a cross-origin POST is rejected', `${crossOrigin.status}|${crossOrigin.payload?.error}`, '403|cross-origin queue cancel refused')
+        const badJson = await post({ body: '{not json' })
+        check('C1 取消路由: an invalid JSON body is a 400', badJson.status, 400)
+        checkTrue('C1 取消路由: the invalid-body error names the JSON problem', /JSON/.test(String(badJson.payload?.error ?? '')))
+        const missingId = await post({ body: '{}' })
+        check('C1 取消路由: a missing commandId is a 400', `${missingId.status}|${missingId.payload?.code}`, '400|INVALID_ARGUMENT')
+        routeJob = __test.startActiveJob('c1-route', 2, 'C1')
+        const first = await __test.panelRerunResponse('c1-w-a')
+        const second = await __test.panelRerunResponse('c1-w-b')
+        check('C1 取消路由: two commands are queued for the route test',
+          `${first.payload?.command?.position}|${second.payload?.command?.position}`, '1|2')
+        const nonHead = await post({ body: JSON.stringify({ commandId: second.payload?.command?.id }) })
+        check('C1 取消路由: a non-head cancel is refused by the route',
+          `${nonHead.status}|${nonHead.payload?.code}`, '409|QUEUE_HEAD_ONLY')
+        const headCancel = await post({ body: JSON.stringify({ commandId: first.payload?.command?.id }) })
+        check('C1 取消路由: the head cancel succeeds through the route',
+          `${headCancel.status}|${headCancel.payload?.ok}|${headCancel.payload?.pending?.length}`, '200|true|1')
+        check('C1 取消路由: the route reply matches the live queue', __test.panelCommandsPayload().count, 1)
+      } finally {
+        __test.finishActiveJob(routeJob)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (x) Deleting a task clears its queued commands AND re-arms the pump when the
+    // timer had been lost (review Low: the helper used to drive the pump itself, so
+    // a missing schedule call could not be detected). Passive wait = no pump calls.
+    {
+      const stub = c1StubTool('cad_query')
+      let job = null
+      const liveX = __test.panelStateForTest()
+      liveX.operations = [
+        c1Operation('c1-x-a', 'cad_query', { what: 'layers' }, 'C1任务A'),
+        c1Operation('c1-x-b', 'cad_query', { what: 'count' }, 'C1任务B'),
+      ]
+      // A SEPARATE state object for the delete: passing the live panelState would make
+      // the route replace the module-level object (withPanelStateLock merges/saves),
+      // leaving later assertions with a stale reference.
+      const xDeleteState = { currentTask: 'C1任务A', currentWorkspace: c1WsA, operations: liveX.operations.slice() }
+      try {
+        job = __test.startActiveJob('c1-x-hold', 2, 'C1')
+        const a = await __test.panelRerunResponse('c1-x-a')
+        const b = await __test.panelRerunResponse('c1-x-b')
+        check('C1 清队唤醒: two commands are waiting', `${a.payload?.command?.position}|${b.payload?.command?.position}`, '1|2')
+        __test.finishActiveJob(job)
+        job = null
+        check('C1 清队唤醒: the enqueue armed the pump', __test.panelCommandsForTest().timerArmed, true)
+        __test.disarmPanelCommandQueueTimerForTest()
+        check('C1 清队唤醒: the timer can be lost for the regression', __test.panelCommandsForTest().timerArmed, false)
+        const deleted = await __test.panelTaskDeleteResponse('C1任务A', false, xDeleteState)
+        check('C1 清队唤醒: deleting task A drops its queued command', `${deleted.status}|${deleted.payload?.queueCleared}`, '200|1')
+        check('C1 清队唤醒: the remaining command keeps its place', __test.panelCommandsPayload().pending.map(item => item.task).join(','), 'C1任务B')
+        check('C1 清队唤醒: clearing a head re-arms the lost timer', __test.panelCommandsForTest().timerArmed, true)
+        const drained = await __test.waitPanelCommandQueueIdlePassiveForTest(4000)
+        check('C1 清队唤醒: the remaining command runs without the test driving the pump', drained, true)
+        check('C1 清队唤醒: only task B executed', JSON.stringify(stub.calls.map(call => call.args?.what)), JSON.stringify(['count']))
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        __test.panelStateForTest().operations = c1SavedOperations
+      }
+    }
+    // (y) Cancelling the head re-arms a lost pump timer (same passive-wait rule).
+    {
+      const stub = c1StubTool('cad_query')
+      let job = null
+      __test.panelStateForTest().operations = [
+        c1Operation('c1-y-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-y-b', 'cad_query', { what: 'count' }),
+      ]
+      try {
+        job = __test.startActiveJob('c1-y-hold', 2, 'C1')
+        const first = await __test.panelRerunResponse('c1-y-a')
+        await __test.panelRerunResponse('c1-y-b')
+        __test.disarmPanelCommandQueueTimerForTest()
+        check('C1 取消唤醒: the timer is lost before the cancel', __test.panelCommandsForTest().timerArmed, false)
+        const cancelled = __test.panelQueueCancelResponse({ commandId: first.payload?.command?.id })
+        check('C1 取消唤醒: cancelling the head succeeds', cancelled.status, 200)
+        check('C1 取消唤醒: the cancel re-arms the lost timer', __test.panelCommandsForTest().timerArmed, true)
+        __test.finishActiveJob(job)
+        job = null
+        const drained = await __test.waitPanelCommandQueueIdlePassiveForTest(4000)
+        check('C1 取消唤醒: the remaining command runs without the test driving the pump', drained, true)
+        check('C1 取消唤醒: only the uncancelled command executed', JSON.stringify(stub.calls.map(call => call.args?.what)), JSON.stringify(['count']))
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        __test.panelStateForTest().operations = c1SavedOperations
+      }
+    }
   } finally {
-    // Defensive: a failed block above must not leak a queue pump, a latched busy
     __test.finishActiveJob()
     __test.setPanelCommandQueueEnabledForTest(true)
     __test.resetPanelCommandQueue()

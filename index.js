@@ -16059,7 +16059,7 @@ export const __test = {
   },
   waitPanelCommandQueueIdleForTest: async (timeoutMs = 5000) => {
     const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
-    const sleep = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.() })
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
     while (Date.now() < deadline) {
       if (!panelCommandRunning && panelCommandQueue.length === 0) return true
       if (!panelCommandQueueEnabled()) return false
@@ -16071,6 +16071,28 @@ export const __test = {
       await Promise.race([pumpPanelCommandQueue().catch(() => { /* reported via state */ }), sleep(250)])
     }
     return !panelCommandRunning && panelCommandQueue.length === 0
+  },
+  // Passive wait: the same probe WITHOUT calling the pump, so a missing timer
+  // re-arm/wake-up cannot be masked by the test driving the queue itself. Used by
+  // the lost-timer regressions for the delete/cancel schedule points.
+  waitPanelCommandQueueIdlePassiveForTest: async (timeoutMs = 5000) => {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+    while (Date.now() < deadline) {
+      if (!panelCommandRunning && panelCommandQueue.length === 0) return true
+      await sleep(50)
+    }
+    return !panelCommandRunning && panelCommandQueue.length === 0
+  },
+  // Simulate a lost timer (the production symptom of the H1 lost-wakeup bug) so a
+  // re-arm/unblocking path can be asserted specifically.
+  disarmPanelCommandQueueTimerForTest: () => {
+    const armed = Boolean(panelCommandTimer)
+    if (panelCommandTimer) {
+      try { clearTimeout(panelCommandTimer) } catch { /* already gone */ }
+    }
+    panelCommandTimer = null
+    return armed
   },
   // A1 panel snapshot rollback (offline: listing + dry-run preview only; the real
   // restore needs AutoCAD and is covered by the live verification checklist).

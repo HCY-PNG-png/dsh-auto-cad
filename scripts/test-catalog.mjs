@@ -1714,7 +1714,8 @@ checkTrue('CHANGELOG has the v0.43.0 C1 section',
   /## v0\.43\.0 面板命令队列（C1）/.test(changelogSourceQueue) && changelogSourceQueue.includes('queue-cancel'))
 if (planSourceQueue) {
   checkTrue('the planning document records the implemented C1 rules',
-    planSourceQueue.includes('### C1 命令队列（P2）') && planSourceQueue.includes('**实际实现（与规划差异）**') && planSourceQueue.includes('C1 命令队列已开发完成'))
+    planSourceQueue.includes('### C1 命令队列（P2）') && planSourceQueue.includes('**实际实现（与规划差异）**')
+    && /C1 命令队列已(开发完成|发布)/.test(planSourceQueue))
 } else {
   console.log('skip - 规划文档不在仓库里（本地忽略的工作文件），跳过其内容门禁')
 }
@@ -1725,6 +1726,38 @@ checkTrue('the queue documents keep real Markdown bullets',
   && !readmeSourceQueue.includes('\\n-') && !changelogSourceQueue.includes('\\n-'))
 checkTrue('CHANGELOG records the reload window and last.queued semantics',
   changelogSourceQueue.includes('RELOAD_BUSY') && changelogSourceQueue.includes('queued:false'))
+
+// v0.43.1 is a docs/test-only patch that closes C1: the real-machine UI acceptance
+// evidence must ship with the package and the changelog/limits must say so, otherwise
+// the evidence exists only in a contributor's ignored `中间/` folder.
+const verificationDir = path.join(root, 'docs/verification')
+const verificationDocPath = path.join(verificationDir, 'c1-ui-acceptance.md')
+checkTrue('the C1 UI acceptance record is tracked with the package', existsSync(verificationDocPath))
+const verificationDoc = existsSync(verificationDocPath) ? readFileSync(verificationDocPath, 'utf8') : ''
+checkTrue('the UI acceptance record states the conclusion and method',
+  verificationDoc.includes('真机 UI 验收记录') && verificationDoc.includes('未发现缺陷') && verificationDoc.includes('同源 harness'))
+for (const [name, label] of [['c1-ui-light.png', 'light'], ['c1-ui-dark.png', 'dark'], ['c1-ui-cancel.png', 'cancel']]) {
+  const shotPath = path.join(verificationDir, name)
+  const header = existsSync(shotPath) ? readFileSync(shotPath).subarray(0, 8) : Buffer.alloc(0)
+  check(`the C1 UI acceptance ${label} screenshot is a real PNG`, header.toString('hex'), '89504e470d0a1a0a')
+}
+const scenarioPathJson = path.join(verificationDir, 'c1-ui-scenario.json')
+let acceptanceScenario = null
+try { acceptanceScenario = JSON.parse(readFileSync(scenarioPathJson, 'utf8')) } catch { acceptanceScenario = null }
+checkTrue('the C1 UI acceptance raw scenario keeps the queue states',
+  Array.isArray(acceptanceScenario?.steps)
+  && acceptanceScenario.steps.some(step => (step.state?.pending ?? []).length === 2)
+  && acceptanceScenario.steps.some(step => step.step === 'cancelled-head' && /已取消排队命令/.test(step.state?.notice ?? '')))
+checkTrue('CHANGELOG has the v0.43.1 C1 closure section',
+  /## v0\.43\.1 C1 收口/.test(changelogSourceQueue)
+  && changelogSourceQueue.includes('真机 UI 验收留档')
+  && changelogSourceQueue.includes('queue-cancel')
+  && changelogSourceQueue.includes('路由 handler')
+  && changelogSourceQueue.includes('test-host-safety'))
+checkTrue('limits document the v0.43.1 verification-only patch',
+  limitsSourceQueue.includes('## v0.43.1 C1 收口（无行为变化）'))
+checkTrue('the verification document keeps real Markdown bullets',
+  !verificationDoc.includes('\\n-'))
 
 // -------------------------------------------------- generated LISP templates
 // The worker builds its LISP from here-string templates that only run inside

@@ -496,7 +496,15 @@ try {
   }
 
   // ------------------------------------- failed one-shot worker temp cleanup
-  const tmpBefore = new Set(readdirSync(os.tmpdir()).filter(name => name.startsWith('dsh-cad-')))
+  // Only the BARE `dsh-cad-<6 random chars>` directories are one-shot worker
+  // request folders (`mkdtempSync(path.join(tmpdir(), 'dsh-cad-'))`). Other test
+  // suites use longer, dash-suffixed prefixes (`dsh-cad-host-safety-…`,
+  // `dsh-cad-package-…`, …); scanning every `dsh-cad-*` entry made this assertion
+  // fail when the suites ran in parallel (directory created by another suite looked
+  // like a leak from this one).
+  const oneShotTempDirPattern = /^dsh-cad-[A-Za-z0-9]{6}$/
+  const oneShotTempDirs = () => readdirSync(os.tmpdir()).filter(name => oneShotTempDirPattern.test(name))
+  const tmpBefore = new Set(oneShotTempDirs())
   process.env.DSH_AUTO_CAD_NO_DAEMON = '1'
   try {
     clearLog()
@@ -512,7 +520,7 @@ try {
     delete process.env.DSH_AUTO_CAD_NO_DAEMON
   }
   await new Promise(resolve => setTimeout(resolve, 200))
-  const newTempEntries = readdirSync(os.tmpdir()).filter(name => name.startsWith('dsh-cad-') && !tmpBefore.has(name))
+  const newTempEntries = oneShotTempDirs().filter(name => !tmpBefore.has(name))
   check('A2: failed one-shot worker leaves no %TEMP% request dir', newTempEntries.join(','), '')
 
   // ------------------------------ cad_package: zip streaming + tempRoot cleanup
