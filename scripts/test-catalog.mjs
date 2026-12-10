@@ -219,7 +219,17 @@ check('only the transaction guard awaits tool.execute', (source.match(/await too
 // wide enough for those and still far too narrow to reach any other execute site.
 checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,600}await tool\.execute\(/.test(source))
 checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
-checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, operation.args'))
+// C1: a panel rerun is replayed through runPanelCommand → runTool (the same guarded
+// entry an agent call uses), and that helper is the only path the rerun route has:
+// the old direct `runTool(tool, operation.args…` call is gone, but the intent — no
+// second tool.execute path — is what these gates keep.
+const panelRerunRouteSource = source.slice(
+  source.indexOf('async function panelRerunResponse'),
+  source.indexOf('async function panelTaskDeleteResponse'),
+)
+checkTrue('internals are exercised through runTool', source.includes('await runTool(tool, command.args, exec)'))
+checkTrue('panel reruns replay through runPanelCommand', panelRerunRouteSource.includes('runPanelCommand(command)'))
+checkTrue('the rerun route never calls tool.execute directly', !/await tool\.execute\(/.test(panelRerunRouteSource))
 
 // ---------------------------------------------- panel plots search (client)
 // The 最近出图 search box is client-only, so these gates keep its wiring from
@@ -241,7 +251,11 @@ checkTrue('guide documents the plots search', readFileSync(path.join(root, 'docs
 checkTrue('panel shows host warnings after deleting a task', clientSource.includes('payload?.warnings') && clientSource.includes('输出文件未删除'))
 checkTrue('task filter uses a sentinel that cannot be a task name', clientSource.includes("const TASK_FILTER_ALL = '__all__'") && !clientSource.includes("taskFilter === 'all'"))
 checkTrue('task group keys cannot collide with a real task name', clientSource.includes('TASK_GROUP_PREFIX') && !clientSource.includes("group.task || '__none__'"))
-checkTrue('delete and rerun are mutually exclusive while in flight', clientSource.includes('taskDeleteBusy.current') && clientSource.includes('Boolean(deletingTask) || Boolean(rerunning)'))
+// C1: several rerun requests may overlap (a busy one is queued, not rejected), so
+// the exclusion is per request (`rerunInFlight`) plus the derived pending count
+// the guards pass around, instead of one global rerunning boolean.
+checkTrue('delete and rerun are mutually exclusive while in flight',
+  clientSource.includes('taskDeleteBusy.current') && clientSource.includes('rerunInFlight.current.size > 0') && clientSource.includes('rerunPendingCount > 0'))
 checkTrue('timeline rerun buttons are locked during a long job', clientSource.includes('lockReason') && clientSource.includes('有长任务进行中，暂不能重跑'))
 checkTrue('plot images retry once before the failure placeholder', clientSource.includes('IMAGE_RETRY_LIMIT') && clientSource.includes('预览加载失败'))
 checkTrue('current drawing thumbnail reports load failures', clientSource.includes('缩略图加载失败') && clientSource.includes('THUMB_GENERATING_TIMEOUT_MS'))
@@ -1099,6 +1113,279 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     })
     check('a written row shows no 预演 chip', collectClass(plainRowTree, 'cadp-row-dryrun').length, 0)
   }
+
+  // ---- C1 面板命令队列 (fake-React render/slice/request): the block renders only
+  // while the host reports queued/running work, positions and counts come from the
+  // host, only the head can be cancelled, and a busy rerun is queued instead of
+  // being disabled. The slice/format/request helpers are exercised directly; the
+  // panel wiring uses the same injected-payload pattern as the B1/B2/A3 blocks above.
+  {
+    const cqHasClass = (node, token) => typeof node?.props?.className === 'string'
+      && node.props.className.split(/\s+/).includes(token)
+    const cqByToken = (tree, token) => collectByType(tree, node => cqHasClass(node, token))
+    const cqQueue = {
+      available: true,
+      cancelEndpoint: '/dsh-auto-cad/queue-cancel',
+      limit: 20,
+      count: 2,
+      running: { id: 'cmd-run', tool: 'cad_batch_plot', summary: '批量出图', task: '任务', elapsedMs: 42000 },
+      pending: [
+        { id: 'cmd-1', position: 1, tool: 'cad_preview', summary: '预览 PNG', task: '任务', waitMs: 12000 },
+        { id: 'cmd-2', position: 2, tool: 'cad_plot', summary: '单张 PDF', task: null, waitMs: 500 },
+      ],
+      last: null,
+    }
+    const cqRender = overrides => test.CommandQueueSection({
+      commands: cqQueue,
+      cancelling: null,
+      onCancel: () => {},
+      ...overrides,
+    })
+    const cqTree = cqRender({})
+    const cqText = treeText(cqTree)
+    const cqString = value => String(value)
+    check('the queue block hides without a slice, when disabled, or when empty',
+      [
+        cqRender({ commands: undefined }),
+        cqRender({ commands: { ...cqQueue, available: false } }),
+        cqRender({ commands: { ...cqQueue, running: null, pending: [] } }),
+      ].map(cqString).join('|'), 'null|null|null')
+    check('the queue block renders once', cqByToken(cqTree, 'cadp-queue').length, 1)
+    check('the queue header names the block and the wait count',
+      cqText.includes('命令队列') && cqText.includes('2 条等待 · 最多 20'), true)
+    check('the queue block draws the running row and both pending rows',
+      `${cqByToken(cqTree, 'cadp-queue-row-run').length}|${cqByToken(cqTree, 'cadp-queue-row').length}`, '1|3')
+    check('pending rows are numbered from the host position',
+      cqByToken(cqTree, 'cadp-queue-pos').map(item => treeText(item.node)).join('|'), '执行中|#1|#2')
+    check('a queue row names the tool, summary and waiting/elapsed time',
+      cqText.includes('cad_preview') && cqText.includes('cad_plot') && cqText.includes('预览 PNG') && cqText.includes('等待 12 秒') && cqText.includes('已用 42 秒'), true)
+    const cqCancelButtons = cqByToken(cqTree, 'cadp-queue-cancel')
+    check('only the head cancel button is enabled and the row explains the rule',
+      `${cqCancelButtons.map(item => item.node.props.disabled).join('|')}|${String(cqCancelButtons[1]?.node.props?.title ?? '').includes('只有队首')}|${cqCancelButtons.map(item => treeText(item.node)).join('/')}`,
+      'false|true|true|取消/取消')
+    let cqCancelled = null
+    const cqClickTree = cqRender({ onCancel: item => { cqCancelled = item } })
+    cqByToken(cqClickTree, 'cadp-queue-cancel')[0]?.node.props?.onClick?.()
+    check('clicking the head cancel button reports its command', cqCancelled?.id, 'cmd-1')
+    const cqCancellingButton = cqByToken(cqRender({ cancelling: 'cmd-1' }), 'cadp-queue-cancel')[0]
+    check('a cancelling row says 取消中… and stays disabled',
+      `${treeText(cqCancellingButton?.node)}|${cqCancellingButton?.node.props.disabled}`, '取消中…|true')
+    check('showRunning:false hides the running row', cqByToken(cqRender({ showRunning: false }), 'cadp-queue-row-run').length, 0)
+
+    // ---- The slice normalizer: a stale/partial host payload must not render a
+    // broken row or a dead cancel button.
+    check('the queue slice hides without a commands field', test.commandQueueState({}), null)
+    check('the queue slice drops malformed pending rows',
+      test.commandQueueState({
+        commands: {
+          available: true,
+          pending: [null, { tool: 'cad_plot' }, { id: '' }, { id: 'keep-me', position: 1, tool: 'cad_query' }],
+        },
+      }).pending.map(item => item.id).join(','), 'keep-me')
+    const cqDefaults = test.commandQueueState({ commands: {} })
+    check('the queue slice defaults the limit and cancel endpoint',
+      `${cqDefaults.limit}|${cqDefaults.cancelEndpoint}`, '20|/dsh-auto-cad/queue-cancel')
+    check('the queue slice only trusts available:true',
+      `${test.commandQueueState({ commands: { available: 'yes' } }).available}|${test.commandQueueState({ commands: { available: 1 } }).available}`,
+      'false|false')
+    check('formatWait prints small waits in seconds', test.formatWait(0), '0 秒')
+    check('formatWait prints minute waits', test.formatWait(120000), '2 分 0 秒')
+
+    // ---- The cancel request: shape, 200/409/404 branches and the empty-id guard.
+    // requestQueueCancel goes through panelFetch → the realm's global fetch, so the
+    // vm sandbox's `fetch` is stubbed (and restored in the finally block) instead
+    // of passing an implementation like the B1/B2/B3 request helpers do.
+    const cqCancelCalls = []
+    const cqOriginalFetch = sandbox.fetch
+    try {
+      sandbox.fetch = async (url, options) => {
+        cqCancelCalls.push({ url, options })
+        return responseLike(200, { ok: true, cancelled: { id: 'cmd-1', position: 1 }, pending: [], count: 0 })
+      }
+      const cqCancelOk = await test.requestQueueCancel('/dsh-auto-cad/queue-cancel', ' cmd-1 ')
+      check('the cancel request posts the command id to the advertised endpoint',
+        `${cqCancelCalls[0]?.url}|${cqCancelCalls[0]?.options?.method}|${cqCancelCalls[0]?.options?.body}|${cqCancelCalls[0]?.options?.cache}`,
+        '/dsh-auto-cad/queue-cancel|POST|{"commandId":"cmd-1"}|no-store')
+      check('a successful cancel returns the host payload', `${cqCancelOk?.ok}|${cqCancelOk?.count}`, 'true|0')
+      sandbox.fetch = async () => responseLike(409, {
+        ok: false,
+        code: 'QUEUE_HEAD_ONLY',
+        error: '只能取消队首（第 1 位）的排队命令；要取消这条，先等它前面的命令执行完，或先取消队首。',
+      })
+      let cqCancelHeadOnly = null
+      try { await test.requestQueueCancel('/dsh-auto-cad/queue-cancel', 'cmd-2') } catch (error) { cqCancelHeadOnly = error }
+      check('a refused cancel surfaces the host error', /只能取消队首/.test(String(cqCancelHeadOnly?.message)), true)
+      sandbox.fetch = async () => responseLike(404, null)
+      let cqCancelMissing = null
+      try { await test.requestQueueCancel('/dsh-auto-cad/queue-cancel', 'cmd-2') } catch (error) { cqCancelMissing = error }
+      check('a missing cancel route explains the older host', cqCancelMissing?.message, '当前插件版本不支持取消排队命令')
+      const cqCallsBeforeEmpty = cqCancelCalls.length
+      let cqEmptyError = null
+      try { await test.requestQueueCancel('/dsh-auto-cad/queue-cancel', '   ') } catch (error) { cqEmptyError = error }
+      check('an empty command id never reaches the host',
+        `${/commandId 不能为空/.test(String(cqEmptyError?.message))}|${cqCancelCalls.length === cqCallsBeforeEmpty}`, 'true|true')
+    } finally {
+      if (cqOriginalFetch === undefined) delete sandbox.fetch
+      else sandbox.fetch = cqOriginalFetch
+    }
+
+    // ---- CadPanel wiring: the block lives inside the panel container and gets the
+    // payload slice + the cancel handler. A live `activeJob` must no longer lock
+    // the rerun buttons while the queue is available (the C1 semantic change);
+    // an older host / the env kill switch keeps the old disabled behaviour.
+    const cqPayload = overrides => ({
+      ok: true,
+      version: '0.43.0',
+      panelToken: 'tok',
+      daemon: 'idle',
+      currentTask: '任务',
+      tasks: ['任务'],
+      taskCommands: {},
+      operations: [],
+      plots: [],
+      stats: null,
+      health: null,
+      activeJob: null,
+      snapshots: null,
+      deliverables: null,
+      preflight: null,
+      dryRun: null,
+      drawingThumb: null,
+      drawingThumbStatus: null,
+      rerunEndpoint: '/dsh-auto-cad/rerun',
+      commands: cqQueue,
+      ...overrides,
+    })
+    const cqRenderPanel = payload => {
+      let cqStateCalls = 0
+      const cqReact = {
+        createElement: fakeCreateElement,
+        Fragment: 'fragment',
+        useState(initial) {
+          cqStateCalls += 1
+          if (cqStateCalls === 1) return [payload, () => {}]
+          return [typeof initial === 'function' ? initial() : initial, () => {}]
+        },
+        useRef: initial => ({ current: initial ?? null }),
+        useEffect: () => {},
+        useMemo: compute => compute(),
+        useCallback: fn => fn,
+      }
+      const cqModule = factory(() => cqReact)
+      let cqPanelTree = null
+      let cqPanelError = null
+      try { cqPanelTree = cqModule.__test.CadPanel() } catch (error) { cqPanelError = error }
+      return { tree: cqPanelTree, error: cqPanelError, module: cqModule }
+    }
+    const cqPanel = cqRenderPanel(cqPayload({}))
+    check('the panel renders with a command queue payload', cqPanel.error, null)
+    const cqSections = collectByType(cqPanel.tree, node => node.type === cqPanel.module.__test.CommandQueueSection)
+    check('the panel renders the queue block inside the panel container',
+      `${cqSections.length}|${cqSections[0]?.ancestors.includes('cadp-wrap') === true && cqSections[0]?.ancestors.includes('cadp-root') === true}`,
+      '1|true')
+    check('the panel passes the queue data and the cancel handler',
+      `${cqSections[0]?.node.props?.commands?.pending?.length}|${typeof cqSections[0]?.node.props?.onCancel}`, '2|function')
+    const cqTimelineOperation = {
+      id: 'op-queue-1',
+      at: '2026-12-09T10:00:00.000Z',
+      tool: 'cad_query',
+      ok: true,
+      ms: 12,
+      summary: '查询模型空间',
+      task: '任务',
+      rerunable: true,
+      args: { action: 'count' },
+    }
+    const cqBusyPanel = cqRenderPanel(cqPayload({
+      activeJob: { id: 'job-c1', title: '批量出图', done: 1, total: 3 },
+      operations: [cqTimelineOperation],
+    }))
+    check('the panel renders with a long-job payload', cqBusyPanel.error, null)
+    const cqBusySections = collectByType(cqBusyPanel.tree, node => node.type === cqBusyPanel.module.__test.CommandQueueSection)
+    check('a long job hides the duplicated running row in the queue block',
+      cqBusySections[0]?.node.props?.showRunning, false)
+    const cqBusyRowNode = collectByType(cqBusyPanel.tree, node => node.type === cqBusyPanel.module.__test.TimelineRow)[0]
+    const cqBusyRowTree = cqBusyPanel.module.__test.TimelineRow(cqBusyRowNode?.node.props ?? {})
+    const cqBusyRerun = cqByToken(cqBusyRowTree, 'cadp-row-rerun')
+    check('a busy panel no longer disables the timeline rerun button',
+      `${cqBusyRowNode?.node.props?.lockReason}|${cqBusyRerun[0]?.node.props?.disabled}`, '|false')
+    const cqLegacyPanel = cqRenderPanel(cqPayload({
+      activeJob: { id: 'job-c1', title: '批量出图', done: 1, total: 3 },
+      operations: [cqTimelineOperation],
+      commands: { available: false, disabledReason: '命令队列已被环境变量关闭', limit: 20, count: 0, running: null, pending: [], last: null },
+    }))
+    check('the panel renders with an old-host payload', cqLegacyPanel.error, null)
+    const cqLegacyRowNode = collectByType(cqLegacyPanel.tree, node => node.type === cqLegacyPanel.module.__test.TimelineRow)[0]
+    const cqLegacyRowTree = cqLegacyPanel.module.__test.TimelineRow(cqLegacyRowNode?.node.props ?? {})
+    const cqLegacyRerun = cqByToken(cqLegacyRowTree, 'cadp-row-rerun')
+    check('an older host keeps the disabled-while-busy rerun behaviour',
+      `${cqLegacyRowNode?.node.props?.lockReason}|${cqLegacyRerun[0]?.node.props?.disabled}`,
+      '有长任务进行中，暂不能重跑|true')
+
+    // ---- Review fixes: the queued-failure notice/persistent row (M1), the wait
+    // reason wording (M2) and the "already queued" annotation (M3).
+    const cqFailure = {
+      id: 'cmd-fail',
+      tool: 'cad_preview',
+      summary: '预览 PNG',
+      task: '任务',
+      ok: false,
+      queued: true,
+      code: 'CAD_ERROR',
+      error: '…无法打开图纸…',
+      at: new Date().toISOString(),
+    }
+    check('queueLastFailure ignores inline outcomes', test.queueLastFailure({ ...cqFailure, queued: false }), null)
+    check('queueLastFailure ignores successes', test.queueLastFailure({ ...cqFailure, ok: true }), null)
+    check('queueLastFailure returns a recent queued failure', Boolean(test.queueLastFailure(cqFailure)), true)
+    check('queueLastFailure drops a stale failure',
+      test.queueLastFailure({ ...cqFailure, at: new Date(Date.now() - test.QUEUE_FAILURE_NOTICE_TTL_MS - 1000).toISOString() }), null)
+    const cqNotice1 = test.nextQueueNotice(null, cqFailure)
+    check('nextQueueNotice stays silent on the first payload', cqNotice1.notice, '')
+    check('nextQueueNotice does not repeat the same outcome', test.nextQueueNotice(cqNotice1.seen, cqFailure).notice, '')
+    const cqNoticeNew = test.nextQueueNotice(cqNotice1.seen, { ...cqFailure, id: 'cmd-fail-2', at: new Date(Date.now() + 1000).toISOString() })
+    check('nextQueueNotice reports a new queued failure',
+      `${/队列命令失败/.test(cqNoticeNew.notice)}|${/预览 PNG/.test(cqNoticeNew.notice)}`, 'true|true')
+    check('nextQueueNotice ignores inline outcomes',
+      test.nextQueueNotice(cqNotice1.seen, { ...cqFailure, id: 'cmd-inline', queued: false }).notice, '')
+    const cqOpMap = test.queueOperationMap({
+      available: true,
+      running: { operationId: 'op-run' },
+      pending: [{ operationId: 'op-a', position: 1 }, { operationId: 'op-b', position: 2 }],
+    })
+    check('queueOperationMap knows queued and running positions',
+      `${cqOpMap.get('op-a')}|${cqOpMap.get('op-b')}|${cqOpMap.get('op-run')}`, '1|2|0')
+    check('queueOperationMap is empty in legacy mode',
+      test.queueOperationMap({ available: false, pending: [{ operationId: 'x', position: 1 }] }).size, 0)
+    const cqFailedTree = test.CommandQueueSection({
+      commands: { ...cqQueue, running: null, pending: [], last: cqFailure },
+      cancelling: null,
+      onCancel: () => {},
+    })
+    check('the queue block keeps a recent failure visible after the queue drains',
+      cqByToken(cqFailedTree, 'cadp-queue-row-failed').length, 1)
+    check('the persistent failure row names the failure and the reason',
+      `${treeText(cqFailedTree).includes('失败')}|${treeText(cqFailedTree).includes('无法打开图纸')}`, 'true|true')
+    const cqQueuedRowTree = test.TimelineRow({
+      operation: cqTimelineOperation,
+      rerunning: [],
+      lockReason: '',
+      queuedPosition: 2,
+      onRerun: () => {},
+    })
+    check('a queued replay row is annotated and its rerun button is disabled',
+      `${cqByToken(cqQueuedRowTree, 'cadp-row-queue').length}|${cqByToken(cqQueuedRowTree, 'cadp-row-rerun')[0]?.node.props?.disabled}`,
+      '1|true')
+    checkTrue('the client says the wait reason instead of repeating the old 409 advice',
+      clientSource.includes('，等待原因：') && !clientSource.includes('已加入命令队列${positionText}：'))
+    checkTrue('the host sends a noun wait reason and refuses duplicate enqueues',
+      source.includes("waiting: '有长任务进行中'") && source.includes("code: 'QUEUE_DUPLICATE'")
+      && clientSource.includes('QUEUE_DUPLICATE'))
+    checkTrue('the legacy-mode click locks include the page in-flight rerun',
+      clientSource.includes('const legacyBusy = !queueEnabled && (legacyRerunLock || restoreInFlight)'))
+    checkTrue('the delete confirmation names the cleared queued commands',
+      clientSource.includes('该任务排队中的重跑命令会一并清空'))
+  }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))
 checkTrue('limits document the panel snapshot rollback boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A1 面板快照回滚'))
@@ -1154,7 +1441,9 @@ checkTrue('the preflight reuses the recorded task, never a page path', source.in
 checkTrue('panel renders the delivery checklist', clientSource.includes('function PreflightSection') && clientSource.includes('交付体检') && clientSource.includes('cadp-pf-'))
 checkTrue('the checklist button and click guard share one predicate', clientSource.includes('const preflightLockReason = preflightBlockReason(data') && clientSource.includes('const reason = preflightBlockReason(data'))
 checkTrue('the fix prompt is copied instead of opening an AI dialog', clientSource.includes('function copyPromptText') && clientSource.includes('navigator.clipboard'))
-checkTrue('the panel polls faster while a preflight runs', clientSource.includes('activeJobId || preflightRunning ? 1000 : 5000'))
+// C1: `queueActive` joins the fast cadence — a live queued command needs 1 s polls
+// so its position, waiting time and next start show up promptly.
+checkTrue('the panel polls faster while a preflight runs', clientSource.includes('activeJobId || preflightRunning || queueActive ? 1000 : 5000'))
 checkTrue('guide documents the delivery preflight', guideSource.includes('交付体检'))
 checkTrue('guide documents the advisory thresholds', guideSource.includes('建议级'))
 checkTrue('limits document the delivery preflight boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('B2 交付体检'))
@@ -1356,6 +1645,86 @@ checkTrue('the switch and its click path are testable',
 checkTrue('the switch turns into a warning-toned banner when on', clientSource.includes('cadp-dryrun-on') && clientSource.includes('.cadp-dryrun-switch[aria-checked="true"]'))
 checkTrue('guide documents the dry-run switch', guideSource.includes('预演模式'))
 checkTrue('limits document the dry-run switch boundary', readFileSync(path.join(root, 'docs/limits.md'), 'utf8').includes('A3 预演模式'))
+
+// ---- C1 面板命令队列（host + client 静态闸门）
+// C1 replaces "busy ⇒ 409" for a panel rerun with a process-level FIFO: the host
+// owns the queue, the head-only cancel route and the task-delete/reload
+// interactions, and the page mirrors it. The rendering, slice normalization and
+// request shape are exercised behaviorally above with the fake React; these string
+// gates keep the load-bearing wiring from being dropped by a refactor of either
+// file (the route table, the payload and the client are three separate places).
+checkTrue('host advertises the queue cancel route in the route table',
+  source.includes("queueCancel: '/dsh-auto-cad/queue-cancel'"))
+checkTrue('the queue cancel route uses the shared POST guard',
+  /PANEL_ROUTES\.queueCancel[\s\S]{0,800}panelPostRequestGuard\(request, 'queue cancel'\)[\s\S]{0,600}panelQueueCancelResponse\(body\)/.test(source))
+checkTrue('/panel publishes the command queue', source.includes('commands: panelCommandsPayload()'))
+// Every field the page reads must stay in the payload: the block itself, the
+// running row, the positions and the cancel endpoint.
+const queuePayloadSource = source.slice(source.indexOf('function panelCommandsPayload()'), source.indexOf('/** Keep exactly one timer armed'))
+const queuePayloadFields = ['available', 'cancelEndpoint', 'limit', 'count', 'running', 'pending', 'last', 'lastFailure']
+check('the queue payload carries every page-facing field',
+  queuePayloadFields.filter(field => !new RegExp(`(?:^|\\n)\\s+${field}[:,]`).test(queuePayloadSource)).join(','), '')
+checkTrue('a busy rerun is queued and an idle one still runs inline',
+  panelRerunRouteSource.includes('queued: true')
+  && panelRerunRouteSource.includes('schedulePanelCommandQueue(PANEL_COMMAND_POLL_MS)')
+  && panelRerunRouteSource.includes('await runPanelCommand(command)'))
+checkTrue('only the queue head can be cancelled', source.includes('QUEUE_HEAD_ONLY') && source.includes('只能取消队首'))
+checkTrue('the queue has a hard limit', source.includes("code: 'QUEUE_FULL'") && source.includes('const PANEL_COMMAND_QUEUE_LIMIT = 20'))
+checkTrue('the queue has an environment kill switch',
+  source.includes("process.env.DSH_AUTO_CAD_NO_PANEL_QUEUE ?? ''") && source.includes('function panelCommandQueueEnabled()'))
+checkTrue('deleting a task clears its queued commands',
+  source.includes('const queueCleared = panelClearQueuedCommandsForTask(task)') && source.includes('...(queueCleared > 0 ? { queueCleared } : {})'))
+checkTrue('a plugin reload refuses while commands are pending',
+  /命令队列里还有 \$\{panelCommandQueue\.length\} 条待执行的重跑命令/.test(source) && source.includes('panelCommandQueue.length > 0'))
+checkTrue('queued-command errors are scrubbed before /panel',
+  /last: panelCommandLast[\s\S]{0,400}preflightScrubPaths\(panelCommandLast\.error\)/.test(source))
+checkTrue('panel renders the command queue section',
+  clientSource.includes("'cadp-section cadp-queue'") && clientSource.includes('function CommandQueueSection'))
+checkTrue('the queue slice and cancel request are testable',
+  clientSource.includes('function commandQueueState') && clientSource.includes('function formatWait') && clientSource.includes('function requestQueueCancel'))
+checkTrue('the queue copy names the block and the head-only rule',
+  clientSource.includes('命令队列') && clientSource.includes('只有队首可以取消') && clientSource.includes('已加入命令队列'))
+checkTrue('a live queue no longer locks the rerun buttons behind a long job',
+  clientSource.includes('const legacyCommandsLocked = !queueEnabled && (Boolean(data?.activeJob) || packaging || preflightBusy)')
+  && clientSource.includes('const commandsLocked = legacyCommandsLocked'))
+check('the queue internals are exported to the offline suite',
+  ['CommandQueueSection', 'commandQueueState', 'formatWait', 'requestQueueCancel']
+    .filter(name => !new RegExp(`\\n\\s+${name},`).test(clientSource.slice(clientSource.indexOf('__test: {')))).join(','), '')
+// The queue is a scheduling-contract change: guide/limits/README/CHANGELOG and the
+// planning doc must describe the same rules as the code (busy ⇒ queue, head-only
+// cancel, delete/reload matrix, kill switch). A refactor that only touches code
+// would leave users with the old "忙时禁用" promise.
+const limitsSourceQueue = readFileSync(path.join(root, 'docs/limits.md'), 'utf8')
+const readmeSourceQueue = readFileSync(path.join(root, 'README.md'), 'utf8')
+const changelogSourceQueue = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
+// The planning document is a LOCALLY IGNORED working file (`.git/info/exclude`),
+// not part of the repository or the published package. A clean checkout / CI must
+// not fail on its absence: guard the read and skip the content gate when missing
+// (review H1 — the unguarded readFileSync crashed `npm test` with ENOENT).
+const planPathQueue = path.join(root, '侧边栏功能规划与工时预估.md')
+const planSourceQueue = existsSync(planPathQueue) ? readFileSync(planPathQueue, 'utf8') : ''
+checkTrue('guide documents the command queue rules',
+  guideSource.includes('面板命令队列') && guideSource.includes('只有队首（第 1 位）能取消') && guideSource.includes('DSH_AUTO_CAD_NO_PANEL_QUEUE'))
+checkTrue('limits document the C1 queue boundary',
+  limitsSourceQueue.includes('## v0.43.0 新增/变化的行为限制（C1 面板命令队列）')
+  && limitsSourceQueue.includes('只有队首（position 1）能取消')
+  && limitsSourceQueue.includes('DSH_AUTO_CAD_NO_PANEL_QUEUE=1'))
+checkTrue('README advertises the command queue', readmeSourceQueue.includes('命令队列'))
+checkTrue('CHANGELOG has the v0.43.0 C1 section',
+  /## v0\.43\.0 面板命令队列（C1）/.test(changelogSourceQueue) && changelogSourceQueue.includes('queue-cancel'))
+if (planSourceQueue) {
+  checkTrue('the planning document records the implemented C1 rules',
+    planSourceQueue.includes('### C1 命令队列（P2）') && planSourceQueue.includes('**实际实现（与规划差异）**') && planSourceQueue.includes('C1 命令队列已开发完成'))
+} else {
+  console.log('skip - 规划文档不在仓库里（本地忽略的工作文件），跳过其内容门禁')
+}
+checkTrue('the architecture appendix names the queue route and panel block',
+  architecture.includes('命令队列') && architecture.includes('queue-cancel'))
+checkTrue('the queue documents keep real Markdown bullets',
+  !guideSource.includes('\\n-') && !limitsSourceQueue.includes('\\n-')
+  && !readmeSourceQueue.includes('\\n-') && !changelogSourceQueue.includes('\\n-'))
+checkTrue('CHANGELOG records the reload window and last.queued semantics',
+  changelogSourceQueue.includes('RELOAD_BUSY') && changelogSourceQueue.includes('queued:false'))
 
 // -------------------------------------------------- generated LISP templates
 // The worker builds its LISP from here-string templates that only run inside

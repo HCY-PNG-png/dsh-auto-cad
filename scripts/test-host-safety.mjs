@@ -1068,6 +1068,280 @@ try {
     check('A3 预演模式: after disabling, the tool default is back', cleanRequests()[0]?.args?.dryRun, false)
     check('A3 预演模式: the /panel slice reports the switch off', internals.panelDryRunPayload().enabled, false)
   }
+
+  // =====================================================================
+  // C1 面板命令队列（假 worker 端到端）
+  // ---------------------------------------------------------------------
+  // 规划 §C1 的验收场景：3 个 cad_preview + 1 个 cad_batch_plot 在长任务占住
+  // AutoCAD 时不再 409，而是进入进程级 FIFO；长任务结束后按入队顺序真实执行。
+  // 全部走真实 host 代码（panelRerunResponse → runPanelCommand → runTool →
+  // runWorker），假 worker 的请求日志证明"一次只跑一条"与取消/删除/重载语义。
+  // =====================================================================
+  {
+    // panelState is REPLACED by every savePanelState() (merge under the lock), so
+    // this block must never hold a captured state object: always ask for the live
+    // one. A stale reference silently loses the seeded operations.
+    const panelStateNow = () => internals.panelStateForTest()
+    const savedOperations = panelStateNow().operations.slice()
+    const savedCurrentTask = panelStateNow().currentTask
+    const savedCurrentWorkspace = panelStateNow().currentWorkspace
+    const queuePayload = () => internals.panelCommandsPayload()
+    const queueInternal = () => internals.panelCommandsForTest()
+    const pendingPositions = () => queuePayload().pending.map(item => item.position)
+    const pendingIds = () => queuePayload().pending.map(item => item.id)
+    const workspaceA = path.join(tempDir, 'c1-workspace-a')
+    const workspaceB = path.join(tempDir, 'c1-workspace-b')
+    mkdirSync(workspaceA, { recursive: true })
+    mkdirSync(workspaceB, { recursive: true })
+    let recordSeq = 0
+    /** Deterministic replayable panel record: the queue replays exactly these args. */
+    const panelRecord = (tool, args, extra = {}) => {
+      recordSeq += 1
+      return {
+        id: `c1-op-${recordSeq}`,
+        at: new Date().toISOString(),
+        tool,
+        task: extra.task ?? 'C1验收',
+        workspaceDir: extra.workspaceDir ?? workspaceA,
+        ok: true,
+        ms: 1,
+        summary: `C1 ${tool}`,
+        action: args.action ?? null,
+        rerunable: true,
+        args,
+      }
+    }
+    // Seeded records go in front of the existing history (the panel reads
+    // operations[0] first); the finally block below restores the original list.
+    const seedRecords = (records) => {
+      const state = panelStateNow()
+      state.operations = [...records, ...state.operations]
+    }
+    const resetC1 = () => {
+      internals.resetPanelCommandQueue()
+      internals.finishActiveJob()
+    }
+    const realDwg = makeDwg('c1-real.dwg')
+    try {
+      resetC1()
+      checkTrue('C1 队列: the command queue is enabled in the test environment', internals.panelCommandQueueEnabled())
+
+      // ------------------------------ 1) 验收场景：3 预览 + 1 批图依次排队执行
+      const previewRecords = [1, 2, 3].map(index => panelRecord('cad_preview', {
+        path: path.join(tempDir, `c1-preview-${index}.png`),
+        view: 'extents',
+        refresh: true,
+      }))
+      const batchRecord = panelRecord('cad_batch_plot', {
+        paths: [realDwg],
+        layouts: ['all'],
+        merge: false,
+      })
+      seedRecords([...previewRecords, batchRecord])
+      const c1Job = internals.startActiveJob('c1-hold', 4, 'c1')
+      clearLog()
+      const c1Queued = []
+      for (const record of [...previewRecords, batchRecord]) c1Queued.push(await internals.panelRerunResponse(record.id))
+      check('C1 验收: busy reruns answer 200 instead of 409', c1Queued.every(response => response.status === 200), true)
+      check('C1 验收: every busy rerun reports queued:true', c1Queued.every(response => response.payload?.queued === true), true)
+      check('C1 验收: command positions are 1..4 in enqueue order', c1Queued.map(response => response.payload?.command?.position).join(','), '1,2,3,4')
+      checkTrue('C1 验收: waitingFor names the long job holding the slot', c1Queued.every(response => /长任务/.test(String(response.payload?.command?.waitingFor ?? ''))))
+      check('C1 验收: /panel lists 4 pending commands', queuePayload().pending.length, 4)
+      check('C1 验收: pending positions climb 1/2/3/4', pendingPositions().join(','), '1,2,3,4')
+      check('C1 验收: a waiting queue sends no worker request', readLog().length, 0)
+      internals.finishActiveJob(c1Job)
+      const preexistingIds = new Set(internals.panelStateForTest().operations.map(record => record.id))
+      const c1Drained = await internals.waitPanelCommandQueueIdleForTest(20000)
+      check('C1 验收: the queue drains once the long job ends', c1Drained, true)
+      check('C1 验收: pending is empty after draining', queuePayload().pending.length, 0)
+      const c1Last = queueInternal().last
+      checkTrue('C1 验收: last records the final command as succeeded', c1Last?.ok === true)
+      const c1Log = readLog()
+      check('C1 验收: the fake worker received exactly 3 preview requests', requestsOf(c1Log, 'preview').length, 3)
+      check('C1 验收: previews run in enqueue order', requestsOf(c1Log, 'preview').map(item => item.args?.path).join('|'), previewRecords.map(record => record.args.path).join('|'))
+      // 布局模式的 cad_batch_plot 由 host 展开为 file/layouts/export_pdf 调用，
+      // worker 不会收到名为 batch_plot 的 op（假 worker 从未实现它）；只有批图
+      // 会发出的 layouts 请求因此是"批图开始执行"的时间线标记。
+      check('C1 验收: the layout batch plot sends exactly one layouts request', requestsOf(c1Log, 'layouts').length, 1)
+      const previewLogIndexes = c1Log.map((item, index) => (item.op === 'preview' ? index : -1)).filter(index => index >= 0)
+      const batchStartIndex = c1Log.findIndex(item => item.op === 'layouts')
+      checkTrue('C1 验收: the batch plot starts only after every preview finished', previewLogIndexes.length === 3 && batchStartIndex > previewLogIndexes[previewLogIndexes.length - 1])
+      const c1Fresh = internals.panelStateForTest().operations.filter(record => !preexistingIds.has(record.id))
+      checkTrue('C1 时间线: queued executions append new panel records', c1Fresh.length >= 4)
+      checkTrue('C1 时间线: the preview executions are recorded ok:true', c1Fresh.filter(record => record.tool === 'cad_preview').length >= 3 && c1Fresh.filter(record => record.tool === 'cad_preview').every(record => record.ok === true))
+      checkTrue('C1 时间线: the batch plot execution is recorded ok:true', c1Fresh.some(record => record.tool === 'cad_batch_plot' && record.ok === true))
+      checkTrue('C1 时间线: new records keep an absolute workspaceDir', c1Fresh.every(record => typeof record.workspaceDir === 'string' && path.isAbsolute(record.workspaceDir)))
+      checkTrue('C1 时间线: the panel history respects its 100-record cap', internals.panelStateForTest().operations.length <= 100)
+
+      // ----------------------- 2) 取消队首不影响后续；被取消的命令不发任何请求
+      resetC1()
+      const pngCancelled = path.join(tempDir, 'c1-cancelled.png')
+      const cancelHeadRecord = panelRecord('cad_preview', { path: pngCancelled, view: 'display' })
+      const cancelQueryOne = panelRecord('cad_query', { what: 'count', refresh: true })
+      const cancelQueryTwo = panelRecord('cad_query', { what: 'count', refresh: true, layer: '*' })
+      seedRecords([cancelHeadRecord, cancelQueryOne, cancelQueryTwo])
+      const cancelJob = internals.startActiveJob('c1-cancel-hold', 3, 'c1')
+      const cancelQueued = []
+      for (const record of [cancelHeadRecord, cancelQueryOne, cancelQueryTwo]) cancelQueued.push(await internals.panelRerunResponse(record.id))
+      const cancelIds = cancelQueued.map(response => response.payload?.command?.id)
+      check('C1 取消: all three commands are queued', cancelQueued.every(response => response.payload?.queued === true), true)
+      const notHead = internals.panelQueueCancelResponse({ commandId: cancelIds[1] })
+      check('C1 取消: cancelling a non-head command is refused', notHead.status, 409)
+      check('C1 取消: the refusal code is QUEUE_HEAD_ONLY', notHead.payload?.code, 'QUEUE_HEAD_ONLY')
+      check('C1 取消: the refused cancel leaves the queue intact', queuePayload().pending.length, 3)
+      check('C1 取消: a missing commandId answers 400', internals.panelQueueCancelResponse({}).status, 400)
+      const headCancel = internals.panelQueueCancelResponse({ commandId: cancelIds[0] })
+      check('C1 取消: cancelling the head succeeds', headCancel.status, 200)
+      check('C1 取消: the response names the cancelled command', headCancel.payload?.cancelled?.id, cancelIds[0])
+      check('C1 取消: the remaining commands are renumbered 1/2', pendingPositions().join(','), '1,2')
+      check('C1 取消: the remaining ids keep their queue order', pendingIds().join(','), `${cancelIds[1]},${cancelIds[2]}`)
+      clearLog()
+      internals.finishActiveJob(cancelJob)
+      const cancelDrained = await internals.waitPanelCommandQueueIdleForTest(20000)
+      check('C1 取消: the remaining commands still drain', cancelDrained, true)
+      const cancelLog = readLog()
+      check('C1 取消: the cancelled head never reached the worker', requestsOf(cancelLog, 'preview').length, 0)
+      check('C1 取消: both remaining queries ran', requestsOf(cancelLog, 'query').length, 2)
+      check('C1 取消: the cancelled preview wrote no PNG', existsSync(pngCancelled), false)
+
+      // ------------------------- 3) 删除任务只清空该任务的排队项，不误删别的任务
+      resetC1()
+      const pngTaskA = path.join(tempDir, 'c1-task-a.png')
+      const taskARecord = panelRecord('cad_preview', { path: pngTaskA, view: 'display' }, { task: 'C1任务A', workspaceDir: workspaceA })
+      const taskBRecord = panelRecord('cad_query', { what: 'count', refresh: true }, { task: 'C1任务B', workspaceDir: workspaceB })
+      seedRecords([taskARecord, taskBRecord])
+      panelStateNow().currentTask = 'C1任务B'
+      panelStateNow().currentWorkspace = workspaceB
+      const deleteJob = internals.startActiveJob('c1-delete-hold', 2, 'c1')
+      const enqueueA = await internals.panelRerunResponse(taskARecord.id)
+      const enqueueB = await internals.panelRerunResponse(taskBRecord.id)
+      check('C1 删任务: one command per task is queued', enqueueA.payload?.queued === true && enqueueB.payload?.queued === true, true)
+      const deleteWhileJob = await internals.panelTaskDeleteResponse('C1任务B', false, panelStateNow())
+      check('C1 删任务: a running long job still refuses the delete', deleteWhileJob.status, 409)
+      check('C1 删任务: the refusal names the long job', /长任务/.test(String(deleteWhileJob.payload?.error ?? '')), true)
+      check('C1 删任务: the refused delete keeps both queued commands', queuePayload().pending.length, 2)
+      clearLog()
+      internals.finishActiveJob(deleteJob)
+      const deleteTaskB = await internals.panelTaskDeleteResponse('C1任务B', false, panelStateNow())
+      check('C1 删任务: deleting task B succeeds', deleteTaskB.status, 200)
+      check('C1 删任务: the response counts exactly 1 cleared command', deleteTaskB.payload?.queueCleared, 1)
+      check('C1 删任务: only the task A command stays queued', queuePayload().pending.length, 1)
+      check('C1 删任务: the remaining command belongs to task A', queuePayload().pending[0]?.task, 'C1任务A')
+      check('C1 删任务: task B history rows are gone', internals.panelStateForTest().operations.some(record => record.task === 'C1任务B'), false)
+      const deleteDrained = await internals.waitPanelCommandQueueIdleForTest(20000)
+      check('C1 删任务: the remaining command drains', deleteDrained, true)
+      const deleteLog = readLog()
+      check('C1 删任务: task A preview ran once', requestsOf(deleteLog, 'preview').length, 1)
+      check('C1 删任务: task B query never ran', requestsOf(deleteLog, 'query').length, 0)
+
+      // ----------------------------------- 4) 命令排队期间重载插件被拒绝（409）
+      // panelReloadResponse() 没有 __test 导出；这里用假的 web carrier 走真实的
+      // reload 路由 handler（与面板按钮完全同一条路径），既覆盖队列守卫也不改宿主。
+      const panelRouteHandlers = new Map()
+      internals.registerPanelRoutes({
+        inject: (deps, callback) => callback({
+          get: name => (name === 'webServer'
+            ? {
+              register: (spec) => {
+                panelRouteHandlers.set(spec.path, spec.handler ?? spec.resource)
+                return () => { panelRouteHandlers.delete(spec.path) }
+              },
+            }
+            : undefined),
+          effect: () => () => {},
+        }),
+      })
+      const reloadRoute = panelRouteHandlers.get('/dsh-auto-cad/reload')
+      checkTrue('C1 重载: the reload route handler is registered', typeof reloadRoute === 'function')
+      /** Call the real reload route with a loopback POST (the guard the panel passes). */
+      const callReloadRoute = async () => {
+        const captured = { status: null, body: null }
+        const response = {
+          writeHead(status) { captured.status = status },
+          end(body) { captured.body = String(body ?? '') },
+        }
+        await reloadRoute({
+          method: 'POST',
+          url: '/dsh-auto-cad/reload',
+          headers: {
+            host: '127.0.0.1:5173',
+            origin: 'http://127.0.0.1:5173',
+            'sec-fetch-site': 'same-origin',
+            'x-dsh-cad-token': internals.panelToken(),
+          },
+        }, response)
+        let body = null
+        try { body = JSON.parse(captured.body) } catch { body = null }
+        return { status: captured.status, body }
+      }
+      resetC1()
+      const reloadRecord = panelRecord('cad_preview', { path: path.join(tempDir, 'c1-reload.png'), view: 'display' })
+      seedRecords([reloadRecord])
+      const reloadJob = internals.startActiveJob('c1-reload-hold', 1, 'c1')
+      const reloadEnqueue = await internals.panelRerunResponse(reloadRecord.id)
+      check('C1 重载: the command is queued', reloadEnqueue.payload?.queued, true)
+      const reloadBusy = await callReloadRoute()
+      internals.finishActiveJob(reloadJob)
+      // 同步调用：finish 与 reload 之间没有 macrotask，400ms 的队列泵来不及启动命令。
+      const reloadPending = await callReloadRoute()
+      check('C1 重载: a long job refuses the reload first', reloadBusy.status, 409)
+      check('C1 重载: pending commands refuse the reload', reloadPending.status, 409)
+      check('C1 重载: the refusal names the command queue', /命令队列/.test(String(reloadPending.body?.error ?? '')), true)
+      check('C1 重载: the refused reload keeps the command queued', queuePayload().pending.length, 1)
+      const generationBeforeReset = queueInternal().generation
+      internals.resetPanelCommandQueue()
+      check('C1 重载: reset drops the queued command', queuePayload().pending.length, 0)
+      check('C1 重载: reset clears the last outcome', queueInternal().last, null)
+      const reloadCleared = await callReloadRoute()
+      check('C1 重载: without queued commands the queue guard no longer fires', reloadCleared.status, 501)
+      check('C1 重载: the 501 is the missing pluginManager service', /pluginManager/.test(String(reloadCleared.body?.error ?? '')), true)
+      check('C1 重载: reset bumps the queue generation', queueInternal().generation > generationBeforeReset, true)
+
+      // ------- 5) 执行中的命令：删除/重载/取消都拒绝，排空与 reset 幂等（真实工具）
+      resetC1()
+      const runningRecord = panelRecord('cad_preview', { path: path.join(tempDir, 'c1-running.png'), view: 'display' }, { task: 'C1运行任务' })
+      seedRecords([runningRecord])
+      panelStateNow().currentTask = 'C1运行任务'
+      panelStateNow().currentWorkspace = workspaceA
+      const runJob = internals.startActiveJob('c1-run-hold', 1, 'c1')
+      const runEnqueue = await internals.panelRerunResponse(runningRecord.id)
+      check('C1 执行中: the command is queued first', runEnqueue.payload?.queued, true)
+      clearLog()
+      internals.finishActiveJob(runJob)
+      // 同步 pump：返回时队首命令已经进入 runTool()，因此"工具执行窗口"是确定性
+      // 的，不依赖 sleep 猜时机（这也是删除任务真正会看到的并发窗口）。
+      const pumpPromise = internals.pumpPanelCommandQueue()
+      const runningSnapshot = queueInternal()
+      checkTrue('C1 执行中: the head command really started', runningSnapshot.running?.tool === 'cad_preview')
+      const deleteDuringRun = await internals.panelTaskDeleteResponse('C1运行任务', false, panelStateNow())
+      check('C1 执行中: deleting the task mid-execution is refused', deleteDuringRun.status, 409)
+      check('C1 执行中: the refusal names the executing tool window', /正在执行/.test(String(deleteDuringRun.payload?.error ?? '')), true)
+      const reloadDuringRun = await callReloadRoute()
+      check('C1 执行中: reloading mid-execution is refused', reloadDuringRun.status, 409)
+      const cancelDuringRun = internals.panelQueueCancelResponse({ commandId: runningSnapshot.running?.id ?? '' })
+      check('C1 执行中: a running command cannot be cancelled from the queue', cancelDuringRun.status, 409)
+      check('C1 执行中: cancelling a running command reports an empty queue', cancelDuringRun.payload?.code, 'QUEUE_EMPTY')
+      await pumpPromise
+      const runDrained = await internals.waitPanelCommandQueueIdleForTest(5000)
+      check('C1 执行中: the queue is empty and idle afterwards', runDrained, true)
+      check('C1 执行中: last records the run as succeeded', queueInternal().last?.ok, true)
+      check('C1 执行中: draining an empty queue is idempotent', await internals.waitPanelCommandQueueIdleForTest(5000), true)
+      internals.resetPanelCommandQueue()
+      check('C1 执行中: reset clears pending commands', queuePayload().pending.length, 0)
+      check('C1 执行中: reset clears the last outcome', queueInternal().last, null)
+      check('C1 执行中: reset clears the queue timer', queueInternal().timerArmed, false)
+      const emptyCancel = internals.panelQueueCancelResponse({ commandId: 'cmd-anything' })
+      check('C1 执行中: cancelling on an empty queue answers QUEUE_EMPTY', emptyCancel.payload?.code, 'QUEUE_EMPTY')
+    } finally {
+      internals.resetPanelCommandQueue()
+      internals.finishActiveJob()
+      const state = panelStateNow()
+      state.operations = savedOperations
+      state.currentTask = savedCurrentTask
+      state.currentWorkspace = savedCurrentWorkspace
+      clearLog()
+    }
+  }
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)

@@ -27,6 +27,9 @@ window.__ModuleLoader__.load({
     // B2: 交付体检 (read-only checklist of the active drawing + this task's
     // folders). The host advertises the route in `preflight.endpoint`.
     const PREFLIGHT_ENDPOINT = '/dsh-auto-cad/preflight'
+    // C1: cancel the head of the panel command queue. The host advertises the real
+    // route in `commands.cancelEndpoint`; the constant is only a fallback.
+    const COMMAND_QUEUE_CANCEL_ENDPOINT = '/dsh-auto-cad/queue-cancel'
 
     // ---------------------------------------------------------- panel token
     // K2: the host mints a random token per plugin load and returns it in the
@@ -175,6 +178,8 @@ window.__ModuleLoader__.load({
 .cadp-dryrun-err{flex:1 1 100%;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
 /* A3: timeline rows that only previewed (explicit dryRun or the panel switch). */
 .cadp-row-dryrun{font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;white-space:nowrap;color:var(--dsw-alias-state-warning-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 10%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 32%,transparent)}
+/* C1: this row's replay is already waiting in the host queue (or running from it). */
+.cadp-row-queue{font-size:10px;font-weight:600;padding:0 5px;border-radius:4px;white-space:nowrap;color:var(--dsw-alias-label-primary,#111827);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 32%,transparent)}
 .cadp-section{margin-top:22px}
 .cadp-section + .cadp-section{margin-top:26px}
 .cadp-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;margin-bottom:10px}
@@ -361,6 +366,25 @@ window.__ModuleLoader__.load({
 .cadp-job-meta{display:flex;align-items:baseline;gap:4px 12px;flex-wrap:wrap;margin-top:8px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-job-detail{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
 .cadp-job-meta-item{white-space:nowrap}
+/* C1: panel command queue (busy reruns wait here instead of failing with 409). */
+.cadp-queue{margin-top:14px}
+.cadp-queue-row{display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;padding:7px 10px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:8px;background:var(--dsw-alias-bg-layer-1,#fff);font-size:12px;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-queue-row + .cadp-queue-row{margin-top:6px}
+.cadp-queue-row-run{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 6%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-queue-pos{flex:0 0 auto;min-width:38px;font-size:11px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-queue-pos-num{color:var(--dsw-alias-label-primary,#111827)}
+.cadp-queue-pos-run{color:var(--dsw-alias-state-business-primary,#2563eb)}
+.cadp-queue-tool{flex:0 0 auto;font-weight:650}
+.cadp-queue-summary{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-queue-task{flex:0 0 auto;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-queue-wait{flex:0 0 auto;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-queue-cancel{flex:0 0 auto;padding:2px 8px;font-size:11px}
+/* A queued command that failed stays visible for a few minutes (page refresh must
+   not hide it); it uses the warning surface instead of the neutral row. */
+.cadp-queue-row-failed{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 40%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 6%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-queue-pos-fail{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-queue-error{flex:1 1 100%;min-width:0;font-size:11px;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
+.cadp-queue-note{margin-top:7px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
 /* Current drawing: one host-generated preview. Rendered even while the payload
    is null/absent, because the host fills the thumbnail in on a later poll. */
 .cadp-thumb-section{margin-top:20px;margin-bottom:18px}
@@ -601,6 +625,127 @@ window.__ModuleLoader__.load({
       const minutes = Math.floor(total / 60)
       if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`
       return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+    }
+
+    // ------------------------------------------------ C1 panel command queue
+    // The host queues a panel rerun when AutoCAD is busy (long job / package /
+    // preflight / restore / another rerun) instead of answering 409. The page only
+    // mirrors that state: positions, waiting time, which command is running and
+    // the head's cancel button. An older host has no `commands` field and the queue
+    // UI stays hidden (the old "disabled while busy" behaviour is kept there).
+    function commandQueueState(data) {
+      const slice = data && typeof data.commands === 'object' && !Array.isArray(data.commands) ? data.commands : null
+      if (!slice) return null
+      const pending = Array.isArray(slice.pending)
+        ? slice.pending.filter(item => item && typeof item.id === 'string' && item.id)
+        : []
+      const running = slice.running && typeof slice.running === 'object' && !Array.isArray(slice.running)
+        ? slice.running
+        : null
+      const last = slice.last && typeof slice.last === 'object' && !Array.isArray(slice.last) ? slice.last : null
+      const lastFailure = slice.lastFailure && typeof slice.lastFailure === 'object' && !Array.isArray(slice.lastFailure)
+        ? slice.lastFailure
+        : null
+      return {
+        available: slice.available === true,
+        disabledReason: typeof slice.disabledReason === 'string' ? slice.disabledReason : '',
+        cancelEndpoint: typeof slice.cancelEndpoint === 'string' && slice.cancelEndpoint
+          ? slice.cancelEndpoint
+          : COMMAND_QUEUE_CANCEL_ENDPOINT,
+        limit: Number.isFinite(Number(slice.limit)) && Number(slice.limit) > 0 ? Math.floor(Number(slice.limit)) : 20,
+        pending,
+        count: pending.length,
+        running,
+        last,
+        lastFailure,
+        // The host only publishes a running entry while the command actually runs;
+        // `activeJob` (a long job progress card) is rendered separately.
+        busy: Boolean(running) || pending.length > 0,
+      }
+    }
+
+    /** "12 秒" / "1 分 20 秒" for queue waiting/elapsed time. */
+    function formatWait(ms) {
+      const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+      if (total < 60) return `${total} 秒`
+      const minutes = Math.floor(total / 60)
+      if (minutes < 60) return `${minutes} 分 ${total % 60} 秒`
+      return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+    }
+
+    // A queued command has no HTTP response of its own, so a failure is surfaced by
+    // polling `commands.last`. Two things must not be lost (review M1):
+    //   1) a page that was refreshed/opened after the failure still needs to see it
+    //      → the queue section renders the recent failed `last` as a persistent row;
+    //   2) the transient toast must fire once per NEW outcome, never on the first
+    //      payload, never for an inline rerun (that one already got its POST reply).
+    const QUEUE_FAILURE_NOTICE_TTL_MS = 5 * 60 * 1000
+
+    /** The last queued command that failed, when it is recent enough to show. */
+    function queueLastFailure(last, now = Date.now()) {
+      if (!last || typeof last !== 'object' || Array.isArray(last)) return null
+      if (last.ok !== false || last.queued !== true) return null
+      const at = Date.parse(typeof last.at === 'string' ? last.at : '')
+      if (!Number.isFinite(at) || now - at > QUEUE_FAILURE_NOTICE_TTL_MS) return null
+      return last
+    }
+
+    /**
+     * Decide whether a poll should raise the "队列命令失败" notice.
+     * `previous` is the {id, at} seen by an earlier poll (null on the first payload);
+     * returns {seen, notice} so the caller only keeps ref state and sets a notice.
+     */
+    function nextQueueNotice(previous, last) {
+      if (!last || typeof last !== 'object' || Array.isArray(last)) return { seen: null, notice: '' }
+      const seen = {
+        id: typeof last.id === 'string' ? last.id : '',
+        at: typeof last.at === 'string' ? last.at : '',
+      }
+      const changed = Boolean(previous) && (previous.id !== seen.id || previous.at !== seen.at)
+      if (!changed || last.ok !== false || last.queued !== true) return { seen, notice: '' }
+      const label = [last.tool, last.summary]
+        .filter(item => typeof item === 'string' && item.trim())
+        .join(' · ')
+      const error = typeof last.error === 'string' && last.error.trim() ? last.error.trim() : '未知错误'
+      return { seen, notice: `⚠ 队列命令失败：${label || '重跑'} — ${error}` }
+    }
+
+    /** operationId → queue position (0 = running) so a row can show "已排队（第 N 位）". */
+    function queueOperationMap(queue) {
+      const map = new Map()
+      if (!queue || queue.available !== true) return map
+      for (const item of queue.pending) {
+        if (item && typeof item.operationId === 'string' && item.operationId) {
+          map.set(item.operationId, Number(item.position) > 0 ? Number(item.position) : 0)
+        }
+      }
+      const runningId = queue.running && typeof queue.running.operationId === 'string' ? queue.running.operationId : ''
+      if (runningId) map.set(runningId, 0)
+      return map
+    }
+
+    /**
+     * Ask the host to cancel the head of the command queue. The host enforces
+     * "head only" (409 `QUEUE_HEAD_ONLY`); the page merely disables the other rows.
+     */
+    async function requestQueueCancel(endpoint, commandId) {
+      const url = typeof endpoint === 'string' && endpoint ? endpoint : COMMAND_QUEUE_CANCEL_ENDPOINT
+      const id = typeof commandId === 'string' ? commandId.trim() : ''
+      if (!id) throw new Error('commandId 不能为空')
+      const response = await panelFetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commandId: id }),
+      })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        const reason = panelHttpError(response, payload,
+          response.status === 404 ? '当前插件版本不支持取消排队命令' : undefined)
+        throw new Error(reason)
+      }
+      return payload ?? { ok: true }
     }
 
     // Resource URLs go through `withPanelToken`: <img src> and download links
@@ -1159,9 +1304,15 @@ window.__ModuleLoader__.load({
       const [cancellingJobId, setCancellingJobId] = React.useState(null)
       const [exporting, setExporting] = React.useState(false)
       const [diagnosing, setDiagnosing] = React.useState(false)
-      // The id of the operation whose rerun request is in flight (null when
-      // idle); one at a time, so every rerun control can be disabled.
-      const [rerunning, setRerunning] = React.useState(null)
+      // C1: operation ids whose rerun POST is in flight. The list (not one id)
+      // matters: while an inline rerun runs for minutes a second click must still
+      // be sent so the host can queue it instead of answering 409.
+      const [rerunPendingIds, setRerunPendingIds] = React.useState([])
+      // Queue command id whose cancel POST is in flight (one at a time).
+      const [cancellingCommand, setCancellingCommand] = React.useState(null)
+      // Last queue outcome seen by a poll: used to surface a FAILED queued command
+      // (the page never gets an HTTP response for commands it queued earlier).
+      const lastCommandSeen = React.useRef(null)
       // Task name whose delete request is in flight, or null.
       const [deletingTask, setDeletingTask] = React.useState(null)
       // A1 snapshot rollback: the snapshot id being previewed/restored and the
@@ -1197,10 +1348,12 @@ window.__ModuleLoader__.load({
       // with a network workspace could otherwise leave many fetches in flight
       // and starve the same-origin connection pool used by previews/downloads.
       const loadInFlight = React.useRef(false)
-      // State alone cannot stop two clicks dispatched before the next render;
-      // the ref makes the "only one rerun at a time" rule hold within a tick.
-      const rerunBusy = React.useRef(false)
+      // State alone cannot stop two clicks dispatched before the next render; the
+      // ref holds the operation ids with a rerun POST in flight (C1: several may
+      // overlap because a busy one returns "queued" instead of running inline).
+      const rerunInFlight = React.useRef(new Set())
       const taskDeleteBusy = React.useRef(false)
+      const queueCancelBusy = React.useRef(false)
       // One snapshot rollback at a time. The host enforces this too (409), but a
       // double click before the next render must not fire two confirm requests.
       const snapshotRestoreBusy = React.useRef(false)
@@ -1221,6 +1374,12 @@ window.__ModuleLoader__.load({
       // The cancel button is pending only while the cancellation belongs to the
       // job the host is currently reporting; a new job re-enables it immediately.
       const cancelPending = cancellingJobId !== null && cancellingJobId === activeJobId
+      // C1: queue snapshot + the "fast poll" condition. A pending/running queued
+      // command needs the 1 s cadence so positions, elapsed and the next start are
+      // visible; the block disappears as soon as the queue drains.
+      const commandQueue = commandQueueState(data)
+      const queuePendingCount = commandQueue?.count ?? 0
+      const queueActive = queuePendingCount > 0 || Boolean(commandQueue?.running)
       // A3: 预演模式 slice. `dryRunFromHost` is what the host reports; the
       // optimistic value only bridges the gap until the next poll.
       const dryRunSlice = dryRunBarState(data)
@@ -1267,6 +1426,16 @@ window.__ModuleLoader__.load({
               return current
             })
           } catch { /* the error is advisory only */ }
+          // C1: a queued command finishes without an HTTP response on this page.
+          // Compare the host's `commands.last` across polls and surface failures
+          // only (a success already shows up as a new timeline row). The pure
+          // decision lives in nextQueueNotice() so the offline suite can cover the
+          // "first payload / same outcome / inline rerun" cases.
+          try {
+            const result = nextQueueNotice(lastCommandSeen.current, payload?.commands?.lastFailure ?? payload?.commands?.last)
+            lastCommandSeen.current = result.seen
+            if (result.notice) setNotice(result.notice)
+          } catch { /* the notice is advisory only */ }
           if (isManual) {
             setFlash(true)
             if (flashTimer.current) window.clearTimeout(flashTimer.current)
@@ -1297,6 +1466,8 @@ window.__ModuleLoader__.load({
       // same job id leaves this effect (and the running timer) untouched.
       // B2: a preflight run has no `activeJob`, but its progress line needs the
       // same 1 s cadence while the POST is still open.
+      // C1: queued commands also need the fast cadence (positions/waiting time
+      // move as soon as each one starts).
       const preflightRunning = preflighting || data?.preflight?.busy === true
       React.useEffect(() => {
         const timer = setInterval(() => {
@@ -1307,9 +1478,9 @@ window.__ModuleLoader__.load({
             if (document.visibilityState === 'hidden') return
           } catch { /* document may be unavailable in a test harness */ }
           load(false)
-        }, activeJobId || preflightRunning ? 1000 : 5000)
+        }, activeJobId || preflightRunning || queueActive ? 1000 : 5000)
         return () => clearInterval(timer)
-      }, [load, activeJobId, preflightRunning])
+      }, [load, activeJobId, preflightRunning, queueActive])
 
       // A pending cancel only applies to the job it was sent for: once the host
       // stops reporting that job, drop a "cancel requested" banner that would
@@ -1430,6 +1601,10 @@ window.__ModuleLoader__.load({
       // replayed (`rerunable`) and what a rerun means for each tool. Accepts
       // both a timeline operation (`id`) and a task-command entry
       // (`operationId`) so chips and rows share one callback.
+      //
+      // C1: the host answers `{queued:true}` when AutoCAD is busy. That is a
+      // success for the page, not a failure, and several requests may overlap:
+      // the guard below is per operation id, not a single global "one rerun".
       const rerunOperation = React.useCallback(async (operation) => {
         const operationId = typeof operation?.operationId === 'string' && operation.operationId
           ? operation.operationId
@@ -1443,7 +1618,7 @@ window.__ModuleLoader__.load({
           setNotice('重跑失败：当前插件版本不支持重跑')
           return
         }
-        if (rerunBusy.current) return
+        if (rerunInFlight.current.has(operationId)) return
         // A delete in flight removes the task records and its output folder;
         // rerunning into that state would rewrite a folder that is being
         // deleted. The host also rejects this, but the panel should not offer
@@ -1452,16 +1627,21 @@ window.__ModuleLoader__.load({
           setNotice('正在删除任务，等删除完成后再重跑')
           return
         }
-        if (snapshotRestoreBusy.current) {
-          setNotice('正在处理快照请求（预演/回滚），等它完成后再重跑')
-          return
+        const queueEnabled = commandQueueState(data)?.available === true
+        if (!queueEnabled) {
+          // Older host / queue switched off: keep the old click guards so the
+          // button explains why instead of failing with a bare 409.
+          if (snapshotRestoreBusy.current) {
+            setNotice('正在处理快照请求（预演/回滚），等它完成后再重跑')
+            return
+          }
+          if (packaging) {
+            setNotice('正在打包当前任务，等它完成后再重跑')
+            return
+          }
         }
-        if (packaging) {
-          setNotice('正在打包当前任务，等它完成后再重跑')
-          return
-        }
-        rerunBusy.current = true
-        setRerunning(operationId)
+        rerunInFlight.current.add(operationId)
+        setRerunPendingIds(current => (current.includes(operationId) ? current : [...current, operationId]))
         try {
           const response = await panelFetch(endpoint, {
             method: 'POST',
@@ -1472,6 +1652,14 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json().catch(() => null)
           if (!response.ok || payload?.ok === false) {
+            // The host refuses to enqueue the same operation twice (double click /
+            // second tab): that is not a failure the user must retry, so say what
+            // happened instead of "重跑失败" (review M3).
+            if (payload?.code === 'QUEUE_DUPLICATE') {
+              setNotice(`这条命令已在队列中，未重复排队：${panelHttpError(response, payload)}`)
+              load(true)
+              return
+            }
             const reason = panelHttpError(response, payload,
               response.status === 404 ? '当前插件版本不支持重跑' : undefined)
             throw new Error(reason)
@@ -1479,19 +1667,52 @@ window.__ModuleLoader__.load({
           const summary = typeof payload?.summary === 'string' && payload.summary.trim()
             ? payload.summary.trim()
             : (typeof operation?.summary === 'string' ? operation.summary : '')
-          setNotice(summary ? `已重跑：${summary}` : '已重跑')
-          // Refresh so the new operation and its plots show up in the lists;
-          // the refresh result is what the notice refers to.
+          if (payload?.queued === true) {
+            // C1: the command waits for the busy AutoCAD. The host sends a noun
+            // phrase as the wait reason ("有长任务进行中"), never the old action
+            // text that told the user to retry a rerun that is already queued.
+            const position = Number(payload?.command?.position)
+            const waitingFor = typeof payload?.command?.waitingFor === 'string' ? payload.command.waitingFor.trim() : ''
+            const positionText = Number.isFinite(position) && position > 0 ? `（第 ${position} 位）` : ''
+            setNotice(`已加入命令队列${positionText}${waitingFor ? `，等待原因：${waitingFor}` : ''}`)
+          } else {
+            setNotice(summary ? `已重跑：${summary}` : '已重跑')
+          }
+          // Refresh so the new operation (or the queued entry) shows up in the
+          // lists; the refresh result is what the notice refers to.
           load(true)
         } catch (rerunError) {
           setNotice(`重跑失败：${rerunError?.message || '无法连接插件面板接口'}`)
         } finally {
           // Always re-arm the controls, including on network failure, so the
           // user can retry instead of being left with a dead button.
-          rerunBusy.current = false
-          setRerunning(null)
+          rerunInFlight.current.delete(operationId)
+          setRerunPendingIds(current => current.filter(id => id !== operationId))
         }
       }, [data, load, packaging])
+
+      // C1: cancel the head of the command queue. The host refuses non-head ids
+      // with `QUEUE_HEAD_ONLY`; the queue rows disable them anyway.
+      const cancelQueuedCommand = React.useCallback(async (command) => {
+        const commandId = typeof command?.id === 'string' ? command.id : ''
+        if (!commandId || queueCancelBusy.current) return null
+        const endpoint = commandQueueState(data)?.cancelEndpoint || COMMAND_QUEUE_CANCEL_ENDPOINT
+        queueCancelBusy.current = true
+        setCancellingCommand(commandId)
+        try {
+          await requestQueueCancel(endpoint, commandId)
+          const label = [command?.tool, command?.summary].filter(item => typeof item === 'string' && item.trim()).join(' · ')
+          setNotice(`已取消排队命令：${label || commandId}`)
+          load(true)
+          return true
+        } catch (error) {
+          setNotice(`取消排队命令失败：${error?.message || '无法连接插件面板接口'}`)
+          return null
+        } finally {
+          queueCancelBusy.current = false
+          setCancellingCommand(null)
+        }
+      }, [data, load])
 
       // Delete a task from the panel history. `deleteFiles` also removes the
       // task folder under CAD输出/<task>; the host enforces the path boundary.
@@ -1506,7 +1727,7 @@ window.__ModuleLoader__.load({
         // cad_package phase, which has no activeJob) would remove the output
         // folder the rerun is still writing to. Keep deletion and rerun
         // mutually exclusive in the panel.
-        if (rerunBusy.current) {
+        if (rerunInFlight.current.size > 0) {
           setNotice('有重跑请求进行中，等它完成后再删除任务')
           return null
         }
@@ -1546,7 +1767,9 @@ window.__ModuleLoader__.load({
           }
           const removed = Number(payload?.removedOperations) || 0
           const removedPlots = Number(payload?.removedPlots) || 0
+          const queueCleared = Number(payload?.queueCleared) || 0
           const plotsText = removedPlots > 0 ? `、${removedPlots} 条出图记录` : ''
+          const queueText = queueCleared > 0 ? `，清空 ${queueCleared} 条排队命令` : ''
           // The host returns ok:true even when the output folder is already gone
           // or the workspace "current task" marker could not be cleared; the
           // reasons are in payload.warnings. Never show a plain success banner
@@ -1562,7 +1785,7 @@ window.__ModuleLoader__.load({
             ? '；原因：输出目录不存在（没有文件需要删除）'
             : ''
           const warningText = warnings.length > 0 ? `；宿主提醒：${warnings.join('；')}` : ''
-          setNotice(`${warnings.length > 0 || filesKept ? '⚠ ' : ''}已删除任务「${task}」（移除 ${removed} 条调用记录${plotsText}）${filesText}${filesReason}${warningText}`)
+          setNotice(`${warnings.length > 0 || filesKept ? '⚠ ' : ''}已删除任务「${task}」（移除 ${removed} 条调用记录${plotsText}${queueText}）${filesText}${filesReason}${warningText}`)
           load(true)
           return payload
         } catch (deleteError) {
@@ -1589,7 +1812,7 @@ window.__ModuleLoader__.load({
           setNotice('正在删除任务，等删除完成后再回滚快照')
           return null
         }
-        if (rerunBusy.current) {
+        if (rerunInFlight.current.size > 0) {
           setNotice('有重跑请求进行中，等它完成后再回滚快照')
           return null
         }
@@ -1735,7 +1958,7 @@ window.__ModuleLoader__.load({
           activeJob: Boolean(data?.activeJob),
           toolActive: data?.snapshots?.toolActive === true,
           deletingTask: Boolean(deletingTask) || taskDeleteBusy.current,
-          rerunning: Boolean(rerunning) || rerunBusy.current,
+          rerunning: rerunPendingIds.length > 0,
           restoringSnapshot: Boolean(restoringSnapshot) || snapshotRestoreBusy.current,
           reloading: Boolean(reloading),
           preflighting: preflighting === true || preflightBusyRef.current,
@@ -1766,7 +1989,7 @@ window.__ModuleLoader__.load({
           packageBusyRef.current = false
           setPackaging(false)
         }
-      }, [data, load, deletingTask, rerunning, restoringSnapshot, reloading])
+      }, [data, load, deletingTask, rerunPendingIds, restoringSnapshot, reloading])
 
       // B2: run the 交付体检 checklist. The page sends only the task + workspace
       // token it is showing; the host resolves the drawing (active document) and
@@ -1778,7 +2001,7 @@ window.__ModuleLoader__.load({
           toolActive: data?.snapshots?.toolActive === true,
           packaging: packaging === true || packageBusyRef.current,
           deletingTask: Boolean(deletingTask) || taskDeleteBusy.current,
-          rerunning: Boolean(rerunning) || rerunBusy.current,
+          rerunning: rerunPendingIds.length > 0,
           restoringSnapshot: Boolean(restoringSnapshot) || snapshotRestoreBusy.current,
           reloading: Boolean(reloading),
         })
@@ -1811,7 +2034,7 @@ window.__ModuleLoader__.load({
           preflightBusyRef.current = false
           setPreflighting(false)
         }
-      }, [data, load, packaging, deletingTask, rerunning, restoringSnapshot, reloading])
+      }, [data, load, packaging, deletingTask, rerunPendingIds, restoringSnapshot, reloading])
 
       // B2: the "让 AI 修" button copies the host's ready-made prompt. The panel
       // deliberately has no AI dialog (it would fight the conversation for
@@ -1903,7 +2126,20 @@ window.__ModuleLoader__.load({
         confirmTimer.current = window.setTimeout(() => setConfirming(false), 5000)
       }, [confirming, reloadPlugin])
 
-      return { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling: cancelPending, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt }
+      return {
+        data, error, loading, manual, refreshedAt, flash, reloading, confirming,
+        cancelling: cancelPending,
+        exporting, diagnosing,
+        // C1: operation ids with a rerun request in flight (a list: several may
+        // overlap because a busy rerun returns "queued" at once).
+        rerunning: rerunPendingIds,
+        cancellingCommand,
+        deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError,
+        packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun,
+        notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics,
+        rerunOperation, cancelQueuedCommand, deleteTask, restoreSnapshot, probeDeliverable,
+        packageTask, runPreflight, copyPreflightPrompt,
+      }
     }
 
     function RefreshIcon({ spinning }) {
@@ -2048,6 +2284,88 @@ window.__ModuleLoader__.load({
         h('div', { className: 'cadp-job-meta' },
           detail ? h('span', { className: 'cadp-job-detail', title: detail }, detail) : null,
           metaItems))
+    }
+
+    // C1: the panel command queue. Renders only while the host reports a running
+    // queued command or pending ones — a busy rerun lands here instead of failing
+    // with 409. `showRunning` is false while an `activeJob` progress card already
+    // describes the running command (a batch-plot rerun), so the same work is not
+    // drawn twice. Only the head (position 1) gets an enabled cancel button; the
+    // host refuses anything else with `QUEUE_HEAD_ONLY`.
+    function CommandQueueSection({ commands, cancelling, showRunning, onCancel }) {
+      const queue = commandQueueState({ commands })
+      if (!queue || !queue.available) return null
+      const running = queue.running && showRunning !== false ? queue.running : null
+      const pending = queue.pending
+      // A failed queued command stays visible for a few minutes even after the queue
+      // drained, so a page refresh does not hide what just went wrong (review M1).
+      const recentFailure = queueLastFailure(queue.lastFailure ?? queue.last)
+      if (!running && pending.length === 0 && !recentFailure) return null
+      const rows = []
+      if (running) {
+        rows.push(h('div', {
+          key: `run:${running.id}`,
+          className: 'cadp-queue-row cadp-queue-row-run',
+          title: running.queued === true
+            ? `正在执行队列里的重跑：${running.tool}${running.summary ? ` · ${running.summary}` : ''}`
+            : `正在执行一条当场发起的重跑（不在队列里）：${running.tool}${running.summary ? ` · ${running.summary}` : ''}`,
+        },
+        h('span', { className: 'cadp-queue-pos cadp-queue-pos-run' }, '执行中'),
+        h('span', { className: 'cadp-queue-tool' }, running.tool),
+        h('span', { className: 'cadp-queue-summary', title: running.summary ?? '' }, String(running.summary ?? '')),
+        running.task ? h('span', { className: 'cadp-queue-task', title: `任务：${running.task}` }, running.task) : null,
+        h('span', { className: 'cadp-queue-wait' }, `已用 ${formatWait(running.elapsedMs)}`)))
+      }
+      pending.forEach((item, index) => {
+        // A malformed entry without `position` still gets a stable 1-based number.
+        const position = Number(item.position) > 0 ? Number(item.position) : index + 1
+        const head = index === 0
+        const cancellingThis = cancelling === item.id
+        rows.push(h('div', { key: item.id, className: 'cadp-queue-row' },
+          h('span', { className: 'cadp-queue-pos cadp-queue-pos-num' }, `#${position}`),
+          h('span', { className: 'cadp-queue-tool' }, item.tool),
+          h('span', { className: 'cadp-queue-summary', title: typeof item.summary === 'string' ? item.summary : '' }, String(item.summary ?? '')),
+          item.task ? h('span', { className: 'cadp-queue-task', title: `任务：${item.task}` }, item.task) : null,
+          h('span', { className: 'cadp-queue-wait' }, `等待 ${formatWait(item.waitMs)}`),
+          h('button', {
+            type: 'button',
+            className: 'cadp-btn cadp-queue-cancel',
+            onClick: () => onCancel(item),
+            disabled: !head || cancellingThis || Boolean(cancelling),
+            title: head
+              ? '取消这条排队命令（不影响后面的命令）'
+              : '只有队首（第 1 位）可以取消；等它前面的命令执行完或先取消队首',
+            'aria-label': head ? `取消排队命令 ${item.tool}` : `第 ${position} 位排队命令不可取消（只能取消队首）`,
+            'aria-busy': cancellingThis ? 'true' : undefined,
+          }, cancellingThis ? '取消中…' : '取消')))
+      })
+      if (recentFailure) {
+        const label = [recentFailure.tool, recentFailure.summary]
+          .filter(item => typeof item === 'string' && item.trim())
+          .join(' · ')
+        rows.push(h('div', {
+          key: `failed:${recentFailure.id}`,
+          className: 'cadp-queue-row cadp-queue-row-failed',
+          role: 'alert',
+          title: '最近一次排队命令执行失败；完整记录在操作时间线里',
+        },
+        h('span', { className: 'cadp-queue-pos cadp-queue-pos-fail' }, '失败'),
+        h('span', { className: 'cadp-queue-tool' }, String(recentFailure.tool ?? '')),
+        h('span', { className: 'cadp-queue-summary', title: typeof recentFailure.summary === 'string' ? recentFailure.summary : '' }, String(recentFailure.summary ?? '')),
+        h('span', { className: 'cadp-queue-error' }, String(recentFailure.error ?? '未知错误'))))
+      }
+      const countText = pending.length > 0
+        ? `${pending.length} 条等待 · 最多 ${queue.limit}`
+        : (running ? '执行中' : '最近一次排队失败')
+      return h('section', { className: 'cadp-section cadp-queue', 'aria-label': '命令队列' },
+        h('div', { className: 'cadp-section-head' },
+          h('h2', { className: 'cadp-h2' }, '命令队列'),
+          // The count changes as commands start/finish; announce it for screen
+          // readers instead of leaving a silently mutating number.
+          h('span', { className: 'cadp-count', 'aria-live': 'polite' }, countText)),
+        rows,
+        h('div', { className: 'cadp-queue-note' },
+          'AutoCAD 忙时重跑自动排队，按位次依次执行；只有队首可以取消。正在跑的长任务请用上方进度卡片取消。'))
     }
 
     // Newer hosts explain why the background thumbnail generation keeps failing
@@ -2385,18 +2703,24 @@ window.__ModuleLoader__.load({
     // A row stays presentational: the rerun callback is passed down from
     // CadPanel, and the button exists only when the host marks the operation
     // replayable and advertises a rerun endpoint. `lockReason` disables every
-    // rerun button while a long job runs (or a task delete is in flight): the
-    // host answers 409 in that case, and guide.md promises the button is
-    // disabled rather than failing with "重跑失败".
-    function TimelineRow({ operation, rerunning, lockReason, onRerun }) {
+    // rerun button while the host would refuse it (older host or the queue kill
+    // switch); with the queue available the button stays clickable and the host
+    // answers "queued" instead of 409.
+    function TimelineRow({ operation, rerunning, lockReason, queuedPosition, onRerun }) {
       const status = operation.ok ? '成功' : '失败'
       const canRerun = operation.rerunable === true && typeof onRerun === 'function'
-      const isRerunning = canRerun && rerunning === operation.id
-      const busy = Boolean(rerunning)
-      const blocked = busy || Boolean(lockReason)
+      // `rerunning` is a list of operation ids (C1: several requests may overlap).
+      const rerunningIds = Array.isArray(rerunning) ? rerunning : []
+      const isRerunning = canRerun && rerunningIds.includes(operation.id)
+      // Already waiting in the host queue (or running from it): never offer a second
+      // enqueue; the cell shows where this replay sits (review M3).
+      const queuedAt = Number.isFinite(Number(queuedPosition)) ? Number(queuedPosition) : null
+      const isQueued = queuedAt !== null
+      const blocked = Boolean(lockReason) || isRerunning || isQueued
       const rerunTitle = isRerunning
         ? '正在重跑…'
-        : busy ? '已有重跑请求进行中'
+        : isQueued
+          ? (queuedAt === 0 ? '这条命令已在队列里执行' : `已排队（第 ${queuedAt} 位），等前面的命令执行完`)
           : lockReason || '用上次记录的参数重跑'
       // A2: what the call changed ("图元 ↓2"), kept before the free-text summary
       // so a long summary can never truncate the numbers away.
@@ -2419,6 +2743,10 @@ window.__ModuleLoader__.load({
             className: 'cadp-row-dryrun',
             title: '这次调用只预演、没有落盘（显式 dryRun 或面板的「预演模式」）',
           }, '预演') : null,
+          isQueued ? h('span', {
+            className: 'cadp-row-queue',
+            title: queuedAt === 0 ? '这条命令正在队列里执行' : `等待位次：第 ${queuedAt} 位`,
+          }, queuedAt === 0 ? '队列执行中' : `已排队 #${queuedAt}`) : null,
           chips.map(chip => h('span', {
             key: chip.key,
             className: chip.zero ? 'cadp-delta cadp-delta-zero' : 'cadp-delta',
@@ -2436,7 +2764,11 @@ window.__ModuleLoader__.load({
             onClick: () => onRerun(operation),
             disabled: blocked,
             title: rerunTitle,
-            'aria-label': isRerunning ? `正在重跑 ${operation.tool}` : `重跑 ${operation.tool}，用上次记录的参数`,
+            'aria-label': isRerunning
+              ? `正在重跑 ${operation.tool}`
+              : isQueued
+                ? `已排队 ${operation.tool}，不会重复入队`
+                : `重跑 ${operation.tool}，用上次记录的参数`,
             'aria-busy': isRerunning ? 'true' : undefined,
           }, isRerunning
             ? h(RefreshIcon, { spinning: true })
@@ -3274,7 +3606,23 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, cancellingCommand, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, cancelQueuedCommand, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
+      // C1: the hook returns a list of operation ids with a rerun request in
+      // flight; a single boolean is all the lock predicates need.
+      const rerunPendingIds = Array.isArray(rerunning) ? rerunning : []
+      const rerunPendingCount = rerunPendingIds.length
+      // The queue slice drives both the queue section and the rerun button
+      // behaviour: an older host (or the env kill switch) has no usable queue and
+      // keeps the old "disabled while busy" UI.
+      const commandQueue = commandQueueState(data)
+      const queueEnabled = commandQueue?.available === true
+      const queuePendingCount = commandQueue?.count ?? 0
+      const queueRunning = Boolean(commandQueue?.running)
+      // `commands.running` also covers an INLINE rerun (it is not in the queue), so
+      // button titles must not claim the queue is running in that case (review Low-3).
+      const queueRunningQueued = queueEnabled && commandQueue?.running?.queued === true
+      // operationId → position (0 = running) for the "已排队（第 N 位）" annotation.
+      const queuedOperations = React.useMemo(() => queueOperationMap(commandQueue), [data])
       const [preview, setPreview] = React.useState(null)
       const [taskFilter, setTaskFilter] = React.useState(TASK_FILTER_ALL)
       // Text filter of the 最近出图 section (empty = no filter). It composes with
@@ -3331,7 +3679,7 @@ window.__ModuleLoader__.load({
         activeJob: Boolean(data?.activeJob),
         toolActive: data?.snapshots?.toolActive === true,
         deletingTask: Boolean(deletingTask),
-        rerunning: Boolean(rerunning),
+        rerunning: rerunPendingCount > 0,
         restoringSnapshot: Boolean(restoringSnapshot),
         reloading: Boolean(reloading),
         preflighting: preflighting === true,
@@ -3342,7 +3690,7 @@ window.__ModuleLoader__.load({
         toolActive: data?.snapshots?.toolActive === true,
         packaging: packaging === true,
         deletingTask: Boolean(deletingTask),
-        rerunning: Boolean(rerunning),
+        rerunning: rerunPendingCount > 0,
         restoringSnapshot: Boolean(restoringSnapshot),
         reloading: Boolean(reloading),
       })
@@ -3391,21 +3739,27 @@ window.__ModuleLoader__.load({
         if (!Array.isArray(list)) return []
         return list.filter(command => command && typeof command.operationId === 'string' && command.operationId)
       }, [canRerun, taskCommands, taskFilter])
-      // Chips and row buttons are disabled while a long job runs: a rerun queues
-      // another worker call, and stacking it behind a batch would only fight for
-      // AutoCAD. A task delete, a snapshot restore or a one-click package in flight
-      // also blocks reruns (and vice versa in usePanelData): those write the same
-      // files/folders.
-      const commandsLocked = Boolean(data?.activeJob) || packaging || preflightBusy
-      const rerunBusy = Boolean(rerunning)
+      // C1 changed the rule: with the command queue available, a long job / package
+      // / preflight no longer disables the rerun buttons — clicking one queues it
+      // and the panel shows the waiting position. Only an older host (or
+      // DSH_AUTO_CAD_NO_PANEL_QUEUE=1) keeps the old "disabled while busy" behaviour,
+      // so the button never lies about what the host will do.
+      const legacyCommandsLocked = !queueEnabled && (Boolean(data?.activeJob) || packaging || preflightBusy)
+      const commandsLocked = legacyCommandsLocked
       const restoreInFlight = Boolean(restoringSnapshot)
       const snapshotBusyLabel = restoreInFlight
         ? (restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照')
         : ''
+      // Legacy mode (queue unavailable) disables every rerun while another rerun
+      // request is in flight — exactly v0.42.0's behaviour. With the queue the
+      // other requests must stay clickable so they can be queued.
+      const legacyRerunLock = !queueEnabled && rerunPendingCount > 0
       const timelineLockReason = commandsLocked
         ? (packaging ? '正在打包当前任务，暂不能重跑' : preflightBusy ? '正在做交付体检，暂不能重跑' : '有长任务进行中，暂不能重跑')
         : deletingTask ? '正在删除任务，暂不能重跑'
-          : restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑` : ''
+          : legacyRerunLock ? '有重跑请求进行中，暂不能重跑'
+            : !queueEnabled && restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑`
+              : ''
       const plotGroups = React.useMemo(() => {
         const groups = []
         const byTask = new Map()
@@ -3452,14 +3806,24 @@ window.__ModuleLoader__.load({
       }, [confirmDeleteTask, taskFilter, tasks])
       const selectedTask = taskFilter !== TASK_FILTER_ALL && tasks.includes(taskFilter) ? taskFilter : null
       // Deleting is a destructive, irreversible operation on the output folder;
-      // it must not race a long job, a rerun, a snapshot restore, a package run or
-      // another delete request.
-      const deleteDisabled = Boolean(data?.activeJob) || packaging || preflightBusy || Boolean(deletingTask) || Boolean(rerunning) || Boolean(restoringSnapshot)
+      // it must not race a long job, a running command, a rerun request, a snapshot
+      // restore, a package run or another delete request. Pending (not yet started)
+      // queue commands do NOT block a delete: the host drops that task's entries.
+      const deleteDisabled = Boolean(data?.activeJob) || packaging || preflightBusy || (queueEnabled && queueRunning)
+        || Boolean(deletingTask) || rerunPendingCount > 0 || Boolean(restoringSnapshot)
+      // A task delete is refused by the host while a command is running; the title
+      // must say which condition is blocking instead of a generic "暂不能删除".
+      const queueRunningTitle = queueEnabled && queueRunning && !commandsLocked
+        ? (queueRunningQueued
+          ? '有排队命令正在执行，等它结束后再删除任务'
+          : '有重跑正在执行，等它结束后再删除任务')
+        : ''
       const deleteTitle = commandsLocked
         ? (packaging ? '正在打包当前任务，暂不能删除任务' : preflightBusy ? '正在做交付体检，暂不能删除任务' : '有长任务进行中，暂不能删除任务')
-        : rerunning ? '有重跑请求进行中，暂不能删除任务'
-          : restoringSnapshot ? `${restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照'}，暂不能删除任务`
-            : `删除任务「${selectedTask ?? ''}」（会先二次确认）`
+        : queueRunningTitle
+          || (rerunPendingCount > 0 ? '有重跑请求进行中，暂不能删除任务'
+            : restoringSnapshot ? `${restorePhase === 'preview' ? '正在预演快照' : '正在回滚快照'}，暂不能删除任务`
+              : `删除任务「${selectedTask ?? ''}」（会先二次确认；该任务排队中的命令会一并清空）`)
       // A1: 回滚 only asks the host for a dry-run plan (and a planToken); 确认回滚
       // is the only call that touches files and it must carry that token. Both go
       // through the hook so the in-flight/notice/reload behaviour matches delete
@@ -3569,19 +3933,40 @@ window.__ModuleLoader__.load({
                   // A reload disposes the plugin and stops the worker; while a
                   // snapshot rollback is closing/reopening a drawing that could
                   // leave the file half-written, so it is disabled here too (the
-                  // host also refuses with 409).
-                  disabled: reloading || Boolean(restoringSnapshot) || packaging || preflightBusy,
+                  // host also refuses with 409). C1: the host refuses while queued
+                  // commands are pending/running (a reload would drop the queue), so
+                  // the button is disabled for those states as well.
+                  disabled: reloading || Boolean(restoringSnapshot) || packaging || preflightBusy
+                    || (queueEnabled && (queueRunning || queuePendingCount > 0))
+                    || (!queueEnabled && rerunPendingCount > 0),
                   title: confirming
-                    ? '会先检查：有长任务/工具正在执行、回滚快照或打包任务时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
+                    ? '会先检查：有长任务/工具正在执行、队列里还有待执行命令、回滚快照或打包任务时拒绝（409）；空闲时会短暂停用插件并中断正在执行的 CAD 调用，再点一次确认'
                     : packaging
                       ? '正在打包当前任务，等它完成后再重载插件'
                       : restoringSnapshot
                         ? `${snapshotBusyLabel}，等它完成后再重载插件`
-                        : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
+                        : queueEnabled && queueRunningQueued
+                          ? '命令队列里有一条命令正在执行，等它结束后再重载插件'
+                          : queueEnabled && queueRunning
+                            ? '有重跑正在执行，等它完成后再重载插件'
+                            : queueEnabled && queuePendingCount > 0
+                              ? `命令队列里还有 ${queuePendingCount} 条待执行命令；等它们执行完或先取消队首后再重载插件`
+                              : !queueEnabled && rerunPendingCount > 0
+                                ? '有重跑请求进行中，等它完成后再重载插件'
+                                : '停用并重新启用 dsh-auto-cad，然后刷新页面（有 CAD 操作在执行时会拒绝）',
                 }, h(ReloadIcon, { spinning: reloading }), h('span', null, reloading ? '重载中…' : confirming ? '确认重载？' : '重载插件')))),
             h(DryRunBar, { dryRun, pending: dryRunPending, error: dryRunError, onToggle: toggleDryRun }),
             h(HealthBar, { health: data?.health }),
             h(ActiveJobCard, { job: data?.activeJob, cancelling, onCancel: cancelJob }),
+            // C1: the command queue sits directly under the long-job card. The
+            // running row is hidden when the long-job card already describes it
+            // (batch-plot rerun) so the same work is not shown twice.
+            h(CommandQueueSection, {
+              commands: data?.commands,
+              cancelling: cancellingCommand,
+              showRunning: !data?.activeJob,
+              onCancel: cancelQueuedCommand,
+            }),
             notice ? h('div', {
               className: noticeIsWarning ? 'cadp-banner cadp-banner-warn' : 'cadp-banner',
               role: 'status',
@@ -3630,7 +4015,7 @@ window.__ModuleLoader__.load({
               }, deletingTask === selectedTask ? '删除中…' : '删除任务') : null) : null,
             confirmDeleteTask ? h('div', { className: 'cadp-task-confirm', role: 'alert' },
               h('span', { className: 'cadp-task-confirm-text' },
-                `删除任务「${confirmDeleteTask}」？默认只从面板移除记录；也可以连同 CAD输出/${confirmDeleteTask}/ 的输出文件一起删除。`),
+                `删除任务「${confirmDeleteTask}」？默认只从面板移除记录；也可以连同 CAD输出/${confirmDeleteTask}/ 的输出文件一起删除。该任务排队中的重跑命令会一并清空（有命令正在执行时删除会被拒绝）。`),
               h('button', {
                 type: 'button',
                 disabled: deleteDisabled,
@@ -3648,9 +4033,11 @@ window.__ModuleLoader__.load({
                   if (result) { setConfirmDeleteTask(null); setTaskFilter(TASK_FILTER_ALL) }
                 },
               }, deletingTask ? '处理中…' : '连同输出文件删除'),
+              // The close button must never be disabled: disposing the bar is the
+              // only escape when a queued command starts running mid-confirmation
+              // (review M4).
               h('button', {
                 type: 'button',
-                disabled: deleteDisabled,
                 onClick: () => setConfirmDeleteTask(null),
               }, '取消')) : null,
             taskCommandList.length > 0 ? h('div', {
@@ -3661,19 +4048,34 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cadp-commands-label' }, '常用命令'),
             taskCommandList.map(command => {
               const commandId = command.operationId
-              const runningThis = rerunning === commandId
-              const disabled = rerunBusy || commandsLocked || Boolean(deletingTask) || Boolean(restoringSnapshot)
+              const runningThis = rerunPendingIds.includes(commandId)
+              // C1: with the queue available only this chip's own request disables
+              // it (another rerun or a long job must stay clickable so the host can
+              // queue it). Legacy mode keeps v0.42.0's "any rerun/restore disables
+              // all chips" behaviour.
+              const legacyBusy = !queueEnabled && (legacyRerunLock || restoreInFlight)
+              const queuedAt = queuedOperations.get(commandId)
+              const isQueued = queuedAt !== undefined
+              const disabled = runningThis || commandsLocked || Boolean(deletingTask) || legacyBusy || isQueued
               const toolLabel = String(command.tool ?? '').replace(/^cad_/, '') || '命令'
               const summaryText = typeof command.summary === 'string' ? command.summary : ''
               const label = summaryText ? `${toolLabel} · ${summaryText}` : toolLabel
-              const text = runningThis ? `${toolLabel} · 重跑中…` : label
+              const queuedText = queuedAt === 0
+                ? `${toolLabel} · 执行中`
+                : `${toolLabel} · 已排队${queuedAt > 0 ? `（第 ${queuedAt} 位）` : ''}`
+              const text = runningThis ? `${toolLabel} · 重跑中…` : (isQueued ? queuedText : label)
               const title = runningThis
                 ? '正在重跑…'
                 : commandsLocked
                   ? '有长任务进行中，暂不能重跑'
                   : deletingTask ? '正在删除任务，暂不能重跑'
-                    : restoringSnapshot ? `${snapshotBusyLabel}，暂不能重跑`
-                      : rerunBusy ? '已有重跑请求进行中' : '用上次记录的参数重跑'
+                    : isQueued
+                      ? (queuedAt === 0 ? '这条命令已在队列里执行' : `这条命令已在队列里（第 ${queuedAt} 位），等它执行完`)
+                      : legacyRerunLock ? '已有重跑请求进行中'
+                        : !queueEnabled && restoreInFlight ? `${snapshotBusyLabel}，暂不能重跑`
+                          : queueEnabled
+                            ? '用上次记录的参数重跑；AutoCAD 忙时自动排队'
+                            : `用上次记录的参数重跑${commandQueue?.disabledReason ? '（命令队列已被环境变量关闭：忙时直接拒绝）' : ''}`
               return h('button', {
                 key: commandId,
                 type: 'button',
@@ -3692,7 +4094,10 @@ window.__ModuleLoader__.load({
               fallbackTask: data?.currentTask ?? '',
               activeJob: data?.activeJob ?? null,
               deletingTask,
-              rerunning,
+              // A pending queue entry is not a running tool: the host lets a
+              // deliberate restore overtake it. Only a still-open rerun request
+              // (which may be an inline long run) blocks the row here.
+              rerunning: rerunPendingCount > 0,
               restoringSnapshot,
               restorePhase,
               confirmRestore,
@@ -3810,6 +4215,7 @@ window.__ModuleLoader__.load({
                     operation,
                     rerunning,
                     lockReason: timelineLockReason,
+                    queuedPosition: queuedOperations.get(operation.id),
                     onRerun: canRerun ? rerunOperation : null,
                   })))), // TimelineRow -> map -> .cadp-timeline -> .cadp-section
             h(StatsSection, { stats: data?.stats }),
@@ -3868,6 +4274,17 @@ window.__ModuleLoader__.load({
         TimelineRow,
         operationDelta,
         deltaChips,
+        // C1: panel command queue (render, slice normalization, cancel request).
+        CommandQueueSection,
+        commandQueueState,
+        formatWait,
+        requestQueueCancel,
+        // C1 review fixes: persistent queued-failure row + notice decision + the
+        // operation→position map used to disable an already queued replay.
+        queueLastFailure,
+        nextQueueNotice,
+        queueOperationMap,
+        QUEUE_FAILURE_NOTICE_TTL_MS,
         // A3: 预演模式 switch (render, slice normalization, request shape).
         DryRunBar,
         dryRunBarState,

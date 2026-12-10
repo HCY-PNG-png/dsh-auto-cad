@@ -1135,6 +1135,9 @@ function resetRuntimeStateForReload() {
   // from another cause must not leave these latched for the next lifetime.
   snapshotRestoreBusy = false
   panelPackageTaskBusy = false
+  // C1: the command queue is in-memory and was armed against the previous worker
+  // lifetime; drop its timer/pending commands so a stale pump cannot run here.
+  resetPanelCommandQueue()
   // B2: a preflight from the previous plugin lifetime must not stay "running"
   // (the worker it was talking to is gone) or keep showing a stale checklist.
   panelPreflightBusy = false
@@ -2291,6 +2294,9 @@ const PANEL_ROUTES = {
   // A3: the panel's "dry run by default" switch. It changes how every later
   // tool call in this process behaves, so it needs its own guarded POST route.
   dryRun: '/dsh-auto-cad/dry-run',
+  // C1: cancel the head of the panel command queue (a busy rerun is queued
+  // instead of rejected; the running long job keeps using /cancel).
+  queueCancel: '/dsh-auto-cad/queue-cancel',
 }
 
 let pluginVersion = 'unknown'
@@ -3573,6 +3579,427 @@ function compactRerunArgs(args) {
   } catch { return null }
 }
 
+// ------------------------------------------------------- C1 panel command queue
+// Rerun buttons ("常用命令" chips and the ↻ on a timeline row) used to answer 409
+// whenever AutoCAD was busy with a long job, a package run, a preflight or a
+// multi-step tool call. C1 replaces that rejection with a process-level FIFO: a
+// busy rerun becomes a queued command, the panel lists it with its position and
+// waiting time, the user can cancel the head, and the worker still runs exactly
+// one command at a time.
+//
+// Scope (docs/limits.md has the same contract):
+//   - Only panel reruns queue. A tool call from the conversation must return its
+//     real result to the Agent, so it keeps the existing worker-level serialization
+//     instead of a "queued" placeholder.
+//   - The queue is process-level like `activeJob`: every panel tab/session shares
+//     it. It lives in memory, so a plugin reload drops the pending commands (the
+//     reload route refuses while any are pending instead of dropping them silently).
+//   - A queued command only starts when no long job / package / preflight / snapshot
+//     restore / tool execution window is active. A panel action the user clicks on
+//     purpose (打包 / 体检 / 回滚) may overtake queued commands; they wait for it.
+//   - Delete task drops that task's queued commands together with its records; it is
+//     still refused while any command is actually running (tool window).
+//   - Only the head (position 1) can be cancelled: removing an arbitrary later item
+//     would let the panel reorder work the user cannot see finishing.
+//   - `DSH_AUTO_CAD_NO_PANEL_QUEUE=1` restores the old "busy ⇒ 409" behaviour for a
+//     regression comparison; the panel hides the queue block in that mode.
+const PANEL_COMMAND_QUEUE_LIMIT = 20
+const PANEL_COMMAND_POLL_MS = 400
+const PANEL_COMMAND_ERROR_LIMIT = 300
+// Pending (not yet started) commands, oldest first. The item carries the recorded
+// replay args and workspace, which never leave the host: /panel only publishes the
+// tool name + summary + task.
+let panelCommandQueue = []
+/** Public view of the command currently executing (null when idle). */
+let panelCommandRunning = null
+/** Outcome of the most recently finished queued command (page notices on failures). */
+let panelCommandLast = null
+// Independent failure slot: a later SUCCESSFUL queued command must not erase the
+// failure the page has not shown yet (review M1). It only moves on the next failed
+// queued command and is published as `commands.lastFailure`.
+let panelCommandLastFailure = null
+let panelCommandSeq = 0
+let panelCommandTimer = null
+// Bumped whenever the queue is reset/disposed; a timer armed by a previous
+// lifetime must not start a command in the new one, and a command that was
+// awaiting its tool must not publish its outcome into the new lifetime.
+let panelCommandGeneration = 0
+// True while the reload route is between its synchronous checks and the actual
+// dispose/re-enable. It has awaits in between (pluginManager calls), so without
+// this flag a rerun request could start a command that the dispose then kills.
+let panelReloadInFlight = false
+
+function panelCommandQueueEnabled() {
+  return String(process.env.DSH_AUTO_CAD_NO_PANEL_QUEUE ?? '').trim() !== '1'
+}
+
+/**
+ * Why a queued command cannot start right now (null = run one). The order mirrors
+ * the historical 409 checks so the `DSH_AUTO_CAD_NO_PANEL_QUEUE=1` path keeps the
+ * exact old messages. `waiting` is the noun phrase the page shows for a queued
+ * command ("已加入命令队列（第 1 位），等待原因：有长任务进行中"): reusing the action
+ * message ("…等它完成后再重跑") there would tell the user to retry a rerun that is
+ * already queued (independent review M2).
+ */
+function panelCommandBusy() {
+  if (panelCommandRunning) {
+    return { code: 'COMMAND_RUNNING', waiting: '另一条重跑正在执行', error: '已有一条排队命令正在执行，等它结束后再重跑' }
+  }
+  // A reload is between its checks and the actual dispose: nothing may start in
+  // that window (the dispose would kill it and drop the queue).
+  if (panelReloadInFlight) {
+    return { code: 'RELOAD_BUSY', waiting: '插件正在重载', error: '插件正在重载，等页面刷新后再重跑' }
+  }
+  if (activeJob) {
+    return { code: 'AUTOCAD_BUSY', waiting: '有长任务进行中', error: '有长任务进行中，等它完成后再重跑' }
+  }
+  if (panelPackageTaskBusy) {
+    return { code: 'PACKAGE_BUSY', waiting: '正在打包当前任务', error: '正在打包当前任务，等它完成后再重跑' }
+  }
+  if (panelPreflightBusy) {
+    return { code: 'PREFLIGHT_BUSY', waiting: '正在做交付体检', error: '正在做交付体检，等它完成后再重跑' }
+  }
+  // A panel snapshot restore closes/reopens a drawing; a rerun in between would
+  // interleave its own worker calls with that document swap.
+  if (snapshotRestoreBusy) {
+    return { code: 'SNAPSHOT_BUSY', waiting: '正在回滚快照', error: '正在回滚快照，等它完成后再重跑' }
+  }
+  if (toolExecutionActive()) {
+    return { code: 'AUTOCAD_BUSY', waiting: '有工具正在执行', error: '有工具正在执行（多步操作尚未完成），等它结束后再重跑，避免与正在进行的修改交叉。' }
+  }
+  return null
+}
+
+/**
+ * The pre-C1 busy check (DSH_AUTO_CAD_NO_PANEL_QUEUE=1). Its order deliberately
+ * matches v0.42.0 so the env switch really reproduces the old 409 semantics: the
+ * new `COMMAND_RUNNING` / `RELOAD_BUSY` reasons do not exist there (an inline rerun
+ * being in flight falls through to the old tool-window message).
+ */
+function panelCommandLegacyBusy() {
+  if (activeJob) {
+    return { code: 'AUTOCAD_BUSY', error: '有长任务进行中，等它完成后再重跑' }
+  }
+  if (panelPackageTaskBusy) {
+    return { code: 'PACKAGE_BUSY', error: '正在打包当前任务，等它完成后再重跑' }
+  }
+  if (panelPreflightBusy) {
+    return { code: 'PREFLIGHT_BUSY', error: '正在做交付体检，等它完成后再重跑' }
+  }
+  if (snapshotRestoreBusy) {
+    return { code: 'SNAPSHOT_BUSY', error: '正在回滚快照，等它完成后再重跑' }
+  }
+  if (toolExecutionActive()) {
+    return { code: 'AUTOCAD_BUSY', error: '有工具正在执行（多步操作尚未完成），等它结束后再重跑，避免与正在进行的修改交叉。' }
+  }
+  return null
+}
+
+/** Page-facing queue entry (no args, no absolute paths, positions are 1-based). */
+function panelCommandItemPayload(command, position = null) {
+  const item = {
+    id: command.id,
+    kind: command.kind,
+    tool: command.tool,
+    // The page uses this to disable/annotate the same operation's rerun button so
+    // one command cannot be queued twice (independent review M3). An operation id
+    // is opaque and already published on `/panel.operations`.
+    operationId: command.operationId,
+    summary: command.summary,
+    task: command.task ?? null,
+    enqueuedAt: command.enqueuedAt,
+    waitMs: Math.max(0, Date.now() - command.enqueuedAtMs),
+  }
+  if (position !== null) item.position = position
+  return item
+}
+
+function panelCommandsPayload() {
+  const enabled = panelCommandQueueEnabled()
+  const pending = panelCommandQueue.map((command, index) => panelCommandItemPayload(command, index + 1))
+  return {
+    available: enabled,
+    disabledReason: enabled
+      ? ''
+      : '命令队列已被环境变量 DSH_AUTO_CAD_NO_PANEL_QUEUE=1 关闭；忙时重跑仍直接返回 409。',
+    endpoint: PANEL_ROUTES.rerun,
+    cancelEndpoint: PANEL_ROUTES.queueCancel,
+    limit: PANEL_COMMAND_QUEUE_LIMIT,
+    count: pending.length,
+    // Explicit field list on purpose: internal epoch stamps (`enqueuedAtMs` /
+    // `startedAtMs`) and any future bookkeeping stay host-side; the page only
+    // needs the opaque id, labels and durations.
+    running: panelCommandRunning
+      ? {
+        id: panelCommandRunning.id,
+        kind: panelCommandRunning.kind,
+        operationId: panelCommandRunning.operationId,
+        tool: panelCommandRunning.tool,
+        summary: panelCommandRunning.summary,
+        task: panelCommandRunning.task ?? null,
+        enqueuedAt: panelCommandRunning.enqueuedAt,
+        startedAt: panelCommandRunning.startedAt,
+        queued: panelCommandRunning.queued === true,
+        waitMs: Math.max(0, Date.now() - panelCommandRunning.enqueuedAtMs),
+        elapsedMs: Math.max(0, Date.now() - panelCommandRunning.startedAtMs),
+      }
+      : null,
+    pending,
+    // The last outcome is polled by the page (a queued command has no HTTP
+    // response of its own). Its error text is scrubbed like the preflight rows:
+    // /panel is the token-free bootstrap route and never carries absolute paths.
+    last: panelCommandLast
+      ? {
+        ...panelCommandLast,
+        ...(typeof panelCommandLast.error === 'string' && panelCommandLast.error
+          ? { error: preflightScrubPaths(panelCommandLast.error) }
+          : {}),
+      }
+      : null,
+    // The last FAILED queued command, kept across later successes so a failure that
+    // landed between two polls is never swallowed by a green outcome (review M1).
+    lastFailure: panelCommandLastFailure
+      ? {
+        ...panelCommandLastFailure,
+        ...(typeof panelCommandLastFailure.error === 'string' && panelCommandLastFailure.error
+          ? { error: preflightScrubPaths(panelCommandLastFailure.error) }
+          : {}),
+      }
+      : null,
+  }
+}
+
+/** Keep exactly one timer armed; the pump is idempotent, so extra kicks are fine. */
+function schedulePanelCommandQueue(delayMs = 0) {
+  if (panelCommandTimer) return
+  if (panelCommandQueue.length === 0) return
+  if (!panelCommandQueueEnabled()) return
+  const generation = panelCommandGeneration
+  panelCommandTimer = setTimeout(() => {
+    panelCommandTimer = null
+    if (generation !== panelCommandGeneration) return
+    // The pump swallows its own command failures; this catch only protects the
+    // process from a bug in the queue bookkeeping itself.
+    pumpPanelCommandQueue().catch(() => { /* never crash the host timer */ })
+  }, Math.max(0, delayMs))
+  panelCommandTimer.unref?.()
+}
+
+/** Start the head command when the slot is free; otherwise poll until it is. */
+async function pumpPanelCommandQueue() {
+  // A command is already running (an inline rerun can be running too): keep the
+  // pump armed. Returning without re-scheduling would strand the queue for good —
+  // `runPanelCommand`'s finally also re-schedules, but an inline run that started
+  // before the enqueue has already passed its finally-time scheduling decision.
+  if (panelCommandRunning) {
+    schedulePanelCommandQueue(PANEL_COMMAND_POLL_MS)
+    return
+  }
+  if (panelCommandQueue.length === 0) return
+  if (!panelCommandQueueEnabled()) return
+  if (panelCommandBusy()) {
+    schedulePanelCommandQueue(PANEL_COMMAND_POLL_MS)
+    return
+  }
+  const command = panelCommandQueue.shift()
+  await runPanelCommand(command, { queued: true })
+  schedulePanelCommandQueue()
+}
+
+/**
+ * Execute one queued command through the guarded internal entry (`runTool`), so a
+ * queued rerun gets the same transaction guard, error codes, timeline record and
+ * A2/A3 treatment as an immediate one. Never throws: a failed command must not
+ * strand the rest of the queue.
+ */
+async function runPanelCommand(command, options = {}) {
+  // queued is informational: the page only shows a failure notice for commands it
+  // queued earlier (an inline rerun already reported its result in the POST reply).
+  const queued = options?.queued === true
+  const startedAtMs = Date.now()
+  // A reset/reload while this command is awaiting its tool bumps the generation:
+  // the late finish must not clear the NEW lifetime's running marker or publish a
+  // stale `last` (review M2). `panelCommandRunning` is cleared by the reset itself.
+  const generation = panelCommandGeneration
+  // Published before the first await: a second rerun request (or a panel action)
+  // must see the slot as busy, and the queue payload can name the running command.
+  panelCommandRunning = {
+    id: command.id,
+    queued,
+    kind: command.kind,
+    operationId: command.operationId,
+    tool: command.tool,
+    summary: command.summary,
+    task: command.task ?? null,
+    enqueuedAt: command.enqueuedAt,
+    enqueuedAtMs: command.enqueuedAtMs,
+    startedAt: new Date(startedAtMs).toISOString(),
+    startedAtMs,
+  }
+  let outcome = null
+  try {
+    const tool = findTool(command.tool)
+    if (!tool || typeof tool.execute !== 'function') {
+      const error = new Error(`工具 ${command.tool} 不存在或不可调用`)
+      error.code = 'TOOL_UNAVAILABLE'
+      throw error
+    }
+    const exec = {
+      signal: undefined,
+      ...(command.workspaceDir ? { workspaceDir: command.workspaceDir } : {}),
+    }
+    await runTool(tool, command.args, exec)
+    outcome = { ok: true }
+  } catch (error) {
+    outcome = {
+      ok: false,
+      error: String(error?.message ?? error).slice(0, PANEL_COMMAND_ERROR_LIMIT),
+      code: error?.code ?? null,
+    }
+  } finally {
+    if (generation === panelCommandGeneration) {
+      panelCommandRunning = null
+      // `last` only carries QUEUED commands: an inline rerun already reported its
+      // outcome in the POST response, and letting an inline result overwrite this
+      // slot would hide a queued failure the page still has to show (review M1).
+      if (queued) {
+        panelCommandLast = {
+          id: command.id,
+          tool: command.tool,
+          summary: command.summary,
+          task: command.task ?? null,
+          ok: outcome?.ok === true,
+          ...(outcome?.ok === false
+            ? { error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) }
+            : {}),
+          ms: Date.now() - startedAtMs,
+          queuedMs: Math.max(0, startedAtMs - command.enqueuedAtMs),
+          queued: true,
+          at: new Date().toISOString(),
+        }
+        // A successful command must not erase a failure the page may not have polled
+        // yet: `lastFailure` is only replaced by the NEXT failure (review M1).
+        if (outcome?.ok !== true) panelCommandLastFailure = { ...panelCommandLast }
+      }
+      // Lost-wakeup guard (review H1): an inline rerun that finishes must kick the
+      // queue; the enqueue may have armed a timer while this command was running
+      // and that pump returned early. `schedule` is idempotent.
+      if (panelCommandQueue.length > 0) schedulePanelCommandQueue()
+    }
+  }
+  return outcome
+}
+
+/** Build the queue item for one replayable operation (args stay host-side). */
+function makePanelCommand(operation, workspaceDir) {
+  panelCommandSeq += 1
+  return {
+    id: `cmd-${Date.now().toString(36)}-${panelCommandSeq}`,
+    kind: 'rerun',
+    operationId: operation.id,
+    tool: operation.tool,
+    summary: typeof operation.summary === 'string' ? operation.summary : '',
+    task: operation.task ?? null,
+    workspaceDir: workspaceDir ?? null,
+    args: operation.args,
+    enqueuedAt: new Date().toISOString(),
+    enqueuedAtMs: Date.now(),
+  }
+}
+
+/** POST /dsh-auto-cad/queue-cancel body `{commandId}`: only the head is cancellable. */
+function panelQueueCancelResponse(body = {}) {
+  if (!panelCommandQueueEnabled()) {
+    return {
+      status: 409,
+      payload: {
+        ok: false,
+        code: 'QUEUE_DISABLED',
+        error: '命令队列已被环境变量 DSH_AUTO_CAD_NO_PANEL_QUEUE=1 关闭，没有可取消的排队命令。',
+      },
+    }
+  }
+  const commandId = typeof body?.commandId === 'string' ? body.commandId.trim() : ''
+  if (!commandId) {
+    return { status: 400, payload: { ok: false, code: 'INVALID_ARGUMENT', error: 'commandId is required（要取消的排队命令 id）' } }
+  }
+  if (panelCommandQueue.length === 0) {
+    return {
+      status: 409,
+      payload: {
+        ok: false,
+        code: 'QUEUE_EMPTY',
+        error: panelCommandRunning
+          ? '队列里没有等待中的命令（正在执行的那条不能从队列取消；长任务请用进度卡片上的「取消任务」）。'
+          : '命令队列是空的，没有可取消的排队命令。',
+      },
+    }
+  }
+  const head = panelCommandQueue[0]
+  if (head.id !== commandId) {
+    const listed = panelCommandQueue.some(command => command.id === commandId)
+    return listed
+      ? {
+        status: 409,
+        payload: {
+          ok: false,
+          code: 'QUEUE_HEAD_ONLY',
+          error: '只能取消队首（第 1 位）的排队命令；要取消这条，先等它前面的命令执行完，或先取消队首。',
+        },
+      }
+      : {
+        status: 404,
+        payload: {
+          ok: false,
+          code: 'QUEUE_NOT_FOUND',
+          error: '队列里没有这条命令（可能已经开始执行或已被取消）。',
+        },
+      }
+  }
+  panelCommandQueue.shift()
+  // The next head becomes cancellable from the next poll; the queue may still be
+  // waiting for the same busy condition, so keep the pump armed.
+  schedulePanelCommandQueue()
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      cancelled: panelCommandItemPayload(head, 1),
+      pending: panelCommandsPayload().pending,
+      count: panelCommandQueue.length,
+    },
+  }
+}
+
+/** Drop every pending command of one task (task delete). Returns the removed count. */
+function panelClearQueuedCommandsForTask(task) {
+  const wanted = String(task ?? '')
+  const before = panelCommandQueue.length
+  panelCommandQueue = panelCommandQueue.filter(command => (command.task ?? '') !== wanted)
+  // The removed head may have been the only reason the pump was armed; if the
+  // queue still has commands make sure the timer/loop is running.
+  if (panelCommandQueue.length > 0) schedulePanelCommandQueue()
+  return before - panelCommandQueue.length
+}
+
+/**
+ * Forget every queue state (plugin dispose / reload, or a test reset). Pending
+ * commands are dropped on purpose: the worker/transaction state they were queued
+ * against is gone in the new lifetime.
+ */
+function resetPanelCommandQueue() {
+  panelCommandGeneration += 1
+  if (panelCommandTimer) {
+    try { clearTimeout(panelCommandTimer) } catch { /* already gone */ }
+  }
+  panelCommandTimer = null
+  panelCommandQueue = []
+  panelCommandRunning = null
+  panelCommandLast = null
+  panelCommandLastFailure = null
+  panelCommandSeq = 0
+}
+
 // ------------------------------------------------------ panel plot file policy
 // /file and /pdf-preview only serve files that belong to the task output root:
 // a plot recorded from an absolute path elsewhere (or a hand-edited state file)
@@ -4181,6 +4608,17 @@ function readRequestJson(request, limit = 20000) {
   })
 }
 
+/**
+ * POST /dsh-auto-cad/rerun body `{operationId}`.
+ *
+ * C1: when the queue is enabled and AutoCAD is busy (long job / package / preflight
+ * / restore / multi-step tool), the replay is appended to the process-level command
+ * queue and the route returns `{ok:true, queued:true, command}` at once instead of
+ * 409. When the slot is free the command still runs inline (the response carries
+ * the real outcome, exactly like before). The replay args/workspace are captured
+ * now, so the queued command keeps pointing at the workspace it was recorded in
+ * even if another session switches the current task in the meantime.
+ */
 async function panelRerunResponse(operationId) {
   const operation = panelState.operations.find(item => item.id === operationId)
   if (!operation) {
@@ -4192,25 +4630,22 @@ async function panelRerunResponse(operationId) {
   if (!isRerunAllowed(operation.tool, operation.args)) {
     return { status: 409, payload: { ok: false, error: `工具 ${operation.tool} 不在可重跑白名单里` } }
   }
-  if (activeJob) {
-    return { status: 409, payload: { ok: false, error: '有长任务进行中，等它完成后再重跑' } }
+  // A reload in flight will dispose this module and drop the queue: rejecting is
+  // the only safe answer (enqueueing would silently lose the command).
+  if (panelReloadInFlight) {
+    return { status: 409, payload: { ok: false, code: 'RELOAD_BUSY', error: '插件正在重载，等页面刷新后再重跑' } }
   }
-  if (panelPackageTaskBusy) {
-    return { status: 409, payload: { ok: false, error: '正在打包当前任务，等它完成后再重跑' } }
-  }
-  if (panelPreflightBusy) {
-    return { status: 409, payload: { ok: false, error: '正在做交付体检，等它完成后再重跑' } }
-  }
-  // A panel snapshot restore closes/reopens a drawing; a rerun in between would
-  // interleave its own worker calls with that document swap.
-  if (snapshotRestoreBusy) {
-    return { status: 409, payload: { ok: false, error: '正在回滚快照，等它完成后再重跑' } }
-  }
-  // P4 H8: a rerun must not start between the steps of a multi-step tool. The
-  // worker-level queue would interleave its calls with the running tool's calls
-  // (and with the document switches a batch/package performs), so skip instead.
-  if (toolExecutionActive()) {
-    return { status: 409, payload: { ok: false, error: '有工具正在执行（多步操作尚未完成），等它结束后再重跑，避免与正在进行的修改交叉。' } }
+  const queueEnabled = panelCommandQueueEnabled()
+  if (!queueEnabled) {
+    // Old behaviour (DSH_AUTO_CAD_NO_PANEL_QUEUE=1): a busy slot is a 409. The check
+    // order is the historical one, so agents/pages see the same messages as v0.42.0.
+    const busy = panelCommandLegacyBusy()
+    if (busy) {
+      return {
+        status: 409,
+        payload: { ok: false, ...(busy.code ? { code: busy.code } : {}), error: busy.error },
+      }
+    }
   }
   const tool = findTool(operation.tool)
   if (!tool || typeof tool.execute !== 'function') {
@@ -4220,25 +4655,85 @@ async function panelRerunResponse(operationId) {
   // the saved args must not resolve against the Host cwd or another session's
   // workspace. The recorded directory also flows into the new panel record.
   const recordedWorkspace = recordedWorkspaceDir(operation) ?? panelTaskWorkspace(operation.task).dir
-  const rerunExec = { signal: undefined, ...(recordedWorkspace ? { workspaceDir: recordedWorkspace } : {}) }
-  const started = Date.now()
-  try {
-    // Route through the guarded entry so a failed rerun rolls back an open
-    // transaction and carries the same structured error code as a host call.
-    await runTool(tool, operation.args, rerunExec)
+  const command = makePanelCommand(operation, recordedWorkspace)
+  const busy = queueEnabled ? panelCommandBusy() : null
+  if (queueEnabled && (busy || panelCommandQueue.length > 0)) {
+    // The same recorded operation must not occupy two queue slots: a double click
+    // (or a second tab before the next poll) would otherwise replay it twice —
+    // `cad_package`/`cad_batch_plot` reruns would duplicate real work (review M3).
+    const pendingDuplicate = panelCommandQueue.find(item => item.operationId === operation.id)
+    if (pendingDuplicate) {
+      const position = panelCommandQueue.indexOf(pendingDuplicate) + 1
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          code: 'QUEUE_DUPLICATE',
+          position,
+          error: `这条命令已在队列里（第 ${position} 位），不会重复排队；要调整顺序只能等它执行或先取消队首。`,
+        },
+      }
+    }
+    if (panelCommandRunning?.operationId === operation.id) {
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          code: 'QUEUE_DUPLICATE',
+          position: 0,
+          error: '这条命令正在执行，不会重复排队。',
+        },
+      }
+    }
+    if (panelCommandQueue.length >= PANEL_COMMAND_QUEUE_LIMIT) {
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          code: 'QUEUE_FULL',
+          error: `命令队列已满（${PANEL_COMMAND_QUEUE_LIMIT} 条等待中）；等前面的命令执行完或先在队列里取消队首后再重跑。`,
+        },
+      }
+    }
+    panelCommandQueue.push(command)
+    // The pump may be idle because the busy condition started after the last poll;
+    // arm it now so the command starts as soon as the slot frees up.
+    schedulePanelCommandQueue(PANEL_COMMAND_POLL_MS)
     return {
       status: 200,
       payload: {
         ok: true,
+        queued: true,
+        tool: operation.tool,
+        summary: command.summary,
+        command: {
+          ...panelCommandItemPayload(command, panelCommandQueue.length),
+          // Say WHY it is waiting: the page shows the host's noun phrase instead
+          // of a generic "已排队" so the user knows what the queue waits for.
+          waitingFor: busy?.waiting ?? '队列里还有更早的命令',
+        },
+        elapsedMs: 0,
+      },
+    }
+  }
+  // Idle: run inline through the guarded entry (same transaction guard / error
+  // codes / timeline record as an agent call) and return the real outcome.
+  const startedAt = Date.now()
+  const outcome = await runPanelCommand(command)
+  if (outcome?.ok === true) {
+    return {
+      status: 200,
+      payload: {
+        ok: true,
+        queued: false,
         tool: operation.tool,
         summary: operation.summary,
         ...(recordedWorkspace ? { workspaceDir: recordedWorkspace } : {}),
-        elapsedMs: Date.now() - started,
+        elapsedMs: Date.now() - startedAt,
       },
     }
-  } catch (error) {
-    return { status: 500, payload: { ok: false, error: String(error?.message ?? error) } }
   }
+  return { status: 500, payload: { ok: false, error: outcome?.error ?? '重跑失败' } }
 }
 
 async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState) {
@@ -4268,6 +4763,14 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   if (toolExecutionActive()) {
     return { status: 409, payload: { ok: false, error: '有 CAD 操作正在执行（多步工具），等它结束后再删除任务目录' } }
   }
+  // C1: a reload in flight is about to dispose the plugin and re-read the panel
+  // state; deleting files under it would race the teardown (review M1).
+  if (panelReloadInFlight) {
+    return { status: 409, payload: { ok: false, code: 'RELOAD_BUSY', error: '插件正在重载，等页面刷新后再删除任务目录' } }
+  }
+  // The checks above are synchronous up to the folder removal, so no queued command
+  // can start in between. Pending commands of THIS task are dropped together with
+  // its records (other tasks' queued commands are untouched and keep their place).
   const warnings = []
   let folder = null
   let folderDeleted = false
@@ -4328,6 +4831,9 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   // A plain save would merge the other session's stale copies of these records
   // back in, so the delete must also filter what is on disk inside the lock.
   if (state === panelState) removePanelRecordsForTask(task)
+  // C1: the task's queued replays are gone with its records; dropping them here
+  // (after the folder removal succeeded) means a failed delete keeps the commands.
+  const queueCleared = panelClearQueuedCommandsForTask(task)
 
   // Clear the persisted "current task" marker only when its workspace is known.
   const workspace = recorded.dir
@@ -4351,6 +4857,7 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
       task,
       removedOperations,
       removedPlots,
+      ...(queueCleared > 0 ? { queueCleared } : {}),
       deleteFiles: deleteFiles === true,
       folder,
       folderDeleted,
@@ -4639,6 +5146,11 @@ async function panelSnapshotRestoreResponse(body = {}) {
   }
   if (toolExecutionActive()) {
     return { status: 409, payload: { ok: false, error: '有工具正在执行，等它结束后再回滚快照，避免与正在进行的修改交叉（面板最多 5 秒后才会显示为禁用）。', code: 'AUTOCAD_BUSY' } }
+  }
+  // C1: a reload in flight disposes the plugin and stops the worker; a restore
+  // started in that window would be killed between close and copy (review M1).
+  if (panelReloadInFlight) {
+    return { status: 409, payload: { ok: false, error: '插件正在重载，等页面刷新后再回滚快照', code: 'RELOAD_BUSY' } }
   }
   const dryRun = body?.dryRun !== false
   // The panel NEVER accepts a target from the page: the restore target is the
@@ -5290,6 +5802,11 @@ async function panelPackageTaskResponse(body = {}) {
   if (panelPackageTaskBusy) {
     return { status: 409, payload: { ok: false, code: 'PACKAGE_BUSY', error: '已有打包任务在进行中，等它完成后再试' } }
   }
+  // C1: a reload in flight will dispose the plugin; starting a package run in that
+  // window would be killed halfway (review M1).
+  if (panelReloadInFlight) {
+    return { status: 409, payload: { ok: false, code: 'RELOAD_BUSY', error: '插件正在重载，等页面刷新后再打包交付' } }
+  }
   if (panelPreflightBusy) {
     return { status: 409, payload: { ok: false, code: 'PREFLIGHT_BUSY', error: '正在做交付体检（会读取当前图纸与交付目录），等它完成后再打包交付' } }
   }
@@ -5413,6 +5930,12 @@ async function panelPackageTaskResponse(body = {}) {
     }
     sources = [path.normalize(docPath)]
     sourceKind = 'active-drawing'
+    // C1: the status probe just awaited, so a queued rerun may have started inside
+    // that gap (the package busy flag is only set below). Starting cad_package on
+    // top of it would interleave two tools' worker calls (P4 H8) — refuse instead.
+    if (panelCommandRunning) {
+      return { status: 409, payload: { ok: false, code: 'AUTOCAD_BUSY', error: '队列里的重跑命令刚刚开始执行，等它结束后再打包交付。' } }
+    }
   }
   const tool = findTool('cad_package')
   if (!tool) return { status: 501, payload: { ok: false, error: '工具 cad_package 不存在或不可调用' } }
@@ -5609,12 +6132,34 @@ function preflightVerdict(items) {
  * Strip absolute paths (drive-letter and UNC) out of worker error text before it
  * can reach `/panel`, which is a token-free bootstrap route. The panel payloads
  * deliberately never carry absolute paths (B1/B3 rule); the raw error stays in the
- * POST response, but the row detail is also stored in `preflight.last` and polled.
+ * POST response, but the row detail is also stored in `preflight.last` / the panel
+ * command queue's `last` and polled.
+ *
+ * Two passes, because a Windows path can contain spaces (the user's profile name,
+ * `Program Files`, `dsh-auto-cad 插件开发`): the first matches a path that ends at
+ * a file extension and may contain spaces/CJK inside its segments, so the text
+ * after the path (`is locked`, `失败`) survives; the second catches paths without
+ * an extension (directories, extension-less executables) and stops the last
+ * segment at whitespace or CJK punctuation so trailing prose is not swallowed.
+ * Forward-slash drive paths and `file:///` forms are covered too (review C1).
  */
 function preflightScrubPaths(text) {
-  return String(text ?? '')
-    .replace(/[A-Za-z]:\\[^\s'"<>|,;，；、（）()]*/g, '…')
-    .replace(/\\\\[^\s'"<>|,;，；、（）()]*/g, '…')
+  const source = String(text ?? '')
+  if (!source) return ''
+  const withExtension = /(?:file:\/\/\/)?(?:[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n]+[\\/])*[^\\/:*?"<>|\r\n,;，；、（）()：。！？]*\.[A-Za-z0-9]{1,8}\b|\\\\(?:[^\\/:*?"<>|\r\n]+[\\/])+[^\\/:*?"<>|\r\n,;，；、（）()：。！？]*\.[A-Za-z0-9]{1,8}\b)/g
+  // Paths without an extension now consume everything up to a quote / newline /
+  // Chinese sentence punctuation — including spaces and CJK characters. That is
+  // deliberate over-redaction: a Windows profile path ("dsh-auto-cad 插件开发") and
+  // a UNC share ("\\srv\share\my dir") contain spaces, so stopping at whitespace
+  // left the directory tail on /panel (review Low-1).
+  const withoutExtension = /(?:file:\/\/\/)?(?:[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n]+[\\/])*[^\\/:*?"<>|\r\n,;，；、（）()：。！？：]+|\\\\(?:[^\\/:*?"<>|\r\n]+[\\/])+[^\\/:*?"<>|\r\n,;，；、（）()：。！？：]*)/g
+  // Residual case: the extension was attached to a file name the strict first pass
+  // rejected (parentheses/comma in the name, e.g. "…（2026）.xlsx", "…(1).dwg").
+  const residual = /…[^\r\n"'<>|：。！？]*\.[A-Za-z0-9]{1,8}\b/g
+  return source
+    .replace(withExtension, '…')
+    .replace(withoutExtension, '…')
+    .replace(residual, '…')
     .replace(/…{2,}/g, '…')
     .trim()
 }
@@ -6143,6 +6688,11 @@ async function panelPreflightResponse(body = {}) {
   if (panelPreflightBusy) {
     return { status: 409, payload: { ok: false, code: 'PREFLIGHT_BUSY', error: '已有一次交付体检正在进行，等它完成后看结果' } }
   }
+  // C1: a reload in flight disposes the plugin; a preflight started in that window
+  // would be killed halfway (review M1).
+  if (panelReloadInFlight) {
+    return { status: 409, payload: { ok: false, code: 'RELOAD_BUSY', error: '插件正在重载，等页面刷新后再做交付体检' } }
+  }
   if (activeJob) {
     return { status: 409, payload: { ok: false, code: 'AUTOCAD_BUSY', error: '有长任务进行中，等它完成后再做交付体检' } }
   }
@@ -6306,8 +6856,16 @@ function panelPreflightPayload(state = panelState) {
 function panelOperationsPayload(operations) {
   return (Array.isArray(operations) ? operations : []).slice(0, 50).map(({ args: _args, delta: recordedDelta, ...operation }) => {
     const delta = normalizePanelDeltaRecord(recordedDelta)
+    // A FAILED call's summary is the raw worker error (recordPanelOperation), which
+    // can contain absolute paths. `/panel` is the token-free bootstrap route, so the
+    // published row goes through the same scrubber as commands.lastFailure; the
+    // in-memory record / exported report keeps the raw text.
+    const summary = operation.ok !== true && typeof operation.summary === 'string'
+      ? preflightScrubPaths(operation.summary)
+      : operation.summary
     return {
       ...operation,
+      ...(summary !== operation.summary ? { summary } : {}),
       task: operation.task ?? null,
       rerunable: operation.rerunable === true,
       ...(delta ? { delta } : {}),
@@ -6354,6 +6912,9 @@ function panelPayload() {
     // A3: the "dry run by default" switch state + its endpoint + covered tools.
     // Additive; an older client simply does not show the switch.
     dryRun: panelDryRunPayload(),
+    // C1: the panel command queue (busy reruns wait here instead of 409). Additive;
+    // an older client ignores it and keeps the old disabled-while-busy behaviour.
+    commands: panelCommandsPayload(),
     activeJob: panelActiveJob(),
     drawingThumb: hasRecords ? panelThumbPayload() : null,
     // Additive (low #98): lets the client show why no thumbnail arrived instead
@@ -6442,6 +7003,13 @@ function panelDiagnosticsPayload() {
       taskCount: panelTaskList().length,
       operationCount: panelState.operations.length,
       plotCount: panelState.plots.length,
+      // C1: enough to tell "a rerun is stuck waiting" from "the queue is empty".
+      commandQueue: {
+        enabled: panelCommandQueueEnabled(),
+        running: panelCommandRunning ? { tool: panelCommandRunning.tool, id: panelCommandRunning.id } : null,
+        pending: panelCommandQueue.map(command => ({ id: command.id, tool: command.tool, task: command.task ?? null })),
+        last: panelCommandLast ? { tool: panelCommandLast.tool, ok: panelCommandLast.ok, at: panelCommandLast.at } : null,
+      },
       routes,
       routesPath,
       statePath: panelStatePath,
@@ -6880,11 +7448,30 @@ async function panelPdfPreviewResponse(request) {
 
 async function panelReloadResponse() {
   try {
+    // One reload at a time: a second request while the first is between its checks
+    // and the dispose would kill that reload's worker mid-teardown.
+    if (panelReloadInFlight) {
+      return panelJson({ ok: false, error: '正在重载插件，请稍候（页面未刷新时按 Ctrl+R 手动刷新）' }, 409)
+    }
     // A reload disposes the plugin and stops the warm worker; killing it mid-way
     // through a restore (close → backup → copy → open) can leave the target file
     // half-written. Refuse while any CAD work or panel restore is in flight.
     if (activeJob) {
       return panelJson({ ok: false, error: '有长任务进行中，等它完成或取消后再重载插件' }, 409)
+    }
+    // C1: a reload would drop the in-memory queue. Dropping commands the user asked
+    // for silently is worse than asking them to wait (or cancel the head first), so
+    // refuse while anything is still pending/running. The running check comes before
+    // the generic tool-window one so the message names the real blocker (a queued
+    // rerun sets `toolExecutionActive()` too).
+    if (panelCommandRunning) {
+      return panelJson({ ok: false, error: '命令队列里有重跑正在执行，等它结束后再重载插件' }, 409)
+    }
+    if (panelCommandQueue.length > 0) {
+      return panelJson({
+        ok: false,
+        error: `命令队列里还有 ${panelCommandQueue.length} 条待执行的重跑命令；等它们执行完，或先取消队首后再重载插件（重载会清空队列）。`,
+      }, 409)
     }
     if (panelPackageTaskBusy || snapshotRestoreBusy || toolExecutionActive()) {
       return panelJson({ ok: false, error: '有 CAD 操作正在执行（打包任务/回滚快照/多步工具），等它结束后再重载插件' }, 409)
@@ -6894,9 +7481,19 @@ async function panelReloadResponse() {
     }
     const manager = pluginCtx?.get?.('pluginManager') ?? pluginCtx?.pluginManager
     if (!manager?.setBundleEnabled) return panelJson({ ok: false, error: 'pluginManager service is not available' }, 501)
-    const disabled = await manager.setBundleEnabled('dsh-auto-cad', false)
-    const enabled = await manager.setBundleEnabled('dsh-auto-cad', true)
-    return panelJson({ ok: true, disabled, enabled })
+    // The flag closes the TOCTOU window between the checks above and the dispose:
+    // a rerun/package/preflight/restore/delete request arriving during the awaits
+    // below is refused instead of being killed halfway (review M1).
+    panelReloadInFlight = true
+    try {
+      const disabled = await manager.setBundleEnabled('dsh-auto-cad', false)
+      const enabled = await manager.setBundleEnabled('dsh-auto-cad', true)
+      return panelJson({ ok: true, disabled, enabled })
+    } finally {
+      panelReloadInFlight = false
+      // A failed reload leaves the process alive: resume a queue that was waiting.
+      schedulePanelCommandQueue()
+    }
   } catch (error) {
     return panelJson({ ok: false, error: error.message }, 500)
   }
@@ -7172,6 +7769,27 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板预演模式路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.queueCancel,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'queue cancel')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
+            return
+          }
+          try {
+            const body = await readRequestJson(request)
+            const result = panelQueueCancelResponse(body)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板命令队列取消路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -15236,6 +15854,9 @@ function runDispose() {
   if (disposed) return false
   disposed = true
   try { stopDaemon() } catch { /* best effort */ }
+  // C1: stop the queue pump and drop pending commands with this lifetime; apply()
+  // calls resetRuntimeStateForReload() again on the next enable.
+  try { resetPanelCommandQueue() } catch { /* best effort */ }
   try { stopDialogWatchdog() } catch { /* best effort */ }
   // A real uninstall removes the plugin folder; a reload keeps it and the
   // detached prompt exits silently in that case.
@@ -15401,6 +16022,56 @@ export const __test = {
   panelReportDirectory,
   panelTaskDeleteResponse,
   panelRerunResponse,
+  // C1 panel command queue: the FIFO that replaces "busy ⇒ 409" for panel reruns.
+  // Offline tests drive it directly (no timers): pumpPanelCommandQueue() runs the
+  // head when free, and resetPanelCommandQueue() restores a clean queue between
+  // assertions. The route-level shape is covered by test-host (unit) and
+  // test-host-safety (fake worker end-to-end).
+  panelQueueCancelResponse,
+  panelCommandsPayload,
+  panelCommandQueueEnabled,
+  panelCommandBusy,
+  panelCommandsForTest: () => ({
+    running: panelCommandRunning,
+    pending: panelCommandQueue.map((command, index) => panelCommandItemPayload(command, index + 1)),
+    last: panelCommandLast,
+    lastFailure: panelCommandLastFailure,
+    timerArmed: Boolean(panelCommandTimer),
+    generation: panelCommandGeneration,
+    reloadInFlight: panelReloadInFlight,
+  }),
+  panelClearQueuedCommandsForTask,
+  makePanelCommand,
+  runPanelCommand,
+  resetPanelCommandQueue,
+  pumpPanelCommandQueue,
+  // The reload route's guard object is not exported (its handler needs a real
+  // pluginManager); this setter drives the same flag in the offline suite.
+  panelReloadInFlightForTest: () => panelReloadInFlight,
+  setPanelReloadInFlightForTest: value => { panelReloadInFlight = value === true },
+  // The reload route owns the pluginManager lookup; expose it plus a test-only way to
+  // inject the plugin context so the TOCTOU flag's set/clear paths are covered.
+  panelReloadResponse,
+  setPluginCtxForTest: value => { pluginCtx = value ?? null },
+  setPanelCommandQueueEnabledForTest: value => {
+    if (value === true) delete process.env.DSH_AUTO_CAD_NO_PANEL_QUEUE
+    else process.env.DSH_AUTO_CAD_NO_PANEL_QUEUE = '1'
+  },
+  waitPanelCommandQueueIdleForTest: async (timeoutMs = 5000) => {
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+    const sleep = ms => new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.() })
+    while (Date.now() < deadline) {
+      if (!panelCommandRunning && panelCommandQueue.length === 0) return true
+      if (!panelCommandQueueEnabled()) return false
+      // Drive the pump directly instead of waiting for the 400 ms timer, so the
+      // assertion does not depend on wall-clock scheduling under load. Race it
+      // against a short slice: a tool that never settles must not hang the caller
+      // past its deadline (the caller can then report a failed assertion instead
+      // of freezing the whole suite).
+      await Promise.race([pumpPanelCommandQueue().catch(() => { /* reported via state */ }), sleep(250)])
+    }
+    return !panelCommandRunning && panelCommandQueue.length === 0
+  },
   // A1 panel snapshot rollback (offline: listing + dry-run preview only; the real
   // restore needs AutoCAD and is covered by the live verification checklist).
   panelSnapshotTask,

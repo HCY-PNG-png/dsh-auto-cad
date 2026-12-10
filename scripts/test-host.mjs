@@ -756,10 +756,30 @@ try {
         args: { what: 'layers' },
       }]
       try {
+        // C1: a restore in flight no longer rejects the rerun; it is queued behind
+        // the restore (the panel shows it as waiting command #1).
         const rerunDuringRestore = await __test.panelRerunResponse('a1-rerun')
-        check('A1 面板快照: rerun refuses while a snapshot restore is in flight', rerunDuringRestore.status, 409)
+        check('A1 面板快照: a rerun is queued while a snapshot restore is in flight', rerunDuringRestore.status, 200)
+        check('A1 面板快照: the queued rerun reports itself as queued', rerunDuringRestore.payload?.queued, true)
+        check('A1 面板快照: the queued rerun is the head of the queue', rerunDuringRestore.payload?.command?.position, 1)
+        check('A1 面板快照: the queue payload counts the rerun', __test.panelCommandsPayload().count, 1)
+        // Drop it immediately: the pump polls every 400 ms and must not run a real
+        // cad_query once the restore flag is cleared below.
+        __test.resetPanelCommandQueue()
+        // Regression comparison: DSH_AUTO_CAD_NO_PANEL_QUEUE=1 restores the old
+        // v0.42.0 409 (and its exact message/code) for the same busy condition.
+        __test.setPanelCommandQueueEnabledForTest(false)
+        try {
+          const disabledRerun = await __test.panelRerunResponse('a1-rerun')
+          check('A1 面板快照: a disabled queue keeps the old restore-busy 409', disabledRerun.status, 409)
+          check('A1 面板快照: a disabled queue keeps the old restore-busy message', disabledRerun.payload?.error, '正在回滚快照，等它完成后再重跑')
+          check('A1 面板快照: a disabled queue keeps the old restore-busy code', disabledRerun.payload?.code, 'SNAPSHOT_BUSY')
+        } finally {
+          __test.setPanelCommandQueueEnabledForTest(true)
+        }
       } finally {
         livePanelState.operations = a1SavedSnapshotOps
+        __test.resetPanelCommandQueue()
       }
       const deleteDuringRestore = await __test.panelTaskDeleteResponse('任务', false, snapState)
       check('A1 面板快照: task delete refuses while a snapshot restore is in flight', deleteDuringRestore.status, 409)
@@ -772,6 +792,886 @@ try {
     livePanelState.operations = a1SavedOps
     livePanelState.plots = a1SavedPlots
     __test.invalidateSnapshotListCache()
+  }
+
+  // ------------------------------------------------------ C1 面板命令队列
+  // A busy panel rerun is appended to a process-level FIFO instead of being
+  // rejected: the panel lists it (position + host-provided wait reason), only the
+  // head can be cancelled, and the worker still runs one command at a time. The
+  // queue is timer-driven and process-wide, so every block resets it in a finally:
+  // a leftover 400 ms poll must never execute a real tool after the test.
+  const c1State = __test.panelStateForTest()
+  const c1SavedOperations = c1State.operations
+  const c1WsA = path.normalize('C:\\ws-a')
+  const c1WsB = path.normalize('C:\\ws-b')
+  const c1Sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+  /** One recorded, replayable panel operation (the rerun route replays its args). */
+  function c1Operation(id, tool, args, task = 'C1任务', workspaceDir = c1WsA) {
+    return {
+      id,
+      at: new Date().toISOString(),
+      tool,
+      task,
+      workspaceDir,
+      ok: true,
+      ms: 1,
+      summary: `C1 ${tool}`,
+      rerunable: true,
+      args,
+    }
+  }
+  /** Stub one registered tool; records every (args, exec) and returns a restore hook. */
+  function c1StubTool(name, result = () => ({ ok: true })) {
+    const tool = __test.findTool(name)
+    if (!tool) throw new Error(`C1 test stub: tool ${name} is not registered`)
+    const real = tool.execute
+    const calls = []
+    tool.execute = async (args, exec) => {
+      calls.push({ args, exec })
+      return result(args, exec)
+    }
+    return { calls, restore: () => { tool.execute = real } }
+  }
+  /**
+   * Drive the reload route. panelReloadResponse() itself is not on __test, so the
+   * registered route handler (the real panel entry point) is used instead.
+   */
+  async function c1Reload() {
+    const carrier = fakeCarrier()
+    __test.registerPanelRoutes({ get: () => carrier })
+    const route = carrier.routes.find(item => item.path === '/dsh-auto-cad/reload')
+    if (!route?.handler) return { status: 0, body: null }
+    let body = ''
+    const response = {
+      writeHead(status) { this.status = status },
+      end(text) { body = String(text ?? '') },
+    }
+    const token = __test.panelToken()
+    await route.handler({
+      method: 'POST',
+      url: `http://127.0.0.1:52364/dsh-auto-cad/reload?token=${token}`,
+      headers: { host: '127.0.0.1:52364', 'x-dsh-cad-token': token },
+    }, response)
+    let parsed = null
+    try { parsed = JSON.parse(body) } catch { parsed = null }
+    return { status: response.status, body: parsed }
+  }
+  try {
+    // Payload while idle/enabled: the page renders the endpoint, limit and the
+    // pending list from it (and the pending list must not leak paths/args).
+    {
+      __test.resetPanelCommandQueue()
+      const shape = __test.panelCommandsPayload()
+      check('C1: the queue payload advertises the endpoints and limit', `${shape.endpoint}|${shape.cancelEndpoint}|${shape.limit}`, '/dsh-auto-cad/rerun|/dsh-auto-cad/queue-cancel|20')
+      check('C1: an enabled queue has no disabled reason', `${shape.available}|${shape.disabledReason}`, 'true|')
+    }
+    // (a) An idle slot runs the replay inline with the recorded args + workspace.
+    {
+      const stub = c1StubTool('cad_preview')
+      c1State.operations = [c1Operation('c1-a-rerun', 'cad_preview', { layout: 'Model' })]
+      try {
+        const inline = await __test.panelRerunResponse('c1-a-rerun')
+        check('C1: an idle rerun answers 200 and runs inline', `${inline.status}|${inline.payload?.queued}`, '200|false')
+        check('C1: an idle rerun reports the tool', inline.payload?.tool, 'cad_preview')
+        check('C1: an idle rerun replays the recorded workspace', inline.payload?.workspaceDir, c1WsA)
+        check('C1: the tool ran once with the recorded args', `${stub.calls.length}|${JSON.stringify(stub.calls[0]?.args)}`, '1|{"layout":"Model"}')
+        check('C1: the tool receives the recorded workspace', stub.calls[0]?.exec?.workspaceDir, c1WsA)
+        check('C1: an inline command leaves the queue empty', __test.panelCommandsPayload().count, 0)
+        // Validation order of the route: 404 → 409 (no args / policy) → 501 (tool).
+        check('C1: an unknown operation is a 404', (await __test.panelRerunResponse('c1-a-missing')).status, 404)
+        c1State.operations = [{ id: 'c1-a-noreplay', tool: 'cad_query', rerunable: false }]
+        check('C1: an operation without replay args is a 409', (await __test.panelRerunResponse('c1-a-noreplay')).status, 409)
+        c1State.operations = [c1Operation('c1-a-policy', 'cad_text', {})]
+        check('C1: an operation outside the rerun whitelist is a 409', (await __test.panelRerunResponse('c1-a-policy')).status, 409)
+        c1State.operations = [c1Operation('c1-a-notool', 'cad_preview', { layout: 'Model' })]
+        const previewTool = __test.findTool('cad_preview')
+        const stubbedExecute = previewTool.execute
+        previewTool.execute = undefined
+        try {
+          check('C1: a whitelisted tool without execute is a 501', (await __test.panelRerunResponse('c1-a-notool')).status, 501)
+        } finally {
+          previewTool.execute = stubbedExecute
+        }
+      } finally {
+        c1State.operations = c1SavedOperations
+        stub.restore()
+        __test.resetPanelCommandQueue()
+      }
+    }
+    // (b) A busy slot queues replays; the FIFO drains in the recorded order.
+    {
+      const order = []
+      const previewStub = c1StubTool('cad_preview', () => { order.push('preview'); return { ok: true } })
+      const queryStub = c1StubTool('cad_query', () => { order.push('query'); return { ok: true } })
+      const batchStub = c1StubTool('cad_batch_plot', () => { order.push('batch'); return { ok: true } })
+      const job = __test.startActiveJob('c1-busy', 3, 'C1')
+      try {
+        c1State.operations = [
+          c1Operation('c1-b1', 'cad_preview', { layout: 'Model' }),
+          c1Operation('c1-b2', 'cad_query', { what: 'layers' }),
+          c1Operation('c1-b3', 'cad_batch_plot', { paths: ['A.dwg'] }),
+        ]
+        const first = await __test.panelRerunResponse('c1-b1')
+        check('C1: a busy rerun is queued and returns at once', `${first.status}|${first.payload?.queued}|${first.payload?.elapsedMs}`, '200|true|0')
+        check('C1: the first queued command is position 1', first.payload?.command?.position, 1)
+        checkTrue('C1: the queue names the long job as the wait reason', /长任务/.test(String(first.payload?.command?.waitingFor ?? '')))
+        check('C1: the queued command keeps the tool summary and task', `${first.payload?.command?.tool}|${first.payload?.command?.summary}|${first.payload?.command?.task}`, 'cad_preview|C1 cad_preview|C1任务')
+        const second = await __test.panelRerunResponse('c1-b2')
+        const third = await __test.panelRerunResponse('c1-b3')
+        check('C1: queued positions count up', `${second.payload?.command?.position},${third.payload?.command?.position}`, '2,3')
+        const queuedPayload = __test.panelCommandsPayload()
+        check('C1: the queue counts every waiting command', queuedPayload.count, 3)
+        check('C1: the pending list is numbered and keeps the tool names', `${queuedPayload.pending.map(item => item.position).join(',')}|${queuedPayload.pending.map(item => item.tool).join(',')}`, '1,2,3|cad_preview,cad_query,cad_batch_plot')
+        check('C1: the pending list never leaks replay args or workspaces', queuedPayload.pending.every(item => !('args' in item) && !('workspaceDir' in item)), true)
+        check('C1: nothing runs while the slot is busy', queuedPayload.running, null)
+        await c1Sleep(80)
+        check('C1: a busy slot starts no command early', order.length, 0)
+        __test.finishActiveJob(job)
+        check('C1: the queue drains after the job finishes', await __test.waitPanelCommandQueueIdleForTest(5000), true)
+        check('C1: the queue runs in recorded FIFO order', order.join(','), 'preview,query,batch')
+        check('C1: every queued command ran exactly once', `${previewStub.calls.length},${queryStub.calls.length},${batchStub.calls.length}`, '1,1,1')
+        check('C1: a queued command replays its args and workspace', JSON.stringify({ args: queryStub.calls[0]?.args, workspaceDir: queryStub.calls[0]?.exec?.workspaceDir }), JSON.stringify({ args: { what: 'layers' }, workspaceDir: c1WsA }))
+        const last = __test.panelCommandsPayload().last
+        check('C1: the last drained command is recorded as successful', `${last?.ok}|${last?.tool}|${typeof last?.queuedMs}`, 'true|cad_batch_plot|number')
+        check('C1: the queue is empty after draining', __test.panelCommandsPayload().count, 0)
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        previewStub.restore()
+        queryStub.restore()
+        batchStub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (c) Only the head is cancellable; cancelling must not disturb the rest.
+    {
+      const queryStub = c1StubTool('cad_query')
+      const inspectStub = c1StubTool('cad_inspect')
+      const job = __test.startActiveJob('c1-cancel', 3, 'C1')
+      try {
+        c1State.operations = [
+          c1Operation('c1-c1', 'cad_query', { what: 'layers' }),
+          c1Operation('c1-c2', 'cad_inspect', {}),
+          c1Operation('c1-c3', 'cad_query', { what: 'count' }),
+        ]
+        check('C1: cancel without a command id is a 400', `${__test.panelQueueCancelResponse({}).status}|${__test.panelQueueCancelResponse({}).payload?.code}`, '400|INVALID_ARGUMENT')
+        check('C1: cancel on an empty queue is a 409', `${__test.panelQueueCancelResponse({ commandId: 'cmd-x' }).status}|${__test.panelQueueCancelResponse({ commandId: 'cmd-x' }).payload?.code}`, '409|QUEUE_EMPTY')
+        const first = await __test.panelRerunResponse('c1-c1')
+        const second = await __test.panelRerunResponse('c1-c2')
+        await __test.panelRerunResponse('c1-c3')
+        const headOnly = __test.panelQueueCancelResponse({ commandId: second.payload.command.id })
+        check('C1: only the head can be cancelled', `${headOnly.status}|${headOnly.payload?.code}`, '409|QUEUE_HEAD_ONLY')
+        const notFound = __test.panelQueueCancelResponse({ commandId: 'cmd-does-not-exist' })
+        check('C1: cancelling an unknown command is a 404', `${notFound.status}|${notFound.payload?.code}`, '404|QUEUE_NOT_FOUND')
+        const cancelled = __test.panelQueueCancelResponse({ commandId: first.payload.command.id })
+        check('C1: the head can be cancelled', `${cancelled.status}|${cancelled.payload?.cancelled?.id}`, `200|${first.payload.command.id}`)
+        check('C1: the remaining queue is renumbered', `${cancelled.payload?.count}|${cancelled.payload?.pending?.map(item => item.position).join(',')}|${cancelled.payload?.pending?.[0]?.id}`, `2|1,2|${second.payload.command.id}`)
+        check('C1: the queue payload agrees with the cancel reply', __test.panelCommandsPayload().count, 2)
+        __test.finishActiveJob(job)
+        check('C1: the queue drains after the cancellation', await __test.waitPanelCommandQueueIdleForTest(5000), true)
+        check('C1: the cancelled command never ran', `${queryStub.calls.length}|${inspectStub.calls.length}|${queryStub.calls[0]?.args?.what}`, '1|1|count')
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        queryStub.restore()
+        inspectStub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (d) A rerun arriving while an inline command runs is queued, and both run.
+    {
+      let releaseGate = null
+      const gate = new Promise(resolve => { releaseGate = resolve })
+      const stub = c1StubTool('cad_query', () => gate)
+      let firstCall = null
+      try {
+        c1State.operations = [
+          c1Operation('c1-d1', 'cad_query', { what: 'layers' }),
+          c1Operation('c1-d2', 'cad_query', { what: 'count' }),
+        ]
+        firstCall = __test.panelRerunResponse('c1-d1')
+        await c1Sleep(10)
+        check('C1: a running inline command is visible in the payload', __test.panelCommandsPayload().running?.tool, 'cad_query')
+        const secondCall = await __test.panelRerunResponse('c1-d2')
+        check('C1: a rerun during an inline run is queued at position 1', `${secondCall.status}|${secondCall.payload?.queued}|${secondCall.payload?.command?.position}`, '200|true|1')
+        checkTrue('C1: the running command is named as the wait reason', /正在执行/.test(String(secondCall.payload?.command?.waitingFor ?? '')))
+        releaseGate()
+        const firstResult = await firstCall
+        firstCall = null
+        check('C1: the first concurrent call still reports its own outcome', firstResult.payload?.queued, false)
+        check('C1: both concurrent calls ran', await __test.waitPanelCommandQueueIdleForTest(5000), true)
+        check('C1: the concurrent calls ran once each in order', JSON.stringify(stub.calls.map(call => call.args?.what)), JSON.stringify(['layers', 'count']))
+      } finally {
+        releaseGate()
+        if (firstCall) { try { await firstCall } catch { /* already failed */ } }
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (e) The queue pump is blocked by packaging / preflight / restore all the same.
+    for (const [kind, setBusy, waitPattern] of [
+      ['package', __test.setPanelPackageTaskBusyForTest, /打包/],
+      ['preflight', __test.setPanelPreflightBusyForTest, /体检/],
+      ['restore', __test.setSnapshotRestoreBusyForTest, /回滚/],
+    ]) {
+      const stub = c1StubTool('cad_query')
+      c1State.operations = [c1Operation(`c1-e-${kind}`, 'cad_query', { what: 'layers' })]
+      try {
+        setBusy(true)
+        const queued = await __test.panelRerunResponse(`c1-e-${kind}`)
+        check(`C1: ${kind} busy queues the rerun and says why`, `${queued.payload?.queued}|${waitPattern.test(String(queued.payload?.command?.waitingFor ?? ''))}`, 'true|true')
+        await c1Sleep(80)
+        check(`C1: ${kind} busy starts no command early`, `${stub.calls.length}|${__test.panelCommandsPayload().count}`, '0|1')
+        setBusy(false)
+        check(`C1: the queue runs once ${kind} clears`, await __test.waitPanelCommandQueueIdleForTest(5000), true)
+        check(`C1: the queued rerun ran after ${kind}`, stub.calls.length, 1)
+      } finally {
+        setBusy(false)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (f) The queue is capped at 20 waiting commands (each entry needs its own
+    // operation: the same operation cannot be queued twice).
+    {
+      const job = __test.startActiveJob('c1-limit', 1, 'C1')
+      c1State.operations = Array.from({ length: 21 }, (_, index) => (
+        c1Operation(`c1-f-rerun-${index}`, 'cad_query', { what: index % 2 === 0 ? 'layers' : 'count' })
+      ))
+      try {
+        let lastQueued = null
+        for (let attempt = 0; attempt < 20; attempt += 1) lastQueued = await __test.panelRerunResponse(`c1-f-rerun-${attempt}`)
+        check('C1: the 20th waiting command is accepted as position 20', `${lastQueued.status}|${lastQueued.payload?.command?.position}`, '200|20')
+        check('C1: a refused command does not grow the queue', `${__test.panelCommandsPayload().limit}|${__test.panelCommandsPayload().count}`, '20|20')
+        const full = await __test.panelRerunResponse('c1-f-rerun-20')
+        check('C1: the 21st command is refused with QUEUE_FULL', `${full.status}|${full.payload?.code}`, '409|QUEUE_FULL')
+        __test.resetPanelCommandQueue()
+        check('C1: reset clears the full queue', __test.panelCommandsPayload().count, 0)
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (g) DSH_AUTO_CAD_NO_PANEL_QUEUE=1 restores the pre-C1 "busy ⇒ 409" behaviour.
+    {
+      const job = __test.startActiveJob('c1-env', 1, 'C1')
+      c1State.operations = [c1Operation('c1-g-rerun', 'cad_query', { what: 'layers' })]
+      let releaseSlow = null
+      try {
+        __test.setPanelCommandQueueEnabledForTest(false)
+        const disabled = await __test.panelRerunResponse('c1-g-rerun')
+        check('C1: a disabled queue keeps the exact v0.42.0 busy 409', `${disabled.status}|${disabled.payload?.error}|${disabled.payload?.code}`, '409|有长任务进行中，等它完成后再重跑|AUTOCAD_BUSY')
+        const disabledPayload = __test.panelCommandsPayload()
+        check('C1: the disabled payload hides the queue and explains the switch', `${disabledPayload.available}|${/DSH_AUTO_CAD_NO_PANEL_QUEUE=1/.test(String(disabledPayload.disabledReason))}|${disabledPayload.count}`, 'false|true|0')
+        const disabledCancel = __test.panelQueueCancelResponse({ commandId: 'cmd-x' })
+        check('C1: cancel is refused while the queue is disabled', `${disabledCancel.status}|${disabledCancel.payload?.code}`, '409|QUEUE_DISABLED')
+        __test.finishActiveJob(job)
+        __test.setPanelPackageTaskBusyForTest(true)
+        try {
+          const packageBusy = await __test.panelRerunResponse('c1-g-rerun')
+          check('C1: the disabled queue keeps the package-busy message', packageBusy.payload?.error, '正在打包当前任务，等它完成后再重跑')
+        } finally {
+          __test.setPanelPackageTaskBusyForTest(false)
+        }
+        // Legacy mode checks the OLD order: an inline rerun in flight reports the
+        // v0.42.0 tool-window message, not the new COMMAND_RUNNING wording.
+        const slowGate = new Promise(resolve => { releaseSlow = resolve })
+        const slowRun = __test.runTool({ name: 'cad_fake_slow', execute: async () => { await slowGate; return { ok: true } } }, {}, {}).catch(() => null)
+        await c1Sleep(20)
+        const legacyConcurrent = await __test.panelRerunResponse('c1-g-rerun')
+        check('C1: legacy mode keeps the old tool-window 409 while a rerun runs',
+          `${legacyConcurrent.status}|${legacyConcurrent.payload?.code}`, '409|AUTOCAD_BUSY')
+        checkTrue('C1: legacy mode does not use the new COMMAND_RUNNING wording',
+          /有工具正在执行/.test(String(legacyConcurrent.payload?.error ?? ''))
+          && !/排队命令正在执行/.test(String(legacyConcurrent.payload?.error ?? '')))
+        releaseSlow()
+        await slowRun
+      } finally {
+        try { releaseSlow?.() } catch { /* already released */ }
+        __test.setPanelCommandQueueEnabledForTest(true)
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (h) Deleting a task drops that task's queued commands, keeps the others.
+    {
+      const stub = c1StubTool('cad_query')
+      const job = __test.startActiveJob('c1-delete', 2, 'C1')
+      try {
+        c1State.operations = [
+          c1Operation('c1-h-a', 'cad_query', { what: 'layers' }, 'C1任务A'),
+          c1Operation('c1-h-b', 'cad_query', { what: 'count' }, 'C1任务B', c1WsB),
+        ]
+        await __test.panelRerunResponse('c1-h-a')
+        await __test.panelRerunResponse('c1-h-b')
+        __test.finishActiveJob(job)
+        const otherState = {
+          currentTask: 'C1任务B',
+          currentWorkspace: c1WsB,
+          operations: [{ id: 'c1-h-b-record', task: 'C1任务B', tool: 'cad_query', workspaceDir: c1WsB }],
+          plots: [],
+        }
+        const deleted = await __test.panelTaskDeleteResponse('C1任务B', false, otherState)
+        check('C1: deleting the task succeeds', deleted.status, 200)
+        check('C1: the delete reports the cleared queued commands', deleted.payload?.queueCleared, 1)
+        const survivors = __test.panelCommandsPayload()
+        check('C1: only the other task keeps its queued command', `${survivors.count}|${survivors.pending?.[0]?.task}|${survivors.pending?.[0]?.position}`, '1|C1任务A|1')
+        check('C1: the remaining queue drains after the delete', await __test.waitPanelCommandQueueIdleForTest(5000), true)
+        check('C1: only the surviving command ran', `${stub.calls.length}|${stub.calls[0]?.args?.what}`, '1|layers')
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (i) A running queued command still blocks a task delete.
+    {
+      let releaseGate = null
+      const gate = new Promise(resolve => { releaseGate = resolve })
+      const stub = c1StubTool('cad_query', () => gate)
+      let running = null
+      try {
+        c1State.operations = [c1Operation('c1-i-rerun', 'cad_query', { what: 'layers' })]
+        running = __test.panelRerunResponse('c1-i-rerun')
+        await c1Sleep(10)
+        check('C1: a running queued command is visible in the payload', __test.panelCommandsPayload().running?.tool, 'cad_query')
+        const deleteState = {
+          currentTask: 'C1任务B',
+          currentWorkspace: c1WsB,
+          operations: [{ task: 'C1任务B', tool: 'cad_query', workspaceDir: c1WsB }],
+          plots: [],
+        }
+        const refused = await __test.panelTaskDeleteResponse('C1任务B', false, deleteState)
+        check('C1: task delete is refused while a queued command runs', refused.status, 409)
+        checkTrue('C1: the delete refusal explains the running CAD work', /正在执行|CAD 操作/.test(String(refused.payload?.error ?? '')))
+        releaseGate()
+        const finished = await running
+        running = null
+        check('C1: the running command finishes after the refusal', finished.status, 200)
+      } finally {
+        releaseGate()
+        if (running) { try { await running } catch { /* already failed */ } }
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (j) A reload must not silently drop the in-memory queue.
+    {
+      const stub = c1StubTool('cad_query')
+      c1State.operations = [c1Operation('c1-j-rerun', 'cad_query', { what: 'layers' })]
+      try {
+        __test.setPanelPackageTaskBusyForTest(true)
+        try {
+          await __test.panelRerunResponse('c1-j-rerun')
+        } finally {
+          __test.setPanelPackageTaskBusyForTest(false)
+        }
+        const queuedReload = await c1Reload()
+        check('C1: reload is refused while commands wait', queuedReload.status, 409)
+        checkTrue('C1: the reload refusal names the command queue', /命令队列/.test(String(queuedReload.body?.error ?? '')))
+        __test.resetPanelCommandQueue()
+        // A running command is refused as well. The tool-window guard fires before
+        // the queue-specific branch, so the readable reason is the CAD work.
+        let releaseGate = null
+        const gate = new Promise(resolve => { releaseGate = resolve })
+        stub.restore()
+        const gatedStub = c1StubTool('cad_query', () => gate)
+        let running = null
+        try {
+          running = __test.panelRerunResponse('c1-j-rerun')
+          await c1Sleep(10)
+          const runningReload = await c1Reload()
+          check('C1: reload is refused while a command runs', runningReload.status, 409)
+          checkTrue('C1: the running-command refusal explains the wait', /再重载插件/.test(String(runningReload.body?.error ?? '')))
+          releaseGate()
+          await running
+          running = null
+        } finally {
+          releaseGate()
+          if (running) { try { await running } catch { /* already failed */ } }
+          gatedStub.restore()
+          __test.resetPanelCommandQueue()
+        }
+        const idleReload = await c1Reload()
+        check('C1: an idle queue does not block the reload guard', idleReload.status, 501)
+      } finally {
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (k) A failed INLINE replay: the POST response carries the error, but the
+    // public `commands.last` is reserved for queued commands (an inline result must
+    // never overwrite a queued failure the page still has to show, review M1).
+    {
+      const stub = c1StubTool('cad_preview', () => { throw new Error('无法打开 C:\\secret\\drawing.dwg') })
+      c1State.operations = [c1Operation('c1-k-rerun', 'cad_preview', { layout: 'Model' })]
+      try {
+        const failed = await __test.panelRerunResponse('c1-k-rerun')
+        check('C1: a failed inline replay is a 500 that keeps the worker error',
+          `${failed.status}|${/C:\\secret/.test(String(failed.payload?.error ?? ''))}`, '500|true')
+        check('C1: an inline failure does not occupy the queued-command last slot', __test.panelCommandsPayload().last, null)
+        check('C1: the inline failure is not published on /panel', /C:\\secret/.test(JSON.stringify(__test.panelCommandsPayload())), false)
+      } finally {
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (l) resetPanelCommandQueue() is the test/dispose reset: nothing survives it.
+    {
+      const stub = c1StubTool('cad_preview')
+      c1State.operations = [c1Operation('c1-l-rerun', 'cad_preview', { layout: 'Model' })]
+      let job = null
+      try {
+        await __test.panelRerunResponse('c1-l-rerun')
+        job = __test.startActiveJob('c1-reset', 1, 'C1')
+        await __test.panelRerunResponse('c1-l-rerun')
+        const before = __test.panelCommandsForTest()
+        check('C1: reset starts with a waiting command and the pump armed', `${before.pending.length}|${before.timerArmed}`, '1|true')
+        __test.resetPanelCommandQueue()
+        const after = __test.panelCommandsForTest()
+        check('C1: reset drops the waiting command running and last outcome', `${after.pending.length}|${after.running}|${after.last}`, '0|null|null')
+        check('C1: reset disarms the pump', after.timerArmed, false)
+        check('C1: reset bumps the queue generation', after.generation, before.generation + 1)
+        check('C1: reset empties the public payload', __test.panelCommandsPayload().count, 0)
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (m) Lost-wakeup regression: a command queued WHILE an inline rerun runs must
+    // be started by the production timer after the inline one finishes. This path
+    // is deliberately driven by real timers (no pump helper): the first version of
+    // the pump returned for good when it fired during the inline run and stranded
+    // the queue forever (independent review H1).
+    {
+      let releaseFirst = null
+      let phase = 0
+      const firstGate = new Promise(resolve => { releaseFirst = resolve })
+      const stub = c1StubTool('cad_query', async () => {
+        phase += 1
+        if (phase === 1) await firstGate
+        return { ok: true }
+      })
+      c1State.operations = [
+        c1Operation('c1-m-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-m-b', 'cad_query', { what: 'count', refresh: true }),
+      ]
+      try {
+        const first = __test.panelRerunResponse('c1-m-a')
+        await c1Sleep(20)
+        const second = await __test.panelRerunResponse('c1-m-b')
+        check('C1 定时器: the second request is queued at position 1',
+          `${second.status}|${second.payload?.queued}|${second.payload?.command?.position}`, '200|true|1')
+        // Let the 400 ms production timer fire while the inline command still runs.
+        await c1Sleep(700)
+        check('C1 定时器: the queued command waits while the inline one runs',
+          `${__test.panelCommandsForTest().running?.tool}|${__test.panelCommandsPayload().count}`, 'cad_query|1')
+        releaseFirst()
+        const firstResult = await first
+        check('C1 定时器: the inline command reports its own result',
+          `${firstResult.status}|${firstResult.payload?.queued}`, '200|false')
+        let drained = false
+        for (let attempt = 0; attempt < 30 && !drained; attempt += 1) {
+          await c1Sleep(100)
+          drained = __test.panelCommandsPayload().count === 0 && !__test.panelCommandsForTest().running
+        }
+        check('C1 定时器: the queued command starts by itself after the inline one', drained, true)
+        check('C1 定时器: both commands ran once, in order',
+          JSON.stringify(stub.calls.map(call => call.args?.what)), JSON.stringify(['layers', 'count']))
+        const last = __test.panelCommandsForTest().last
+        check('C1 定时器: the queued outcome is the last result', `${last?.queued}|${last?.ok}`, 'true|true')
+      } finally {
+        try { releaseFirst?.() } catch { /* already released */ }
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (n) Lifecycle regression: resetting the queue while a command is running
+    // (plugin dispose) must not let that old command's `finally` clear the new
+    // lifetime's running marker or publish a stale `last` (independent review M2).
+    {
+      const gates = []
+      let calls = 0
+      const stub = c1StubTool('cad_query', async () => {
+        calls += 1
+        const index = calls
+        await new Promise(resolve => { gates[index - 1] = resolve })
+        return { ok: true }
+      })
+      c1State.operations = [
+        c1Operation('c1-n-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-n-b', 'cad_query', { what: 'count', refresh: true }),
+      ]
+      try {
+        const first = __test.panelRerunResponse('c1-n-a')
+        await c1Sleep(20)
+        __test.resetPanelCommandQueue() // previous lifetime ends mid-command
+        const second = await __test.panelRerunResponse('c1-n-b')
+        check('C1 生命周期: the new request is queued behind the old tool window',
+          `${second.status}|${second.payload?.queued}`, '200|true')
+        const secondId = second.payload?.command?.id ?? ''
+        gates[0]() // finish the previous lifetime's tool call
+        await first
+        let running = null
+        for (let attempt = 0; attempt < 40 && !running; attempt += 1) {
+          await c1Sleep(50)
+          running = __test.panelCommandsForTest().running
+        }
+        check('C1 生命周期: the queued command starts after the old tool call ends', Boolean(running), true)
+        check('C1 生命周期: the old finally did not overwrite the running marker', running?.id, secondId)
+        check('C1 生命周期: the old command published no stale last outcome', __test.panelCommandsForTest().last, null)
+        gates[1]?.()
+        const drained = await __test.waitPanelCommandQueueIdleForTest(3000)
+        check('C1 生命周期: the new lifetime drains its own queue', drained, true)
+        check('C1 生命周期: the new command owns the last outcome',
+          `${__test.panelCommandsForTest().last?.id}|${__test.panelCommandsForTest().last?.queued}`, `${secondId}|true`)
+        check('C1 生命周期: both tool calls ran once', calls, 2)
+      } finally {
+        for (const gate of gates) { try { gate?.() } catch { /* already released */ } }
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (o) Reload TOCTOU guard: while the reload route sits between its checks and
+    // the dispose, new reruns are refused with RELOAD_BUSY (not queued) and the
+    // pump does not start anything (independent review M1).
+    {
+      const stub = c1StubTool('cad_query')
+      let job = null
+      c1State.operations = [
+        c1Operation('c1-o-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-o-b', 'cad_query', { what: 'count' }),
+      ]
+      try {
+        job = __test.startActiveJob('c1-reload-hold', 1, 'C1')
+        const queued = await __test.panelRerunResponse('c1-o-a')
+        check('C1 重载窗口: the busy rerun is queued before the flag', `${queued.status}|${queued.payload?.queued}`, '200|true')
+        __test.setPanelReloadInFlightForTest(true)
+        const rejected = await __test.panelRerunResponse('c1-o-b')
+        check('C1 重载窗口: a rerun during a reload is refused', `${rejected.status}|${rejected.payload?.code}`, '409|RELOAD_BUSY')
+        check('C1 重载窗口: the refused rerun did not join the queue', __test.panelCommandsPayload().count, 1)
+        check('C1 重载窗口: the queue busy reason names the reload', __test.panelCommandBusy()?.code, 'RELOAD_BUSY')
+        __test.finishActiveJob(job)
+        job = null
+        await c1Sleep(600) // the pump must not start anything while reloading
+        check('C1 重载窗口: the pump stays paused during the reload', stub.calls.length, 0)
+        __test.setPanelReloadInFlightForTest(false)
+        const drained = await __test.waitPanelCommandQueueIdleForTest(3000)
+        check('C1 重载窗口: the paused queue resumes after the reload flag clears', drained, true)
+        check('C1 重载窗口: the waiting command ran once', stub.calls.length, 1)
+      } finally {
+        __test.setPanelReloadInFlightForTest(false)
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (p) `DSH_AUTO_CAD_NO_PANEL_QUEUE=1` keeps the v0.42.0 409 for every busy
+    // state (the main section only exercised activeJob/package for this path).
+    {
+      __test.setPanelCommandQueueEnabledForTest(false)
+      c1State.operations = [c1Operation('c1-p-rerun', 'cad_query', { what: 'layers' })]
+      let preflightOn = false
+      let restoreOn = false
+      let releaseTool = null
+      try {
+        __test.setPanelPreflightBusyForTest(true)
+        preflightOn = true
+        const preflightBusy = await __test.panelRerunResponse('c1-p-rerun')
+        check('C1 关闭开关: preflight busy keeps the old 409',
+          `${preflightBusy.status}|${preflightBusy.payload?.error}`, '409|正在做交付体检，等它完成后再重跑')
+        __test.setPanelPreflightBusyForTest(false)
+        preflightOn = false
+        __test.setSnapshotRestoreBusyForTest(true)
+        restoreOn = true
+        const restoreBusy = await __test.panelRerunResponse('c1-p-rerun')
+        check('C1 关闭开关: restore busy keeps the old 409 with its code',
+          `${restoreBusy.status}|${restoreBusy.payload?.code}|${restoreBusy.payload?.error}`, '409|SNAPSHOT_BUSY|正在回滚快照，等它完成后再重跑')
+        __test.setSnapshotRestoreBusyForTest(false)
+        restoreOn = false
+        const gate = new Promise(resolve => { releaseTool = resolve })
+        const slowTool = { name: 'cad_fake_slow', execute: async () => { await gate; return { ok: true } } }
+        const slowRun = __test.runTool(slowTool, {}, {}).catch(() => null)
+        await c1Sleep(20)
+        const toolBusy = await __test.panelRerunResponse('c1-p-rerun')
+        check('C1 关闭开关: a tool execution window keeps the old 409',
+          `${toolBusy.status}|${toolBusy.payload?.code}`, '409|AUTOCAD_BUSY')
+        checkTrue('C1 关闭开关: the tool-window refusal explains the wait',
+          /有工具正在执行/.test(String(toolBusy.payload?.error ?? '')))
+        releaseTool()
+        await slowRun
+      } finally {
+        if (preflightOn) __test.setPanelPreflightBusyForTest(false)
+        if (restoreOn) __test.setSnapshotRestoreBusyForTest(false)
+        try { releaseTool?.() } catch { /* already released */ }
+        __test.setPanelCommandQueueEnabledForTest(true)
+        __test.resetPanelCommandQueue()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (q) A queued (not inline) failure is what the page's `commands.last` /
+    // persistent queue notice watches: it must carry `queued:true` and a scrubbed
+    // error — including a path with spaces (review E5 + C1).
+    {
+      const stub = c1StubTool('cad_preview', () => {
+        throw new Error('无法打开 C:\\Program Files\\AutoCAD 2026\\图 纸.dwg 失败')
+      })
+      let job = null
+      c1State.operations = [c1Operation('c1-q-rerun', 'cad_preview', { layout: 'Model' })]
+      try {
+        job = __test.startActiveJob('c1-q-hold', 1, 'C1')
+        const queued = await __test.panelRerunResponse('c1-q-rerun')
+        check('C1 排队失败: the failing command is queued first', `${queued.status}|${queued.payload?.queued}`, '200|true')
+        __test.finishActiveJob(job)
+        job = null
+        const drained = await __test.waitPanelCommandQueueIdleForTest(5000)
+        check('C1 排队失败: the queue drains after the failing command', drained, true)
+        const last = __test.panelCommandsPayload().last
+        check('C1 排队失败: last marks the outcome as queued and failed', `${last?.queued}|${last?.ok}`, 'true|false')
+        checkTrue('C1 排队失败: last keeps the reason and redacts the path',
+          /无法打开/.test(String(last?.error ?? '')) && /…/.test(String(last?.error ?? ''))
+          && !/Program Files/.test(String(last?.error ?? '')) && !/[A-Za-z]:\\/.test(String(last?.error ?? '')))
+        check('C1 排队失败: the test view keeps the raw error',
+          /C:\\Program Files\\AutoCAD 2026/.test(String(__test.panelCommandsForTest().last?.error ?? '')), true)
+        check('C1 排队失败: the failure keeps its structured code', last?.code, 'CAD_ERROR')
+        const lastFailure = __test.panelCommandsPayload().lastFailure
+        check('C1 排队失败: lastFailure points at the failing command',
+          `${lastFailure?.id}|${lastFailure?.ok}`, `${__test.panelCommandsForTest().last?.id}|false`)
+        checkTrue('C1 排队失败: lastFailure is scrubbed like last',
+          /无法打开/.test(String(lastFailure?.error ?? '')) && !/Program Files/.test(String(lastFailure?.error ?? '')))
+
+        // Review M1: a later SUCCESSFUL queued command must not hide the failure
+        // from `lastFailure` (only a newer failure replaces it).
+        const okStub = c1StubTool('cad_query')
+        c1State.operations = [
+          c1Operation('c1-q-fail', 'cad_preview', { layout: 'Model' }),
+          c1Operation('c1-q-ok', 'cad_query', { what: 'layers' }),
+        ]
+        // Swap the preview stub back to its failing behaviour for the first command.
+        check('C1 排队失败: the success scenario starts with a clean queue', __test.panelCommandsPayload().count, 0)
+        const failStub = c1StubTool('cad_preview', () => { throw new Error('无法打开 C:\\secret\\drawing.dwg') })
+        try {
+          job = __test.startActiveJob('c1-q2-hold', 2, 'C1')
+          const failQueued = await __test.panelRerunResponse('c1-q-fail')
+          const okQueued = await __test.panelRerunResponse('c1-q-ok')
+          check('C1 排队失败: fail+success are both queued',
+            `${failQueued.payload?.queued}|${okQueued.payload?.queued}`, 'true|true')
+          __test.finishActiveJob(job)
+          job = null
+          const drainedBoth = await __test.waitPanelCommandQueueIdleForTest(5000)
+          check('C1 排队失败: fail+success drain', drainedBoth, true)
+          const after = __test.panelCommandsPayload()
+          check('C1 排队失败: the last outcome is the successful command',
+            `${after.last?.ok}|${after.last?.tool}`, 'true|cad_query')
+          check('C1 排队失败: lastFailure still names the earlier failure',
+            `${after.lastFailure?.ok}|${after.lastFailure?.tool}`, 'false|cad_preview')
+          checkTrue('C1 排队失败: the retained failure keeps its scrubbed reason',
+            /无法打开/.test(String(after.lastFailure?.error ?? ''))
+            && !/[A-Za-z]:\\/.test(String(after.lastFailure?.error ?? '')))
+        } finally {
+          failStub.restore()
+          okStub.restore()
+        }
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (r) Path scrubbing covers the real-world shapes: spaces inside the path
+    // (`Program Files`, the user's profile), forward slashes and file:/// URLs.
+    {
+      const samples = [
+        ['无法打开 C:\\Program Files\\AutoCAD 2026\\图 纸.dwg 失败', 'Program Files'],
+        ['丢失 C:/Users/胡/图纸/a.dwg', 'Users'],
+        ['限制 file:///C:/Users/胡/a.dwg', 'Users'],
+        ['丢失 \\\\srv\\share\\my dir\\a.dwg', 'srv'],
+      ]
+      for (const [sample, secret] of samples) {
+        const scrubbed = __test.preflightScrubPaths(sample)
+        check(`C1 脱敏: ${secret} is removed from ${JSON.stringify(sample)}`, scrubbed.includes(secret), false)
+        checkTrue(`C1 脱敏: ${JSON.stringify(sample)} keeps its reason and a redaction`,
+          scrubbed.includes('…') && /无法打开|丢失|限制/.test(scrubbed))
+      }
+      // Review Low-1: forms the strict first pass rejects must not leave the file or
+      // directory tail behind (parenthesised file names, no-extension paths with
+      // spaces, UNC shares with spaces).
+      const tails = [
+        ['D:\\交付\\明细表（2026）.xlsx', '明细表'],
+        ['C:\\a\\图纸(1).dwg', '图纸'],
+        ['C:\\Users\\胡\\Desktop\\dsh-auto-cad 插件开发', '插件开发'],
+        ['丢失 \\\\srv\\share\\my dir\\a.dwg', 'my dir'],
+        ['C:\\temp\\dir 不存在', 'temp'],
+      ]
+      for (const [sample, secret] of tails) {
+        const scrubbed = __test.preflightScrubPaths(sample)
+        check(`C1 脱敏: no tail leaks from ${JSON.stringify(sample)}`, scrubbed.includes(secret), false)
+        check(`C1 脱敏: ${JSON.stringify(sample)} still shows a redaction`, scrubbed.includes('…'), true)
+      }
+      check('C1 脱敏: text without a path is left untouched', __test.preflightScrubPaths('没有路径的错误'), '没有路径的错误')
+      check('C1 脱敏: a bare drive letter is not over-redacted', __test.preflightScrubPaths('Check C: drive'), 'Check C: drive')
+      // Pre-existing hardening found by review: a FAILED operation's summary is the
+      // raw error and /panel is token-free, so the published row is scrubbed too.
+      const failedRows = __test.panelOperationsPayload([
+        { id: 'row-fail', at: '2026-12-10T00:00:00.000Z', tool: 'cad_query', ok: false, ms: 5, summary: '无法打开 C:\\secret\\a.dwg' },
+        { id: 'row-ok', at: '2026-12-10T00:00:00.000Z', tool: 'cad_query', ok: true, ms: 5, summary: '查询模型空间' },
+      ])
+      check('C1 脱敏: a failed operation summary is scrubbed on /panel', /[A-Za-z]:\\/.test(String(failedRows[0]?.summary ?? '')), false)
+      check('C1 脱敏: a successful operation summary is left as recorded', failedRows[1]?.summary, '查询模型空间')
+    }
+    // (s) The same recorded operation cannot occupy two queue slots: a double click
+    // or a second tab before the next poll must not replay cad_package/batch_plot
+    // twice (independent review M3). The pending payload exposes `operationId` so the
+    // page can annotate/disable the already-queued row.
+    {
+      const stub = c1StubTool('cad_query')
+      let job = null
+      c1State.operations = [
+        c1Operation('c1-s-a', 'cad_query', { what: 'layers' }),
+        c1Operation('c1-s-b', 'cad_query', { what: 'count' }),
+      ]
+      try {
+        job = __test.startActiveJob('c1-dup-hold', 1, 'C1')
+        const first = await __test.panelRerunResponse('c1-s-a')
+        check('C1 去重: the first command is queued', `${first.status}|${first.payload?.queued}`, '200|true')
+        const duplicate = await __test.panelRerunResponse('c1-s-a')
+        check('C1 去重: the same operation is not queued twice',
+          `${duplicate.status}|${duplicate.payload?.code}|${duplicate.payload?.position}`, '409|QUEUE_DUPLICATE|1')
+        check('C1 去重: the duplicate does not grow the queue', __test.panelCommandsPayload().count, 1)
+        const pending = __test.panelCommandsPayload().pending[0]
+        check('C1 去重: the pending entry names its operation', pending?.operationId, 'c1-s-a')
+        check('C1 去重: the pending entry still carries no replay args or workspace',
+          pending && !('args' in pending) && !('workspaceDir' in pending), true)
+        const other = await __test.panelRerunResponse('c1-s-b')
+        check('C1 去重: a different operation still queues', `${other.status}|${other.payload?.command?.position}`, '200|2')
+      } finally {
+        __test.finishActiveJob(job)
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (t) The reload TOCTOU flag also guards the other panel actions: delete /
+    // snapshot restore / package / preflight all refuse with their own message while
+    // the reload route is between its checks and the dispose (independent review M7).
+    {
+      const restoreBusy = __test.snapshotRestoreBusyForTest()
+      __test.setPanelReloadInFlightForTest(true)
+      c1State.operations = [c1Operation('c1-t-task', 'cad_query', { what: 'layers' }, 'C1T任务')]
+      c1State.currentTask = 'C1T任务'
+      try {
+        const deleted = await __test.panelTaskDeleteResponse('C1T任务', false, c1State)
+        check('C1 重载窗口: task delete is refused while reloading',
+          `${deleted.status}|${/重载/.test(String(deleted.payload?.error ?? ''))}`, '409|true')
+        const restored = await __test.panelSnapshotRestoreResponse({ snapshot: 'x.dwg' })
+        check('C1 重载窗口: snapshot restore is refused while reloading',
+          `${restored.status}|${restored.payload?.code}`, '409|RELOAD_BUSY')
+        const packaged = await __test.panelPackageTaskResponse({})
+        check('C1 重载窗口: package is refused while reloading',
+          `${packaged.status}|${packaged.payload?.code}`, '409|RELOAD_BUSY')
+        const preflight = await __test.panelPreflightResponse({})
+        check('C1 重载窗口: preflight is refused while reloading',
+          `${preflight.status}|${preflight.payload?.code}`, '409|RELOAD_BUSY')
+      } finally {
+        __test.setPanelReloadInFlightForTest(false)
+        __test.setSnapshotRestoreBusyForTest(restoreBusy)
+        __test.resetPanelCommandQueue()
+        c1State.operations = c1SavedOperations
+        c1State.currentTask = null
+      }
+    }
+    // (u) The reload route's OWN flag handling (review M2): it must raise
+    // `panelReloadInFlight` before its first await, refuse reruns/second reloads in
+    // that window, and clear the flag on both success and failure. panelReloadResponse
+    // is driven directly with an injected plugin context (fake pluginManager).
+    {
+      c1State.operations = [c1Operation('c1-u-rerun', 'cad_query', { what: 'layers' })]
+      let releaseReload = null
+      let managerCalls = 0
+      try {
+        const reloadGate = new Promise(resolve => { releaseReload = resolve })
+        __test.setPluginCtxForTest({
+          get: () => ({
+            setBundleEnabled: async () => {
+              managerCalls += 1
+              if (managerCalls === 1) await reloadGate
+              return { ok: true }
+            },
+          }),
+        })
+        const pendingReload = __test.panelReloadResponse()
+        await c1Sleep(20)
+        check('C1 重载接线: the in-flight flag is raised before the first await', __test.panelReloadInFlightForTest(), true)
+        const refusedRerun = await __test.panelRerunResponse('c1-u-rerun')
+        check('C1 重载接线: a rerun is refused during the reload await',
+          `${refusedRerun.status}|${refusedRerun.payload?.code}`, '409|RELOAD_BUSY')
+        const secondReload = await __test.panelReloadResponse()
+        check('C1 重载接线: a second reload is refused while one is in flight', secondReload.status, 409)
+        releaseReload()
+        const done = await pendingReload
+        const doneBody = await done.text()
+        check('C1 重载接线: the reload finishes and reports ok', JSON.parse(doneBody || '{}').ok, true)
+        check('C1 重载接线: the flag is cleared after a successful reload', __test.panelReloadInFlightForTest(), false)
+        // Failure path: a throwing pluginManager must still clear the flag.
+        __test.setPluginCtxForTest({ get: () => ({ setBundleEnabled: async () => { throw new Error('reload boom') } }) })
+        const failedReload = await __test.panelReloadResponse()
+        const failedBody = await failedReload.text()
+        check('C1 重载接线: a failing reload reports 500 and keeps the message',
+          `${failedReload.status}|${/reload boom/.test(failedBody)}`, '500|true')
+        check('C1 重载接线: the flag is cleared after a failed reload', __test.panelReloadInFlightForTest(), false)
+      } finally {
+        try { releaseReload?.() } catch { /* already released */ }
+        __test.setPluginCtxForTest(null)
+        __test.resetPanelCommandQueue()
+        c1State.operations = c1SavedOperations
+      }
+    }
+    // (v) A replay of the command CURRENTLY running cannot be enqueued a second
+    // time: the host answers QUEUE_DUPLICATE with position 0 (review Low-4).
+    {
+      let releaseRun = null
+      let calls = 0
+      const gate = new Promise(resolve => { releaseRun = resolve })
+      const stub = c1StubTool('cad_query', async () => { calls += 1; await gate; return { ok: true } })
+      c1State.operations = [c1Operation('c1-v-rerun', 'cad_query', { what: 'layers' })]
+      try {
+        const inline = __test.panelRerunResponse('c1-v-rerun')
+        await c1Sleep(20)
+        const duplicate = await __test.panelRerunResponse('c1-v-rerun')
+        check('C1 去重: replaying the running command is refused as a duplicate',
+          `${duplicate.status}|${duplicate.payload?.code}|${duplicate.payload?.position}`, '409|QUEUE_DUPLICATE|0')
+        check('C1 去重: the running duplicate did not join the queue', __test.panelCommandsPayload().count, 0)
+        releaseRun()
+        const inlineResult = await inline
+        check('C1 去重: the original inline replay still succeeds', `${inlineResult.status}|${inlineResult.payload?.queued}`, '200|false')
+        check('C1 去重: the tool ran exactly once', calls, 1)
+      } finally {
+        try { releaseRun?.() } catch { /* already released */ }
+        __test.resetPanelCommandQueue()
+        stub.restore()
+        c1State.operations = c1SavedOperations
+      }
+    }
+  } finally {
+    // Defensive: a failed block above must not leak a queue pump, a latched busy
+    __test.finishActiveJob()
+    __test.setPanelCommandQueueEnabledForTest(true)
+    __test.resetPanelCommandQueue()
+    c1State.operations = c1SavedOperations
   }
 
   // ------------------------------------ C2 panel environment health (offline)
@@ -2225,9 +3125,24 @@ try {
         args: { what: 'status' },
       }
       b3Live.operations = [b3RerunOp, ...b3State.operations]
+      // C1: packaging is a busy condition now, so a rerun is queued behind it
+      // instead of being rejected.
       const b3PackRerunGuard = await __test.panelRerunResponse('b3-pack-rerun')
-      check('B3 一键打包: rerun refuses while packaging', b3PackRerunGuard.status, 409)
-      check('B3 一键打包: the rerun guard explains why', /正在打包/.test(b3PackRerunGuard.payload?.error ?? ''), true)
+      check('B3 一键打包: a rerun is queued while packaging', b3PackRerunGuard.status, 200)
+      check('B3 一键打包: the queued rerun reports itself as queued', b3PackRerunGuard.payload?.queued, true)
+      check('B3 一键打包: the queue explains why it waits', /正在打包/.test(b3PackRerunGuard.payload?.command?.waitingFor ?? ''), true)
+      check('B3 一键打包: the queue holds the rerun', __test.panelCommandsPayload().count, 1)
+      // Drop it before the busy flag is cleared below (the pump polls every 400 ms).
+      __test.resetPanelCommandQueue()
+      // Regression comparison: the old 409 for the very same busy state.
+      __test.setPanelCommandQueueEnabledForTest(false)
+      try {
+        const b3LegacyRerun = await __test.panelRerunResponse('b3-pack-rerun')
+        check('B3 一键打包: a disabled queue keeps the package-busy 409', b3LegacyRerun.status, 409)
+        check('B3 一键打包: a disabled queue keeps the package-busy message', b3LegacyRerun.payload?.error, '正在打包当前任务，等它完成后再重跑')
+      } finally {
+        __test.setPanelCommandQueueEnabledForTest(true)
+      }
       b3Live.operations = b3State.operations
       __test.setPanelPackageTaskBusyForTest(false)
       const b3Job = __test.startActiveJob('b3-test', 1, 'x')
@@ -3164,9 +4079,26 @@ try {
       const slowRun = __test.runTool({ name: 'cad_fake_slow', execute: async () => { await slowGate; return { ok: true } } }, {}, {})
       await new Promise(resolve => setTimeout(resolve, 5))
       check('P4 H8: the tool window is active while a tool executes', __test.toolExecutionActive(), true)
+      // C1: a tool execution window is a busy condition too: the rerun is queued
+      // (with the window named as the wait reason) instead of being rejected.
       const deniedRerun = await __test.panelRerunResponse('p4-h8-rerun')
-      check('P4 H8: a panel rerun is skipped during a tool execution window', deniedRerun.status, 409)
-      checkTrue('P4 H8: the rerun 409 explains why', /有工具正在执行/.test(String(deniedRerun.payload?.error ?? '')))
+      check('P4 H8: a panel rerun is queued during a tool execution window', deniedRerun.status, 200)
+      check('P4 H8: the queued rerun reports itself as queued', deniedRerun.payload?.queued, true)
+      checkTrue('P4 H8: the queue explains the tool window', /工具正在执行/.test(String(deniedRerun.payload?.command?.waitingFor ?? '')))
+      check('P4 H8: the queue holds the rerun', __test.panelCommandsPayload().count, 1)
+      // Regression comparison: DSH_AUTO_CAD_NO_PANEL_QUEUE=1 must keep the v0.42.0
+      // 409 message for the same tool window.
+      __test.setPanelCommandQueueEnabledForTest(false)
+      try {
+        const legacyRerun = await __test.panelRerunResponse('p4-h8-rerun')
+        check('P4 H8: a disabled queue keeps the tool-window 409', legacyRerun.status, 409)
+        check('P4 H8: a disabled queue keeps the tool-window message', legacyRerun.payload?.error, '有工具正在执行（多步操作尚未完成），等它结束后再重跑，避免与正在进行的修改交叉。')
+      } finally {
+        __test.setPanelCommandQueueEnabledForTest(true)
+        // Reset before the window closes: the armed pump would otherwise run a
+        // real cad_query the moment releaseSlow() frees the slot.
+        __test.resetPanelCommandQueue()
+      }
       releaseSlow()
       await slowRun
       check('P4 H8: the tool window closes after the tool', __test.toolExecutionActive(), false)
