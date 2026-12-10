@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.43.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.43.1</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.43.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.43.1-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.43.0**（2026-12）
+- 当前版本：**v0.43.1**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.43.1**：C1 收口补丁（**无行为变化**）——发版后补做的真机 UI 验收随包留档（真实 Chrome + 真实面板路由 + 真实 AutoCAD，证据与结论见 `docs/verification/c1-ui-acceptance.md`），并补 `queue-cancel` 路由端到端、丢唤醒被动等待、`test-host-safety` 并行 flake 三处测试缺口；37 工具 / 40 worker op / 15 条面板路由不变。详见 CHANGELOG。
 - **v0.43.0**：面板「命令队列（C1）」——AutoCAD 忙（长任务/打包/体检/回滚/另一条重跑）时点重跑不再报 409，而是进入进程级 FIFO：面板在长任务卡片下方显示位次、工具、参数摘要、等待时长，**只队首可取消**，空闲后按位次依次执行；队列命令走与对话调用同一条 `runTool` 链路（事务守卫/时间线/变更摘要/预演开关照常），执行失败会以「队列命令失败」提示，删除任务会清空该任务的排队项，重载插件在队列非空时拒绝（避免丢命令）。新增 `POST /dsh-auto-cad/queue-cancel`，面板路由 14→15，工具/worker op 数不变；`DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 可恢复旧的 409 行为。详见 CHANGELOG。
 - **v0.42.0**：面板两项收尾——**变更摘要（A2 轻量版）**：操作时间线的写操作行标出 `图元 ↓2` / `文字 ↑1`（悬停看 `1495 → 1493（-2）`），四个图纸级计数器靠只读 `fingerprint {counts:true}` 前后各采样一次，读操作/预演/失败不采样、换图纸自动丢弃；**预演模式（A3）**：标题下一行开关，打开后支持 `dryRun` 的 8 个工具在没传布尔 `dryRun` 时默认只预演、不落盘（显式 `dryRun:false` 优先，预演失败也不会回滚你未提交的事务），时间线带「预演」chip，开关状态跨刷新/重载保留、多会话按最新切换收敛。面板路由 13→14，工具/worker op 数不变；详见 CHANGELOG。
 - **v0.41.0**：面板「交付体检（B2）」——一次点击串跑 9 项只读检查（当前图纸、字体、GB 图层/标注/文字样式、标题栏图名、图幅/打印样式、外部参照，加上本任务的交付产物、版本快照与明细表），给出「可以交付 / 有建议 / 还不能交付」的结论与逐条修复提示词（复制给 AI 即可），检查不修改图纸、不写时间线。阈值先按「建议级」：只有 `交付/` 为空算阻断。面板路由 12→13，工具/worker op 数不变；详见 CHANGELOG。
