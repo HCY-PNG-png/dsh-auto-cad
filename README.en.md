@@ -11,6 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/github/v/release/HCY-PNG-png/dsh-auto-cad?label=release" alt="release">
+  <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -56,7 +57,7 @@ Say these directly; the tool names only show what happens behind the scenes:
 ```text
 Install dsh-auto-cad (npm package @hcykksk/dsh-auto-cad) for me: https://github.com/HCY-PNG-png/dsh-auto-cad
 Read the README "Install" section first: Windows 10/11 + AutoCAD 2026 + DSH 0.2.2 only.
-Prefer the npm package @hcykksk/dsh-auto-cad; otherwise download the latest dsh-auto-cad-<version>.tgz release and give me its absolute path plus the "Plugins → Add plugin" steps.
+Prefer the npm package @hcykksk/dsh-auto-cad; otherwise download the latest hcykksk-dsh-auto-cad-<version>.tgz release and give me its absolute path plus the "Plugins → Add plugin" steps.
 Verify with cad_status afterwards; record any old version before upgrading.
 Do not change my other profile settings; tell me before quitting or restarting DSH — I will restart.
 ```
@@ -67,7 +68,7 @@ Do not change my other profile settings; tell me before quitting or restarting D
 
 1. Open DSH's **Plugins** page → **Add plugin**, and paste the npm package name `@hcykksk/dsh-auto-cad`.
 2. Click **Install**. It is usually active immediately; if the `cad_*` tools do not appear, reload the plugin or restart DSH.
-3. To pin a version or install offline, download `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) and paste its absolute path in **Add plugin**.
+3. To pin a version or install offline, download `hcykksk-dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) and paste its absolute path in **Add plugin**.
 
 ### Option 2: DSH CLI
 
@@ -77,7 +78,7 @@ Prefer option 1 on Desktop. The commands below suit CLI/Web users who already ru
 # use the profile you actually run: Desktop uses desktop, CLI/Web often web
 dsh plugin --profile desktop add "@hcykksk/dsh-auto-cad"
 # or the release tgz, an extracted folder, or the Git repository (latest code):
-dsh plugin --profile desktop add "D:\downloads\dsh-auto-cad-<version>.tgz"
+dsh plugin --profile desktop add "D:\downloads\hcykksk-dsh-auto-cad-<version>.tgz"
 dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```

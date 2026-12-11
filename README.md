@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.45.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.45.0-blue.svg" alt="version"></a> <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -56,7 +56,7 @@
 ```text
 帮我安装 dsh-auto-cad（npm 包 @hcykksk/dsh-auto-cad）：https://github.com/HCY-PNG-png/dsh-auto-cad
 先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026 + DSH 0.2.2。
-优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
+优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 hcykksk-dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
 装完用 cad_status 验证版本和 AutoCAD 连接；已有旧版先记录版本再升级。不要改我其它 profile 配置；需要退出或重启 DSH 时先告诉我，重启我自己来。
 ```
 
@@ -66,7 +66,7 @@
 
 1. 打开 DSH 的「插件」页 →「添加插件」，粘贴 npm 包名 `@hcykksk/dsh-auto-cad`。
 2. 点「安装」。装完通常立即生效；如果 `cad_*` 工具没出现，点「重载插件」或重启 DSH。
-3. 想固定版本或离线安装：从 [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) 下载 `dsh-auto-cad-<版本>.tgz`，在「添加插件」里粘贴 tgz 的绝对路径。
+3. 想固定版本或离线安装：从 [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) 下载 `hcykksk-dsh-auto-cad-<版本>.tgz`，在「添加插件」里粘贴 tgz 的绝对路径。
 
 ### 方式二：DSH CLI
 
@@ -76,7 +76,7 @@ Desktop 版优先用方式一；下面适合已经能运行 `dsh` 命令的 CLI 
 # profile 用实际启动的那个：Desktop 默认 desktop，CLI/Web 常见 web
 dsh plugin --profile desktop add "@hcykksk/dsh-auto-cad"
 # 也可以装 Release tgz、解压后的目录，或 Git 地址（跟最新代码）：
-dsh plugin --profile desktop add "D:\downloads\dsh-auto-cad-<版本>.tgz"
+dsh plugin --profile desktop add "D:\downloads\hcykksk-dsh-auto-cad-<版本>.tgz"
 dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```

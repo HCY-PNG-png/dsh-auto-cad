@@ -1207,7 +1207,9 @@ async function main() {
     } catch {
       packInfo = null
     }
-    tarballName = packInfo?.filename ?? `dsh-auto-cad-${state.targetText}.tgz`
+    const packageName = JSON.parse(readFileSync(packagePath, 'utf8')).name
+    const fallbackStem = String(packageName).replace(/^@/, '').replace(/\//g, '-')
+    tarballName = packInfo?.filename ?? `${fallbackStem}-${state.targetText}.tgz`
     tarballPath = path.join(tarballDir, tarballName)
     if (!existsSync(tarballPath)) throw new Error(`npm pack 没有生成 ${tarballPath}`)
     sha256 = createHash('sha256').update(readFileSync(tarballPath)).digest('hex').toUpperCase()
