@@ -40,7 +40,7 @@ const root = path.resolve(import.meta.dirname, '..')
 const tempDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-cad-host-safety-'))
 const fakeWorker = path.join(tempDir, 'fake-cad-worker.ps1')
 const logPath = path.join(tempDir, 'requests.ndjson')
-const pngSource = path.join(root, 'docs', 'architecture.png')
+const pngSource = path.join(root, 'scripts', 'fixtures', 'sample.png')
 
 writeFileSync(fakeWorker, String.raw`param([switch]$Server, [string]$RequestFile)
 $ErrorActionPreference = 'Stop'

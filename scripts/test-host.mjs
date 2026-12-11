@@ -3876,7 +3876,7 @@ try {
     // that live list made the check flaky (it pruned someone else's stale row).
     // Use an existing file as the fixture: the no-op path is what is under test.
     const pruneSavedPlots = __test.panelStateForTest().plots
-    __test.panelStateForTest().plots = [{ id: 'prune-existing', path: path.join(import.meta.dirname, '..', 'docs', 'architecture.png') }]
+    __test.panelStateForTest().plots = [{ id: 'prune-existing', path: path.join(import.meta.dirname, 'fixtures', 'sample.png') }]
     try {
       check('A2: prune is a no-op for existing plot files', __test.pruneMissingPanelPlots(), false)
     } finally {
@@ -5555,7 +5555,7 @@ try {
     process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '1'
     check('A3: any other value keeps it enabled', __test.pdfPreviewFromDeliveredEnabled(), true)
     restorePreviewEnv()
-    check('A3: a real PNG passes the signature check', __test.isPngFile(path.join(import.meta.dirname, '..', 'docs', 'architecture.png')), true)
+    check('A3: a real PNG passes the signature check', __test.isPngFile(path.join(import.meta.dirname, 'fixtures', 'sample.png')), true)
     const notPng = path.join(a3Dir, 'not-a.png')
     writeFileSync(notPng, 'hello', 'ascii')
     check('A3: a text file fails the signature check', __test.isPngFile(notPng), false)

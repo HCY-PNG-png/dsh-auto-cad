@@ -1093,9 +1093,6 @@ async function main() {
       log(`> 更新 docs/architecture.html 版本号 → v${state.targetText}`)
       architectureAttempted = true
       architectureUpdated = syncArchitectureVersion(state.targetText)
-      if (architectureUpdated) {
-        log('  ⚠ docs/architecture-*.png 是静态截图，版本号变化后需要重新渲染（以 docs/architecture.html 为准）')
-      }
     } catch (error) {
       // Restore every file whose write was attempted: a writeFileSync that threw
       // may still have truncated/partly written the target.
