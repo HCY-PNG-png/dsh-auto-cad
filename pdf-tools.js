@@ -2232,3 +2232,689 @@ export function readPdfPageCountFromFile(filePath, { maxBytes = DEFAULT_PDF_PAGE
     }
   }
 }
+
+// ----------------------------------------- A3.1 content-stream analysis
+// `analyzePdfContent` is the factual basis of the A2 post-plot verification: it
+// reports what is *actually* inside a plotted PDF (visible page box, where the
+// content sits, which physical stroke widths survived) instead of trusting the
+// -PLOT request. Only the page content streams are read; nothing is rendered.
+//
+// Conventions (deliberately approximate, never fatal):
+// - Stroke width: a `w` value is in user space. The physical width of a stroke
+//   is `w * sqrt(|det(CTM)|)` evaluated with the CTM current at the stroking
+//   operator (`S s B B* b b*`); it is rounded to 4 decimals and counted under
+//   `String(value)`, so a 1pt stroke is `"1"` and a 1.44pt stroke under a 2x
+//   `cm` is `"2.88"`. Fill-only operators record no width; a page without any
+//   stroking operator reports `{}`.
+// - Content bbox: every constructed-path bbox is transformed by the current CTM
+//   (curves use their control points, so the bbox is >= the real curve bbox) and
+//   unioned. Visible = path bbox ∩ active W/W* clip ∩ visible page box
+//   (CropBox ∩ MediaBox, clipping reduced to an axis-aligned box); raw = the
+//   same union *without* clipping, which shows content the page frame cuts
+//   away. Text, shadings and XObjects are not measured; fill-only paths count
+//   as content.
+// - Pages: omitted/null analyses every page, a number the first N pages, a
+//   number[] those 1-based pages in the given order (duplicates removed).
+//   Analysis is capped at MAX_ANALYZED_CONTENT_PAGES; `summary.pagesAnalyzed`
+//   reports how many pages were actually read. Invalid values throw Chinese
+//   errors.
+// - Robustness: an unreadable stream (bad Flate data, wild tokens, unbalanced
+//   q/Q) degrades only its own page; `parsePdf` errors (not a PDF, encrypted)
+//   still propagate.
+//
+// Known limits (documented, not bugs): form XObjects/patterns/shadings are not
+// expanded, `/gs` /LW is ignored, text is counted but not measured, /Rotate is
+// not compensated (boxes stay in unrotated page space), and clipping is reduced
+// to an axis-aligned bounding box.
+
+const MAX_ANALYZED_CONTENT_PAGES = 500
+const CONTENT_OUTSIDE_PAGE_TOLERANCE_MM = 0.5
+// An unbalanced q/Q (some plots leave one behind) must not grow memory forever.
+const MAX_CONTENT_GRAPHICS_DEPTH = 1024
+// A malformed stream may carry runs of numbers without an operator; only the
+// last few operands can be meaningful for the operators handled here.
+const MAX_CONTENT_OPERANDS = 32
+const IDENTITY_CONTENT_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0])
+const EMPTY_CONTENT_BOX = Object.freeze({ x0: 0, y0: 0, x1: -1, y1: -1 })
+const CONTENT_NUMBER_PATTERN = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)/y
+const CONTENT_OPERATOR_PATTERN = /[^\s\x00()<>\[\]{}\/%]+/y
+const CONTENT_INLINE_IMAGE_ID = /(?:^|[\s\x00])ID[\s\x00]/g
+const CONTENT_INLINE_IMAGE_END = /[\s\x00]EI(?=[\s\x00]|$)/g
+
+/**
+ * Analyse what a PDF actually draws, page by page, without rendering it.
+ *
+ * Returns JSON-serialisable facts for the selected pages plus a merged summary:
+ * `mediaBoxMm`/`cropBoxMm` (pt -> mm), `contentBBoxMm` (path bbox clipped to
+ * W/W* and to the visible page box), `contentBBoxRawMm` (unclipped), the
+ * physical `lineWidthsPt` histogram, `hasClip`, `textCount` and the page's
+ * `q`-`Q` balance. See the section comment above for the exact conventions.
+ *
+ * @param {Buffer} buffer PDF bytes (classic xref; the same subset as parsePdf).
+ * @param {{ pages?: number|number[]|null }} [options] page selection.
+ * @returns {{ pages: object[], summary: object }} analysis result.
+ * @throws {Error} Chinese error for an invalid `pages` value; whatever
+ *   `parsePdf` throws for a non-PDF or encrypted input.
+ */
+export function analyzePdfContent(buffer, { pages } = {}) {
+  const source = parsePdf(buffer)
+  const pageCount = source.pageOrder.length
+  const selectedPages = selectContentAnalysisPages(pages, pageCount)
+  // One inflate budget across pages: a zip-bomb style stream on page 1 must not
+  // leave an unbounded budget for the rest of the document.
+  const budget = { used: 0 }
+  const analyzed = selectedPages.map((pageNumber) => analyzeContentPage(source, pageNumber, budget))
+  const lineWidths = new Map()
+  let textCount = 0
+  let hasClipPages = 0
+  let contentPages = 0
+  let contentOutsidePages = 0
+  for (const page of analyzed) {
+    for (const [width, count] of Object.entries(page.lineWidthsPt)) {
+      lineWidths.set(width, (lineWidths.get(width) ?? 0) + count)
+    }
+    textCount += page.textCount
+    if (page.hasClip) hasClipPages += 1
+    if (page.contentBBoxMm !== null) contentPages += 1
+    if (page.contentExtendsOutsidePage) contentOutsidePages += 1
+  }
+  return {
+    pages: analyzed,
+    summary: {
+      pages: pageCount,
+      pagesAnalyzed: analyzed.length,
+      lineWidthsPt: Object.fromEntries(lineWidths),
+      textCount,
+      hasClipPages,
+      contentPages,
+      contentOutsidePages,
+    },
+  }
+}
+
+// ------------------------------------------------------------ content lexer
+// A deliberately forgiving tokeniser: strings, arrays, dictionaries, names and
+// inline images are skipped as opaque tokens (their bytes must never be read as
+// operators), comments run to the end of the line. Only numbers and operators
+// are returned; malformed input just ends the scan instead of throwing.
+
+function isContentWhitespaceChar(char) {
+  return char === ' ' || char === '\n' || char === '\r' || char === '\t' || char === '\f' || char === '\x00'
+}
+
+function isContentDelimiterChar(char) {
+  return isContentWhitespaceChar(char)
+    || char === '(' || char === ')' || char === '<' || char === '>' || char === '['
+    || char === ']' || char === '{' || char === '}' || char === '/' || char === '%'
+}
+
+/** `cursor` points at `(`; returns the index just past the matching `)`. */
+function skipContentLiteralString(text, index) {
+  let depth = 0
+  let cursor = index
+  while (cursor < text.length) {
+    const char = text[cursor]
+    if (char === '\\') {
+      cursor += 2
+      continue
+    }
+    if (char === '(') depth += 1
+    else if (char === ')') {
+      depth -= 1
+      if (depth === 0) return cursor + 1
+    }
+    cursor += 1
+  }
+  return text.length
+}
+
+/** `cursor` points at a single `<` (never `<<`); returns the index past `>`. */
+function skipContentHexString(text, index) {
+  const close = text.indexOf('>', index + 1)
+  return close < 0 ? text.length : close + 1
+}
+
+/** `cursor` points at `<<`; returns the index past the matching `>>`. */
+function skipContentDictionary(text, index) {
+  let depth = 0
+  let cursor = index
+  while (cursor < text.length) {
+    const char = text[cursor]
+    if (char === '(') {
+      cursor = skipContentLiteralString(text, cursor)
+      continue
+    }
+    if (char === '<' && text[cursor + 1] === '<') {
+      depth += 1
+      cursor += 2
+      continue
+    }
+    if (char === '<') {
+      cursor = skipContentHexString(text, cursor)
+      continue
+    }
+    if (char === '>' && text[cursor + 1] === '>') {
+      depth -= 1
+      cursor += 2
+      if (depth <= 0) return cursor
+      continue
+    }
+    cursor += 1
+  }
+  return text.length
+}
+
+/** `cursor` points at `[`; returns the index past the matching `]`. */
+function skipContentArray(text, index) {
+  let depth = 0
+  let cursor = index
+  while (cursor < text.length) {
+    const char = text[cursor]
+    if (char === '(') {
+      cursor = skipContentLiteralString(text, cursor)
+      continue
+    }
+    if (char === '<' && text[cursor + 1] === '<') {
+      cursor = skipContentDictionary(text, cursor)
+      continue
+    }
+    if (char === '<') {
+      cursor = skipContentHexString(text, cursor)
+      continue
+    }
+    if (char === '[') {
+      depth += 1
+      cursor += 1
+      continue
+    }
+    if (char === ']') {
+      depth -= 1
+      cursor += 1
+      if (depth <= 0) return cursor
+      continue
+    }
+    cursor += 1
+  }
+  return text.length
+}
+
+/** `cursor` points at `/`; returns the index past the name. */
+function skipContentName(text, index) {
+  let cursor = index + 1
+  while (cursor < text.length && !isContentDelimiterChar(text[cursor])) cursor += 1
+  return cursor
+}
+
+/**
+ * `cursor` points just past `BI`. Inline image data is binary and can contain
+ * anything, so it is skipped as a whole: find the `ID` keyword, then the first
+ * whitespace-delimited `EI`. A missing terminator ends the scan for this page.
+ */
+function skipContentInlineImage(text, index) {
+  CONTENT_INLINE_IMAGE_ID.lastIndex = Math.max(0, index - 1)
+  const id = CONTENT_INLINE_IMAGE_ID.exec(text)
+  if (!id) return text.length
+  const dataStart = id.index + id[0].length
+  CONTENT_INLINE_IMAGE_END.lastIndex = dataStart
+  const end = CONTENT_INLINE_IMAGE_END.exec(text)
+  return end ? end.index + end[0].length : text.length
+}
+
+/**
+ * Next meaningful content token: `{ type: 'number'|'operator', value, next }`
+ * or null at the end of the stream. Never throws.
+ */
+function nextContentToken(text, index) {
+  let cursor = index
+  while (cursor < text.length) {
+    const char = text[cursor]
+    if (isContentWhitespaceChar(char)) {
+      cursor += 1
+      continue
+    }
+    if (char === '%') {
+      while (cursor < text.length && text[cursor] !== '\n' && text[cursor] !== '\r') cursor += 1
+      continue
+    }
+    if (char === '(') {
+      cursor = skipContentLiteralString(text, cursor)
+      continue
+    }
+    if (char === '<') {
+      cursor = text[cursor + 1] === '<' ? skipContentDictionary(text, cursor) : skipContentHexString(text, cursor)
+      continue
+    }
+    if (char === '[') {
+      cursor = skipContentArray(text, cursor)
+      continue
+    }
+    if (char === '/') {
+      cursor = skipContentName(text, cursor)
+      continue
+    }
+    if (char === ']' || char === ')' || char === '>' || char === '}' || char === '{') {
+      cursor += 1
+      continue
+    }
+    if (char === '+' || char === '-' || char === '.' || (char >= '0' && char <= '9')) {
+      CONTENT_NUMBER_PATTERN.lastIndex = cursor
+      const number = CONTENT_NUMBER_PATTERN.exec(text)
+      if (number) {
+        return { type: 'number', value: Number(number[0]), next: cursor + number[0].length }
+      }
+      // A stray sign/period: fall through to the operator scanner (ignored later).
+    }
+    CONTENT_OPERATOR_PATTERN.lastIndex = cursor
+    const operator = CONTENT_OPERATOR_PATTERN.exec(text)
+    if (!operator) {
+      cursor += 1
+      continue
+    }
+    const next = cursor + operator[0].length
+    if (operator[0] === 'BI') return { type: 'operator', value: 'BI', next: skipContentInlineImage(text, next) }
+    return { type: 'operator', value: operator[0], next }
+  }
+  return null
+}
+
+// -------------------------------------------------------- content geometry
+
+/** Round to 4 decimals and normalise -0 to 0 (analysis output convention). */
+function roundContentNumber(value) {
+  if (!Number.isFinite(value)) return 0
+  const rounded = Math.round(value * 10000) / 10000
+  return rounded === 0 ? 0 : rounded
+}
+
+function isEmptyContentBox(box) {
+  return !box || box.x1 < box.x0 || box.y1 < box.y0
+}
+
+/** Intersection; a null operand means "unbounded" (no clip). */
+function intersectContentBoxes(a, b) {
+  if (!a) return b
+  if (!b) return a
+  const box = {
+    x0: Math.max(a.x0, b.x0),
+    y0: Math.max(a.y0, b.y0),
+    x1: Math.min(a.x1, b.x1),
+    y1: Math.min(a.y1, b.y1),
+  }
+  return isEmptyContentBox(box) ? EMPTY_CONTENT_BOX : box
+}
+
+function unionContentBoxes(a, b) {
+  if (!a) return b
+  if (!b) return a
+  return {
+    x0: Math.min(a.x0, b.x0),
+    y0: Math.min(a.y0, b.y0),
+    x1: Math.max(a.x1, b.x1),
+    y1: Math.max(a.y1, b.y1),
+  }
+}
+
+function expandContentBox(box, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return box
+  if (!box) return { x0: x, y0: y, x1: x, y1: y }
+  return {
+    x0: Math.min(box.x0, x),
+    y0: Math.min(box.y0, y),
+    x1: Math.max(box.x1, x),
+    y1: Math.max(box.y1, y),
+  }
+}
+
+/** PDF box (pt) -> millimetre box with the 4-decimal analysis convention. */
+function contentBoxMm(box) {
+  if (!box) return null
+  return {
+    x0: roundContentNumber(box.x0 * MM_PER_PT),
+    y0: roundContentNumber(box.y0 * MM_PER_PT),
+    x1: roundContentNumber(box.x1 * MM_PER_PT),
+    y1: roundContentNumber(box.y1 * MM_PER_PT),
+    widthMm: roundContentNumber((box.x1 - box.x0) * MM_PER_PT),
+    heightMm: roundContentNumber((box.y1 - box.y0) * MM_PER_PT),
+  }
+}
+
+/**
+ * Compose a `cm` matrix with the current CTM (row-vector PDF convention:
+ * newCTM = M x CTM). A point is therefore transformed as
+ * `x' = a*x + c*y + e`, `y' = b*x + d*y + f`, and `cm 2 0 0 2 0 0` doubles it.
+ */
+function multiplyContentMatrix(matrix, current) {
+  const [a, b, c, d, e, f] = matrix
+  const [A, B, C, D, E, F] = current
+  return [
+    a * A + b * C,
+    a * B + b * D,
+    c * A + d * C,
+    c * B + d * D,
+    e * A + f * C + E,
+    e * B + f * D + F,
+  ]
+}
+
+function transformContentPoint(matrix, x, y) {
+  return {
+    x: matrix[0] * x + matrix[2] * y + matrix[4],
+    y: matrix[1] * x + matrix[3] * y + matrix[5],
+  }
+}
+
+/** The trailing `count` numeric operands, or null when the stack is too short. */
+function trailingContentNumbers(operands, count) {
+  if (operands.length < count) return null
+  return operands.slice(operands.length - count)
+}
+
+// ---------------------------------------------------- content state machine
+
+function createContentAnalysisState() {
+  return {
+    matrix: IDENTITY_CONTENT_MATRIX,
+    lineWidth: 1,
+    clipBox: null,
+    pendingClip: false,
+    stack: [],
+    stackOverflow: 0,
+    pathBox: null,
+    rawBox: null,
+    visibleBox: null,
+    lineWidths: new Map(),
+    hasClip: false,
+    textCount: 0,
+    qBalance: 0,
+  }
+}
+
+function pushContentGraphicsState(state) {
+  if (state.stack.length >= MAX_CONTENT_GRAPHICS_DEPTH) {
+    // Past the cap the *oldest* levels are unreachable for painting anyway; keep
+    // the pairing with `Q` sane instead of allocating unboundedly.
+    state.stackOverflow += 1
+    return
+  }
+  state.stack.push({
+    matrix: state.matrix,
+    lineWidth: state.lineWidth,
+    clipBox: state.clipBox,
+    pendingClip: state.pendingClip,
+  })
+}
+
+function popContentGraphicsState(state) {
+  if (state.stackOverflow > 0) {
+    state.stackOverflow -= 1
+    return
+  }
+  const saved = state.stack.pop()
+  if (!saved) return
+  state.matrix = saved.matrix
+  state.lineWidth = saved.lineWidth
+  state.clipBox = saved.clipBox
+  state.pendingClip = saved.pendingClip
+}
+
+/** A pending W/W* becomes the active clip when the path is consumed. */
+function applyPendingContentClip(state) {
+  if (!state.pendingClip) return
+  state.pendingClip = false
+  // An empty path as clipping path clips everything away (PDF semantics).
+  state.clipBox = state.pathBox ? intersectContentBoxes(state.clipBox, state.pathBox) : EMPTY_CONTENT_BOX
+}
+
+function addContentPathPoint(state, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  const point = transformContentPoint(state.matrix, x, y)
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return
+  state.pathBox = expandContentBox(state.pathBox, point.x, point.y)
+}
+
+function addContentPathRectangle(state, x, y, width, height) {
+  addContentPathPoint(state, x, y)
+  addContentPathPoint(state, x + width, y)
+  addContentPathPoint(state, x + width, y + height)
+  addContentPathPoint(state, x, y + height)
+}
+
+/**
+ * Count the physical width of the stroke that a stroking operator is about to
+ * paint: `w * sqrt(|det(CTM)|)`, rounded to 4 decimals, keyed by `String(value)`.
+ */
+function recordContentLineWidth(state) {
+  const [a, b, c, d] = state.matrix
+  const width = state.lineWidth * Math.sqrt(Math.abs(a * d - b * c))
+  if (!Number.isFinite(width)) return
+  const key = String(roundContentNumber(width))
+  state.lineWidths.set(key, (state.lineWidths.get(key) ?? 0) + 1)
+}
+
+/** Consume the current path: apply a pending clip, then record raw + visible box. */
+function paintContentPath(state, stroking) {
+  applyPendingContentClip(state)
+  const pathBox = state.pathBox
+  if (pathBox) {
+    state.rawBox = unionContentBoxes(state.rawBox, pathBox)
+    const visible = intersectContentBoxes(pathBox, state.clipBox)
+    if (!isEmptyContentBox(visible)) state.visibleBox = unionContentBoxes(state.visibleBox, visible)
+  }
+  if (stroking) recordContentLineWidth(state)
+  state.pathBox = null
+}
+
+/**
+ * Run the operator machine over one page's concatenated content streams. Unknown
+ * operators are ignored; malformed operands are silently dropped.
+ */
+function analyzeContentStreamText(text) {
+  const state = createContentAnalysisState()
+  const operands = []
+  let index = 0
+  for (;;) {
+    const token = nextContentToken(text, index)
+    if (!token) break
+    index = token.next
+    if (token.type === 'number') {
+      operands.push(token.value)
+      if (operands.length > MAX_CONTENT_OPERANDS) operands.length = 0
+      continue
+    }
+    switch (token.value) {
+      case 'q':
+        state.qBalance += 1
+        pushContentGraphicsState(state)
+        break
+      case 'Q':
+        state.qBalance -= 1
+        popContentGraphicsState(state)
+        break
+      case 'cm': {
+        const values = trailingContentNumbers(operands, 6)
+        if (values && values.every(Number.isFinite)) {
+          state.matrix = multiplyContentMatrix(values, state.matrix)
+        }
+        break
+      }
+      case 'w': {
+        const values = trailingContentNumbers(operands, 1)
+        if (values && Number.isFinite(values[0])) state.lineWidth = Math.max(0, values[0])
+        break
+      }
+      case 'm':
+      case 'l': {
+        const values = trailingContentNumbers(operands, 2)
+        if (values) addContentPathPoint(state, values[0], values[1])
+        break
+      }
+      case 'c': {
+        const values = trailingContentNumbers(operands, 6)
+        if (values) {
+          addContentPathPoint(state, values[0], values[1])
+          addContentPathPoint(state, values[2], values[3])
+          addContentPathPoint(state, values[4], values[5])
+        }
+        break
+      }
+      case 'v':
+      case 'y': {
+        // Control points + end point approximate the curve; the start point is
+        // already in the path, so both operand pairs are enough for a bbox.
+        const values = trailingContentNumbers(operands, 4)
+        if (values) {
+          addContentPathPoint(state, values[0], values[1])
+          addContentPathPoint(state, values[2], values[3])
+        }
+        break
+      }
+      case 're': {
+        const values = trailingContentNumbers(operands, 4)
+        if (values) addContentPathRectangle(state, values[0], values[1], values[2], values[3])
+        break
+      }
+      case 'h':
+        // Closing a subpath cannot grow the axis-aligned bbox.
+        break
+      case 'W':
+      case 'W*':
+        state.hasClip = true
+        state.pendingClip = true
+        break
+      case 'n':
+        applyPendingContentClip(state)
+        state.pathBox = null
+        break
+      case 'S':
+      case 's':
+      case 'B':
+      case 'B*':
+      case 'b':
+      case 'b*':
+        paintContentPath(state, true)
+        break
+      case 'f':
+      case 'F':
+      case 'f*':
+        paintContentPath(state, false)
+        break
+      case 'Tj':
+      case 'TJ':
+      case "'":
+      case '"':
+        state.textCount += 1
+        break
+      default:
+        // Colour, text-state, inline-image and unknown operators are irrelevant
+        // here; their operands are dropped by the clear below.
+        break
+    }
+    operands.length = 0
+  }
+  return {
+    visibleBox: state.visibleBox,
+    rawBox: state.rawBox,
+    lineWidthsPt: Object.fromEntries(state.lineWidths),
+    hasClip: state.hasClip,
+    textCount: state.textCount,
+    qBalance: state.qBalance,
+  }
+}
+
+// ------------------------------------------------------ page-level analysis
+
+/** Concatenated, inflated text of every content stream referenced by a page. */
+function pageContentStreamsText(pageDict, objects, budget) {
+  const { refs } = pageContentReferences(pageDict, objects)
+  const parts = []
+  for (const ref of refs) {
+    const object = objects.get(Number(ref))
+    if (!object) continue
+    const text = contentStreamText(object, budget)
+    if (text) parts.push(text)
+  }
+  return parts.join('\n')
+}
+
+/** True when the raw content box sticks out of the visible page by > 0.5 mm. */
+function contentExtendsOutsidePage(rawBox, visibleBox) {
+  if (!rawBox || !visibleBox) return false
+  const tolerance = CONTENT_OUTSIDE_PAGE_TOLERANCE_MM / MM_PER_PT
+  return rawBox.x0 < visibleBox.x0 - tolerance
+    || rawBox.y0 < visibleBox.y0 - tolerance
+    || rawBox.x1 > visibleBox.x1 + tolerance
+    || rawBox.y1 > visibleBox.y1 + tolerance
+}
+
+/** Analysis result for one page; an unreadable stream degrades to "no content". */
+function analyzeContentPage(source, pageNumber, budget) {
+  const pageDict = source.objects.get(source.pageOrder[pageNumber - 1])?.dict ?? ''
+  const mediaBox = inheritedPdfBox(pageDict, 'MediaBox', source.objects)
+  const cropBox = inheritedPdfBox(pageDict, 'CropBox', source.objects)
+  const visibleBox = mediaBox ? (cropBox ? intersectContentBoxes(mediaBox, cropBox) : mediaBox) : null
+  const result = {
+    page: pageNumber,
+    // A page without a readable /MediaBox is not displayable by a viewer; its
+    // box is reported as null instead of inventing one.
+    mediaBoxMm: mediaBox ? contentBoxMm(mediaBox) : null,
+    cropBoxMm: cropBox ? contentBoxMm(cropBox) : null,
+    contentBBoxMm: null,
+    contentBBoxRawMm: null,
+    contentExtendsOutsidePage: false,
+    lineWidthsPt: {},
+    hasClip: false,
+    textCount: 0,
+    qBalance: 0,
+  }
+  let analysis = null
+  try {
+    analysis = analyzeContentStreamText(pageContentStreamsText(pageDict, source.objects, budget))
+  } catch {
+    // A single page must never take the whole document down.
+    return result
+  }
+  result.lineWidthsPt = analysis.lineWidthsPt
+  result.hasClip = analysis.hasClip
+  result.textCount = analysis.textCount
+  result.qBalance = analysis.qBalance
+  result.contentBBoxRawMm = analysis.rawBox ? contentBoxMm(analysis.rawBox) : null
+  if (visibleBox && !isEmptyContentBox(visibleBox)) {
+    const clipped = analysis.visibleBox ? intersectContentBoxes(analysis.visibleBox, visibleBox) : null
+    result.contentBBoxMm = clipped && !isEmptyContentBox(clipped) ? contentBoxMm(clipped) : null
+    result.contentExtendsOutsidePage = contentExtendsOutsidePage(analysis.rawBox, visibleBox)
+  }
+  return result
+}
+
+/** Validate the `pages` option into an ordered, deduplicated, capped page list. */
+function selectContentAnalysisPages(pages, pageCount) {
+  const limit = Math.min(pageCount, MAX_ANALYZED_CONTENT_PAGES)
+  if (pages === undefined || pages === null) {
+    return Array.from({ length: limit }, (_, index) => index + 1)
+  }
+  if (typeof pages === 'number') {
+    if (!Number.isInteger(pages) || pages < 1) {
+      throw new Error(`pages 参数无效：${JSON.stringify(pages)}（应为不小于 1 的整数，表示只分析前 N 页）`)
+    }
+    const count = Math.min(pages, limit)
+    return Array.from({ length: count }, (_, index) => index + 1)
+  }
+  if (Array.isArray(pages)) {
+    if (pages.length === 0) throw new Error('pages 数组不能为空（省略或传 null 表示分析全部页）')
+    const selected = []
+    const seen = new Set()
+    for (const value of pages) {
+      if (!Number.isInteger(value) || value < 1 || value > pageCount) {
+        throw new Error(`pages 页号无效：${JSON.stringify(value)}（必须是 1-${pageCount} 之间的整数）`)
+      }
+      if (seen.has(value)) continue
+      seen.add(value)
+      selected.push(value)
+      if (selected.length >= MAX_ANALYZED_CONTENT_PAGES) break
+    }
+    return selected
+  }
+  throw new Error(
+    `pages 参数无效：${JSON.stringify(pages)}（应为 null/undefined 表示全部页、正整数表示前 N 页，或 1 基页号数组）`,
+  )
+}

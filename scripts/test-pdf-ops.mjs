@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync, inflateSync } from 'node:zlib'
 import {
+  analyzePdfContent,
   createTextPdfPage,
   cropPdf,
   extractPdfPages,
@@ -1079,6 +1080,282 @@ test('T3 guard: dump.lsp stays ASCII-only, balanced and keeps its 27-column rows
   assert.ok(attrEnd > attrStart, 'the ATTRIB row writer ends as expected')
   const attrTabs = (text.slice(attrStart, attrEnd).match(/\(chr 9\)/g) ?? []).length
   assert.equal(attrTabs, 26, 'the ATTRIB row keeps 27 tab-separated columns')
+})
+
+// ------------------------------------ A3.1 analyzePdfContent: content facts
+// Content streams are written by hand here so every operator under test is
+// explicit; buildClassicPdf / streamBody above supply the classic xref.
+
+const PT_TO_MM = 25.4 / 72
+
+/** N-page PDF, one handwritten content stream per page. */
+function contentPagesPdf(contents, { mediaBox = [0, 0, 595.28, 841.89], cropBox = null, flate = false } = {}) {
+  const objects = [{ id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' }]
+  const kids = []
+  let nextId = 3
+  for (const content of contents) {
+    const pageId = nextId
+    const streamId = nextId + 1
+    nextId += 2
+    const crop = cropBox === null ? '' : ` /CropBox [${cropBox.join(' ')}]`
+    objects.push({
+      id: pageId,
+      body: `<< /Type /Page /Parent 2 0 R /MediaBox [${mediaBox.join(' ')}]${crop} /Contents ${streamId} 0 R >>`,
+    })
+    const data = flate ? deflateSync(Buffer.from(content, 'latin1')).toString('latin1') : content
+    objects.push({ id: streamId, body: streamBody(`<<${flate ? ' /Filter /FlateDecode' : ''} >>`, data) })
+    kids.push(`${pageId} 0 R`)
+  }
+  objects.splice(1, 0, { id: 2, body: `<< /Type /Pages /Kids [${kids.join(' ')}] /Count ${kids.length} >>` })
+  return buildClassicPdf(objects, { rootId: 1 })
+}
+
+/** One-page PDF with a handwritten content stream. */
+function contentPagePdf(content, options) {
+  return contentPagesPdf([content], options)
+}
+
+function assertNearMm(actual, expected, tolerance, label) {
+  assert.ok(
+    Number.isFinite(actual) && Math.abs(actual - expected) <= tolerance,
+    `${label}: expected ≈${expected} (±${tolerance}), got ${actual}`,
+  )
+}
+
+test('analyzePdfContent: strokes with "0 w" report lineWidthsPt {"0":2} (N2 counter-example)', () => {
+  const result = analyzePdfContent(contentPagePdf('0 w 10 10 m 100 10 l S 0 w 20 20 m 120 30 l S'))
+  assert.equal(result.pages.length, 1)
+  // A1 的 N2 反例：修复前 PDF 里全是 0 宽线，这里必须如实分档而不是假装没有线宽。
+  assert.deepEqual(result.pages[0].lineWidthsPt, { 0: 2 })
+  assert.deepEqual(result.summary.lineWidthsPt, { 0: 2 })
+  // 0 宽不代表没有内容：路径 bbox 仍要量出来（A2 用它判断内容是否被裁）。
+  assert.ok(result.pages[0].contentBBoxMm)
+})
+
+test('analyzePdfContent: stroke widths are physicalised through the CTM (2x cm -> 2.88/1.44)', () => {
+  const page = analyzePdfContent(
+    contentPagePdf('q 2 0 0 2 0 0 cm 1.44 w 0 0 m 100 0 l S 0.72 w 0 0 m 100 100 l S Q'),
+  ).pages[0]
+  // 口径见 pdf-tools.js：物理线宽 = w × sqrt(|det(CTM)|)，2 倍缩放后为 2.88 / 1.44。
+  assert.deepEqual(page.lineWidthsPt, { '2.88': 1, '1.44': 1 })
+})
+
+test('analyzePdfContent: contentBBoxMm is the stroke path bbox converted to mm', () => {
+  const page = analyzePdfContent(contentPagePdf('0 0 m 100 50 l 0 50 l h S')).pages[0]
+  const box = page.contentBBoxMm
+  assert.ok(box, 'a stroked path yields a content bbox')
+  assertNearMm(box.x0, 0, 0.01, 'x0')
+  assertNearMm(box.y0, 0, 0.01, 'y0')
+  assertNearMm(box.x1, 35.28, 0.01, 'x1')
+  assertNearMm(box.y1, 17.64, 0.01, 'y1')
+  assertNearMm(box.widthMm, 35.28, 0.01, 'widthMm')
+  assertNearMm(box.heightMm, 17.64, 0.01, 'heightMm')
+  // 无裁剪且未超出页框：raw 与 visible 相同。
+  assert.deepEqual(page.contentBBoxRawMm, box)
+  assert.equal(page.contentExtendsOutsidePage, false)
+  assert.equal(page.hasClip, false)
+
+  // AutoCAD 的典型内容流以一个翻转 cm 开头：翻转后的 bbox 必须在页内正确位置。
+  const flipped = analyzePdfContent(contentPagePdf('q 1 0 0 -1 0 841.89 cm 0 0 m 100 50 l S Q')).pages[0]
+  assertNearMm(flipped.contentBBoxMm.y0, 841.89 * PT_TO_MM - 50 * PT_TO_MM, 0.01, 'flipped y0')
+  assertNearMm(flipped.contentBBoxMm.y1, 841.89 * PT_TO_MM, 0.01, 'flipped y1')
+})
+
+test('analyzePdfContent: W/n clipping limits the visible bbox but not the raw bbox', () => {
+  const content = 'q 0 0 100 100 re W n 0 0 m 200 200 l S Q'
+  const plain = analyzePdfContent(contentPagePdf(content)).pages[0]
+  assert.equal(plain.hasClip, true)
+  assertNearMm(plain.contentBBoxMm.x1, 35.28, 0.01, 'clipped x1')
+  assertNearMm(plain.contentBBoxMm.y1, 35.28, 0.01, 'clipped y1')
+  assertNearMm(plain.contentBBoxRawMm.x1, 70.56, 0.01, 'raw x1')
+  assertNearMm(plain.contentBBoxRawMm.y1, 70.56, 0.01, 'raw y1')
+  // 200pt ≈ 70.56mm 仍在 A4 页内：被 W 裁掉不等于被页框裁掉。
+  assert.equal(plain.contentExtendsOutsidePage, false)
+
+  // CropBox 小于原始内容时才真正“超出可见页框”>0.5mm。
+  const cropped = analyzePdfContent(contentPagePdf(content, { cropBox: [0, 0, 100, 100] })).pages[0]
+  assert.equal(cropped.hasClip, true)
+  assertNearMm(cropped.cropBoxMm.widthMm, 35.28, 0.01, 'CropBox widthMm')
+  assertNearMm(cropped.contentBBoxMm.x1, 35.28, 0.01, 'cropped visible x1')
+  assertNearMm(cropped.contentBBoxRawMm.x1, 70.56, 0.01, 'cropped raw x1')
+  assert.equal(cropped.contentExtendsOutsidePage, true)
+})
+
+test('analyzePdfContent: MediaBox/CropBox are converted from pt to mm', () => {
+  const plain = analyzePdfContent(contentPagePdf('')).pages[0]
+  assertNearMm(plain.mediaBoxMm.widthMm, 210, 0.01, 'A4 widthMm')
+  assertNearMm(plain.mediaBoxMm.heightMm, 297, 0.01, 'A4 heightMm')
+  assertNearMm(plain.mediaBoxMm.x1, 595.28 * PT_TO_MM, 0.01, 'mediaBox x1')
+  assert.equal(plain.cropBoxMm, null, 'no /CropBox -> null')
+  assert.equal(plain.contentBBoxMm, null, 'empty page -> no content bbox')
+
+  const cropped = analyzePdfContent(contentPagePdf('0 0 m 10 10 l S', { cropBox: [10, 20, 110, 220] })).pages[0]
+  assert.ok(cropped.cropBoxMm)
+  assertNearMm(cropped.cropBoxMm.x0, 10 * PT_TO_MM, 0.01, 'crop x0')
+  assertNearMm(cropped.cropBoxMm.y0, 20 * PT_TO_MM, 0.01, 'crop y0')
+  assertNearMm(cropped.cropBoxMm.widthMm, 100 * PT_TO_MM, 0.01, 'crop widthMm')
+  assertNearMm(cropped.cropBoxMm.heightMm, 200 * PT_TO_MM, 0.01, 'crop heightMm')
+})
+
+test('analyzePdfContent: {pages} selects pages and summary.pagesAnalyzed is truthful', () => {
+  const fixturePages = contentPagesPdf([
+    '1 w 0 0 m 10 0 l S',
+    '2 w 0 0 m 10 0 l S q 0 0 5 5 re W n',
+    '(Tj) Tj 3 w 0 0 m 10 0 l S',
+  ])
+  const all = analyzePdfContent(fixturePages)
+  assert.equal(all.pages.length, 3)
+  assert.deepEqual(all.pages.map((page) => page.page), [1, 2, 3])
+  assert.equal(all.summary.pages, 3)
+  assert.equal(all.summary.pagesAnalyzed, 3)
+  assert.deepEqual(all.summary.lineWidthsPt, { 1: 1, 2: 1, 3: 1 })
+  assert.equal(all.summary.textCount, 1)
+  assert.equal(all.summary.hasClipPages, 1)
+  assert.equal(all.summary.contentPages, 3)
+  assert.equal(all.summary.contentOutsidePages, 0)
+  assert.deepEqual(JSON.parse(JSON.stringify(all)), all, 'result is JSON-serialisable')
+
+  const firstTwo = analyzePdfContent(fixturePages, { pages: 2 })
+  assert.equal(firstTwo.pages.length, 2)
+  assert.deepEqual(firstTwo.pages.map((page) => page.page), [1, 2])
+  assert.equal(firstTwo.summary.pages, 3)
+  assert.equal(firstTwo.summary.pagesAnalyzed, 2)
+  assert.deepEqual(firstTwo.summary.lineWidthsPt, { 1: 1, 2: 1 })
+
+  const second = analyzePdfContent(fixturePages, { pages: [2] })
+  assert.equal(second.pages.length, 1)
+  assert.equal(second.pages[0].page, 2)
+  assert.deepEqual(second.summary.lineWidthsPt, { 2: 1 })
+
+  const reversed = analyzePdfContent(fixturePages, { pages: [3, 1, 3] })
+  assert.deepEqual(reversed.pages.map((page) => page.page), [3, 1], 'requested order, duplicates removed')
+
+  assert.equal(analyzePdfContent(fixturePages, { pages: null }).pages.length, 3)
+  assert.equal(analyzePdfContent(fixturePages, { pages: 99 }).pages.length, 3, 'N beyond the document clamps')
+
+  for (const invalid of [0, -1, 1.5, Number.NaN, [], 'x', {}, [0], [4], [1.5], [null]]) {
+    assert.throws(
+      () => analyzePdfContent(fixturePages, { pages: invalid }),
+      (error) => /pages/.test(error.message) && /[\u4e00-\u9fa5]/.test(error.message),
+      `pages=${JSON.stringify(invalid)} is rejected with a Chinese message`,
+    )
+  }
+})
+
+test('analyzePdfContent: analysis is capped at 500 pages and reports it', () => {
+  const big = contentPagesPdf(Array.from({ length: 501 }, () => '0 0 m 10 10 l S'))
+  const all = analyzePdfContent(big)
+  assert.equal(all.summary.pages, 501)
+  assert.equal(all.summary.pagesAnalyzed, 500)
+  assert.equal(all.pages.length, 500)
+  assert.equal(all.pages[499].page, 500)
+
+  const requested = analyzePdfContent(big, { pages: 501 })
+  assert.equal(requested.summary.pagesAnalyzed, 500)
+  assert.equal(requested.pages.length, 500)
+
+  // 上限限制的是“分析页数”，不是页号：显式选第 501 页仍然可以分析。
+  const explicit = analyzePdfContent(big, { pages: [501, 1, 2] })
+  assert.deepEqual(explicit.pages.map((page) => page.page), [501, 1, 2])
+  assert.equal(explicit.summary.pagesAnalyzed, 3)
+})
+
+test('analyzePdfContent: FlateDecode content gives exactly the same facts as raw content', () => {
+  const content = 'q 0.5 w 0 0 m 100 0 l S 0.25 w 0 10 m 100 10 l S Q (Tj) Tj'
+  const raw = analyzePdfContent(contentPagePdf(content))
+  const flated = analyzePdfContent(contentPagePdf(content, { flate: true }))
+  assert.deepEqual(flated, raw)
+  assert.deepEqual(raw.pages[0].lineWidthsPt, { '0.5': 1, '0.25': 1 })
+  assert.equal(raw.pages[0].textCount, 1)
+})
+
+test('analyzePdfContent: text is counted but never becomes a path bbox', () => {
+  const page = analyzePdfContent(createTextPdfPage([{ text: 'HELLO', size: 20, x: 100, y: 100 }])).pages[0]
+  assert.ok(page.textCount >= 1)
+  assert.equal(page.contentBBoxMm, null)
+  assert.equal(page.contentBBoxRawMm, null)
+  assert.deepEqual(page.lineWidthsPt, {})
+  assertNearMm(page.mediaBoxMm.widthMm, 210, 0.01, 'text page widthMm')
+
+  // ' 与 " 也是文本显示操作（各自带字符串/字距操作数），同样不计入路径 bbox。
+  const quoted = analyzePdfContent(contentPagePdf("(A) ' 0 0 (B) \"")).pages[0]
+  assert.equal(quoted.textCount, 2)
+  assert.equal(quoted.contentBBoxMm, null)
+})
+
+test('analyzePdfContent: qBalance counts q-Q and an unbalanced stream does not throw', () => {
+  assert.equal(analyzePdfContent(contentPagePdf('q q Q Q')).pages[0].qBalance, 0)
+  assert.equal(analyzePdfContent(contentPagePdf('Q Q q')).pages[0].qBalance, -1)
+  const unbalanced = analyzePdfContent(contentPagePdf('q 0 0 m 1 1 l S')).pages[0]
+  assert.equal(unbalanced.qBalance, 1)
+  assert.ok(unbalanced.contentBBoxMm, 'an unbalanced q still yields the content bbox')
+})
+
+test('analyzePdfContent: comments, strings, arrays, dicts and inline images are skipped', () => {
+  const content = [
+    '% 999 w 0 0 m 500 500 l S',
+    'q (0 0 m 200 200 l S) Tj [ (0 0 m 300 300 l S) 12 ] TJ',
+    '<48656C6C6F> Tj',
+    '/Weird#20Name << /A 1 >> BDC',
+    `BI /W 2 /H 2 /BPC 8 /CS /RGB ID ${String.fromCharCode(0x00, 0xff)} 0 0 m 400 400 l S EI`,
+    'EMC Q',
+    '0.5 w 0 0 m 10 0 l S',
+  ].join('\n')
+  const page = analyzePdfContent(contentPagePdf(content)).pages[0]
+  assert.equal(page.textCount, 3, 'only the three real text-showing operators count')
+  assert.equal(page.hasClip, false)
+  assert.deepEqual(page.lineWidthsPt, { '0.5': 1 }, 'only the real stroke counts its width')
+  assertNearMm(page.contentBBoxMm.x1, 10 * PT_TO_MM, 0.01, 'no fake path from string/array/inline image')
+  assertNearMm(page.contentBBoxMm.y1, 0, 0.01, 'only the real horizontal stroke')
+})
+
+test('analyzePdfContent: wild tokens and truncated structures never throw', () => {
+  const cases = [
+    '<< /Unclosed [ (unterminated',
+    'BI /W 2 /H 2 ID',
+    'q 1 0 0 1 0 0 cm [ << /A () >> ] TJ } { > ) ]',
+    '\x01\x02\xff ~ ! & ` Tj % trailing comment',
+  ]
+  for (const content of cases) {
+    assert.doesNotThrow(() => analyzePdfContent(contentPagePdf(content)), `content ${JSON.stringify(content)}`)
+  }
+})
+
+test('analyzePdfContent: a corrupt stream degrades only its own page; parsePdf errors still propagate', () => {
+  const badStream = deflateSync(Buffer.from('0 0 m 100 100 l S', 'latin1'))
+  badStream[badStream.length - 1] ^= 0xff
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 4 0 R >>' },
+    { id: 4, body: streamBody('<< /Filter /FlateDecode >>', badStream.toString('latin1')) },
+    { id: 5, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents 6 0 R >>' },
+    { id: 6, body: streamBody('<< >>', '5 w 0 0 m 50 0 l S') },
+  ], { rootId: 1 })
+  const result = analyzePdfContent(pdf)
+  assert.equal(result.pages.length, 2)
+  assert.ok(result.pages[0].mediaBoxMm, 'the page box survives a bad content stream')
+  assert.equal(result.pages[0].contentBBoxMm, null)
+  assert.deepEqual(result.pages[0].lineWidthsPt, {})
+  assert.ok(result.pages[1].contentBBoxMm, 'the next page is unaffected')
+  assert.deepEqual(result.pages[1].lineWidthsPt, { 5: 1 })
+
+  assert.throws(() => analyzePdfContent(Buffer.from('not a pdf')), /xref/, 'non-PDF input propagates parsePdf errors')
+  assert.throws(() => analyzePdfContent(buildSamplePdf({ trailerExtra: ' /Encrypt 9 0 R' })), /加密/)
+})
+
+test('analyzePdfContent: a page\'s multiple content streams are concatenated', () => {
+  const pdf = buildClassicPdf([
+    { id: 1, body: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { id: 2, body: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, body: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Contents [4 0 R 5 0 R] >>' },
+    { id: 4, body: streamBody('<< >>', 'q 2 w 0 0 m 100 0 l') },
+    { id: 5, body: streamBody('<< >>', 'S Q 0 0 m 0 50 l S') },
+  ], { rootId: 1 })
+  const page = analyzePdfContent(pdf).pages[0]
+  assert.deepEqual(page.lineWidthsPt, { 2: 1, 1: 1 })
+  assert.equal(page.qBalance, 0)
+  assertNearMm(page.contentBBoxMm.y1, 50 * PT_TO_MM, 0.01, 'stroke from the second stream')
 })
 
 try {
