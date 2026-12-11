@@ -195,14 +195,15 @@ function Handle-Request($req) {
         path = $text
         pdfPath = $pdfPath
         bytes = (Get-Item -LiteralPath $pdfPath).Length
-        widthMm = 420
-        heightMm = 297
-        drawingWidthMm = 420
-        drawingHeightMm = 297
+        widthMm = 380
+        heightMm = 250
+        drawingWidthMm = 380
+        drawingHeightMm = 250
         units = 'mm'
         sheet = 'A3'
         plotSheet = 'A3'
         media = 'ISO_A3_(420.00_x_297.00_MM)'
+        devicePageSizeMm = @(420, 297)
         orientation = 'landscape'
         scale = '1:1'
         plotWithLineweights = $a.plotWithLineweights
@@ -230,6 +231,76 @@ function Handle-Request($req) {
     $data.total = $results.Count
     $data.done = $results.Count
     $data.plotAnswersVersion = 2
+  } elseif ($op -eq 'plot_style') {
+    # A4 (N9): per-layout paper facts. DSH_FAKE_PLOT_REJECT=1 simulates a layout
+    # whose device ("OneNote (Desktop)") rejects ISO media; switchDevice=true then
+    # switches it to DWG To PDF.pc3 and the same sheet applies.
+    $action = ([string]$a.action).ToLowerInvariant()
+    $styleText = [string]$a.style
+    $layoutName = 'Model'
+    if ($null -ne $a.layouts) { $layoutName = [string]@($a.layouts)[0] }
+    $media = ''
+    if ($a.paper) {
+      $paperText = ([string]$a.paper).ToUpperInvariant()
+      if ($paperText -eq 'A2') { $media = 'ISO_A2_(594.00_x_420.00_MM)' }
+      elseif ($paperText -eq 'A3') { $media = 'ISO_A3_(420.00_x_297.00_MM)' }
+      elseif ($paperText -eq 'A4') { $media = 'ISO_A4_(297.00_x_210.00_MM)' }
+      else { $media = 'ISO_' + $paperText + '_(594.00_x_420.00_MM)' }
+    }
+    $forceReject = ([string]$env:DSH_FAKE_PLOT_REJECT_FILE) -and [System.IO.File]::Exists([string]$env:DSH_FAKE_PLOT_REJECT_FILE)
+    $mediaRejected = $false
+    $paperApplied = $null
+    $deviceName = 'DWG To PDF.pc3'
+    $deviceSwitched = $false
+    if ($media) {
+      if (-not $forceReject) {
+        $paperApplied = $true
+      } elseif ($a.switchDevice -eq $true) {
+        $paperApplied = $true
+        $deviceSwitched = $true
+      } else {
+        $paperApplied = $false
+        $mediaRejected = $true
+        $deviceName = 'OneNote (Desktop)'
+      }
+    }
+    $savedValue = $false
+    if ($null -ne $a.save) { $savedValue = [bool]$a.save }
+    $layoutResult = [ordered]@{
+      name                = $layoutName
+      style               = $styleText
+      plotWithPlotStyles  = $a.plotWithPlotStyles
+      plotWithLineweights = $a.plotWithLineweights
+      scaleLineweights    = $a.scaleLineweights
+      showPlotStyles      = $a.showPlotStyles
+      canonicalMediaName  = $(if ($paperApplied -eq $true) { $media } elseif ($media) { 'Letter' } else { '' })
+      plotRotation        = 0
+      paperRequested      = $(if ($media) { $media } else { $null })
+      paperApplied        = $paperApplied
+      mediaRejected       = $mediaRejected
+      deviceName          = $deviceName
+      deviceSwitched      = $deviceSwitched
+    }
+    $data.action     = 'apply'
+    $data.style      = $styleText
+    $data.files      = @([ordered]@{
+        path = 'C:\fake\test.dwg'; name = 'test.dwg'; openedByTool = $false
+        saved = $savedValue; saveError = $null; changed = $true
+        layouts = @($layoutResult); backup = $null; saveSkipped = $null
+      })
+    $data.paperRequested = $(if ($media) { $media } else { $null })
+    $data.paperApplied   = $paperApplied
+    $data.mediaRejected  = $mediaRejected
+    $data.deviceName     = $deviceName
+    $data.switchDevice   = ($a.switchDevice -eq $true)
+    $data.saved      = $savedValue
+    $data.save       = $(if ($null -ne $a.save) { [bool]$a.save } else { $false })
+    $data.dryRun     = ($a.dryRun -eq $true)
+    $data.failures   = @()
+    $data.saveErrors = @()
+    $data.closed     = @()
+    $data.leftOpen   = @()
+    $data.styles     = [ordered]@{ dirs = @(); ctb = @('monochrome.ctb'); stb = @() }
   } elseif ($op -eq 'preview') {
     $target = [string]$a.path
     $dir = [System.IO.Path]::GetDirectoryName($target)
@@ -343,6 +414,11 @@ process.env.DSH_FAKE_FAIL_TX_FILE = txFailMarker
 // A2: the JSON fixture behind the fake fingerprint counts:true. Written per case.
 const countFixturePath = path.join(tempDir, 'counts.json')
 process.env.DSH_FAKE_COUNTS = countFixturePath
+// A4 (N9): while this file exists, the fake plot device rejects ISO media; the
+// test toggles it per case (a file, not an env var, because the warm daemon keeps
+// the environment it was spawned with).
+const plotRejectMarker = path.join(tempDir, 'plot-media-rejected.flag')
+process.env.DSH_FAKE_PLOT_REJECT_FILE = plotRejectMarker
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 process.env.DSH_AUTO_CAD_NO_DIAGNOSTICS = '1'
 process.env.LOCALAPPDATA = path.join(tempDir, 'localappdata')
@@ -1754,6 +1830,100 @@ try {
   check('A3: info reports the content box', infoOnDelivered.files[0].contentBBoxMm.length, 1)
   check('A3: info keeps the pre-A3 fields', `${infoOnDelivered.files[0].pages}/${JSON.stringify(infoOnDelivered.files[0].firstPageSizeMm)}`, `1/${JSON.stringify([594, 420])}`)
   internals.setPdfPageRendererForTest(null)
+
+  // =====================================================================
+  // A4: batch-plot semantics (finalPdf / pageSizeBasis / devicePageSizeMm,
+  // singular drawing alias, model scale gate) and the cad_plot_style paper
+  // verdict (N9: a device that rejects ISO media must not look like success).
+  // =====================================================================
+  clearLog()
+  const a4Batch = await runTool('cad_batch_plot', { drawing: 'a4-one.dwg', merge: false })
+  check('A4: the singular drawing alias plots one drawing', a4Batch.count, 1)
+  const a4Requests = requestsOf(readLog(), 'batch_plot')
+  check('A4: the alias reaches the worker as drawings', JSON.stringify(a4Requests[0]?.args?.drawings), JSON.stringify(['a4-one.dwg']))
+  check('A4: the alias itself is not forwarded', a4Requests[0]?.args?.drawing, undefined)
+  checkTrue('A4: finalPdf names the deliverable', typeof a4Batch.finalPdf === 'string' && a4Batch.finalPdf.endsWith('.pdf'))
+  check('A4: pageSizeMm is the cropped content page', JSON.stringify(a4Batch.items[0].pageSizeMm), JSON.stringify([380, 250]))
+  check('A4: pageSizeBasis names the crop', a4Batch.items[0].pageSizeBasis, 'cropped-content')
+  check('A4: devicePageSizeMm is the device page', JSON.stringify(a4Batch.items[0].devicePageSizeMm), JSON.stringify([420, 297]))
+  check('A4: a 1:1 model plot reports the effective scale', `${a4Batch.scaleApplied}|${a4Batch.effectiveScale}`, 'true|1:1')
+
+  // A4.3: a non-1:1 model scale fails before any worker call.
+  clearLog()
+  let a4ScaleError = ''
+  try {
+    await runTool('cad_batch_plot', { paths: [makeDwg('a4-scale.dwg')], scale: '1:2', merge: false })
+  } catch (error) {
+    a4ScaleError = `${String(error?.code ?? '')} ${String(error?.message ?? error)}`
+  }
+  checkTrue('A4: a non-1:1 model scale is rejected', /BATCH_PLOT_SCALE_UNSUPPORTED/.test(a4ScaleError))
+  checkTrue('A4: the scale error offers cad_file export_pdf', /cad_file/.test(a4ScaleError) && /export_pdf/.test(a4ScaleError))
+  check('A4: the rejected scale never reaches the worker', requestsOf(readLog(), 'batch_plot').length, 0)
+
+  // The rollback switch keeps the old behavior, but reports it structurally.
+  const scaleEnvBefore = process.env.DSH_AUTO_CAD_BATCH_SCALE
+  try {
+    process.env.DSH_AUTO_CAD_BATCH_SCALE = 'warn'
+    clearLog()
+    const warnedScale = await runTool('cad_batch_plot', { drawing: 'a4-scale-warn.dwg', scale: '1:2', merge: false })
+    check('A4: warn mode still plots 1:1', `${warnedScale.scaleApplied}|${warnedScale.effectiveScale}`, 'false|1:1')
+    check('A4: warn mode reports the requested scale', warnedScale.scaleRequested, '1:2')
+    check('A4: the item carries the same scale verdict', `${warnedScale.items[0].scaleApplied}|${warnedScale.items[0].effectiveScale}`, 'false|1:1')
+    checkTrue('A4: warn mode explains itself', (warnedScale.warnings ?? []).some(text => /BATCH_PLOT_SCALE_IGNORED/.test(text)))
+  } finally {
+    if (scaleEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_BATCH_SCALE
+    else process.env.DSH_AUTO_CAD_BATCH_SCALE = scaleEnvBefore
+  }
+
+  // A4.2: both drawing forms at once is an argument error.
+  clearLog()
+  let a4AliasError = ''
+  try {
+    await runTool('cad_batch_plot', { drawing: 'A.dwg', drawings: ['B.dwg'] })
+  } catch (error) {
+    a4AliasError = String(error?.message ?? error)
+  }
+  checkTrue('A4: drawing + drawings is rejected', /不能同时传/.test(a4AliasError))
+  check('A4: the alias conflict never reaches the worker', requestsOf(readLog(), 'batch_plot').length, 0)
+
+  // A4.4 (N9): a layout device that rejects ISO media. Default = warned
+  // (ok:true with paperApplied:false); strict = ok:false; switchDevice switches
+  // the layout to DWG To PDF.pc3 and then the same sheet applies.
+  writeFileSync(plotRejectMarker, '1')
+  try {
+    clearLog()
+    const rejected = await runTool('cad_plot_style', {
+      action: 'apply', style: 'monochrome.ctb', paper: 'A2', layouts: ['Model'], save: true,
+    })
+    check('A4 N9: the rejected sheet keeps ok:true by default', rejected.ok, true)
+    check('A4 N9: the rejected sheet reports paperApplied=false', rejected.paperApplied, false)
+    check('A4 N9: the rejected sheet reports mediaRejected', rejected.mediaRejected, true)
+    check('A4 N9: the rejecting device is named', rejected.deviceName, 'OneNote (Desktop)')
+    check('A4 N9: the per-layout facts are reported',
+      `${rejected.files[0].layouts[0].paperApplied}/${rejected.files[0].layouts[0].mediaRejected}`, 'false/true')
+    checkTrue('A4 N9: the rejection gets a hint', /switchDevice/.test(String(rejected.hint)))
+    check('A4 N9: saved is not the only verdict', rejected.savedWithRejectedPaper, true)
+    checkTrue('A4 N9: saving with a rejected sheet is called out', /保存不等于/.test((rejected.warnings ?? []).join('')))
+    check('A4 N9: switchDevice is not sent unless requested', requestsOf(readLog(), 'plot_style')[0]?.args?.switchDevice, undefined)
+
+    clearLog()
+    const strictRejected = await runTool('cad_plot_style', {
+      action: 'apply', style: 'monochrome.ctb', paper: 'A2', layouts: ['Model'], save: false, strict: true,
+    })
+    check('A4 N9: strict turns the rejection into ok:false', strictRejected.ok, false)
+    check('A4 N9: strict keeps the facts', `${strictRejected.paperApplied}/${strictRejected.mediaRejected}`, 'false/true')
+
+    clearLog()
+    const switched = await runTool('cad_plot_style', {
+      action: 'apply', style: 'monochrome.ctb', paper: 'A2', layouts: ['Model'], save: false, switchDevice: true,
+    })
+    check('A4 N9: switchDevice applies the sheet', `${switched.paperApplied}|${switched.mediaRejected}`, 'true|false')
+    check('A4 N9: switchDevice reports the new device', switched.deviceName, 'DWG To PDF.pc3')
+    check('A4 N9: the layout records the device switch', switched.files[0].layouts[0].deviceSwitched, true)
+    check('A4 N9: the worker was asked to switch', requestsOf(readLog(), 'plot_style')[0]?.args?.switchDevice, true)
+  } finally {
+    rmSync(plotRejectMarker, { force: true })
+  }
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)
@@ -1771,6 +1941,7 @@ try {
   delete process.env.DSH_FAKE_FAIL_OPEN
   delete process.env.DSH_FAKE_FAIL_TX
   delete process.env.DSH_FAKE_FAIL_TX_FILE
+  delete process.env.DSH_FAKE_PLOT_REJECT_FILE
   delete process.env.DSH_AUTO_CAD_NO_DAEMON
   delete process.env.DSH_AUTO_CAD_NO_BACKUP
   delete process.env.LOCALAPPDATA

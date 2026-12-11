@@ -53,11 +53,11 @@ const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ??
 // plotWithLineweights on cad_preview): the measured tool face went 31,982 →
 // 32,599 chars. A2 added four more (autoFitPaper / marginMm on export_pdf and
 // cad_layout export): 32,599 → 33,157. A3 added `render` plus page/width/kind on
-// cad_pdf; the schema part grew but the description/tag wording was trimmed in
-// the same change, keeping the measured face at **33,477** — so the v0.45.0
-// ceiling of 33,500 still holds. The schema part cannot shrink further without
-// dropping the parameters (they are how the layout-following answers, the
-// overflow escapes and the PDF renderer are controlled); v0.52 (P5 描述瘦身,
+// cad_pdf. A4 added `drawing` (batch alias) plus `switchDevice`/`strict`
+// (cad_plot_style): the schema part keeps growing, so the same change trimmed
+// ~500 chars of now-redundant parameter wording; the measured face is
+// **33,490** — the v0.45.0 ceiling of 33,500 still holds (10 chars of headroom,
+// no room for another parameter without trimming more prose). v0.52 (P5 描述瘦身,
 // measure-cost.mjs in CI) brings the face back down and this ceiling gets
 // tightened again. Descriptions alone keep their stricter 6,000 ceiling below.
 check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33500, true)
@@ -1870,6 +1870,52 @@ checkTrue('the A3 real-machine record is tracked with the package', existsSync(a
 const a3Verification = existsSync(a3VerificationPath) ? readFileSync(a3VerificationPath, 'utf8') : ''
 checkTrue('the A3 record states the rendered preview geometry', a3Verification.includes('1920') && a3Verification.includes('1358'))
 checkTrue('the A3 record states the fact-source numbers', a3Verification.includes('0.508') && a3Verification.includes('pagesAnalyzed'))
+
+// ------------------------------------------------- A4: batch / plot_style semantics
+// N8/X4/N9: the batch result names the deliverable and the two page sizes, the
+// singular alias exists, a non-1:1 model scale is an error, and a rejected sheet
+// is a per-layout fact (with switchDevice/strict as the escapes). Tool count,
+// worker op count and panel routes stay unchanged.
+const a4VerificationPath = path.join(root, 'docs', 'verification', 'a4-batch-semantics.md')
+checkTrue('A4 adds the batch finalPdf helper', source.includes('function batchPlotFinalPdf'))
+checkTrue('A4 rejects model scales that are not 1:1',
+  source.includes('BATCH_PLOT_SCALE_UNSUPPORTED') && source.includes('function batchPlotScaleDecision'))
+checkTrue('A4 adds the singular drawing alias',
+  source.includes('function resolveBatchPlotDrawings') && /drawing（单张）与 drawings（多张）/.test(source))
+checkTrue('A4 separates the cropped and device pages',
+  source.includes("pageSizeBasis = 'cropped-content'") && source.includes('function batchPlotDevicePageSizeMm'))
+checkTrue('A4 reports the scale verdict as fields',
+  source.includes('scaleApplied: scaleDecision.scaleApplied') && source.includes('effectiveScale: scaleDecision.effectiveScale'))
+checkTrue('A4 adds the plot_style paper verdict',
+  source.includes('value.paperApplied = paperApplied') && source.includes('value.savedWithRejectedPaper = true'))
+checkTrue('A4 advertises switchDevice and strict',
+  /switchDevice: \{\s*type: 'boolean'/.test(source) && /strict: \{\s*type: 'boolean'/.test(source))
+checkTrue('A4 documents the batch scale rollback switch', source.includes('DSH_AUTO_CAD_BATCH_SCALE'))
+checkTrue('the worker reports per-layout paper facts',
+  workerText.includes('paperApplied') && workerText.includes('mediaRejected') && workerText.includes('deviceSwitched'))
+checkTrue('the worker can switch the layout device',
+  workerText.includes('$layout.ConfigName = \'DWG To PDF.pc3\'') && workerText.includes('switchDevice'))
+checkTrue('the worker reads ConfigName with the page setup', workerText.includes('configName          = $device'))
+checkTrue('the worker aggregates the paper verdict', workerText.includes('paperRequestedAll') && workerText.includes('mediaRejectedResult'))
+checkTrue('the worker reports the device page size', workerText.includes('devicePageSizeMm = $devicePageSizeMm'))
+checkTrue('guide documents finalPdf and the two page sizes',
+  guideText.includes('finalPdf') && guideText.includes('devicePageSizeMm') && guideText.includes('pageSizeBasis'))
+checkTrue('guide documents the model scale gate',
+  guideText.includes('BATCH_PLOT_SCALE_UNSUPPORTED') && guideText.includes('DSH_AUTO_CAD_BATCH_SCALE'))
+checkTrue('guide documents the plot_style paper verdict',
+  guideText.includes('paperApplied') && guideText.includes('switchDevice') && guideText.includes('mediaRejected'))
+checkTrue('limits document the A4 boundaries',
+  limitsText.includes('A4') && limitsText.includes('switchDevice') && limitsText.includes('devicePageSizeMm'))
+checkTrue('CHANGELOG has the A4 section', changelogText.includes('A4') && changelogText.includes('finalPdf'))
+checkTrue('CHANGELOG marks the A4 scale change in bold', /\*\*[^*]*scale[^*]*(?:报错|1:1)[^*]*\*\*/.test(changelogText))
+checkTrue('the A4 real-machine record is tracked with the package', existsSync(a4VerificationPath))
+const a4Verification = existsSync(a4VerificationPath) ? readFileSync(a4VerificationPath, 'utf8') : ''
+checkTrue('the A4 record states the N9 reproduction',
+  a4Verification.includes('OneNote (Desktop)') && a4Verification.includes('mediaRejected'))
+checkTrue('the A4 record states the switchDevice result',
+  a4Verification.includes('DWG To PDF.pc3') && a4Verification.includes('ISO_A2'))
+checkTrue('the A4 record states the batch field values',
+  a4Verification.includes('finalPdf') && a4Verification.includes('devicePageSizeMm'))
 
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.

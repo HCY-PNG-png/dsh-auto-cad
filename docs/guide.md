@@ -157,6 +157,9 @@
 - `merge=false` 只输出单张裁切 PDF 到 `交付/`；`marginMm` 可额外留边（0–20 mm）；`media` 可强制指定图幅；`layout` 目前只支持 Model。
 - **线宽/打印样式逐张/逐页跟随各自布局**（v0.45.0，A1）：模型模式每张图按自己的 Model 布局回答 `是否打印线宽 / 是否按样式打印 / 样式表名称`；layouts 模式把 `plotWithLineweights` / `plotWithPlotStyles` / `plotStyle` 转发给每页 `export_pdf`，逐页跟随各布局的页面设置。两种模式每张图/每页的结果都新增 `plotWithLineweights / plotWithPlotStyles / styleSheet / plotAnswersVersion`，顶层也带 `plotAnswersVersion`。想恢复旧行为设 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy`。
 - **预览取自裁切后的成品页**（v0.45.0，A3）：`previewPng:true` 时，每张图的 PNG 在**裁切完成后**从 `<中间>/出图-<时间>/裁切/<图名>.pdf` 的第 1 页渲染（旧版给的是裁切前的大图幅光栅，页面尺寸都和交付页不一样）。每张图的结果新增 `previewSource`（`"pdf"` / `"raster"` / `"none"`），`previews[]` 的每项也带 `source`；某个渲染失败只影响它的预览（保留旧光栅并给 `PREVIEW_FALLBACK_RASTER` warning，>3 张失败折成一条汇总），不影响出图与合并。回退开关同 `export_pdf`（`DSH_AUTO_CAD_PREVIEW_FROM_PDF=0`）。layouts 模式仍忽略 `previewPng`。
+- **交付文件与两个页尺寸**（v0.45.0，A4）：顶层新增 `finalPdf`，合并时等于 `merged.path`，`merge=false` 时等于单张 `deliverablePath`（多张是数组），拿到它就知道该交哪个文件。每张图的 `pageSizeMm` 是**裁切后的内容页**，并新增 `pageSizeBasis:"cropped-content"`；另增 `devicePageSizeMm`（裁切前 PDF 的真实设备页，读 MediaBox；读不到时回退 worker 按 media 名换算）。`media` / `plotSheet` / `sheet` 描述的是**设备页**，不是交付页。layouts 模式也返回 `finalPdf`。
+- **单数 `drawing` 别名**（v0.45.0，A4）：`drawing:"装配图.dwg"` 等同 `drawings:["装配图.dwg"]`；`drawing` 与 `drawings` 同时传是参数错误，不会有一个悄悄生效。
+- **模型模式只按 1:1 出图**（v0.45.0，A4）：显式传 `scale` 且不是 `1:1` 时默认报 `BATCH_PLOT_SCALE_UNSUPPORTED`，错误给两条出路：去掉 `scale`（模型模式恒 1:1），或用 `cad_file {action:"export_pdf", scale:"1:2", …}` 单张按比例出。兼容开关 `DSH_AUTO_CAD_BATCH_SCALE=warn` 保留旧行为（仍出 1:1），但返回体带 `scaleRequested` / `scaleApplied:false` / `effectiveScale:"1:1"`（每张图同样带 `scaleApplied`/`effectiveScale`）并给 `BATCH_PLOT_SCALE_IGNORED` warning。layouts 模式的 `scale` 不受影响（逐页传给 `export_pdf`）。
 - 实测 3 张图（A3+A3+A2）约 15–17 秒；合并 PDF 3 页，页面尺寸分别为 420×297、420×297、594×420 mm，书签指向正确，`sourceUntouched:true`。
 - 限制：仅模型空间；大于 A0 可打印区的图会报错；每张图会多占一个临时 DWG 的空间。
 
@@ -732,11 +735,16 @@ cad_plot_style {action:"check"}                                   # 只读当前
 cad_plot_style {action:"apply", style:"monochrome.ctb", layouts:["all"], save:true}
 cad_plot_style {action:"apply", paths:["图纸/01.dwg","图纸/02.dwg"],
   style:"monochrome.ctb", save:true}                              # 批量：逐张备份→打开→设置→保存→关闭
+cad_plot_style {action:"apply", paper:"A2", layouts:["SZ-A1"],
+  switchDevice:true}                                              # 设备拒绝 ISO 图幅时先切到 DWG To PDF.pc3
 ```
 - 设置的是布局页面设置里的 `StyleSheet`（打印样式表）与 `PlotWithPlotStyles`、`PlotWithLineweights`、`ScaleLineweights`、`ShowPlotStyles`；`paper`（A0–A4）与 `orientation` 可选。
 - 交 PDF 前套 `monochrome.ctb`，之后 `cad_file export_pdf` / `cad_batch_plot` 出图就是黑白；`grayscale.ctb` 出灰度；`"none"` 清空样式。
 - `paths` 批量会逐张备份（`中间/备份`）、打开、设置、保存并关闭自己打开的文档；已经在 AutoCAD 中打开的图纸复用并给 warning；当前图纸默认只改内存（`save=true` 才存盘）。
-- 限制：CTB/STB 必须与图纸的 `PSTYLEMODE` 一致（CTB 图用 STB 样式会 warning，需要先 `CONVERTPSTYLES`）；`paper` 依赖布局现有打印设备支持该 ISO 图幅，不支持时按布局 warning（工程上不会擅自更换打印设备）；样式按打印样式目录里的文件名大小写不敏感匹配。
+- **图幅是否真的生效是逐布局的事实**（v0.45.0，A4）：`apply` 的每个布局结果新增 `paperRequested` / `paperApplied`（`true`/`false`，未请求 `paper` 时为 `null`）/ `mediaRejected` / `deviceName` / `deviceSwitched`；顶层汇总 `paperRequested` / `paperApplied` / `mediaRejected` / `deviceName`。设备拒绝 ISO 图幅时默认仍是 `ok:true` + `paperApplied:false` + `mediaRejected:true` + 中文 `hint`（提示 `switchDevice` 或换设备），不再只藏在英文 warning 里。
+- `strict:true`：图幅未生效直接 `ok:false`（`saved` 仍是独立的落盘事实）；`switchDevice:true`：媒体被拒时先把布局的 `ConfigName` 切到 `DWG To PDF.pc3`、刷新设备信息，再重设同一媒体名（切换后的设备需要片刻，最多重试约 3 秒），成功时 `mediaRejected:false`、`deviceSwitched:true`、`deviceName:"DWG To PDF.pc3"`。
+- `save:true` 且图幅未生效时，返回的 `saved:true` 不能单独当成功信号：结果会带 `savedWithRejectedPaper:true` 和「保存不等于页面设置正确」的 warning。
+- 限制：CTB/STB 必须与图纸的 `PSTYLEMODE` 一致（CTB 图用 STB 样式会 warning，需要先 `CONVERTPSTYLES`）；`paper` 依赖布局现有打印设备支持该 ISO 图幅，不支持时逐布局报 `paperApplied:false`/`mediaRejected:true` 并给 `hint`（不传 `switchDevice:true` 时不会擅自更换打印设备）；样式按打印样式目录里的文件名大小写不敏感匹配。
 
 ## 版本快照（v0.14）
 

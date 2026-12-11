@@ -143,6 +143,8 @@ After editing `client.js`, refresh the page (`Ctrl+R`) or reload the plugin to s
 
 - **Windows + AutoCAD 2026 only**; tool calls within one plugin process run serially; do not operate the CAD window manually while a tool runs.
 - Plotting relies on AutoCAD's `DWG To PDF.pc3` / `PublishToWeb PNG.pc3`; paper sizes and margins can differ slightly between machines.
+- `cad_batch_plot` plots model space at **1:1 only**: an explicit `scale ≠ 1:1` fails with `BATCH_PLOT_SCALE_UNSUPPORTED` unless `DSH_AUTO_CAD_BATCH_SCALE=warn` restores the old (silently 1:1) behavior. `cad_batch_plot` returns `finalPdf`, `pageSizeBasis` and `devicePageSizeMm`; `drawing` is the singular alias of `drawings`.
+- `cad_plot_style apply` reports `paperApplied` / `mediaRejected` / `deviceName` per layout: a device that rejects the requested ISO sheet keeps `ok:true` by default (with a hint), `strict:true` makes it `ok:false`, and `switchDevice:true` switches the layout to `DWG To PDF.pc3` before applying the sheet.
 - `cad_batch_plot`/`cad_package` plot one drawing at a time and are relatively slow (about 4–6 s per sheet); audits/diffs of very large drawings (>20000 entities per layout) report explicit truncation.
 - PDF tools support classic-xref PDFs only (not encrypted PDFs); `cad_pdf stamp` supports Latin-1 watermarks only.
 - Full list of 60+ limitations: **[docs/limits.md](docs/limits.md)** (Chinese).

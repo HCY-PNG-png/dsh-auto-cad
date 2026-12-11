@@ -7486,6 +7486,12 @@ function Op-BatchPlot {
             }
             $savedAfter = $true
             try { $savedAfter = [bool](Com { $doc.Saved }).Value } catch { }
+            # A4: the device page the plot produced (the sheet the media name
+            # carries), as opposed to the host's cropped content page. $null for
+            # device-defined media that has no physical size in its name.
+            $devicePageSizeMm = $null
+            $deviceSize = Convert-MediaNameToSizeMm -MediaName ([string]$plan.Media)
+            if ($null -ne $deviceSize) { $devicePageSizeMm = @([double]$deviceSize[0], [double]$deviceSize[1]) }
             $resultEntry = [ordered]@{
                     name            = $drawingName
                     path            = $(if ($sourcePath) { $sourcePath } else { [string](Com { $doc.FullName }).Value })
@@ -7501,6 +7507,7 @@ function Op-BatchPlot {
                     sheet           = $plan.Detected
                     plotSheet       = $plan.PlotSheet
                     media           = $plan.Media
+                    devicePageSizeMm = $devicePageSizeMm
                     orientation     = $orientation
                     scale           = $plotScaleText
                     plotWithLineweights = [bool]$batchPlot.lineweights
@@ -7732,6 +7739,11 @@ function Get-LayoutPlotSettings {
     try { $showPlotStyles = [bool](Com { $Layout.ShowPlotStyles }).Value } catch { }
     $media = ''
     try { $media = [string](Com { $Layout.CanonicalMediaName }).Value } catch { }
+    # A4: the plot device decides which canonical media names exist. Reading it
+    # with the rest of the page setup lets the caller see which device rejected a
+    # sheet (N9: an ISO A2 on "OneNote (Desktop)" fails silently in warnings).
+    $device = ''
+    try { $device = [string](Com { $Layout.ConfigName }).Value } catch { }
     $rotation = $null
     try { $rotation = [int](Com { $Layout.PlotRotation }).Value } catch { }
     return [ordered]@{
@@ -7742,13 +7754,16 @@ function Get-LayoutPlotSettings {
         scaleLineweights    = $scaledLineweights
         showPlotStyles      = $showPlotStyles
         canonicalMediaName  = $media
+        configName          = $device
         plotRotation        = $rotation
     }
 }
 
 function Test-LayoutPlotChanged {
     param($Before, $After)
-    foreach ($key in @('style', 'plotWithPlotStyles', 'plotWithLineweights', 'scaleLineweights', 'showPlotStyles', 'canonicalMediaName', 'plotRotation')) {
+    # A4: `configName` is included because switchDevice=true really changes the
+    # plot device, and that change must be saved with the rest of the page setup.
+    foreach ($key in @('style', 'plotWithPlotStyles', 'plotWithLineweights', 'scaleLineweights', 'showPlotStyles', 'canonicalMediaName', 'configName', 'plotRotation')) {
         $old = $Before[$key]
         $new = $After[$key]
         if ($null -eq $old -and $null -eq $new) { continue }
@@ -7852,6 +7867,11 @@ function Op-PlotStyle {
     # asked for, so a plain call cannot rewrite the drawing someone is editing.
     $save = -not $currentOnly
     if ($null -ne $a.save) { $save = ConvertTo-BoolStrict -Value $a.save -Label 'save' }
+    # A4 (N9): a layout's canonical media names belong to its plot device. The
+    # caller may allow switching the layout to DWG To PDF.pc3 when the current
+    # device rejects the requested ISO sheet.
+    $switchDevice = $false
+    if ($null -ne $a.switchDevice) { $switchDevice = ConvertTo-BoolStrict -Value $a.switchDevice -Label 'switchDevice' }
     $backupDir = ''
     if ($null -ne $a.backupDir -and ([string]$a.backupDir).Trim()) {
         $backupDir = ([string]$a.backupDir).Trim()
@@ -7897,6 +7917,10 @@ function Op-PlotStyle {
             throw ("paper must be A0, A1, A2, A3, A4 or an AutoCAD canonical media name (got '" + $paperText + "')")
         }
     }
+    # A4: the requested sheet, for the top-level paperApplied/mediaRejected
+    # summary. `apply` is the only action that tries to change the page setup.
+    $paperRequestedAll = $null
+    if ($action -eq 'apply' -and $mediaName) { $paperRequestedAll = $mediaName }
 
     # PlotRotation enum: 0 = 0 deg, 1 = 90 deg, 2 = 180 deg, 3 = 270 deg.
     $rotationValue = $null
@@ -8041,6 +8065,14 @@ function Op-PlotStyle {
                 $layout = (Com { $layoutsCollection.Item($index) }).Value
                 $before = Get-LayoutPlotSettings -Layout $layout
                 $layoutErrors = New-Object System.Collections.Generic.List[string]
+                # A4: per-layout page-application state. `paperApplied` is only
+                # known after a real apply (null for check/dry run); the worker
+                # never guesses whether the device took the sheet.
+                $mediaRejected = $false
+                $deviceSwitched = $false
+                $paperRequested = $null
+                $paperApplied = $null
+                if ($action -eq 'apply' -and $mediaName) { $paperRequested = $mediaName }
                 if ($action -eq 'apply' -and -not $dryRun) {
                     $styleTarget = $resolvedStyle
                     if ($clearStyle) { $styleTarget = '' }
@@ -8063,16 +8095,51 @@ function Op-PlotStyle {
                         catch { $layoutErrors.Add('showPlotStyles: ' + $_.Exception.Message) }
                     }
                     if ($mediaName) {
+                        $mediaError = ''
                         try { $null = (Com -TimeoutMs 10000 -Block { $layout.CanonicalMediaName = $mediaName }).Value }
                         catch {
+                            $mediaRejected = $true
+                            $mediaError = $_.Exception.Message
+                        }
+                        if ($mediaRejected -and $switchDevice) {
+                            # N9: the layout's device decides which media names it
+                            # accepts. Switch to the PDF plotter first -- the same
+                            # order Op-Layout create uses for a new sheet -- then
+                            # retry the media name (the device may need a moment).
+                            try {
+                                $null = (Com -TimeoutMs 15000 -Block { $layout.ConfigName = 'DWG To PDF.pc3' }).Value
+                                try { $null = (Com -TimeoutMs 10000 -Block { $layout.RefreshPlotDeviceInfo() }).Value } catch { }
+                                $switchSw = [System.Diagnostics.Stopwatch]::StartNew()
+                                $mediaSet = $false
+                                while ($switchSw.ElapsedMilliseconds -lt 3000) {
+                                    try {
+                                        $null = (Com -TimeoutMs 10000 -Block { $layout.CanonicalMediaName = $mediaName }).Value
+                                        $mediaSet = $true
+                                        break
+                                    } catch { Start-Sleep -Milliseconds 250 }
+                                }
+                                if ($mediaSet) {
+                                    $deviceSwitched = $true
+                                    $mediaRejected = $false
+                                    $mediaError = ''
+                                } else {
+                                    $mediaError = $mediaError + '; the media was still rejected after switching the layout to DWG To PDF.pc3'
+                                }
+                            } catch {
+                                $mediaError = $mediaError + '; switching the layout to DWG To PDF.pc3 failed: ' + $_.Exception.Message
+                            }
+                        }
+                        if ($mediaRejected) {
                             # A layout's canonical media names belong to its plot
                             # device: a Windows printer rejects the ISO names of
                             # DWG To PDF.pc3, so name the device in the warning.
-                            $deviceName = ''
+                            $deviceName = [string]$before.configName
                             try { $deviceName = [string](Com -TimeoutMs 3000 -Block { $layout.ConfigName }).Value } catch { }
                             $deviceText = 'the current plot device'
                             if ($deviceName) { $deviceText = ("plot device '" + $deviceName + "'") }
-                            $layoutErrors.Add('paper: ' + $deviceText + ' rejected the canonical media name ' + $mediaName + ' (' + $_.Exception.Message + '). A device that supports ISO sheets (for example DWG To PDF.pc3) is required for an A0-A4 paper setting.')
+                            $switchHint = ' A device that supports ISO sheets (for example DWG To PDF.pc3) is required for an A0-A4 paper setting; pass switchDevice=true to switch the layout device first.'
+                            if ($switchDevice) { $switchHint = ' switchDevice=true was requested but the media still did not apply; this device cannot provide the sheet.' }
+                            $layoutErrors.Add('paper: ' + $deviceText + ' rejected the canonical media name ' + $mediaName + ' (' + $mediaError + ').' + $switchHint)
                         }
                     }
                     if ($null -ne $rotationValue) {
@@ -8084,6 +8151,34 @@ function Op-PlotStyle {
                 # and the caller has to see the state the layout really has.
                 $after = $before
                 if ($action -eq 'apply' -and -not $dryRun) { $after = Get-LayoutPlotSettings -Layout $layout }
+                if ($null -ne $paperRequested -and $action -eq 'apply' -and -not $dryRun) {
+                    # A rejected assignment usually throws, but the device may also
+                    # keep the old sheet silently. Read the media name back (the
+                    # device can need a moment after a ConfigName switch) and treat
+                    # a mismatch as "not applied".
+                    $rejectedBeforeReadBack = $mediaRejected
+                    $readMedia = ''
+                    $readSw = [System.Diagnostics.Stopwatch]::StartNew()
+                    while ($readSw.ElapsedMilliseconds -lt 2500) {
+                        try { $readMedia = [string](Com -TimeoutMs 3000 -Block { $layout.CanonicalMediaName }).Value } catch { $readMedia = '' }
+                        # Stop as soon as the read-back matches, or on the first
+                        # non-empty value when no device switch happened (a rejected
+                        # assignment keeps the old name, no need to wait).
+                        if ($readMedia -and ($readMedia -ieq $paperRequested -or -not $deviceSwitched)) { break }
+                        try { $null = (Com -TimeoutMs 3000 -Block { $layout.RefreshPlotDeviceInfo() }).Value } catch { }
+                        Start-Sleep -Milliseconds 150
+                    }
+                    if ($readMedia) { $after['canonicalMediaName'] = $readMedia }
+                    $paperApplied = [bool]($readMedia -and $readMedia -ieq $paperRequested)
+                    if (-not $paperApplied) {
+                        $mediaRejected = $true
+                        # The assignment error already named the device; only add a
+                        # second warning when the setter looked successful.
+                        if (-not $rejectedBeforeReadBack) {
+                            $layoutErrors.Add('paper: the layout still uses the media name ' + $readMedia + ' instead of ' + $paperRequested + '; the sheet size did not take effect.')
+                        }
+                    }
+                }
                 $layoutResults.Add([ordered]@{
                         name                = $after.name
                         style               = $after.style
@@ -8093,6 +8188,11 @@ function Op-PlotStyle {
                         showPlotStyles      = $after.showPlotStyles
                         canonicalMediaName  = $after.canonicalMediaName
                         plotRotation        = $after.plotRotation
+                        paperRequested      = $paperRequested
+                        paperApplied        = $paperApplied
+                        mediaRejected       = $mediaRejected
+                        deviceName          = [string]$after.configName
+                        deviceSwitched      = $deviceSwitched
                     })
                 foreach ($message in $layoutErrors) {
                     Warn ('layout ' + [string]$after.name + ' in ' + $displayName + ': ' + $message)
@@ -8214,6 +8314,23 @@ function Op-PlotStyle {
             if ([bool]$file.changed -and -not [bool]$file.saved) { $savedResult = $false; break }
         }
     }
+    # A4 (N9): "did the requested sheet really become the layout's sheet?" is a
+    # per-layout fact; aggregate it once here so the caller does not have to walk
+    # every file/layout to notice a rejected media name.
+    $paperAppliedResult = $null
+    $mediaRejectedResult = $false
+    $deviceNameResult = $null
+    if ($action -eq 'apply' -and -not $dryRun -and $paperRequestedAll) {
+        $allSheetsApplied = $true
+        foreach ($file in $files) {
+            foreach ($layoutResult in $file.layouts) {
+                if ($null -eq $deviceNameResult -and $layoutResult.deviceName) { $deviceNameResult = [string]$layoutResult.deviceName }
+                if ($layoutResult.paperRequested -and $layoutResult.paperApplied -ne $true) { $allSheetsApplied = $false }
+                if ([bool]$layoutResult.mediaRejected) { $mediaRejectedResult = $true }
+            }
+        }
+        $paperAppliedResult = $allSheetsApplied
+    }
 
     return [ordered]@{
         action     = $action
@@ -8228,6 +8345,13 @@ function Op-PlotStyle {
         leftOpen   = $leftOpen
         # P4 W8 contract: whether every changed layout was written to disk.
         saved      = $savedResult
+        # A4: the sheet side of the page setup, kept separate from `saved`
+        # ("saved" never implies "the requested sheet is now the layout sheet").
+        paperRequested = $paperRequestedAll
+        paperApplied   = $paperAppliedResult
+        mediaRejected  = $mediaRejectedResult
+        deviceName     = $deviceNameResult
+        switchDevice   = $switchDevice
         dryRun     = $dryRun
         save       = $save
         elapsedMs  = [int]$clock.ElapsedMilliseconds

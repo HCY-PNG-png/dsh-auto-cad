@@ -1464,6 +1464,7 @@ const CAD_ERROR_CODES = [
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
   ['LAYOUT_NOT_FOUND', /layout\s+['"].*['"]\s+does\s+not\s+exist|布局.*不存在/i],
   ['PLOT_CONTENT_CLIPPED', /PLOT_CONTENT_CLIPPED/i],
+  ['BATCH_PLOT_SCALE_UNSUPPORTED', /BATCH_PLOT_SCALE_UNSUPPORTED/i],
   ['PLOT_STYLE_NOT_FOUND', /PLOT_STYLE_NOT_FOUND|plot\s+style\s+table?.*(?:was\s+)?not\s+found|打印样式表.*(?:不存在|找不到)/i],
   ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
   ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
@@ -8542,6 +8543,15 @@ function validateToolArgs(name, args) {
     case 'cad_batch_plot': {
       if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_batch_plot paths')
       if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_batch_plot drawings')
+      // A4.2: `drawing` is the singular alias; both at once is ambiguous.
+      if (args.drawing !== undefined) {
+        if (typeof args.drawing !== 'string' || !args.drawing.trim()) {
+          throw invalidArgument(`cad_batch_plot drawing 必须是已打开图纸名（非空字符串，收到 ${describeValue(args.drawing)}）。`)
+        }
+        if (args.drawings !== undefined) {
+          throw invalidArgument('cad_batch_plot 的 drawing（单张）与 drawings（多张）不能同时传；请只用其中一个。')
+        }
+      }
       validatePlotAnswerArgs('cad_batch_plot', args)
       validatePlotOverflowArgs('cad_batch_plot', { marginMm: args.marginMm })
       // Request-size caps: one call holds the AutoCAD bridge (and a progress
@@ -8549,8 +8559,19 @@ function validateToolArgs(name, args) {
       // mode is capped harder because each drawing contributes all its layouts.
       const layouts = args.layouts
       const layoutMode = layouts === 'all' || (Array.isArray(layouts) && layouts.length > 0)
+      // A4.3/X4: model mode only plots 1:1; reject other ratios before any
+      // temporary copy or worker process exists.
+      if (args.scale !== undefined) {
+        if (typeof args.scale !== 'string' || !args.scale.trim()) {
+          throw invalidArgument(`cad_batch_plot scale 必须是非空字符串（如 "1:1" 或 "1:2"；收到 ${describeValue(args.scale)}）。`)
+        }
+        if (!layoutMode) {
+          const scaleDecision = batchPlotScaleDecision(args.scale)
+          if (scaleDecision.mode === 'unsupported') throw batchPlotScaleUnsupportedError(scaleDecision.requested)
+        }
+      }
       const pathCount = Array.isArray(args.paths) ? args.paths.length : 0
-      const drawingCount = Array.isArray(args.drawings) ? args.drawings.length : 0
+      const drawingCount = Array.isArray(args.drawings) ? args.drawings.length : (args.drawing !== undefined ? 1 : 0)
       const targetCount = pathCount + drawingCount
       const limit = layoutMode ? 200 : 500
       if (targetCount > limit) {
@@ -8575,6 +8596,13 @@ function validateToolArgs(name, args) {
     case 'cad_plot_style':
       if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_plot_style paths')
       if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_plot_style drawings')
+      // A4.4: both switches are optional booleans; a truthy string must not be
+      // silently coerced (it would switch the layout device behind the caller's back).
+      for (const key of ['switchDevice', 'strict']) {
+        if (args[key] !== undefined && typeof args[key] !== 'boolean') {
+          throw invalidArgument(`cad_plot_style ${key} 必须是 true 或 false（收到 ${describeValue(args[key])}）。`)
+        }
+      }
       break
     case 'cad_bom': {
       const action = String(args.action ?? 'extract').toLowerCase()
@@ -11267,6 +11295,100 @@ function alignBatchPlotResults(inputs, rawResults, workerFailures) {
   return bindings
 }
 
+// ------------------------------------------------- batch plot semantics (A4)
+// N8/X4: model-mode batch results did not say which file is the deliverable
+// (`finalPdf`), what `pageSizeMm` measures (the cropped content, not the device
+// page) and what `scale` did (it was accepted and silently ignored — the plot is
+// always 1:1). These helpers own that policy so the host and its tests agree.
+const BATCH_PLOT_MODEL_SCALE = '1:1'
+
+/**
+ * Model-mode `cad_batch_plot` only plots 1:1. A non-1:1 `scale` is an error by
+ * default; `DSH_AUTO_CAD_BATCH_SCALE=warn` keeps the pre-A4 behavior (plot 1:1)
+ * but the result must then say `scaleApplied:false` / `effectiveScale:"1:1"`.
+ * @returns {{requested:string|null, effectiveScale:string, scaleApplied:boolean, mode:'default'|'one-to-one'|'warned'|'unsupported'}}
+ */
+function batchPlotScaleDecision(scaleArg, env = process.env) {
+  const requested = typeof scaleArg === 'string' && scaleArg.trim() ? scaleArg.trim() : ''
+  if (!requested) {
+    return { requested: null, effectiveScale: BATCH_PLOT_MODEL_SCALE, scaleApplied: true, mode: 'default' }
+  }
+  if (requested.replace(/\s+/g, '') === BATCH_PLOT_MODEL_SCALE) {
+    return { requested, effectiveScale: BATCH_PLOT_MODEL_SCALE, scaleApplied: true, mode: 'one-to-one' }
+  }
+  const warnMode = /^(?:1|true|warn)$/i.test(String(env?.DSH_AUTO_CAD_BATCH_SCALE ?? '').trim())
+  if (warnMode) {
+    return { requested, effectiveScale: BATCH_PLOT_MODEL_SCALE, scaleApplied: false, mode: 'warned' }
+  }
+  return { requested, effectiveScale: BATCH_PLOT_MODEL_SCALE, scaleApplied: false, mode: 'unsupported' }
+}
+
+/** The structured rejection of a non-1:1 model-mode batch plot (A4/X4). */
+function batchPlotScaleUnsupportedError(requestedScale) {
+  const error = new Error(
+    `cad_batch_plot 的模型模式只按 1:1 出图，不能按 scale="${requestedScale}" 出。`
+    + '两条出路：1) 去掉 scale（模型模式恒为 1:1）；'
+    + '2) 改用 cad_file {action:"export_pdf", scale:"1:2", path:...} 单张按比例出图。'
+    + '批量 1:N 出图排在 v0.51。确实需要旧行为可设 DSH_AUTO_CAD_BATCH_SCALE=warn：仍出 1:1，但返回 scaleApplied:false / effectiveScale:"1:1"。',
+  )
+  error.code = 'BATCH_PLOT_SCALE_UNSUPPORTED'
+  return error
+}
+
+/**
+ * `drawing` is the singular alias of `drawings` (A4.2). Passing both is an
+ * argument error instead of one of them silently winning.
+ * @returns {string[]} drawing names (trimmed, empty entries dropped)
+ */
+function resolveBatchPlotDrawings(args) {
+  const singular = typeof args?.drawing === 'string' ? args.drawing.trim() : ''
+  const hasPlural = args?.drawings !== undefined && args?.drawings !== null
+  if (singular && hasPlural) {
+    throw invalidArgument('cad_batch_plot 的 drawing（单张）与 drawings（多张）不能同时传；请只用其中一个，paths 仍可与任一搭配。')
+  }
+  if (singular) return [singular]
+  return Array.isArray(args?.drawings)
+    ? args.drawings.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
+    : []
+}
+
+/**
+ * The file(s) to hand over: the merged PDF when one was written, otherwise the
+ * per-drawing deliverables (a string for one, an array for several). A4.1.
+ * @returns {string|string[]|null}
+ */
+function batchPlotFinalPdf(merged, items) {
+  if (merged && typeof merged.path === 'string' && merged.path) return merged.path
+  const paths = (Array.isArray(items) ? items : [])
+    .map(item => item?.deliverablePath)
+    .filter(item => typeof item === 'string' && item)
+  if (paths.length === 0) return null
+  return paths.length === 1 ? paths[0] : paths
+}
+
+/**
+ * Device page size (the sheet the plot device produced) in mm: the value the
+ * host read from the pre-crop PDF, falling back to the worker's media-derived
+ * size and finally to the media name itself. `pageSizeMm` is the cropped CONTENT
+ * size, so the two must stay distinguishable (A4.1).
+ * @returns {[number, number]|null}
+ */
+function batchPlotDevicePageSizeMm(item) {
+  const direct = Array.isArray(item?.devicePageSizeMm) && item.devicePageSizeMm.length === 2
+    ? item.devicePageSizeMm.map(Number)
+    : null
+  if (direct && direct.every(Number.isFinite) && direct.every(value => value > 0)) {
+    return direct.map(value => Math.round(value * 100) / 100)
+  }
+  const match = /\(([0-9]+(?:\.[0-9]+)?)_x_([0-9]+(?:\.[0-9]+)?)_(MM|Inches)\)/i.exec(String(item?.media ?? ''))
+  if (!match) return null
+  const factor = match[3].toLowerCase() === 'inches' ? 25.4 : 1
+  const width = Number(match[1]) * factor
+  const height = Number(match[2]) * factor
+  if (!(width > 0) || !(height > 0)) return null
+  return [Math.round(width * 100) / 100, Math.round(height * 100) / 100]
+}
+
 /**
  * Close a temporary drawing this plugin opened; NEVER closes an arbitrary
  * active document. `path` is required on purpose: the worker falls back to
@@ -11848,9 +11970,8 @@ function writeXlsxFile(targetPath, sheets) {
 // with bookmarks. Model-space drawings keep using the model batch plot path.
 async function runLayoutBatchPlot(args, exec) {
   const started = Date.now()
-  const drawings = Array.isArray(args.drawings)
-    ? args.drawings.filter(item => typeof item === 'string' && item.trim())
-    : []
+  // A4.2: the singular `drawing` alias applies to layouts mode too.
+  const drawings = resolveBatchPlotDrawings(args)
   const workspaceDir = resolveWorkspaceDir(exec)
   const paths = (Array.isArray(args.paths) ? args.paths : [])
     .filter(item => typeof item === 'string' && item.trim())
@@ -12033,6 +12154,7 @@ async function runLayoutBatchPlot(args, exec) {
       mode: 'layouts',
       cancelled,
       scale,
+      finalPdf: batchPlotFinalPdf(mergedResult, items),
       count: items.length,
       merged: mergedResult,
       items: items.map(item => ({
@@ -12995,11 +13117,15 @@ function normalizePreviewTarget(rawPath) {
 // ASCII-only, the host text is Chinese) so nothing is reported twice.
 const PLOT_STYLE_MEMORY_ONLY_RE = /内存|memory only/i
 const PLOT_STYLE_SAVE_FAILED_RE = /保存失败|saving .+ failed|could not save|failed to save/i
+// A4 (N9): the worker reports a rejected sheet both as a per-layout fact and as
+// an English warning; the host must not repeat the same story twice.
+const PLOT_STYLE_MEDIA_REJECTED_RE = /图幅.*(?:没有生效|未生效)|媒体名被.*拒绝|rejected the canonical media name/i
 
 function annotatePlotStyleResult(raw, options = {}) {
   const value = raw && typeof raw === 'object' ? raw : {}
   const action = String(options.action ?? value.action ?? '').trim().toLowerCase()
   const dryRun = options.dryRun === true || value.dryRun === true
+  const strict = options.strict === true || value.strict === true
   const files = Array.isArray(value.files) ? value.files : []
   // Additive fallback (P4 H2): a worker that predates the `saved` field still
   // reports it per file, so the tool always answers "did this really land on
@@ -13019,6 +13145,10 @@ function annotatePlotStyleResult(raw, options = {}) {
     : (Array.isArray(value.failures) ? value.failures : [])
       .filter(item => String(item?.stage ?? '') === 'save')
   const alreadySaid = regex => warnings.some(text => regex.test(text))
+  const appendHint = text => {
+    if (!text) return
+    value.hint = value.hint ? `${value.hint}；${text}` : text
+  }
   if (value.saved === false && value.save === false) {
     // Documented memory-only mode: never an error, but the caller must know the
     // settings disappear when the drawing closes.
@@ -13035,9 +13165,73 @@ function annotatePlotStyleResult(raw, options = {}) {
         ? `请求保存但打印样式存盘失败${where}：改动只在内存里，关闭图纸或丢弃修改后会丢失。`
         : `打印样式已改但图纸仍未存盘${where}：改动只在内存里，关闭图纸或丢弃修改后会丢失。`)
     }
-    value.hint = saveFailures.length > 0
+    appendHint(saveFailures.length > 0
       ? '先解决存盘问题（磁盘空间、只读文件、被其它程序占用的图纸）后重试，或传 save=false 只改内存并自行用 cad_file 保存；其它图纸的结果见 files/failures。'
-      : '图纸可能还没有保存过：先用 cad_file {action:"save_as"} 指定路径保存，再传 save:true 重试；其它图纸的结果见 files/failures。'
+      : '图纸可能还没有保存过：先用 cad_file {action:"save_as"} 指定路径保存，再传 save:true 重试；其它图纸的结果见 files/failures。')
+  }
+
+  // A4.4 (N9): `paper` used to fail silently — the media name lived only in an
+  // English worker warning and `saved` could still look like success. Aggregate
+  // the per-layout facts, always report them, and let strict:true fail loudly.
+  let paperRequested = typeof value.paperRequested === 'string' && value.paperRequested ? value.paperRequested : null
+  let paperApplied = typeof value.paperApplied === 'boolean' ? value.paperApplied : null
+  let mediaRejected = value.mediaRejected === true
+  let deviceName = typeof value.deviceName === 'string' && value.deviceName ? value.deviceName : null
+  let sawPaperRequest = paperRequested !== null
+  let sawLayoutVerdict = typeof paperApplied === 'boolean'
+  let allSheetsApplied = true
+  for (const file of files) {
+    for (const layout of Array.isArray(file?.layouts) ? file.layouts : []) {
+      const requested = typeof layout?.paperRequested === 'string' && layout.paperRequested ? layout.paperRequested : ''
+      if (requested) {
+        sawPaperRequest = true
+        if (!paperRequested) paperRequested = requested
+      }
+      if (typeof layout?.paperApplied === 'boolean') {
+        sawLayoutVerdict = true
+        if (layout.paperApplied !== true) allSheetsApplied = false
+      } else if (requested) {
+        allSheetsApplied = false
+      }
+      if (layout?.mediaRejected === true) mediaRejected = true
+      if (!deviceName && typeof layout?.deviceName === 'string' && layout.deviceName) deviceName = layout.deviceName
+    }
+  }
+  if (sawPaperRequest) {
+    if (sawLayoutVerdict) paperApplied = allSheetsApplied
+    mediaRejected = mediaRejected || paperApplied === false
+    value.paperApplied = paperApplied
+    value.mediaRejected = mediaRejected
+    if (deviceName) value.deviceName = deviceName
+    if (paperApplied === false) {
+      const deviceText = deviceName ? `（设备 ${deviceName}）` : ''
+      if (!alreadySaid(PLOT_STYLE_MEDIA_REJECTED_RE)) {
+        warnings.push(`请求的图幅 ${paperRequested ?? ''} 没有生效${deviceText}：布局的打印设备拒绝了该媒体名，页面设置仍是旧尺寸。`)
+      }
+      appendHint(strict
+        ? 'strict=true：图幅未生效已判为失败（ok:false）。可传 switchDevice:true 让工具先切到 DWG To PDF.pc3 再设图幅，或换用支持 ISO 图幅的打印设备；只要样式/线宽时请去掉 paper。'
+        : '传 switchDevice:true 可让工具先把布局设备切到 DWG To PDF.pc3 再设图幅；或换用支持 ISO 图幅的打印设备；只要样式/线宽时请去掉 paper。')
+    }
+    if (strict === true) {
+      value.strict = true
+    }
+    // A4.4: `saved:true` must never be the only verdict when the requested
+    // sheet did not apply — "saved but unchanged" is exactly the N9 illusion.
+    if (paperApplied === false && value.save === true && value.saved === true) {
+      value.savedWithRejectedPaper = true
+      if (!alreadySaid(/保存不等于|saved.*rejected.*paper|saved.*sheet/i)) {
+        warnings.push('saved=true 只表示改动已写进图纸文件；请求的图幅没有生效，保存不等于页面设置正确。')
+      }
+    }
+    // ok is the paper verdict, added only when a sheet was requested: it stays
+    // true by default (ok:true + paperApplied:false + mediaRejected:true is the
+    // documented N9 answer) and becomes false only with strict:true. `saved`
+    // remains the separate disk verdict.
+    value.ok = !(strict === true && paperApplied === false)
+  } else if (strict === true) {
+    // strict with no `paper`: there is no sheet to enforce, so the call is ok.
+    value.strict = true
+    value.ok = true
   }
   if (warnings.length > 0) value.warnings = warnings
   return value
@@ -13138,7 +13332,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer 过滤、bbox:true 与 window 区域；text 支持 contains 与分页。读取走 worker dump 缓存，改图后失效；refresh=true 跳过缓存。',
+        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。读取走 dump 缓存，改图后失效；refresh 跳过缓存。',
     parameters: {
       what: {
         type: 'string',
@@ -13172,14 +13366,14 @@ const tools = [
       },
       bbox: {
         type: 'boolean',
-        description: 'entities 附带包围盒 [minX,minY,maxX,maxY]（大图会慢）。',
+        description: 'entities 附带包围盒（大图会慢）。',
       },
       window: {
         type: 'array',
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '只返回与该窗口 [x0,y0,x1,y1] 相交的图元（mm），自动启用 bbox。',
+        description: '只返回与窗口 [x0,y0,x1,y1] 相交的图元（mm），自动带 bbox。',
       },
       layout: {
         type: 'string',
@@ -13190,7 +13384,7 @@ const tools = [
         type: 'integer',
         minimum: 1,
         maximum: 1000,
-        description: '最多 1000 条；超出截断（truncated），默认 100。',
+        description: '最多 1000 条；超出截断，默认 100。',
       },
       offset: {
         type: 'integer',
@@ -13559,7 +13753,7 @@ const tools = [
   },
   {
     name: 'cad_edit',
-        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles（来自 cad_query/cad_inspect）或 filter={layer,type,limit}。set 改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步，改前自动备份。',
+        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles 或 filter={layer,type,limit}。set 改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步并自动备份。',
     parameters: {
       action: {
         type: 'string',
@@ -13571,7 +13765,7 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '要编辑的图元句柄数组（来自 cad_query / cad_inspect），最多 500 个。与 filter 二选一。',
+        description: '要编辑的句柄数组（来自 cad_query/cad_inspect），最多 500 个；与 filter 二选一。',
       },
       filter: {
         type: 'object',
@@ -14070,19 +14264,23 @@ const tools = [
   },
   {
     name: 'cad_batch_plot',
-        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF；支持 layouts 布局模式、previewPng、marginMm、titles/titleMap/titleFromTitleBlock 书签标题。在临时副本上操作。',
+        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF（返回 finalPdf）；支持 drawing 单张别名、layouts、previewPng、marginMm、标题书签。在临时副本上操作。',
     parameters: {
+      drawing: {
+        type: 'string',
+        description: '单张已打开图纸名（drawings 别名），不能与 drawings 同传。',
+      },
       drawings: {
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '已打开图纸名列表；与 paths 合计最多 500 张（layouts 模式 200 张）。',
+        description: '已打开图纸名；与 paths 合计最多 500 张（layouts 200 张）。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 路径列表；与 drawings 合计最多 500 张（layouts 模式 200 张）。',
+        description: 'DWG 路径；与 drawings 合计最多 500 张（layouts 200 张）。',
       },
       name: {
         type: 'string',
@@ -14098,7 +14296,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: '高级用法：强制指定 DWG To PDF 的图纸名（如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
+        description: '高级用法：强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
       },
       layout: {
         type: 'string',
@@ -14110,7 +14308,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: 'layouts 模式打印比例，默认 1:1。',
+        description: 'layouts 模式比例，默认 1:1；模型模式只支持 1:1，其它值报错（DSH_AUTO_CAD_BATCH_SCALE=warn 降级并返回 scaleApplied:false）。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -14129,12 +14327,12 @@ const tools = [
       },
       previewSize: {
         type: 'string',
-        description: 'previewPng 的 PNG 分辨率档位，默认 fhd（也可 hd/qhd/4k）。',
+        description: 'previewPng 分辨率档，默认 fhd（hd/qhd/4k）。',
       },
       titles: {
         type: 'array',
         items: { type: 'string' },
-        description: '按图纸顺序指定 PDF 书签标题（与 drawings+paths 顺序一致）；缺项回退标题栏/文件名。',
+        description: '按图纸顺序指定书签标题（与输入顺序一致）；缺项回退标题栏/文件名。',
       },
       titleMap: {
         type: 'object',
@@ -14146,7 +14344,7 @@ const tools = [
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock=true 时指定属性 tag（如 TITLE、DWGNO）；省略自动识别。',
+        description: 'titleFromTitleBlock=true 时的属性 tag（如 TITLE）；省略自动识别。',
       },
     },
     output,
@@ -14156,19 +14354,24 @@ const tools = [
       if (Array.isArray(args.layouts) && args.layouts.length > 0) {
         return runLayoutBatchPlot(args, exec)
       }
-      const drawings = Array.isArray(args.drawings)
-        ? args.drawings.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
-        : []
+      // A4.2: `drawing` is the singular alias of `drawings`; both at once is an
+      // argument error (validation catches it first, this is the defense in depth).
+      const drawings = resolveBatchPlotDrawings(args)
       const rawPaths = Array.isArray(args.paths)
         ? args.paths.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
         : []
       if (drawings.length === 0 && rawPaths.length === 0) {
-        throw new Error('请至少传 drawings（已打开图纸名）或 paths（DWG 路径）之一。')
+        throw new Error('请至少传 drawings（已打开图纸名，或单数 drawing）或 paths（DWG 路径）之一。')
       }
       const layout = typeof args.layout === 'string' && args.layout ? args.layout : 'Model'
       if (layout !== 'Model') {
         throw new Error('cad_batch_plot 目前只支持 Model（模型空间）；图纸空间请用 cad_file export_pdf。')
       }
+      // A4.3 (X4): model mode always plots 1:1. A non-1:1 `scale` used to be
+      // accepted and silently ignored; now it fails before any worker call unless
+      // DSH_AUTO_CAD_BATCH_SCALE=warn asks for the old behavior.
+      const scaleDecision = batchPlotScaleDecision(args.scale)
+      if (scaleDecision.mode === 'unsupported') throw batchPlotScaleUnsupportedError(scaleDecision.requested)
       // Relative DWG paths are session-workspace relative, exactly like every
       // other path parameter; the worker would otherwise resolve them against
       // the Host process cwd.
@@ -14233,6 +14436,16 @@ const tools = [
         const item = { ...result }
         try {
           const source = readFileSync(result.pdfPath)
+          // A4.1: the pre-crop PDF page IS the device page; pageSizeMm below is
+          // the cropped CONTENT page. Keep both so "media/plotSheet" (device) and
+          // the delivered size cannot be confused.
+          let devicePageSizeMm = null
+          try {
+            const deviceBox = readPdfPageBox(source)
+            devicePageSizeMm = [Math.round(deviceBox.widthMm * 100) / 100, Math.round(deviceBox.heightMm * 100) / 100]
+          } catch {
+            devicePageSizeMm = null
+          }
           const cropped = cropPdf(source, {
             widthMm: result.widthMm,
             heightMm: result.heightMm,
@@ -14242,6 +14455,8 @@ const tools = [
           writeFileSync(croppedPath, cropped.buffer)
           item.croppedPath = croppedPath
           item.pageSizeMm = [Math.round(cropped.widthMm * 100) / 100, Math.round(cropped.heightMm * 100) / 100]
+          item.pageSizeBasis = 'cropped-content'
+          item.devicePageSizeMm = devicePageSizeMm ?? batchPlotDevicePageSizeMm(result)
           item.cropped = cropped.cropped
           const fallbackTitle = String(result.name ?? '').replace(/\.(dwg|dxf|dwt)$/i, '')
           const overrideTitle = resolveTitleOverride(titleOverrides, input.original ?? result.name, sourceIndex)
@@ -14278,6 +14493,9 @@ const tools = [
       }
       const resultWarnings = [
         ...(cancelled ? [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] : []),
+        ...(scaleDecision.mode === 'warned'
+          ? [`BATCH_PLOT_SCALE_IGNORED: 模型模式只按 1:1 出图，scale="${scaleDecision.requested}" 没有生效（scaleApplied:false / effectiveScale:"1:1"）；要按比例出图请用 cad_file export_pdf 单张出，批量 1:N 排在 v0.51。`]
+          : []),
         ...previewWarnings,
       ]
 
@@ -14300,11 +14518,20 @@ const tools = [
           item.deliverablePath = target
         }
       }
+      // A4.1/N8: one field that names the file(s) to hand over, whichever mode
+      // wrote them (merged PDF, or the per-drawing deliverables).
+      const finalPdf = batchPlotFinalPdf(mergedResult, items)
       return jsonSafe({
         ok: true,
         cancelled,
         count: items.length,
+        finalPdf,
         merged: mergedResult,
+        // A4.3/X4: the effective model scale is always 1:1; these fields make that
+        // executable instead of leaving it to prose when DSH_AUTO_CAD_BATCH_SCALE=warn.
+        scaleRequested: scaleDecision.requested,
+        scaleApplied: scaleDecision.scaleApplied,
+        effectiveScale: scaleDecision.effectiveScale,
         items: items.map(item => ({
           drawing: item.name,
           title: item.title ?? null,
@@ -14314,12 +14541,16 @@ const tools = [
           plotSheet: item.plotSheet,
           media: item.media,
           pageSizeMm: item.pageSizeMm,
+          pageSizeBasis: item.pageSizeBasis ?? 'cropped-content',
+          devicePageSizeMm: item.devicePageSizeMm ?? null,
           cropped: item.cropped,
           deliverablePath: item.deliverablePath,
           croppedPath: item.croppedPath,
           pdfPath: item.pdfPath,
           bytes: item.bytes,
           scale: item.scale,
+          scaleApplied: scaleDecision.scaleApplied,
+          effectiveScale: scaleDecision.effectiveScale,
           plotWithLineweights: item.plotWithLineweights ?? null,
           plotWithPlotStyles: item.plotWithPlotStyles ?? null,
           styleSheet: item.styleSheet ?? null,
@@ -14772,12 +15003,12 @@ const tools = [
   },
   {
     name: 'cad_layout',
-        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建布局；viewport 按比例建视口；export 按 1:1 出 PDF（越界默认报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅再裁回）。预览只支持模型空间，布局出图用 export。',
+        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建；viewport 建视口；export 按 1:1 出 PDF（越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅再裁回）。预览只支持模型空间。',
     parameters: {
       action: {
         type: 'string',
         enum: ['list', 'create', 'viewport', 'export'],
-        description: '要执行的操作：list、create、viewport、export。',
+        description: 'list/create/viewport/export。',
         required: true,
       },
       layout: {
@@ -14793,18 +15024,18 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: 'create 是否横向；默认 A0–A3 横向、A4 纵向（与内置模板一致）。',
+        description: 'create 是否横向；默认 A0–A3 横、A4 纵。',
       },
       scale: {
         type: 'string',
-        description: 'viewport 的视口比例：1:1、1:2、1:5、2:1 等，默认 1:1。',
+        description: 'viewport 比例：1:1、1:2、1:5、2:1 等，默认 1:1。',
       },
       bounds: {
         type: 'array',
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: 'viewport 的图纸范围 [x0,y0,x1,y1]（mm，左下角原点）；省略则按 margin 铺满。',
+        description: 'viewport 图纸范围 [x0,y0,x1,y1]（mm，左下角原点）；省略按 margin 铺满。',
       },
       margin: {
         type: 'number',
@@ -14828,7 +15059,7 @@ const tools = [
       },
       paperSize: {
         type: 'string',
-        description: 'export 的图纸名（可省略，默认沿用布局当前设置），例如 ISO_A3_(420.00_x_297.00_MM)。',
+        description: 'export 图纸名，默认沿用布局设置，如 ISO_A3_(420.00_x_297.00_MM)。',
       },
       plotScale: {
         type: 'string',
@@ -15102,7 +15333,7 @@ const tools = [
       },
       value: {
         type: 'string',
-        description: 'roughness 默认 Ra 6.3；tolerance 必填；centerHole 默认国标；其它只画符号。',
+        description: 'roughness 默认 Ra 6.3；tolerance 必填；centerHole 默认国标。',
       },
       symbol: {
         type: 'string',
@@ -15112,7 +15343,7 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 3,
-        description: 'tolerance 的基准字母，最多 3 个（如 ["A","B"]）；省略只画“符号 + 公差值”两格。',
+        description: 'tolerance 基准字母，最多 3 个（如 ["A","B"]）；省略只画两格。',
       },
       leader: {
         type: 'boolean',
@@ -15729,13 +15960,13 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-        description: '设置打印样式与页面：list 可用 CTB/STB，check 查看，apply 套用（monochrome.ctb 出黑白等）；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation、布局与线宽。当前图纸默认只改内存，需 save:true 存盘；apply 前校验样式存在。',
+        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒时 switchDevice 切到 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true；apply 前校验样式。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['list', 'check', 'apply'],
-        description: 'list 列出样式、check 只读检查、apply 套用（是否存盘见 save）。',
+        description: 'list 列样式、check 只读检查、apply 套用（存盘见 save）。',
       },
       drawings: {
         type: 'array',
@@ -15782,6 +16013,14 @@ const tools = [
         type: 'boolean',
         description: 'apply 是否存盘；当前图纸省略时只改内存，paths/drawings 批量默认保存。',
       },
+      switchDevice: {
+        type: 'boolean',
+        description: '媒体被拒时先切到 DWG To PDF.pc3 再设 media。',
+      },
+      strict: {
+        type: 'boolean',
+        description: '图幅未生效时直接 ok:false，不只警告（默认 false）。',
+      },
       dryRun: {
         type: 'boolean',
       },
@@ -15820,12 +16059,16 @@ const tools = [
         if (typeof args[key] === 'boolean') request[key] = args[key]
       }
       if (typeof args.save === 'boolean') request.save = args.save
+      // A4.4: switchDevice is executed in the worker (it owns the COM layout);
+      // strict is a host-side verdict over the per-layout paperApplied facts.
+      if (args.switchDevice === true) request.switchDevice = true
       if (backupDir) request.backupDir = backupDir
       const value = await callCad('plot_style', request, exec)
       // The worker always answers now (a failed requested save used to throw and
       // discard files/failures/leftOpen). `saved`/`saveErrors` are passed through
-      // untouched; this adds the host-side memory-only / save-failed verdict.
-      return annotatePlotStyleResult(value, { action, dryRun })
+      // untouched; this adds the host-side memory-only / save-failed verdict and
+      // (A4) the paperApplied/mediaRejected/strict verdict.
+      return annotatePlotStyleResult(value, { action, dryRun, strict: args.strict === true })
     },
   },
   {
@@ -15908,7 +16151,7 @@ const tools = [
       sheetIndex: {
         type: 'integer',
         minimum: 1,
-        description: 'writeback/write-table：xlsx 的工作表序号（1 起）；与 sheet 二选一，sheet 优先。',
+        description: 'writeback/write-table：xlsx 工作表序号（1 起）；sheet 优先。',
       },
       headerRow: {
         type: 'integer',
@@ -16073,14 +16316,14 @@ const tools = [
   },
   {
     name: 'cad_package',
-        description: '一键交付包：DWG 合并出 PDF（默认加封面/目录）、另存低版本 DWG（默认 2013）、可选 DXF、字体检查、清单.txt，并打 zip；可加水印/页码；全部在临时副本上操作，源 DWG 不变。',
+        description: '一键交付包：DWG 合并出 PDF（默认封面/目录）、另存低版本 DWG（默认 2013）、可选 DXF、字体检查、清单、zip；可加水印/页码；临时副本操作，源 DWG 不变。',
     parameters: {
       paths: {
         type: 'array',
         required: true,
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 文件路径列表（最多 500 张）；必须都是存在的 .dwg 文件（目录会被拒绝）。重名文件会自动加序号，不会互相覆盖。',
+        description: 'DWG 文件路径（最多 500）；必须是存在的 .dwg（目录会被拒绝）。重名自动加序号。',
       },
       name: {
         type: 'string',
@@ -16088,7 +16331,7 @@ const tools = [
       dwgVersion: {
         type: 'string',
         enum: ['native', '2018', '2013', '2000'],
-        description: 'DWG 版本：2013（默认）、2018、2000 或 native（直接复制原文件）。其它值会报参数错误。',
+        description: 'DWG 版本：2013（默认）/2018/2000/native（复制原文件）。',
       },
       pdf: {
         type: 'boolean',
@@ -16113,11 +16356,11 @@ const tools = [
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否尝试从标题栏识别图名进目录，默认 true（先块属性，再线+文字启发式）；读不到回退显式 titles/titleMap 或文件名。',
+        description: '是否从标题栏识别图名进目录，默认 true（先块属性，再文字启发式）；读不到回退 titles/titleMap/文件名。',
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock 时指定属性 tag（如 TITLE、DWGNO）；省略自动识别。',
+        description: 'titleFromTitleBlock 时指定属性 tag（如 TITLE）；省略自动识别。',
       },
       watermark: {
         type: 'string',
@@ -16173,7 +16416,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/打印设备/预览图；1:1 越界默认报 PLOT_CONTENT_CLIPPED（不静默裁切），autoFitPaper 打大一号图幅再裁回请求页面；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/设备/预览；1:1 越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 打大一号图幅再裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -16187,7 +16430,7 @@ const tools = [
       version: {
         type: 'string',
         enum: ['native', '2018', '2013', '2000'],
-        description: '文件版本：2018/2013/2000/native；返回 fileVersion 与 validDxf。',
+        description: '文件版本 2018/2013/2000/native；返回 fileVersion 与 validDxf。',
       },
       layout: {
         type: 'string',
@@ -16236,11 +16479,11 @@ const tools = [
       },
       plotStyle: {
         type: 'string',
-        description: 'export_pdf 的打印样式表名（如 monochrome.ctb）；省略时跟随布局；"." 表示无。',
+        description: 'export_pdf 的样式表名（如 monochrome.ctb）；省略跟随布局；"." 表示无。',
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export_pdf 越界时：true=打大一号图幅再裁回请求页面；省略/false=硬报 PLOT_CONTENT_CLIPPED（不静默裁切）。',
+        description: 'export_pdf 越界时 true=打大一号图幅再裁回；省略/false=硬报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
@@ -16254,7 +16497,7 @@ const tools = [
       },
       all: {
         type: 'boolean',
-        description: 'close 时关闭除当前图纸外的所有图纸；配合 discard 清理批量操作留下的测试图纸。',
+        description: 'close 时关闭除当前外的所有图纸；配合 discard 清理测试图。',
       },
       kind: {
         type: 'string',
@@ -17129,6 +17372,13 @@ export const __test = {
   alignBatchPlotResults,
   resolveTitleOverride,
   combineTitleOverrides,
+  // A4: batch_plot semantics (scale gate, drawing alias, finalPdf, device page)
+  // and the plot_style paper verdict helper (annotatePlotStyleResult above).
+  batchPlotScaleDecision,
+  batchPlotScaleUnsupportedError,
+  resolveBatchPlotDrawings,
+  batchPlotFinalPdf,
+  batchPlotDevicePageSizeMm,
   // P2-A2 host resources/state/lifecycle regressions (offline tests).
   createZip,
   writeXlsxFile,

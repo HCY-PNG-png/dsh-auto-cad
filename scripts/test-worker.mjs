@@ -1153,6 +1153,63 @@ async function main() {
     } catch { /* best-effort restore of a throwaway drawing */ }
   }
 
+  console.log('3z3. plot_style paper verdict + switchDevice (A4/N9)')
+  {
+    // N9: a layout on a device that rejects ISO media ("OneNote (Desktop)") used
+    // to fail silently. The worker now reports paperApplied/mediaRejected/deviceName
+    // per layout, and switchDevice moves the layout to DWG To PDF.pc3 first.
+    const n9Layout = 'TEST-N9-ONENOTE'
+    let n9Ready = false
+    try {
+      await request('layout', { action: 'create', name: n9Layout, paper: 'A4', landscape: false })
+      const setDevice = await request('lisp', {
+        code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object)))'
+          + ` (setq l (vla-item (vla-get-layouts d) "${n9Layout}"))`
+          + ' (vl-catch-all-apply (function (lambda () (vla-put-ConfigName l "OneNote (Desktop)"))))'
+          + ' (vla-get-ConfigName l))',
+      }, 60000)
+      n9Ready = String(setDevice?.result ?? '').trim() === 'OneNote (Desktop)'
+    } catch (error) {
+      console.log(`   (note: could not prepare the OneNote layout: ${error.message})`)
+    }
+    if (!n9Ready) {
+      console.log('   (skipped: this machine has no "OneNote (Desktop)" plot device)')
+    } else {
+      const rejected = await request('plot_style', {
+        action: 'apply', style: 'none', paper: 'A2', layouts: [n9Layout], save: false,
+      }, 180000)
+      const rejectedLayout = (rejected.files ?? [])[0]?.layouts?.[0] ?? {}
+      assert(rejected.paperApplied === false, `N9: paperApplied=${JSON.stringify(rejected.paperApplied)}`)
+      assert(rejected.mediaRejected === true, `N9: mediaRejected=${JSON.stringify(rejected.mediaRejected)}`)
+      assert(String(rejected.deviceName ?? '').includes('OneNote'), `N9: deviceName=${JSON.stringify(rejected.deviceName)}`)
+      assert(rejectedLayout.paperApplied === false && rejectedLayout.mediaRejected === true,
+        `N9: per-layout facts ${JSON.stringify(rejectedLayout)}`)
+      assert(/rejected the canonical media name/.test((rejected.warnings ?? []).join(' ')), 'N9: the rejection warning is missing')
+
+      const switched = await request('plot_style', {
+        action: 'apply', style: 'none', paper: 'A2', layouts: [n9Layout], save: false, switchDevice: true,
+      }, 180000)
+      const switchedLayout = (switched.files ?? [])[0]?.layouts?.[0] ?? {}
+      assert(switched.paperApplied === true, `switchDevice: paperApplied=${JSON.stringify(switched.paperApplied)}`)
+      assert(switched.mediaRejected === false, `switchDevice: mediaRejected=${JSON.stringify(switched.mediaRejected)}`)
+      assert(switchedLayout.deviceSwitched === true, `switchDevice: deviceSwitched=${JSON.stringify(switchedLayout.deviceSwitched)}`)
+      assert(String(switchedLayout.deviceName ?? '') === 'DWG To PDF.pc3', `switchDevice: deviceName=${JSON.stringify(switchedLayout.deviceName)}`)
+      assert(/ISO_A2_\(594\.00_x_420\.00_MM\)/.test(String(switchedLayout.canonicalMediaName)),
+        `switchDevice: media=${JSON.stringify(switchedLayout.canonicalMediaName)}`)
+    }
+    // layout create activated the scratch layout: put Model back so the later
+    // preview/export steps are not asked to plot a paper-space layout.
+    try {
+      await request('lisp', {
+        code: '(progn (setq d (vla-get-activedocument (vlax-get-acad-object))) (vla-put-activelayout d (vla-item (vla-get-layouts d) "Model")) (setvar "TILEMODE" 1) "OK")',
+      }, 60000)
+    } catch { /* best effort */ }
+    // The N9 checks changed the scratch layout's device/media in memory; save the
+    // throwaway test drawing so the later "export_pdf leaves the drawing saved"
+    // assertion is not tripped by those deliberate page-setup changes.
+    try { await request('file', { action: 'save' }) } catch { /* best effort */ }
+  }
+
   console.log('4. transaction begin/rollback/commit')
   const beforeTx = (await request('query', { what: 'count' })).total
   await request('transaction', { action: 'begin' })

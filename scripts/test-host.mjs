@@ -4461,6 +4461,114 @@ try {
     }, { action: 'apply' })
     check('P5 plot: an explicit saved=true is not overwritten by files[]', explicitSaved.saved, true)
     check('P5 plot: an explicit saved=true adds no warning', (explicitSaved.warnings ?? []).length, 0)
+
+    // ---------------------------------------------------------------- A4
+    // A4.1 (N8): finalPdf / pageSizeBasis / devicePageSizeMm separate the file to
+    // hand over, the cropped content page and the device page.
+    check('A4.1: finalPdf prefers the merged PDF', __test.batchPlotFinalPdf({ path: 'm.pdf' }, [{ deliverablePath: 'a.pdf' }]), 'm.pdf')
+    check('A4.1: finalPdf falls back to one deliverable', __test.batchPlotFinalPdf(null, [{ deliverablePath: 'a.pdf' }]), 'a.pdf')
+    check('A4.1: finalPdf lists several deliverables',
+      JSON.stringify(__test.batchPlotFinalPdf(null, [{ deliverablePath: 'a.pdf' }, { deliverablePath: 'b.pdf' }])),
+      JSON.stringify(['a.pdf', 'b.pdf']))
+    check('A4.1: finalPdf is null without deliverables', __test.batchPlotFinalPdf(null, []), null)
+    check('A4.1: device page size comes from the host read-back',
+      JSON.stringify(__test.batchPlotDevicePageSizeMm({ devicePageSizeMm: [594, 420] })), JSON.stringify([594, 420]))
+    check('A4.1: device page size falls back to the media name',
+      JSON.stringify(__test.batchPlotDevicePageSizeMm({ media: 'ISO_A2_(594.00_x_420.00_MM)' })), JSON.stringify([594, 420]))
+    check('A4.1: inch media converts to mm',
+      JSON.stringify(__test.batchPlotDevicePageSizeMm({ media: 'ANSI_B_(17.00_x_11.00_Inches)' })), JSON.stringify([431.8, 279.4]))
+    check('A4.1: unknown media has no device size', __test.batchPlotDevicePageSizeMm({ media: 'Custom' }), null)
+    checkTrue('A4.1: the batch description advertises finalPdf', /finalPdf/.test(String(__test.findTool('cad_batch_plot').description)))
+    const batchSchema = __test.toolSchemas().cad_batch_plot
+    checkTrue('A4.1: media is documented as the device page', /设备页/.test(String(batchSchema.properties.media.description)))
+
+    // A4.2: the singular `drawing` alias.
+    check('A4.2: the singular drawing alias becomes one name',
+      JSON.stringify(__test.resolveBatchPlotDrawings({ drawing: ' A ' })), JSON.stringify(['A']))
+    check('A4.2: drawings keeps working with blank entries dropped',
+      JSON.stringify(__test.resolveBatchPlotDrawings({ drawings: ['A', ' '] })), JSON.stringify(['A']))
+    let aliasError = null
+    try { __test.resolveBatchPlotDrawings({ drawing: 'A', drawings: ['B'] }) } catch (error) { aliasError = error }
+    check('A4.2: both forms are rejected', aliasError?.code, 'INVALID_ARGUMENT')
+    let aliasValidated = null
+    try { __test.validateToolArgs('cad_batch_plot', { drawing: 'A', drawings: ['B'] }) } catch (error) { aliasValidated = error }
+    check('A4.2: validation rejects both forms too', aliasValidated?.code, 'INVALID_ARGUMENT')
+    checkTrue('A4.2: the schema advertises drawing as the alias', /drawings 别名/.test(String(batchSchema.properties.drawing.description)))
+
+    // A4.3 (X4): model mode is 1:1 only; the rollback switch is a real field.
+    const scaleDefault = __test.batchPlotScaleDecision(undefined)
+    check('A4.3: no scale is 1:1 applied', `${scaleDefault.scaleApplied}|${scaleDefault.effectiveScale}|${scaleDefault.mode}`, 'true|1:1|default')
+    check('A4.3: explicit 1:1 is accepted', __test.batchPlotScaleDecision(' 1 : 1 ').mode, 'one-to-one')
+    const scaleWarn = __test.batchPlotScaleDecision('1:2', { DSH_AUTO_CAD_BATCH_SCALE: 'warn' })
+    check('A4.3: warn mode keeps the old behavior',
+      `${scaleWarn.scaleApplied}|${scaleWarn.effectiveScale}|${scaleWarn.requested}`, 'false|1:1|1:2')
+    const scaleError = __test.batchPlotScaleUnsupportedError('1:2')
+    check('A4.3: the error carries BATCH_PLOT_SCALE_UNSUPPORTED', scaleError.code, 'BATCH_PLOT_SCALE_UNSUPPORTED')
+    checkTrue('A4.3: the error gives the two ways out',
+      /去掉 scale/.test(scaleError.message) && /cad_file/.test(scaleError.message) && /export_pdf/.test(scaleError.message))
+    let scaleRejected = null
+    try { __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], scale: '1:2' }) } catch (error) { scaleRejected = error }
+    check('A4.3: a non-1:1 model scale is rejected before the worker', scaleRejected?.code, 'BATCH_PLOT_SCALE_UNSUPPORTED')
+    const scaleEnvBefore = process.env.DSH_AUTO_CAD_BATCH_SCALE
+    try {
+      process.env.DSH_AUTO_CAD_BATCH_SCALE = 'warn'
+      let warnError = null
+      try { __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], scale: '1:2' }) } catch (error) { warnError = error }
+      check('A4.3: the rollback switch lets the call through', warnError, null)
+      let layoutsScaleError = null
+      try { __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], layouts: ['Sheet'], scale: '1:2' }) } catch (error) { layoutsScaleError = error }
+      check('A4.3: layouts mode keeps its own scale', layoutsScaleError, null)
+    } finally {
+      if (scaleEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_BATCH_SCALE
+      else process.env.DSH_AUTO_CAD_BATCH_SCALE = scaleEnvBefore
+    }
+
+    // A4.4 (N9): the paper side of cad_plot_style apply.
+    const plotRejectFixture = (paperApplied, mediaRejected, deviceName) => ({
+      action: 'apply', save: false, saved: false, dryRun: false,
+      files: [{
+        saved: false,
+        layouts: [{
+          name: 'Model',
+          paperRequested: 'ISO_A2_(594.00_x_420.00_MM)',
+          paperApplied,
+          mediaRejected,
+          deviceName,
+        }],
+      }],
+    })
+    const rejectedPlot = __test.annotatePlotStyleResult(plotRejectFixture(false, true, 'OneNote (Desktop)'), { action: 'apply' })
+    check('A4.4: a rejected sheet keeps ok:true by default', rejectedPlot.ok, true)
+    check('A4.4: the rejected sheet reports paperApplied=false', rejectedPlot.paperApplied, false)
+    check('A4.4: the rejected sheet reports mediaRejected', rejectedPlot.mediaRejected, true)
+    check('A4.4: the device is named', rejectedPlot.deviceName, 'OneNote (Desktop)')
+    checkTrue('A4.4: the rejection gets a switchDevice hint', /switchDevice/.test(String(rejectedPlot.hint)))
+    checkTrue('A4.4: the rejection gets a Chinese warning', /没有生效/.test((rejectedPlot.warnings ?? []).join('')))
+    const strictRejected = __test.annotatePlotStyleResult(plotRejectFixture(false, true, 'OneNote (Desktop)'), { action: 'apply', strict: true })
+    check('A4.4: strict turns a rejected sheet into ok:false', strictRejected.ok, false)
+    check('A4.4: strict is echoed on the result', strictRejected.strict, true)
+    checkTrue('A4.4: the strict hint explains the failure', /strict=true/.test(String(strictRejected.hint)))
+    const strictApplied = __test.annotatePlotStyleResult(plotRejectFixture(true, false, 'DWG To PDF.pc3'), { action: 'apply', strict: true })
+    check('A4.4: strict + applied sheet is ok:true', strictApplied.ok, true)
+    check('A4.4: strict + applied sheet keeps paperApplied=true', strictApplied.paperApplied, true)
+    const strictNoPaper = __test.annotatePlotStyleResult({
+      action: 'apply', save: false, saved: false, dryRun: false,
+      files: [{ saved: false, layouts: [{ name: 'Model' }] }],
+    }, { action: 'apply', strict: true })
+    check('A4.4: strict + no paper request is ok:true', strictNoPaper.ok, true)
+    const savedRejected = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: true, dryRun: false,
+      files: [{ saved: true, layouts: [{ paperRequested: 'ISO_A2_(594.00_x_420.00_MM)', paperApplied: false, mediaRejected: true, deviceName: 'OneNote (Desktop)' }] }],
+    }, { action: 'apply' })
+    check('A4.4: saved=true never stands alone when the sheet was rejected', savedRejected.savedWithRejectedPaper, true)
+    check('A4.4: saved stays the disk fact', savedRejected.saved, true)
+    checkTrue('A4.4: the saved-but-rejected warning is printed', /保存不等于/.test((savedRejected.warnings ?? []).join('')))
+    const legacyPlotStyle = __test.annotatePlotStyleResult({
+      action: 'apply', save: true, saved: true, dryRun: false, files: [{ saved: true, layouts: [{ name: 'Model' }] }],
+    }, { action: 'apply' })
+    check('A4.4: a pre-A4 worker result is left alone', `${legacyPlotStyle.ok}|${legacyPlotStyle.paperApplied}`, 'undefined|undefined')
+    checkTrue('A4.4: cad_plot_style advertises switchDevice and strict',
+      Boolean(plotStyleSchema?.properties?.switchDevice) && Boolean(plotStyleSchema?.properties?.strict))
   }
 
   // ---------------------------------------------- B2 panel 交付体检 (preflight)
