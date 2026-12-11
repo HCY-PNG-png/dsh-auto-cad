@@ -352,7 +352,7 @@ check('a CHANGELOG section passes the preflight', __test.printIssues(withChangel
 // run, an already-published version only warns, and --no-npm opts out.
 const npmLoggedOut = {
   ...withChangelog,
-  npm: { enabled: true, name: '@example/dsh-auto-cad', version: '0.36.0', exists: false, authError: 'code ENEEDAUTH' },
+  npm: { enabled: true, name: '@example/dsh-auto-cad', version: '0.36.0', exists: false, authError: 'npm 未登录（ENEEDAUTH）' },
 }
 check('a logged-out npm blocks the run', __test.printIssues(npmLoggedOut, { ...__test.DEFAULT_FLAGS }, silent), false)
 check('--no-npm lets a logged-out npm run continue', __test.printIssues(npmLoggedOut, { ...__test.DEFAULT_FLAGS, noNpm: true }, silent), true)

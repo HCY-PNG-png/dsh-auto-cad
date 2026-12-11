@@ -773,7 +773,11 @@ async function collectState() {
       try {
         npm.authUser = npmRun(['whoami']).trim()
       } catch (error) {
-        npm.authError = error.message
+        const text = String(error.message)
+        const code = /ENEEDAUTH|E401|E403/.exec(text)?.[0] ?? ''
+        npm.authError = code === 'ENEEDAUTH'
+          ? 'npm 未登录（ENEEDAUTH）'
+          : code ? `npm 认证失败（${code}）` : 'npm 认证失败（npm whoami 失败）'
       }
       try {
         const output = npmRun(['view', `${npm.name}@${npm.version}`, 'version', '--json']).trim()
@@ -926,10 +930,11 @@ function printIssues(state, flags = FLAGS, logger = log) {
     }
     if (!state.npm.exists) {
       if (state.npm.authError) {
-        errors.push(`npm 未登录：${state.npm.authError}；先运行 npm login，或加 --no-npm 跳过 npm`)
+        errors.push(`${state.npm.authError}；先运行 npm login，或加 --no-npm 跳过 npm`)
       }
       if (state.npm.error) {
-        errors.push(`npm 版本检查失败：${state.npm.error}`)
+        const detail = String(state.npm.error).split(/\r?\n/).filter(Boolean).slice(0, 2).join(' ').slice(0, 200)
+        errors.push(`npm 版本检查失败：${detail}`)
       }
     } else {
       warnings.push(`npm 上已存在 ${state.npm.name}@${state.npm.version}，本轮跳过 npm 发布`)
