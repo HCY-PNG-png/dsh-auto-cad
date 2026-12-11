@@ -3870,7 +3870,17 @@ try {
     )
     check('A2(1): merge keeps the disk current task when local is empty', diskTaskMerge.currentTask, '磁盘任务')
     check('A2(1): merge keeps the disk workspace with it', diskTaskMerge.currentWorkspace, remoteWorkspace)
-    check('A2: prune is a no-op for existing plot files', __test.pruneMissingPanelPlots(), false)
+    // This suite runs against the REAL %LOCALAPPDATA%, so a live plugin session
+    // may have left plot records whose files were since deleted; asserting on
+    // that live list made the check flaky (it pruned someone else's stale row).
+    // Use an existing file as the fixture: the no-op path is what is under test.
+    const pruneSavedPlots = __test.panelStateForTest().plots
+    __test.panelStateForTest().plots = [{ id: 'prune-existing', path: path.join(import.meta.dirname, '..', 'docs', 'architecture.png') }]
+    try {
+      check('A2: prune is a no-op for existing plot files', __test.pruneMissingPanelPlots(), false)
+    } finally {
+      __test.panelStateForTest().plots = pruneSavedPlots
+    }
   }
 
   // ------------------------------- cad_query.limit schema matches the worker

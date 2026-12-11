@@ -190,6 +190,34 @@ const cases = [
   { id: 'style-missing', kind: 'style', style: 'my-style.ctb', files: ['monochrome.ctb', 'acad.ctb'] },
   { id: 'style-missing-no-catalog', kind: 'style', style: 'monochrome.ctb', files: [] },
 ]
+
+// The acceptance criteria ask for the full spec→sequence matrix:
+// model/paper/raster × plotStyles on/off × lineweights on/off × style table
+// empty/present. The answer positions must be stable in every combination; the
+// raster preview intentionally forces the compatibility style answers.
+const PROFILE_SPECS = { model: MODEL_SPEC, paper: PAPER_SPEC, raster: RASTER_SPEC }
+const MATRIX_INDEX = {
+  model: { styles: 10, sheet: 11, lineweights: 12, count: 17 },
+  paper: { styles: 10, sheet: 11, lineweights: 12, count: 19 },
+  raster: { styles: 9, sheet: 10, lineweights: 11, count: 16 },
+}
+const matrixCases = []
+for (const profile of ['model', 'paper', 'raster']) {
+  for (const plotStyles of [true, false]) {
+    for (const lineweights of [true, false]) {
+      for (const styleSheet of ['', 'monochrome.ctb']) {
+        matrixCases.push({
+          id: `matrix-${profile}-${plotStyles ? 'styles' : 'nostyles'}-${lineweights ? 'lw' : 'nolw'}-${styleSheet ? 'sheet' : 'notable'}`,
+          kind: 'answers',
+          profile,
+          layout: { plotWithPlotStyles: plotStyles, style: styleSheet, plotWithLineweights: lineweights, scaleLineweights: false },
+          spec: PROFILE_SPECS[profile],
+        })
+      }
+    }
+  }
+}
+cases.push(...matrixCases)
 writeFileSync(casesPath, JSON.stringify(cases), 'utf8')
 
 function runHarness() {
@@ -221,6 +249,30 @@ try {
     const found = byId.get(id)
     if (!found) throw new Error(`missing case ${id}`)
     return found
+  }
+
+  // ---- full acceptance matrix: every combination keeps the sequence length
+  // and keeps the style/lineweight answers at the same positions.
+  for (const matrixCase of matrixCases) {
+    const label = matrixCase.id
+    const result = entry(label)
+    const index = MATRIX_INDEX[matrixCase.profile]
+    const plotStyles = matrixCase.layout.plotWithPlotStyles
+    const lineweights = matrixCase.layout.plotWithLineweights
+    const styleSheet = matrixCase.layout.style
+    checkTrue(`matrix ${label}: resolves`, result.ok)
+    check(`matrix ${label}: answer count does not change`, result.result.answerCount, index.count)
+    if (matrixCase.profile === 'raster') {
+      // The preview keeps the compatibility answers: styles on, table ".".
+      check(`matrix ${label}: preview forces styles on and no table`,
+        result.result.answers.slice(index.styles, index.sheet + 1), ['_Y', '.'])
+    } else if (plotStyles) {
+      check(`matrix ${label}: styles on keeps the table`, result.result.answers[index.sheet], styleSheet || '.')
+    } else {
+      check(`matrix ${label}: styles off answers "_N" + "." without shifting`,
+        result.result.answers.slice(index.styles, index.lineweights), ['_N', '.'])
+    }
+    check(`matrix ${label}: lineweight answer follows the layout`, result.result.answers[index.lineweights], lineweights ? '_Y' : '_N')
   }
 
   // ---- explicit "no style table" beats a layout that has one (review H1):

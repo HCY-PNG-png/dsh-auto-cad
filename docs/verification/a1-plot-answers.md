@@ -46,3 +46,33 @@
 - 只保证 `DWG To PDF.pc3`（模型/图纸空间）与 `PublishToWeb PNG.pc3`（光栅）两种设备；其它 `pc3` 的提示顺序未验证，卡住时会检查 `CMDACTIVE`、Esc 清场并报错。
 - 本版 `cad_preview` 只把「是否打印线宽」改为跟随布局，打印样式仍按兼容答案（样式开、无样式表）；A3 会把预览改成从成品 PDF 渲染，届时自然同源。
 - 本次验收直接驱动 worker（与宿主同协议），宿主侧的参数透传与校验由 `test-host` / `test-host-safety` 的假 worker 端到端覆盖；离线矩阵由 `scripts/test-plot-answers.mjs` 覆盖。
+
+## 对照《v0.45.0-出图可信-任务清单》A1 逐项核对
+
+| 清单项 | 状态 | 说明 |
+|---|---|---|
+| A1.1 唯一构造器（`New-PlotAnswers -Spec -Profile`） | ✅ | 函数在 `cad-worker.ps1`；`raster` 保留「无 units 提示」差异；三个调用点（`export_pdf` / `cad_batch_plot` / `cad_preview`）全部改为构造 spec 后调用，旧手写答案已删 |
+| A1.2 取值优先级：显式 > 布局 > 兼容默认 | ✅ | 四个答案位分别取 `layout.PlotWithPlotStyles` / `layout.StyleSheet`（空串/none → `.`）/ `layout.PlotWithLineweights` / `layout.ScaleLineweights`（仅 paper）；缺布局数据时兼容默认（样式开、线宽开、无表、不缩放） |
+| A1.3 关键陷阱：`plotStyles=false` 少一问、两个变体 | ⚠️ 前提被真机推翻，按实测实现 | 实测回答「否」后仍会问样式表名称：**两种样式状态答案数量相同**，因此没有实现「无样式表名」变体（避免写一段不可达代码）；`plotStyles=false` 只是把样式表答成 `.`。默认值按 A1.2 跟随布局（不再固定 `_Y`+`.`）；显式 `plotWithPlotStyles:false` 走 `_N`+`.`。单测断言相应改为「两种状态同长 + 后续答案不移位」 |
+| A1.4 新增参数（只增） | ✅ | `cad_file export_pdf` / `cad_batch_plot` 各 3 个、`cad_preview` 1 个；既有必填性不变 |
+| A1.5 `.ctb` 预校验 | ✅ 并加强 | 复用 `cad_plot_style list` 的目录扫描；不存在 `PLOT_STYLE_NOT_FOUND` + 可用清单；另支持简写展开、`.ctb`/`.stb` 歧义拒绝、解析出完整文件名再交给 `-PLOT`、扫描缓存 120s |
+| A1.6 返回契约 | ✅ | 三字段为**实际生效值** + `plotAnswersVersion:2`；batch 顶层与每张图/每页都带 |
+| A1.7 回退 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy` | ✅ | 真机验证：PDF 回到全部 `w 0`，结果带 warning |
+| A1.8 验收·单测矩阵 | ✅ | 55 用例 × 175 断言，覆盖 model/paper/raster × 样式开/关 × 线宽开/关 × style 空/有/简写/歧义/缺失 |
+| A1.8 验收·集成（图层线宽） | ✅ | `OUTLINE/THIN/CENTER` 图层 0.50/0.25/0.18mm → PDF `w` = 0.508/0.254/0.169mm（最大 ≈0.508mm ≈1.44pt）；另有 `DSH_AUTO_CAD_IT=1` 集成套件通过 |
+| A1.8 验收·回归 `monochrome.ctb` | ✅ | 布局派生与显式两种路径都验证：全部描边纯黑、线宽保留 |
+| 硬性版本约束 | ✅ | 工具 37、面板路由 16（清单写 15 是 v0.44.0 之前的旧数字，实际基线 16）均未变；返回字段只增；CHANGELOG 加粗 + 回退开关 |
+| 文档 | ✅ | `CHANGELOG` / `guide` / `limits` / `README`（中文，含近期版本重点）/ `package.json` 0.45.0；`README.en.md` 不列工具参数，无对应改动 |
+
+> 与清单唯一的实现性偏差是 A1.3：清单把它当作「必须实现两个变体」的陷阱，真机日志证明前提不成立。按原则 P4（不写不接线的规则）没有保留死代码，改为用单测钉住真实行为（同长、不移位），并把证据写进本记录与 CHANGELOG；若将来某个 AutoCAD 构建真的少一问，会表现为主出图报「停在提示符」而不是静默出错图，届时再按新证据加变体。
+
+## Definition of Done 对照（A1 范围）
+
+| 清单 DoD | 状态 | 证据 |
+|---|---|---|
+| `npm run test:offline` 全绿 | ✅ | 12 套件连续 3 次 exit 0；新增 `test-plot-answers` 55 用例 × 175 断言 |
+| `DSH_AUTO_CAD_IT=1` 集成测试通过 | ✅ | `ALL WORKER INTEGRATION TESTS PASSED`（本机 AutoCAD 2026，临时图纸，覆盖 preview / export_pdf 命令线出图链路） |
+| PowerShell 5.1 / 7 双 AST 0 错误、worker ASCII-only | ✅ | PS 5.1 AST 0 错、PS 7 AST 0 错、`cad-worker.ps1` 0 个非 ASCII 字节；测试 harness 也按 5.1 跑通 |
+| §0 基线证据（A1：`w=0` → ≥2 档） | ✅ | `中间/v0.45.0-基线/`：`legacy` 逐字复现修复前 `w=[0]`，修复后 `w=[0.1693, 0.254, 0.508]` mm；目录内 README 记录方法，可重跑 |
+| 回退开关各验证一次（A1 范围） | ✅ | `DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 真机验证：PDF 回到全 0 宽 + warning；其余三个开关属 A2/A3/A4 |
+| `node scripts/release.mjs preflight` | ⏭ 未执行 | 属于发版动作，不在 A1 实现范围；本地已通过 `npm run test:offline` 与集成套件 |
