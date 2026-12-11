@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.43.1</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.44.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.43.1-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.44.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.43.1**（2026-12）
+- 当前版本：**v0.44.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.44.0**：C3 浅版「时间线复制可复现提示词」——操作时间线每行新增 ⧉ 按钮，点一下把该次调用的工具名 + 参数 JSON + 记录工作区 + 任务名拼成提示词复制到剪贴板，粘贴回主对话即可按原参数重跑；参数由 token 保护的 `POST /dsh-auto-cad/operation-prompt` 返回，`/panel` 仍不带参数/路径；只对可重跑的行显示，参数超长会截断并提示改用 ↻。面板路由 15→16，工具/worker op 数不变；全量「跳回会话」依赖 DSH API，未做。详见 CHANGELOG。
 - **v0.43.1**：C1 收口补丁（**无行为变化**）——发版后补做的真机 UI 验收随包留档（真实 Chrome + 真实面板路由 + 真实 AutoCAD，证据与结论见 `docs/verification/c1-ui-acceptance.md`），并补 `queue-cancel` 路由端到端、丢唤醒被动等待、`test-host-safety` 并行 flake 三处测试缺口；37 工具 / 40 worker op / 15 条面板路由不变。详见 CHANGELOG。
 - **v0.43.0**：面板「命令队列（C1）」——AutoCAD 忙（长任务/打包/体检/回滚/另一条重跑）时点重跑不再报 409，而是进入进程级 FIFO：面板在长任务卡片下方显示位次、工具、参数摘要、等待时长，**只队首可取消**，空闲后按位次依次执行；队列命令走与对话调用同一条 `runTool` 链路（事务守卫/时间线/变更摘要/预演开关照常），执行失败会以「队列命令失败」提示，删除任务会清空该任务的排队项，重载插件在队列非空时拒绝（避免丢命令）。新增 `POST /dsh-auto-cad/queue-cancel`，面板路由 14→15，工具/worker op 数不变；`DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 可恢复旧的 409 行为。详见 CHANGELOG。
 - **v0.42.0**：面板两项收尾——**变更摘要（A2 轻量版）**：操作时间线的写操作行标出 `图元 ↓2` / `文字 ↑1`（悬停看 `1495 → 1493（-2）`），四个图纸级计数器靠只读 `fingerprint {counts:true}` 前后各采样一次，读操作/预演/失败不采样、换图纸自动丢弃；**预演模式（A3）**：标题下一行开关，打开后支持 `dryRun` 的 8 个工具在没传布尔 `dryRun` 时默认只预演、不落盘（显式 `dryRun:false` 优先，预演失败也不会回滚你未提交的事务），时间线带「预演」chip，开关状态跨刷新/重载保留、多会话按最新切换收敛。面板路由 13→14，工具/worker op 数不变；详见 CHANGELOG。
@@ -177,8 +178,6 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 - **v0.38.3**：新增英文 README（`README.en.md`）与「English | 中文」语言切换；GitHub Issue/PR 模板与社交预览图；仓库界面深色模式架构图自适应。
 - **v0.38.2**：README 增加「与 DeepSeek / Autodesk 官方无关」的安全声明（首屏提示 + 文末声明与商标归属）；发布包内 README 同步更新。
 - **v0.38.1**：`docs/architecture.html` 版本/工具数/路由数纳入自动校验、3 条测试强度强化（pwsh7 提示纯函数断言、发版行为断言、大小写改名双向/负路径断言）、`cad_diff` 缺失布局 `totalCount` 归一为 null、xref 按需 findfile、clean 重复键性能。
-- **v0.38.0**：审计剩余 25 条收尾（编辑去重/回滚、window 查询流式扫描、review 真实总数、clean 扫描后删除、LISP 编码按系统 ACP、BOM 分批与块名校验、xref 搜索路径、plot_style 落盘语义、CAD「运行但拒绝自动化」区分、PDF 间接图层与继承页面属性）。
-- **v0.37.0**：文档与代码逐条对齐（39 条）、低优先 94 条收尾（worker / 宿主 / 解析器 / 零件 / 模板）、审计状态「已修复 / 待修」视图、`test:all` 真正包含集成测试。
 
 ## 许可证与声明
 
