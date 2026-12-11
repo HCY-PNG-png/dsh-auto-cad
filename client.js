@@ -30,6 +30,11 @@ window.__ModuleLoader__.load({
     // C1: cancel the head of the panel command queue. The host advertises the real
     // route in `commands.cancelEndpoint`; the constant is only a fallback.
     const COMMAND_QUEUE_CANCEL_ENDPOINT = '/dsh-auto-cad/queue-cancel'
+    // C3 (shallow): fetch a paste-ready prompt for one recorded operation. The host
+    // advertises the real route in `operationPromptEndpoint`; the constant is only a
+    // fallback for a stale payload. The route is token-protected because it carries
+    // the replay args (the token-free /panel never does).
+    const OPERATION_PROMPT_ENDPOINT = '/dsh-auto-cad/operation-prompt'
 
     // ---------------------------------------------------------- panel token
     // K2: the host mints a random token per plugin load and returns it in the
@@ -282,6 +287,11 @@ window.__ModuleLoader__.load({
 .cadp-row-rerun:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l2,#d1d5db);color:var(--dsw-alias-label-primary,#111827)}
 .cadp-row-rerun:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
 .cadp-row-rerun[disabled]{opacity:.5;cursor:default;background:transparent;border-color:transparent}
+/* C3 (shallow): copy a reproducible prompt for this row (paste into the chat). */
+.cadp-row-copy{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:0 0 auto;padding:0;border:1px solid transparent;border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary,#6b7280);font-size:12px;line-height:1;cursor:pointer}
+.cadp-row-copy:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8);border-color:var(--dsw-alias-border-l2,#d1d5db);color:var(--dsw-alias-label-primary,#111827)}
+.cadp-row-copy:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-row-copy[disabled]{opacity:.5;cursor:default;background:transparent;border-color:transparent}
 /* Version snapshots (A1): one card per drawing, one row per snapshot. The
    rollback button opens the shared inline confirm bar (same vocabulary as the
    task-delete confirmation), so nothing destructive happens on a single click. */
@@ -752,6 +762,63 @@ window.__ModuleLoader__.load({
     // cannot carry the token header, so the host accepts the query parameter.
     // A plot is addressed by its record id (`?id=`) and a task deliverable by its
     // panel file id (`?file=d:…` / `t:…`); the host validates both.
+    /**
+     * C3 (shallow): ask the host for a paste-ready prompt for one recorded
+     * operation. The host decides whether the record is reproducible
+     * (`PROMPT_NOT_AVAILABLE` for old/non-replay rows); this helper only carries
+     * the operation id.
+     */
+    async function requestOperationPrompt(endpoint, operationId) {
+      const url = typeof endpoint === 'string' && endpoint ? endpoint : OPERATION_PROMPT_ENDPOINT
+      const id = typeof operationId === 'string' ? operationId.trim() : ''
+      if (!id) throw new Error('operationId 不能为空')
+      const response = await panelFetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: id }),
+      })
+      const payload = await response.json().catch(() => null)
+      if (!response.ok || payload?.ok === false) {
+        const reason = panelHttpError(response, payload,
+          response.status === 404 ? '这条操作没有可复现的参数记录' : undefined)
+        throw new Error(reason)
+      }
+      const prompt = typeof payload?.prompt === 'string' ? payload.prompt : ''
+      if (!prompt.trim()) throw new Error('宿主返回的提示词为空')
+      return { prompt, truncated: payload?.truncated === true, tool: payload?.tool ?? '', summary: payload?.summary ?? '' }
+    }
+
+    /**
+     * Write text to the clipboard. `navigator.clipboard` needs a secure context and
+     * a user gesture; older DSH webviews may not have it, so fall back to the hidden
+     * textarea + execCommand path. Returns true only when a write actually succeeded.
+     */
+    async function copyTextToClipboard(text) {
+      const value = typeof text === 'string' ? text : ''
+      if (!value) return false
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(value)
+          return true
+        }
+      } catch { /* permission/secure-context failure: fall through to execCommand */ }
+      try {
+        if (typeof document === 'undefined' || typeof document.execCommand !== 'function') return false
+        const area = document.createElement('textarea')
+        area.value = value
+        area.setAttribute('readonly', '')
+        area.style.position = 'fixed'
+        area.style.opacity = '0'
+        document.body.appendChild(area)
+        area.select()
+        const copied = document.execCommand('copy') === true
+        area.remove()
+        return copied
+      } catch { return false }
+    }
+
     function isDeliverableTarget(target) {
       return Boolean(target && typeof target === 'object' && target.deliverable === true)
     }
@@ -1308,6 +1375,8 @@ window.__ModuleLoader__.load({
       // matters: while an inline rerun runs for minutes a second click must still
       // be sent so the host can queue it instead of answering 409.
       const [rerunPendingIds, setRerunPendingIds] = React.useState([])
+      // C3 (shallow): the operation row whose prompt fetch/copy is in flight.
+      const [copyingPromptId, setCopyingPromptId] = React.useState(null)
       // Queue command id whose cancel POST is in flight (one at a time).
       const [cancellingCommand, setCancellingCommand] = React.useState(null)
       // Last queue outcome seen by a poll: used to surface a FAILED queued command
@@ -1352,6 +1421,9 @@ window.__ModuleLoader__.load({
       // ref holds the operation ids with a rerun POST in flight (C1: several may
       // overlap because a busy one returns "queued" instead of running inline).
       const rerunInFlight = React.useRef(new Set())
+      // C3 (shallow): operation ids whose prompt fetch/copy is in flight; a second
+      // click before the next render must not fetch the same prompt twice.
+      const promptCopyInFlight = React.useRef(new Set())
       const taskDeleteBusy = React.useRef(false)
       const queueCancelBusy = React.useRef(false)
       // One snapshot rollback at a time. The host enforces this too (409), but a
@@ -1714,7 +1786,37 @@ window.__ModuleLoader__.load({
         }
       }, [data, load])
 
-      // Delete a task from the panel history. `deleteFiles` also removes the
+      // C3 (shallow): fetch the host-built prompt for one recorded operation and
+      // copy it to the clipboard. Nothing is executed here — the user pastes the
+      // prompt into the main conversation to reproduce the call (with the same
+      // workspace/context the agent can see).
+      const copyOperationPrompt = React.useCallback(async (operation) => {
+        const operationId = typeof operation?.id === 'string' && operation.id
+          ? operation.id
+          : (typeof operation?.operationId === 'string' ? operation.operationId : '')
+        if (!operationId || promptCopyInFlight.current.has(operationId)) return
+        const endpoint = typeof data?.operationPromptEndpoint === 'string' && data.operationPromptEndpoint
+          ? data.operationPromptEndpoint
+          : OPERATION_PROMPT_ENDPOINT
+        promptCopyInFlight.current.add(operationId)
+        setCopyingPromptId(operationId)
+        try {
+          const result = await requestOperationPrompt(endpoint, operationId)
+          const copied = await copyTextToClipboard(result.prompt)
+          if (!copied) {
+            setNotice('提示词已生成，但写入剪贴板失败：请允许页面访问剪贴板后重试')
+            return
+          }
+          const label = [operation?.tool, operation?.summary].filter(item => typeof item === 'string' && item.trim()).join(' · ')
+          setNotice(`已复制可复现提示词${label ? `：${label}` : ''}，粘贴到主对话即可重跑${result.truncated ? '（参数过长，已截断）' : ''}`)
+        } catch (promptError) {
+          setNotice(`复制提示词失败：${promptError?.message || '无法连接插件面板接口'}`)
+        } finally {
+          promptCopyInFlight.current.delete(operationId)
+          setCopyingPromptId(current => (current === operationId ? null : current))
+        }
+      }, [data])
+
       // task folder under CAD输出/<task>; the host enforces the path boundary.
       const deleteTask = React.useCallback(async (taskName, deleteFiles) => {
         const task = typeof taskName === 'string' ? taskName.trim() : ''
@@ -2134,10 +2236,13 @@ window.__ModuleLoader__.load({
         // overlap because a busy rerun returns "queued" at once).
         rerunning: rerunPendingIds,
         cancellingCommand,
+        // C3 (shallow): prompt copy state + handler (row button fetches via the host).
+        copyingPromptId,
+        copyOperationPrompt,
         deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError,
         packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun,
         notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics,
-        rerunOperation, cancelQueuedCommand, deleteTask, restoreSnapshot, probeDeliverable,
+        rerunOperation, cancelQueuedCommand, copyOperationPrompt, deleteTask, restoreSnapshot, probeDeliverable,
         packageTask, runPreflight, copyPreflightPrompt,
       }
     }
@@ -2706,9 +2811,12 @@ window.__ModuleLoader__.load({
     // rerun button while the host would refuse it (older host or the queue kill
     // switch); with the queue available the button stays clickable and the host
     // answers "queued" instead of 409.
-    function TimelineRow({ operation, rerunning, lockReason, queuedPosition, onRerun }) {
+    function TimelineRow({ operation, rerunning, lockReason, queuedPosition, copyingPrompt, onRerun, onCopyPrompt }) {
       const status = operation.ok ? '成功' : '失败'
       const canRerun = operation.rerunable === true && typeof onRerun === 'function'
+      // C3 (shallow): a row can be reproduced in the conversation only when the host
+      // kept replay args for it — the same `rerunable` flag the ↻ button uses.
+      const canCopyPrompt = operation.rerunable === true && typeof onCopyPrompt === 'function'
       // `rerunning` is a list of operation ids (C1: several requests may overlap).
       const rerunningIds = Array.isArray(rerunning) ? rerunning : []
       const isRerunning = canRerun && rerunningIds.includes(operation.id)
@@ -2758,6 +2866,17 @@ window.__ModuleLoader__.load({
           h('span', {
             className: operation.ok ? 'cadp-row-ms' : 'cadp-row-ms cadp-row-ms-bad',
           }, `${operation.ms} ms`),
+          // C3 (shallow): copy the same tool + parameters as a paste-ready prompt.
+          // The label is deliberately action-free: nothing is executed on click.
+          canCopyPrompt ? h('button', {
+            type: 'button',
+            className: 'cadp-row-copy',
+            onClick: () => onCopyPrompt(operation),
+            disabled: copyingPrompt === true,
+            title: '复制可复现提示词（粘贴到主对话即可重跑这条操作）',
+            'aria-label': `复制 ${operation.tool} 的可复现提示词`,
+            'aria-busy': copyingPrompt === true ? 'true' : undefined,
+          }, h('span', { 'aria-hidden': 'true' }, copyingPrompt === true ? '…' : '⧉')) : null,
           canRerun ? h('button', {
             type: 'button',
             className: 'cadp-row-rerun',
@@ -3606,7 +3725,7 @@ window.__ModuleLoader__.load({
     }
 
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, cancellingCommand, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, cancelQueuedCommand, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, cancellingCommand, copyingPromptId, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, cancelQueuedCommand, copyOperationPrompt, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
       // C1: the hook returns a list of operation ids with a rerun request in
       // flight; a single boolean is all the lock predicates need.
       const rerunPendingIds = Array.isArray(rerunning) ? rerunning : []
@@ -3730,6 +3849,9 @@ window.__ModuleLoader__.load({
       // without them the whole rerun UI stays hidden on older hosts.
       const rerunEndpoint = typeof data?.rerunEndpoint === 'string' ? data.rerunEndpoint : ''
       const canRerun = Boolean(rerunEndpoint)
+      // C3 (shallow): the host advertises the token-protected prompt route. Older
+      // hosts do not have it, so the copy button stays hidden there (no dead click).
+      const canCopyPrompt = typeof data?.operationPromptEndpoint === 'string' && Boolean(data.operationPromptEndpoint)
       const taskCommands = data && typeof data.taskCommands === 'object' && !Array.isArray(data.taskCommands)
         ? data.taskCommands
         : null
@@ -4216,7 +4338,9 @@ window.__ModuleLoader__.load({
                     rerunning,
                     lockReason: timelineLockReason,
                     queuedPosition: queuedOperations.get(operation.id),
+                    copyingPrompt: copyingPromptId === operation.id,
                     onRerun: canRerun ? rerunOperation : null,
+                    onCopyPrompt: canCopyPrompt ? copyOperationPrompt : null,
                   })))), // TimelineRow -> map -> .cadp-timeline -> .cadp-section
             h(StatsSection, { stats: data?.stats }),
           )), // .cadp-wrap -> .cadp-root
@@ -4285,6 +4409,10 @@ window.__ModuleLoader__.load({
         nextQueueNotice,
         queueOperationMap,
         QUEUE_FAILURE_NOTICE_TTL_MS,
+        // C3 (shallow): copy-reproducible-prompt request shape + clipboard fallback.
+        requestOperationPrompt,
+        copyTextToClipboard,
+        OPERATION_PROMPT_ENDPOINT,
         // A3: 预演模式 switch (render, slice normalization, request shape).
         DryRunBar,
         dryRunBarState,

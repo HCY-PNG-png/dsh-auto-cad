@@ -396,6 +396,15 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **关闭开关**：设 `DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 恢复旧行为（忙时重跑直接 409，文案与 v0.42.0 一致），面板不显示队列区块、重跑按钮在忙时重新禁用；用于回归对照。
 - **接口**：`POST /dsh-auto-cad/queue-cancel`，body `{commandId}`，只接受**队首**：非队首 409 `QUEUE_HEAD_ONLY`、不存在 404 `QUEUE_NOT_FOUND`、空队列 409 `QUEUE_EMPTY`、缺参 400、队列被 env 关闭 409 `QUEUE_DISABLED`；`/panel` 新增 `commands:{available, disabledReason, endpoint, cancelEndpoint, limit, count, running, pending[], last}`（`pending`/`running` 不含重跑参数与工作区路径）。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
+### 时间线复制可复现提示词（v0.44.0，C3 浅版）
+
+「操作时间线」每行末尾（耗时右侧、↻ 左侧）多了一个 **⧉** 按钮：点一下会把这次调用**当时的工具名和参数**变成一段可直接粘贴到主对话的提示词，复制到剪贴板。适合「这条操作是在另一个会话/另一张图下跑的，我想回到对话里继续用同样参数做后续处理」的场景。
+
+- **提示词长什么样**：包含工具名、格式化后的参数 JSON、记录的工作区与任务名，以及「来源：面板操作时间线 · 摘要」。粘贴后 Agent 可以直接按同样参数调用对应工具；参数里的相对路径按提示词里的工作区解析。
+- **只对可重跑的行显示**：宿主只为「可重放」的记录保存了参数快照（与时间线 ↻ 是同一份），没有参数记录的旧行/不可重放调用不显示 ⧉——这类行直接用 ↻ 重跑或让 Agent 重新做。
+- **路径在 token 保护的 POST 里**：提示词由 `POST /dsh-auto-cad/operation-prompt`（body `{operationId}`）返回；`/panel` 这个无 token 的引导路由仍然**不带参数与路径**，与 C1 的队列取消一样走同源 token 校验。
+- **边界**：参数特别长时（超过 6000 字符）提示词会截断并提示改用 ↻；剪贴板写入需要页面权限（失败会给提示，不会静默假装成功）；这是**浅版**——不做「跳回会话/填回输入框」，那需要 DSH 暴露 session/message id。
+
 ## 批量重命名（`cad_rename`）
 
 支持两类目标，默认 `dryRun=true` 只预览，确认后传 `dryRun=false` 才真正改名。

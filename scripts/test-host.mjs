@@ -1812,6 +1812,134 @@ try {
     c1State.operations = c1SavedOperations
   }
 
+  // ------------------------------------ C3 shallow: copy a reproducible prompt
+  // The host keeps the replay args in panel-state but strips them from the token-free
+  // /panel payload. A separate token-protected POST turns one record into a paste-ready
+  // prompt. These assert the pure builder, the route response and the /panel boundary.
+  {
+    const c3State = __test.panelStateForTest()
+    const c3SavedOperations = c3State.operations
+    const c3SavedTask = c3State.currentTask
+    const c3SavedWorkspace = c3State.currentWorkspace
+    const c3Operation = (id, extra = {}) => ({
+      id,
+      at: '2026-12-11T00:00:00.000Z',
+      tool: 'cad_query',
+      task: 'C3任务',
+      workspaceDir: 'C:\\工作 区',
+      ok: true,
+      ms: 12,
+      summary: '查询 layers',
+      rerunable: true,
+      args: { what: 'layers' },
+      ...extra,
+    })
+    try {
+      const prompt = __test.buildOperationPrompt(c3Operation('c3-a'))
+      check('C3 提示词: names the tool and the JSON args',
+        prompt.prompt.includes('dsh-auto-cad 的 cad_query') && prompt.prompt.includes('"what": "layers"'), true)
+      check('C3 提示词: carries the recorded workspace and task',
+        prompt.prompt.includes('工作区：C:\\工作 区') && prompt.prompt.includes('任务：C3任务'), true)
+      check('C3 提示词: attributes the prompt to the operation timeline',
+        prompt.prompt.includes('面板操作时间线 · 查询 layers'), true)
+      check('C3 提示词: normal args are not truncated', prompt.truncated, false)
+      check('C3 提示词: missing/array args produce null',
+        `${__test.buildOperationPrompt({ tool: 'cad_query' })}|${__test.buildOperationPrompt({ tool: 'cad_query', args: [] })}`, 'null|null')
+      check('C3 提示词: a non-object record produces null', __test.buildOperationPrompt(null), null)
+      const longArgs = { text: 'x'.repeat(__test.panelPromptLimitForTest() + 100) }
+      const longPrompt = __test.buildOperationPrompt(c3Operation('c3-long', { args: longArgs }))
+      check('C3 提示词: oversized args are truncated with a marker',
+        `${longPrompt.truncated}|${longPrompt.prompt.includes('参数过长已截断')}`, 'true|true')
+      check('C3 提示词: a record without workspace omits that line',
+        /工作区：/.test(__test.buildOperationPrompt(c3Operation('c3-nows', { workspaceDir: null })).prompt), false)
+
+      c3State.operations = [
+        c3Operation('c3-op-1'),
+        c3Operation('c3-op-2', { tool: 'cad_file', rerunable: false, args: null, summary: '文件 save' }),
+      ]
+      const c3Missing = __test.panelOperationPromptResponse({})
+      check('C3 提示词: missing operationId is a 400',
+        `${c3Missing.status}|${c3Missing.payload?.code}`, '400|INVALID_ARGUMENT')
+      const c3Unknown = __test.panelOperationPromptResponse({ operationId: 'no-such-op' })
+      check('C3 提示词: an unknown record is a 404',
+        `${c3Unknown.status}|${c3Unknown.payload?.code}`, '404|OPERATION_NOT_FOUND')
+      const c3Unavailable = __test.panelOperationPromptResponse({ operationId: 'c3-op-2' })
+      check('C3 提示词: a non-replay record is 404 PROMPT_NOT_AVAILABLE',
+        `${c3Unavailable.status}|${c3Unavailable.payload?.code}`, '404|PROMPT_NOT_AVAILABLE')
+      const c3Ok = __test.panelOperationPromptResponse({ operationId: 'c3-op-1' })
+      check('C3 提示词: a recorded replay row returns the prompt',
+        `${c3Ok.status}|${c3Ok.payload?.ok}|${c3Ok.payload?.truncated}`, '200|true|false')
+      check('C3 提示词: the response keeps the operation metadata',
+        `${c3Ok.payload?.tool}|${c3Ok.payload?.summary}`, 'cad_query|查询 layers')
+      check('C3 提示词: the prompt is in the response',
+        /```json/.test(String(c3Ok.payload?.prompt ?? '')) && String(c3Ok.payload?.prompt ?? '').includes('"what": "layers"'), true)
+
+      // /panel stays the token-free bootstrap route: no replay args / prompt leak.
+      const c3PanelRows = __test.panelOperationsPayload(c3State.operations)
+      check('C3 提示词: /panel operations still hide args and prompts',
+        c3PanelRows.some(row => 'args' in row || 'prompt' in row), false)
+      check('C3 提示词: the prompt route is part of the route table',
+        __test.panelRoutePaths().includes('/dsh-auto-cad/operation-prompt'), true)
+
+      // Real route handler: the same POST guard as the other panel actions.
+      const c3Carrier = fakeCarrier()
+      __test.registerPanelRoutes({ get: () => c3Carrier })
+      const c3Route = c3Carrier.routes.find(item => item.path === '/dsh-auto-cad/operation-prompt')
+      check('C3 路由: the route is registered with a handler', typeof c3Route?.handler, 'function')
+      const c3Token = __test.panelToken()
+      const c3Post = async ({ method = 'POST', body = '{}', tokenValue = c3Token, headers = {} } = {}) => {
+        const request = new EventEmitter()
+        request.method = method
+        request.url = `http://127.0.0.1:63811/dsh-auto-cad/operation-prompt?token=${encodeURIComponent(tokenValue)}`
+        request.headers = {
+          host: '127.0.0.1:63811',
+          origin: 'http://127.0.0.1:63811',
+          'sec-fetch-site': 'same-origin',
+          ...(tokenValue ? { 'x-dsh-cad-token': tokenValue } : {}),
+          ...headers,
+        }
+        request.setEncoding = () => {}
+        setImmediate(() => {
+          if (body !== null) request.emit('data', body)
+          request.emit('end')
+        })
+        const response = {
+          writeHead(status) { this.status = status },
+          end(text) { this.body = String(text ?? '') },
+        }
+        await c3Route.handler(request, response)
+        let payload = null
+        try { payload = JSON.parse(response.body) } catch { payload = null }
+        return { status: response.status, payload }
+      }
+      const c3Get = await c3Post({ method: 'GET' })
+      check('C3 路由: a GET is rejected before the token check',
+        `${c3Get.status}|${c3Get.payload?.error}`, '405|POST required')
+      const c3NoToken = await c3Post({ tokenValue: '' })
+      check('C3 路由: a missing token is rejected',
+        `${c3NoToken.status}|${c3NoToken.payload?.error}`, '403|invalid panel token')
+      const c3Cross = await c3Post({ headers: { origin: 'http://evil.example:63811' } })
+      check('C3 路由: a cross-origin POST is rejected',
+        `${c3Cross.status}|${c3Cross.payload?.error}`, '403|cross-origin operation prompt refused')
+      const c3BadJson = await c3Post({ body: '{not json' })
+      check('C3 路由: an invalid JSON body is a 400', c3BadJson.status, 400)
+      const c3MissingId = await c3Post({ body: '{}' })
+      check('C3 路由: a missing operationId surfaces through the route',
+        `${c3MissingId.status}|${c3MissingId.payload?.code}`, '400|INVALID_ARGUMENT')
+      const c3RouteOk = await c3Post({ body: JSON.stringify({ operationId: 'c3-op-1' }) })
+      check('C3 路由: the route returns the prompt as JSON',
+        `${c3RouteOk.status}|${c3RouteOk.payload?.ok}|${String(c3RouteOk.payload?.prompt ?? '').includes('```json')}`,
+        '200|true|true')
+      const c3RouteUnknown = await c3Post({ body: JSON.stringify({ operationId: 'gone' }) })
+      check('C3 路由: an evicted record is a 404 through the route',
+        `${c3RouteUnknown.status}|${c3RouteUnknown.payload?.code}`, '404|OPERATION_NOT_FOUND')
+    } finally {
+      c3State.operations = c3SavedOperations
+      c3State.currentTask = c3SavedTask
+      c3State.currentWorkspace = c3SavedWorkspace
+    }
+  }
+
   // ------------------------------------ C2 panel environment health (offline)
   // The AutoCAD probe itself needs the worker (covered by the live checklist);
   // these assert the pure classification + payload builders: status colours,

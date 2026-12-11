@@ -2,6 +2,17 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.44.0 C3 浅版（时间线复制可复现提示词）
+
+侧边栏规划最后一项 **C3「时间线回链会话」** 的浅版。全量版依赖 DSH 暴露 session/message id（不是本仓库能单方面决定的），因此先交付独立可用的一半：**把某条操作变成可粘贴回主对话的提示词**，用户不用自己回忆/抄参数。
+
+- **行为**：操作时间线每行耗时右侧、↻ 左侧新增 **⧉ 复制按钮**（只对 `rerunable` 行显示；旧宿主没有该路由时不显示，点一下不执行任何 CAD 操作）。点击后宿主把该记录的工具名、参数 JSON、记录的工作区、任务名和摘要拼成中文提示词，页面复制到剪贴板并提示「已复制可复现提示词：工具 · 摘要，粘贴到主对话即可重跑」；提示词过长（参数 JSON > 6000 字符）时截断并提示改用 ↻ 重跑。
+- **接口**：新增 `POST /dsh-auto-cad/operation-prompt`（body `{operationId}`，走 `panelPostRequestGuard` 同源/token 校验）：缺参 400 `INVALID_ARGUMENT`、记录不存在 404 `OPERATION_NOT_FOUND`、不可重放 404 `PROMPT_NOT_AVAILABLE`、成功 200 返回 `{ok, operationId, tool, summary, task, truncated, prompt}`。**面板路由 15→16 条**；工具 37 / worker op 40 不变。`/panel` 新增 `operationPromptEndpoint`，但引导路由**仍不带参数和提示词**。
+- **提示词构造**：宿主 `buildOperationPrompt` 只使用与 ↻ 重跑同一份参数快照（`operation.args`）+ 记录工作区 + 任务名 + 摘要，参数以 JSON 代码块给出；没有参数快照的记录返回 `PROMPT_NOT_AVAILABLE`。
+- **客户端**：复制按钮带 title/aria-label 与复制中状态（`aria-busy`、禁用防连点）；剪贴板优先 `navigator.clipboard.writeText`，失败回落隐藏 textarea + `document.execCommand('copy')`；两种都失败时提示「提示词已生成，但写入剪贴板失败」，不假装成功。
+- **验收**：真实浏览器渲染与复制链路在离线 fake-React/请求形状断言中覆盖，面板路由与 token 守卫在 test-host 真实 handler 覆盖；未新增后台任务、不写时间线、不改队列/预演状态。
+- **测试与文档**：`test-host` 新增 **24 条**（提示词构造/截断/不可用分支/路由 405/403/400/404/200 与 `/panel` 不泄露参数；全量 1751）、`test-catalog` 新增 **29 条**（fake-React 按钮与旧宿主隐藏/复制中状态/请求形状与 token/剪贴板双路径/静态与文档门禁；全量 637）（fake-React 按钮与旧宿主隐藏/复制中状态/请求形状与 token/剪贴板双路径/静态与文档门禁）、架构页路由数 15→16 的门禁同步更新；`docs/guide.md` 新增「时间线复制可复现提示词」小节，`docs/limits.md` 新增 v0.44.0 段落，README 近版本重点与架构页同步。
+
 ## v0.43.1 C1 收口（真机 UI 验收留档 + 3 个测试缺口）
 
 本版是**文档/测试补丁，无产品行为变化**（37 个工具、40 个 worker op、15 条面板路由均与 v0.43.0 一致），把 v0.43.0「C1 面板命令队列」发版后补做的**真机 UI 验收**与独立复审遗留的三处 **Low 测试缺口**彻底收口。

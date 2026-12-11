@@ -1385,6 +1385,156 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
       clientSource.includes('const legacyBusy = !queueEnabled && (legacyRerunLock || restoreInFlight)'))
     checkTrue('the delete confirmation names the cleared queued commands',
       clientSource.includes('该任务排队中的重跑命令会一并清空'))
+    // ---- C3 (shallow): copy a reproducible prompt from a timeline row. The host
+    // turns the recorded replay args into a prompt on a token-protected route (they
+    // never ride on the token-free /panel), and the row button copies it.
+    {
+      const c3Payload = overrides => ({
+        ok: true,
+        version: '0.44.0',
+        panelToken: 'tok',
+        daemon: 'idle',
+        currentTask: '任务',
+        tasks: ['任务'],
+        taskCommands: {},
+        operations: [],
+        plots: [],
+        stats: null,
+        health: null,
+        activeJob: null,
+        snapshots: null,
+        deliverables: null,
+        preflight: null,
+        dryRun: null,
+        drawingThumb: null,
+        drawingThumbStatus: null,
+        rerunEndpoint: '/dsh-auto-cad/rerun',
+        operationPromptEndpoint: '/dsh-auto-cad/operation-prompt',
+        commands: cqQueue,
+        ...overrides,
+      })
+      const c3RenderPanel = payload => {
+        let c3StateCalls = 0
+        const c3React = {
+          createElement: fakeCreateElement,
+          Fragment: 'fragment',
+          useState(initial) {
+            c3StateCalls += 1
+            if (c3StateCalls === 1) return [payload, () => {}]
+            return [typeof initial === 'function' ? initial() : initial, () => {}]
+          },
+          useRef: initial => ({ current: initial ?? null }),
+          useEffect: () => {},
+          useMemo: compute => compute(),
+          useCallback: fn => fn,
+        }
+        const c3Module = factory(() => c3React)
+        let c3PanelTree = null
+        let c3PanelError = null
+        try { c3PanelTree = c3Module.__test.CadPanel() } catch (error) { c3PanelError = error }
+        return { tree: c3PanelTree, error: c3PanelError, module: c3Module }
+      }
+      const c3HasClass = (node, token) => {
+        const cls = typeof node?.props?.className === 'string' ? node.props.className : ''
+        return cls.split(/\s+/).includes(token)
+      }
+      const c3ByClass = (tree, token) => collectByType(tree, node => c3HasClass(node, token))
+      const c3Operation = {
+        id: 'op-c3-1',
+        at: '2026-12-11T00:00:00.000Z',
+        tool: 'cad_query',
+        ok: true,
+        ms: 12,
+        summary: '查询 layers',
+        task: '任务',
+        rerunable: true,
+      }
+      const c3Panel = c3RenderPanel(c3Payload({ operations: [c3Operation] }))
+      check('C3: the panel renders with an operation-prompt payload', c3Panel.error, null)
+      const c3RowNode = collectByType(c3Panel.tree, node => node.type === c3Panel.module.__test.TimelineRow)[0]
+      check('C3: the timeline row receives the prompt handler', typeof c3RowNode?.node.props?.onCopyPrompt, 'function')
+      check('C3: the timeline row starts without a prompt copy in flight', c3RowNode?.node.props?.copyingPrompt, false)
+      const c3Copied = []
+      const c3RowTree = c3Panel.module.__test.TimelineRow({ ...(c3RowNode?.node.props ?? {}), onCopyPrompt: operation => c3Copied.push(operation) })
+      const c3CopyButtons = c3ByClass(c3RowTree, 'cadp-row-copy')
+      check('C3: a replayable row draws one copy button', c3CopyButtons.length, 1)
+      check('C3: the copy button names its action', String(c3CopyButtons[0]?.node.props?.title ?? '').includes('复制可复现提示词'), true)
+      check('C3: the copy button has an aria label', String(c3CopyButtons[0]?.node.props?.['aria-label'] ?? '').includes('复制 cad_query'), true)
+      check('C3: the copy button starts enabled', c3CopyButtons[0]?.node.props?.disabled, false)
+      c3CopyButtons[0]?.node.props?.onClick?.()
+      check('C3: clicking the copy button reports its operation', c3Copied[0]?.id, 'op-c3-1')
+      const c3CopyingTree = c3Panel.module.__test.TimelineRow({ ...(c3RowNode?.node.props ?? {}), copyingPrompt: true })
+      const c3CopyingButton = c3ByClass(c3CopyingTree, 'cadp-row-copy')[0]
+      check('C3: a copying row disables the button and marks it busy',
+        `${c3CopyingButton?.node.props?.disabled}|${c3CopyingButton?.node.props?.['aria-busy']}`, 'true|true')
+      const c3NoCopyTree = c3Panel.module.__test.TimelineRow({ ...(c3RowNode?.node.props ?? {}), operation: { ...c3Operation, rerunable: false }, onCopyPrompt: () => {} })
+      check('C3: a non-replayable row has no copy button', c3ByClass(c3NoCopyTree, 'cadp-row-copy').length, 0)
+      const c3NoHandlerTree = c3Panel.module.__test.TimelineRow({ ...(c3RowNode?.node.props ?? {}), onCopyPrompt: null })
+      check('C3: an unadvertised handler hides the copy button', c3ByClass(c3NoHandlerTree, 'cadp-row-copy').length, 0)
+      const c3OldHost = c3RenderPanel(c3Payload({ operations: [c3Operation], operationPromptEndpoint: undefined }))
+      const c3OldRow = collectByType(c3OldHost.tree, node => node.type === c3OldHost.module.__test.TimelineRow)[0]
+      check('C3: an old host hides the copy button entirely', c3OldRow?.node.props?.onCopyPrompt ?? null, null)
+
+      // Request shape: POST the operation id to the advertised route through the
+      // realm fetch (panelFetch adds the token header).
+      const c3Module = c3Panel.module
+      c3Module.__test.setPanelTokenForTest('tok')
+      const c3Calls = []
+      const c3OriginalFetch = sandbox.fetch
+      try {
+        sandbox.fetch = async (url, options) => {
+          c3Calls.push({ url, options })
+          return { ok: true, status: 200, json: async () => ({ ok: true, tool: 'cad_query', summary: '查询 layers', truncated: false, prompt: '请用 dsh-auto-cad 的 cad_query 工具重跑…' }) }
+        }
+        const c3Result = await c3Module.__test.requestOperationPrompt('/dsh-auto-cad/operation-prompt', ' op-c3-1 ')
+        check('C3: the prompt request posts the operation id', `${c3Calls[0]?.url}|${c3Calls[0]?.options?.method}|${c3Calls[0]?.options?.body}|${c3Calls[0]?.options?.cache}`,
+          '/dsh-auto-cad/operation-prompt|POST|{"operationId":"op-c3-1"}|no-store')
+        check('C3: the token header rides on the prompt request', Boolean(c3Calls[0]?.options?.headers?.['x-dsh-cad-token']), true)
+        check('C3: a successful request returns the prompt', `${c3Result.prompt.includes('cad_query')}|${c3Result.truncated}`, 'true|false')
+        sandbox.fetch = async () => ({ ok: false, status: 404, json: async () => ({ ok: false, code: 'PROMPT_NOT_AVAILABLE', error: '这条操作没有可复现的参数记录' }) })
+        let c3MissingPrompt = null
+        try { await c3Module.__test.requestOperationPrompt('/dsh-auto-cad/operation-prompt', 'op-x') } catch (error) { c3MissingPrompt = error }
+        check('C3: a 404 explains that the record is not reproducible', /没有可复现的参数记录/.test(String(c3MissingPrompt?.message)), true)
+        const c3CallsBeforeBlank = c3Calls.length
+        let c3Blank = null
+        try { await c3Module.__test.requestOperationPrompt('/dsh-auto-cad/operation-prompt', '   ') } catch (error) { c3Blank = error }
+        check('C3: a blank operation id never reaches the host', `${/operationId 不能为空/.test(String(c3Blank?.message))}|${c3Calls.length === c3CallsBeforeBlank}`, 'true|true')
+      } finally {
+        if (c3OriginalFetch === undefined) delete sandbox.fetch
+        else sandbox.fetch = c3OriginalFetch
+      }
+      // Clipboard helper: async Clipboard API path, execCommand fallback, and the
+      // "no clipboard available" branch.
+      const c3Writes = []
+      c3Module.__test.setPanelTokenForTest('')
+      sandbox.navigator = { clipboard: { writeText: async value => { c3Writes.push(value) } } }
+      check('C3: the clipboard helper uses navigator.clipboard', await c3Module.__test.copyTextToClipboard('hello'), true)
+      check('C3: the copied text reaches the clipboard', c3Writes.join(','), 'hello')
+      delete sandbox.navigator
+      let c3ExecCopied = ''
+      sandbox.document = {
+        createElement: () => ({ setAttribute() {}, style: {}, select() {}, remove() {} }),
+        body: { appendChild() {} },
+        execCommand: command => { c3ExecCopied = command; return true },
+      }
+      check('C3: the execCommand fallback copies when the async API is missing', await c3Module.__test.copyTextToClipboard('fallback'), true)
+      check('C3: the fallback asks the document to copy', c3ExecCopied, 'copy')
+      sandbox.document.execCommand = () => false
+      check('C3: a refused execCommand reports failure', await c3Module.__test.copyTextToClipboard('nope'), false)
+      delete sandbox.document
+      check('C3: empty text is never treated as copied', await c3Module.__test.copyTextToClipboard(''), false)
+      checkTrue('C3: host registers the token-protected prompt route', source.includes("operationPrompt: '/dsh-auto-cad/operation-prompt'"))
+      checkTrue('C3: host advertises the route to the panel', source.includes('operationPromptEndpoint: PANEL_ROUTES.operationPrompt'))
+      checkTrue('C3: host keeps replay args off the token-free panel payload',
+        source.includes('const PANEL_PROMPT_LIMIT = 6000') && source.includes('function panelOperationPromptResponse'))
+      checkTrue('C3: client defines the fallback endpoint and helper',
+        clientSource.includes("const OPERATION_PROMPT_ENDPOINT = '/dsh-auto-cad/operation-prompt'")
+        && clientSource.includes('async function requestOperationPrompt')
+        && clientSource.includes('async function copyTextToClipboard'))
+      checkTrue('C3: the architecture map names the prompt route', readFileSync(path.join(root, 'docs/architecture.html'), 'utf8').includes('operation-prompt'))
+      checkTrue('C3: the copy button is styled as a row action', clientSource.includes('.cadp-row-copy{'))
+    }
+
   }
 }
 checkTrue('guide documents the panel snapshot rollback', guideSource.includes('面板版本快照回滚'))

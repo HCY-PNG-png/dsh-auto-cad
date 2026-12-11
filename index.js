@@ -2297,6 +2297,10 @@ const PANEL_ROUTES = {
   // C1: cancel the head of the panel command queue (a busy rerun is queued
   // instead of rejected; the running long job keeps using /cancel).
   queueCancel: '/dsh-auto-cad/queue-cancel',
+  // C3 (shallow): a token-protected POST that turns one recorded operation into a
+  // paste-ready, reproducible prompt. The replay args never ride on the token-free
+  // /panel route, so the bootstrap payload stays path-free.
+  operationPrompt: '/dsh-auto-cad/operation-prompt',
 }
 
 let pluginVersion = 'unknown'
@@ -6873,6 +6877,102 @@ function panelOperationsPayload(operations) {
   })
 }
 
+// C3 (shallow): the "复制可复现提示词" feature. A recorded operation keeps the
+// compacted replay args in panel-state, but /panel deliberately strips them (it is
+// the token-free bootstrap route). This builder turns those args into a prompt the
+// user can paste back into the main conversation; the operation-prompt route serves
+// it, and only that route is allowed to carry the args/paths.
+//
+// Only `rerunable` records can be reproduced: the host stores `args` exactly when
+// it decided the call may be replayed (same compacting the rerun path uses), so the
+// copied prompt asks for the same tool + parameters the panel's ↻ would replay.
+const PANEL_PROMPT_LIMIT = 6000
+
+/** Find one recorded operation by its panel id (newest first; ids are unique). */
+function findPanelOperation(operationId) {
+  const id = typeof operationId === 'string' ? operationId.trim() : ''
+  if (!id) return null
+  return panelState.operations.find(operation => operation?.id === id) ?? null
+}
+
+/**
+ * Turn one recorded operation into a paste-ready Chinese prompt.
+ * @returns {{prompt:string, truncated:boolean, tool:string, summary:string, task:string, workspace:string|null}|null}
+ */
+function buildOperationPrompt(operation) {
+  if (!operation || typeof operation !== 'object') return null
+  const tool = typeof operation.tool === 'string' ? operation.tool.trim() : ''
+  const args = operation.args
+  if (!tool || !args || typeof args !== 'object' || Array.isArray(args)) return null
+  let argsJson = ''
+  try { argsJson = JSON.stringify(args, null, 2) } catch { return null }
+  const workspace = recordedWorkspaceDir(operation)
+  const task = typeof operation.task === 'string' && operation.task.trim() ? operation.task.trim() : ''
+  const summary = typeof operation.summary === 'string' && operation.summary.trim()
+    ? operation.summary.trim()
+    : ''
+  const truncated = argsJson.length > PANEL_PROMPT_LIMIT
+  if (truncated) {
+    argsJson = `${argsJson.slice(0, PANEL_PROMPT_LIMIT)}\n…（参数过长已截断；完整参数请直接点该行的 ↻ 由面板重跑）`
+  }
+  const lines = [
+    `请用 dsh-auto-cad 的 ${tool} 工具重跑下面这次面板操作，参数保持原样、不要改写：`,
+    '',
+    '```json',
+    argsJson,
+    '```',
+  ]
+  if (workspace) lines.push('', `工作区：${workspace}`)
+  if (task) lines.push(`任务：${task}`)
+  lines.push('', `（来源：面板操作时间线${summary ? ` · ${summary}` : ''}；参数里的相对路径请按上面的工作区解析。）`)
+  return { prompt: lines.join('\n'), truncated, tool, summary, task, workspace }
+}
+
+/**
+ * POST /dsh-auto-cad/operation-prompt body `{operationId}`.
+ * 400 missing id, 404 unknown record, 404 PROMPT_NOT_AVAILABLE for old/non-replay
+ * rows, 200 with the prompt otherwise.
+ */
+function panelOperationPromptResponse(body = {}) {
+  const operationId = typeof body?.operationId === 'string' ? body.operationId.trim() : ''
+  if (!operationId) {
+    return {
+      status: 400,
+      payload: { ok: false, code: 'INVALID_ARGUMENT', error: 'operationId is required（要生成提示词的面板操作 id）' },
+    }
+  }
+  const operation = findPanelOperation(operationId)
+  if (!operation) {
+    return {
+      status: 404,
+      payload: { ok: false, code: 'OPERATION_NOT_FOUND', error: '找不到这条操作记录（可能已被面板历史 100 条上限淘汰）。' },
+    }
+  }
+  const built = buildOperationPrompt(operation)
+  if (!built) {
+    return {
+      status: 404,
+      payload: {
+        ok: false,
+        code: 'PROMPT_NOT_AVAILABLE',
+        error: '这条操作没有可复现的参数记录（旧版本记录或非重跑类调用），无法生成提示词。',
+      },
+    }
+  }
+  return {
+    status: 200,
+    payload: {
+      ok: true,
+      operationId,
+      tool: built.tool,
+      summary: built.summary,
+      task: built.task,
+      truncated: built.truncated,
+      prompt: built.prompt,
+    },
+  }
+}
+
 function panelPayload() {
   // A3: adopt a switch value another DSH process recorded (newest toggle wins)
   // before reporting it, so several sessions cannot silently disagree about
@@ -6922,6 +7022,9 @@ function panelPayload() {
     drawingThumbStatus: hasRecords ? panelThumbStatus() : null,
     reportEndpoint: PANEL_ROUTES.report,
     rerunEndpoint: PANEL_ROUTES.rerun,
+    // C3 (shallow): token-protected route that returns a paste-ready prompt for one
+    // recorded operation (the replay args stay off this token-free bootstrap body).
+    operationPromptEndpoint: PANEL_ROUTES.operationPrompt,
     taskDeleteEndpoint: PANEL_ROUTES.taskDelete,
     pdfPreviewEndpoint: PANEL_ROUTES.pdfPreview,
     diagnosticsEndpoint: PANEL_ROUTES.diagnostics,
@@ -7790,6 +7893,27 @@ function registerPanelRoutes(ctx) {
         },
       }))
     } catch (error) { console.warn(`[dsh-auto-cad] 面板命令队列取消路由注册失败：${error.message}`) }
+    try {
+      disposers.push(webServer.register({
+        kind: 'exact',
+        path: PANEL_ROUTES.operationPrompt,
+        handler: async (request, response) => {
+          const writeJson = (status, value) => panelWriteJson(response, status, value)
+          const denied = panelPostRequestGuard(request, 'operation prompt')
+          if (denied) {
+            writeJson(denied.status, { ok: false, error: denied.error })
+            return
+          }
+          try {
+            const body = await readRequestJson(request)
+            const result = panelOperationPromptResponse(body)
+            writeJson(result.status, result.payload)
+          } catch (error) {
+            writeJson(400, { ok: false, error: String(error?.message ?? error) })
+          }
+        },
+      }))
+    } catch (error) { console.warn(`[dsh-auto-cad] 面板提示词路由注册失败：${error.message}`) }
     return () => {
       for (const dispose of disposers) {
         try { dispose() } catch { }
@@ -16022,6 +16146,11 @@ export const __test = {
   panelReportDirectory,
   panelTaskDeleteResponse,
   panelRerunResponse,
+  // C3 (shallow): paste-ready prompt builder + its token-protected route response.
+  buildOperationPrompt,
+  panelOperationPromptResponse,
+  findPanelOperation,
+  panelPromptLimitForTest: () => PANEL_PROMPT_LIMIT,
   // C1 panel command queue: the FIFO that replaces "busy ⇒ 409" for panel reruns.
   // Offline tests drive it directly (no timers): pumpPanelCommandQueue() runs the
   // head when free, and resetPanelCommandQueue() restores a clean queue between
