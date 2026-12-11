@@ -18,6 +18,8 @@ import { __test } from '../index.js'
 const root = path.resolve(import.meta.dirname, '..')
 const source = readFileSync(path.join(root, 'index.js'), 'utf8')
 const readme = readFileSync(path.join(root, 'README.md'), 'utf8')
+const contributingPath = path.join(root, 'CONTRIBUTING.md')
+const contributing = existsSync(contributingPath) ? readFileSync(contributingPath, 'utf8') : ''
 const packageJson = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
 const zhLocale = JSON.parse(readFileSync(path.join(root, 'locale/zh.json'), 'utf8'))
 const enLocale = JSON.parse(readFileSync(path.join(root, 'locale/en.json'), 'utf8'))
@@ -83,7 +85,7 @@ checkTrue('English README links the guide, limits and changelog',
 checkTrue('English README keeps the not-affiliated disclaimer',
   readmeEn.includes('no affiliation') && readmeEn.includes('DeepSeek') && readmeEn.includes('Autodesk'))
 checkTrue('release package ships the English README', (packageJson.files ?? []).includes('README.en.md'))
-for (const relative of ['docs/guide.md', 'docs/limits.md', 'CHANGELOG.md']) {
+for (const relative of ['docs/guide.md', 'docs/limits.md', 'CHANGELOG.md', 'CONTRIBUTING.md']) {
   checkTrue(`docs exist: ${relative}`, existsSync(path.join(root, relative)))
 }
 checkTrue('LICENSE exists', existsSync(path.join(root, 'LICENSE')))
@@ -108,7 +110,7 @@ checkTrue('release helper publishes to GitHub and CNB', releaseScript.includes('
 checkTrue('release helper documents both token sources', releaseScript.includes('CNB_TOKEN') && releaseScript.includes('GITHUB_TOKEN'))
 checkTrue('release helper supports a download verification switch', releaseScript.includes('--verify-download') && releaseScript.includes('下载校验失败'))
 checkTrue('release helper can publish the current version', releaseScript.includes('--current') && releaseScript.includes('--current：发布已提交的版本'))
-checkTrue('README documents the release flow', readme.includes('scripts/release.mjs'))
+checkTrue('CONTRIBUTING documents the release flow', contributing.includes('scripts/release.mjs'))
 // The H22 release-failure rules (repo 404 vs missing tag, blocked Release,
 // counted skips, ls-remote errors) are covered behaviorally in
 // scripts/test-release.mjs against the pure helpers, instead of matching source
@@ -1624,7 +1626,7 @@ checkTrue('dump.lsp writes the META header', dumpText.includes('META'))
 checkTrue('dump.lsp walks the space collection in Item order', dumpText.includes('vlax-for') && dumpText.includes('vla-get-ModelSpace'))
 checkTrue('worker loads dump.lsp', workerText.includes("Join-Path $PSScriptRoot 'dump.lsp'"))
 checkTrue('package files list includes dump.lsp', (packageJson.files ?? []).includes('dump.lsp'))
-checkTrue('README mentions dump.lsp', readme.includes('dump.lsp'))
+checkTrue('CONTRIBUTING mentions dump.lsp', contributing.includes('dump.lsp'))
 check('cad-worker.ps1 is ASCII-only', workerBytes.every(byte => byte < 128), true)
 // v0.40.0 regression fix: a batch plot that names only drawings OR only paths must
 // not be rejected for the other (host-internal) side being an empty array. The

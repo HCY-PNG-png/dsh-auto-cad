@@ -5,173 +5,154 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>Give AI agents direct control of AutoCAD 2026</b><br/>
-  37 <code>cad_*</code> tools — inspect, audit, draw, edit, plot, deliver, BOM and GB title blocks, all in one sentence.
+  <b>Tell DeepSeek Harness what you need — the AI reads, edits and plots AutoCAD for you</b><br/>
+  A DeepSeek Harness plugin for Windows · lets AI operate AutoCAD 2026 · 37 <code>cad_*</code> capabilities · GB frames
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/github/v/release/HCY-PNG-png/dsh-auto-cad?label=release" alt="release">
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.2-4B6BFB.svg" alt="DeepSeek Harness 0.2.2">
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
-> **dsh-auto-cad is an AutoCAD automation plugin.** It turns AutoCAD 2026 into a "drafting tool" that an AI agent can
-> call directly: read drawings, audit them, batch-create and edit geometry, plot 1:1 PDFs, build delivery packages,
-> export BOMs and apply GB (Chinese national standard) title blocks — all through natural-language conversation in
-> DeepSeek Harness and 37 `cad_*` tools, with no AutoLISP to write and no CAD menus to click.
-> This repository contains **only the plugin**, not DeepSeek Harness itself; DSH is the host that runs it.
-> ⚠️ **Independent third-party project**: this project has **no affiliation, partnership, authorization or endorsement
-> relationship** with the official **DeepSeek (深度求索)** team or with **Autodesk / AutoCAD**; see "License and
-> disclaimers" at the bottom.
-
----
+> **dsh-auto-cad connects AutoCAD 2026 to DeepSeek Harness.**
+> Ask in plain language — "audit this drawing", "plot a 1:1 A3 PDF", "export the BOM to Excel" — and the agent
+> actually operates AutoCAD: reading entities, checking layers, editing text, applying GB (Chinese national standard) title blocks, plotting
+> and building delivery packages. **No AutoLISP, no command memorization, no menu clicking.**
+> Free and open source (MIT), **Windows + AutoCAD 2026 only**. This is a DSH plugin; it cannot run on its own.
+> Independent project: no affiliation with DeepSeek or Autodesk (see the end).
 
 <p align="center"><b>English</b> | <a href="README.md">中文</a></p>
 
-## Why use it
+## Who it's for
 
-Traditional CAD automation means writing AutoLISP/VBA or clicking through AutoCAD menus, while LLMs struggle to reliably
-"see" and "change" a drawing. dsh-auto-cad fills that gap:
+- **Drafters and designers who live in DWG files** — hand the repetitive inspection, editing, title-block and plotting work to the AI and keep the judgement calls for yourself.
+- **Teams shipping drawings in batches** — plot dozens of sheets at once, merge PDFs, build delivery packages and export BOMs without clicking through every drawing.
+- **Existing DeepSeek Harness users** — install the plugin and the AI goes from "can chat" to "can actually draw".
 
-- **See it** — render model space to a PNG preview; one call returns entities, layers, text, paper size, text-overlap and duplicate-entity checks.
-- **Change it** — batch-create lines, circles, arcs, polylines, text, blocks and dimensions; move/copy/rotate/scale/mirror/delete by handle or by layer/type filter; complex multi-step logic in a single AutoLISP call.
-- **Plot it** — single PDF, merged PDF with bookmarks, batch layouts, older DWG/DXF, and delivery packages with cover/TOC/watermark — always on temporary copies, never on the source drawing.
-- **Keep it safe** — automatic backup before writes, transaction rollback, structured error codes, per-drawing results and failure lists; long tasks support progress/cancel, and the panel keeps history and rerun.
-- **GB-ready** — built-in GB/T 14689 A1–A4 frame templates plus GB layer/dimension/text styles; `cad_frame`, `cad_standard`, `cad_symbol` and `cad_part` produce drawings that follow common Chinese drafting conventions.
+Not a fit for: macOS / Linux, AutoCAD versions other than 2026, GstarCAD / ZWCAD and other non-Autodesk CAD, or several people driving the same AutoCAD session at once.
 
-## Capabilities (37 tools)
+## What you can ask for
 
-| Category | Tools | Purpose |
+Say these directly; the tool names only show what happens behind the scenes:
+
+| You want to | Say something like | Tools used |
 | --- | --- | --- |
-| Connect & diagnose | `cad_connect` `cad_status` | Attach to or start AutoCAD; read environment and drawing state (version, layouts, system variables, plot devices) |
-| Read & inspect | `cad_query` `cad_inspect` `cad_title` `cad_bench` `cad_preview` | Query entities/text/layers/blocks/styles, drawing audit, title-block name detection, performance benchmark, PNG preview |
-| Draw & edit | `cad_draw` `cad_edit` `cad_layer` `cad_dim` `cad_text` `cad_hatch` `cad_symbol` `cad_part` `cad_frame` `cad_lisp` `cad_command` `cad_undo` `cad_transaction` | Batch drawing, edit by handle/filter, layer and dimension maintenance, find & replace, hatching, GB symbols, parametric parts, frames, LISP, command line, undo, transactions |
-| Files & plotting | `cad_file` `cad_batch_plot` `cad_layout` `cad_package` `cad_plot_style` `cad_pdf` `cad_snapshot` | New/open/save/save-as/export, PDF plotting, layouts and viewports, delivery packages, plot styles, PDF merge/split/watermark/cover, version snapshots |
-| Delivery & docs | `cad_bom` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM export/write-back, GB standard styles, missing-font check and repair, batch rename, duplicate/zero-length cleanup |
-| Compare & maintain | `cad_diff` `cad_xref` `cad_batch_attr` `cad_selftest` `cad_workspace` | Two-version drawing diff (HTML report/marked DWG), external reference management, batch block-attribute edits, self-test, per-task output folders |
-
-> Context-sensitive sessions can load only the common tools with `DSH_AUTO_CAD_TOOLSET=core` (about 17). Toolset and context-cost details: [docs/guide.md](docs/guide.md) (Chinese).
-
-## How it works
-
-```mermaid
-flowchart LR
-  U["You / AI agent, natural language"] --> D["DeepSeek Harness"]
-  D --> T["dsh-auto-cad: 37 cad_* tools"]
-  T --> P["Resident PowerShell worker
-(reused process, COM retry/timeout/recovery)"]
-  P <-->|COM automation| A["AutoCAD 2026"]
-  A --> R["DWG / PDF / DXF / XLSX / ZIP / PNG"]
-  T --> B[("auto backup · snapshots · transactions · cache")]
-```
-
-- The plugin host is **Node.js** (no native dependencies). It serializes each call into one JSON request to a **resident Windows PowerShell 5.1/7 worker**.
-- The worker drives drawings through AutoCAD's COM API (`GetActiveObject("AutoCAD.Application")`); when AutoCAD is busy it retries on `RPC_E_CALL_REJECTED`, and when a dialog or command prompt is stuck it recovers with Esc.
-- Read operations (full drawing dump, audit, preview) are cached: any write invalidates the cache, repeated reads of the same drawing hit it.
-- Write operations **back up first** into the current task's `中间/备份/` and can be rolled back; if the backup fails the operation aborts (fail-closed) — the plugin never edits a drawing without a recovery point.
-
-Architecture details (layered topology + 9 key flows) live in [docs/architecture.html](docs/architecture.html):
-
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/architecture.png"><img src="docs/architecture-light.png" width="760" alt="dsh-auto-cad architecture"></picture></p>
-<p align="center"><sub>Static snapshot of the current HTML map (dark mode switches to the dark image); the canonical, up-to-date map is <a href="docs/architecture.html">docs/architecture.html</a>.</sub></p>
+| Understand a drawing | "How many entities are here? Any overlapping text? What does the title block say?" | `cad_inspect` `cad_query` `cad_title` `cad_preview` |
+| Batch-edit a drawing | "Make the OUTLINE layer red with 0.5 lineweight, and replace every 'DWG-NO' text with A-102" | `cad_layer` `cad_text` `cad_edit` |
+| Apply a GB title block | "Add a GB A3 landscape frame and title block at 1:2" | `cad_frame` `cad_standard` `cad_symbol` |
+| Plot and deliver | "Plot these 20 sheets as one bookmarked PDF at 1:1, then zip the package" | `cad_batch_plot` `cad_package` |
+| Export a BOM | "Export the assembly BOM to Excel" | `cad_bom` |
+| Compare revisions | "Compare these two revisions and show what changed" | `cad_diff` |
+| Check before delivery | "Are any fonts missing? Do the layers and title block follow the GB standard?" | `cad_fonts` `cad_standard` `cad_title` |
 
 ## Quick start
 
 ### Requirements
 
-- **Windows 10/11**
-- **AutoCAD 2026** (installed and launched at least once so the COM automation interface is registered)
-- **DeepSeek Harness 0.2.2** (any rc version; this is a DSH plugin, not a standalone application)
+- **Windows 10 / 11**
+- **AutoCAD 2026**, installed and launched at least once (so the COM automation interface is registered)
+- **DeepSeek Harness 0.2.2** (including its release candidates; 0.2.1 and 0.2.3+ are rejected by the plugin manager) — this is a DSH plugin, not a standalone application
 
 ### Install
 
-1. In DSH's "Plugins" page, install this repository directory as a local plugin (or download `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases), extract it and point to that directory).
-2. Click "Reload plugin" on the Plugins page. The `cad_*` tools appear immediately and the GB A1–A4 templates are installed into AutoCAD's official template folder (**existing** templates with the same names are **not overwritten**).
+1. In DSH's **Plugins** page, click **Add plugin** and select the extracted plugin folder — **its root must contain `package.json`**. Alternatively, download `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases), extract it and select that folder.
+2. The plugin usually activates immediately. If the `cad_*` tools do not appear, reload it or restart DSH. On first load the plugin tries to install the GB A1–A4 frame templates into AutoCAD's template folder (**existing templates with the same names are never overwritten**); if the templates are missing, start AutoCAD once and reload the plugin.
 
-### First conversation
+### Your first request
 
-```text
-cad_connect {start:true}                             # start/attach AutoCAD (omit start if already open)
-cad_status                                           # environment, current drawing, layouts, plot devices
-cad_workspace {action:"begin", task:"gearbox-assembly"}   # create a task: output goes to 交付/ and 中间/
-cad_inspect                                          # entities/layers/paper size/problems in one call
-cad_preview {size:"fhd"}                             # PNG preview to "see" the result
-```
-
-Then just call the tools directly, for example:
+Open AutoCAD with a drawing open (save it first if you can), then simply say:
 
 ```text
-# Inspect and locate
-cad_query {what:"text", contains:"DWG-NO"}
-cad_query {what:"entities", layer:"OUTLINE", limit:50}
-
-# Draw / edit (batch in one call, avoid per-entity calls)
-cad_draw {entities:[{type:"line", start:[0,0], end:[420,0]},
-                    {type:"text", text:"Technical requirements", position:[10,20], height:5}]}
-cad_edit {action:"move", handles:["2A","2B"], displacement:[10,0]}
-cad_lisp {code:'(command "_.ZOOM" "_E")'}
-
-# Plot and deliver
-cad_file {action:"export_pdf", path:"assembly.pdf", layout:"Model", scale:"1:1"}
-cad_batch_plot {paths:["drawings/01.dwg","drawings/02.dwg"], name:"sheet-set.pdf"}
-cad_package {paths:["drawings/01.dwg"], dwgVersion:"2013", dxf:true, zip:true}
-
-# BOM and styles
-cad_bom {action:"extract", format:"xlsx"}
-cad_standard {action:"apply"}
+Connect to AutoCAD and tell me which drawing I have open.
+Audit it, then plot a 1:1 A3 PDF into the delivery folder.
 ```
 
-Full parameters, examples and notes: **[docs/guide.md](docs/guide.md)**; all known limitations: **[docs/limits.md](docs/limits.md)** (both currently in Chinese).
+The agent connects → audits → plots automatically. The first call starts its background service and attaches to AutoCAD, which usually takes a few seconds; if the plugin has to launch AutoCAD, allow 20–40 seconds. After that, light queries take about 0.1–0.4 s; audits, previews and plots take roughly 1–6 s depending on the drawing.
 
-## Panel
+### Where the files go
 
-The DSH Plugins page includes a panel showing a red/amber/green environment health bar, the current task, recent plots (embedded PDF preview; the title row can search drawing names/tasks), a **deliverables file tree** (files under the current task's `交付/`, with inline PDF/image preview and one-click download for every file; `中间/` is folded by default), **one-click packaging** (bundles the top-level DWGs under `交付/` with a PDF, manifest and ZIP), **delivery preflight** (one click runs nine read-only checks — active drawing, fonts, GB layers/dim/text styles, title block, sheet size & plot style, external references, deliverables, snapshots, BOM — and returns a can-deliver / suggestions / blocked verdict with a copyable fix prompt on every actionable row), long-task progress and cancel, one-click rerun of common commands (**busy reruns join a command queue** with visible positions and head-only cancel), **one-click version-snapshot rollback** (preview first, then confirm), a **change summary** on the timeline (write rows carry `图元 ↓2` / `文字 ↑1` chips, hover for the before → after numbers), and a **dry-run mode** switch (dryRun-capable writes preview first instead of writing), and call statistics (failure rate / P50 / P95 / top error codes / 7-day trend).
-Failed rows carry structured error codes (for example `BACKUP_FAILED`, `FILE_LOCKED`, `AUTOCAD_BUSY`), and "Export diagnostics" in the top-right downloads a JSON with environment, worker and recent-error details.
-After editing `client.js`, refresh the page (`Ctrl+R`) or reload the plugin to see the new UI.
+Everything lands under `CAD输出/` in your current DSH session's working folder (the project folder you opened in DSH): one folder per task, with `交付/` for final files and `中间/` for drafts, previews and automatic backups. Just say "put it in the delivery folder" or pass a relative path — no need to build absolute paths.
 
-## Safety and data protection
+## Panel: common actions without writing prompts
 
-- **Automatic backup before writes** — into the current task's `中间/备份/<drawing>-<time>.dwg` plus a `.json` metadata file, viewable/restorable with `cad_snapshot` (explicit `save`/`save_as`/`export_dxf` rely on AutoCAD's `.bak` instead).
-- **Backup is fail-closed** — if the backup cannot be written, the operation aborts (`BACKUP_FAILED`); the plugin never edits a drawing without a recovery point.
-- **Transactions** — `cad_transaction begin/commit/rollback` group multi-step edits into one undo point; a failed tool call rolls back automatically.
-- **Plotting and delivery run on temporary copies** — `export_pdf`, `cad_batch_plot` and `cad_package` never modify the source DWG.
-- **Structured errors and recovery** — when AutoCAD is stuck/busy the plugin retries and recovers with Esc; errors carry an `[ERROR_CODE]` prefix so an agent can pick the next step.
-- **GB templates never overwrite user files** — on uninstall you can keep them or remove only templates the plugin installed and that were never modified.
+The DSH plugin page includes a panel that turns frequent jobs into buttons:
 
-## Compatibility and known limits (summary)
+- **Delivery preflight** — one click runs nine read-only checks (active drawing, fonts, GB layers/dimensions/text styles, title block, sheet size & plot style, external references, plus deliverables, snapshots and BOM) and returns "ready / suggestions / blocked", with a copyable fix prompt on every actionable row.
+- **Deliverables tree** — preview the PDFs and images under the current task's `交付/`, and download DWGs and other files; `中间/` is folded by default.
+- **One-click packaging** — bundle the DWGs in `交付/` with a PDF, manifest and ZIP.
+- **Command queue** — rerunning while AutoCAD is busy no longer fails; commands queue up with visible positions, and only the head can be cancelled.
+- **Snapshot rollback** — preview first, then restore a previous version in one click.
+- **Dry-run mode / change summary / call statistics / diagnostics** — a subset of writes (cleanup, layers, plot styles, text replacement, batch attributes, rename, BOM write-back, snapshot restore/prune) can be previewed without saving; **drawing, editing, command, LISP, file and packaging writes have no dry run and execute immediately**. The change summary shows entity/text count deltas (colour or move edits that change no counts show "no change"); failure rate and latency are visible, and a diagnostics JSON can be exported when something goes wrong.
 
-- **Windows + AutoCAD 2026 only**; tool calls within one plugin process run serially; do not operate the CAD window manually while a tool runs.
-- Plotting relies on AutoCAD's `DWG To PDF.pc3` / `PublishToWeb PNG.pc3`; paper sizes and margins can differ slightly between machines.
-- `cad_batch_plot` plots model space at **1:1 only**: an explicit `scale ≠ 1:1` fails with `BATCH_PLOT_SCALE_UNSUPPORTED` unless `DSH_AUTO_CAD_BATCH_SCALE=warn` restores the old (silently 1:1) behavior. `cad_batch_plot` returns `finalPdf`, `pageSizeBasis` and `devicePageSizeMm`; `drawing` is the singular alias of `drawings`.
-- `cad_plot_style apply` reports `paperApplied` / `mediaRejected` / `deviceName` per layout: a device that rejects the requested ISO sheet keeps `ok:true` by default (with a hint), `strict:true` makes it `ok:false`, and `switchDevice:true` switches the layout to `DWG To PDF.pc3` before applying the sheet.
-- `cad_batch_plot`/`cad_package` plot one drawing at a time and are relatively slow (about 4–6 s per sheet); audits/diffs of very large drawings (>20000 entities per layout) report explicit truncation.
-- PDF tools support classic-xref PDFs only (not encrypted PDFs); `cad_pdf stamp` supports Latin-1 watermarks only.
+## Safety: it does not touch your drawings carelessly
+
+- **Backup before every write** — into the current task's `中间/备份/`, viewable and restorable with `cad_snapshot`. The backup holds the **last saved** version on disk, so unsaved edits are not included — **save before letting the AI write**; restoring a snapshot also closes the open target drawing and discards its unsaved edits.
+- **A failed backup aborts the write** — if the backup cannot be written the operation aborts; the plugin never edits without a recovery point.
+- **Transactions** — `cad_transaction` groups multi-step edits into one undo point and rolls back on failure.
+- **Plotting does not save your drawing** — a saved, unmodified drawing is plotted from a temporary copy; if it has unsaved edits the plugin plots the current drawing in place (it does not save it), so save first.
+- **Templates are never overwritten** — GB frames only fill in missing files; on uninstall you can keep them, or remove only the templates the plugin installed and that were never modified.
+
+> Still recommended: **save first**, take a snapshot of important drawings, and review deliverables manually before shipping.
+
+## Requirements and known limits
+
+- **Windows 10 / 11 + AutoCAD 2026 only**; macOS, Linux, AutoCAD 2024 / 2025, GstarCAD, ZWCAD and other CADs are not supported.
+- One CAD operation runs at a time; do not operate the AutoCAD window manually while a tool is running (commands and dialogs can steal focus from each other).
+- Batch plotting is sequential and takes about 4–6 s per sheet; audits/diffs of very large drawings (over 20,000 entities per layout) report explicit truncation.
+- Batch plotting defaults to **model space**; when the sheets live in layouts, ask for `layouts` mode (one page per layout at the layout's own 1:1 sheet size, with no white-margin cropping).
+- Plotting relies on AutoCAD's `DWG To PDF.pc3`. Content that overflows a 1:1 printable area fails with `PLOT_CONTENT_CLIPPED` instead of being silently clipped; ask the AI to fit a larger sheet, or change the scale / frame.
+- PDF tools support regular, unencrypted PDFs with a classic xref table; encrypted or unusual PDFs are rejected with an error. Watermarks support Latin-1 (Western) characters only — Chinese text becomes "?".
 - Full list of 60+ limitations: **[docs/limits.md](docs/limits.md)** (Chinese).
 
-## Development and testing
+## FAQ
 
-The plugin has zero runtime dependencies (Node 20.11+ is only used for development).
+**Do I need to know programming or AutoLISP?** No — describe the job in plain language. For exact control you can also name tools and parameters; see [docs/guide.md](docs/guide.md) (Chinese).
 
-```bash
-npm test                                              # offline tests (no AutoCAD needed)
-$env:DSH_AUTO_CAD_IT = "1"; npm run test:integration  # needs AutoCAD: full chain on a temporary drawing
-```
+**Does it support AutoCAD 2024 / 2025, GstarCAD or ZWCAD?** Only AutoCAD 2026 is supported and tested. Other versions and non-Autodesk CADs expose different automation interfaces and are not guaranteed to work.
 
-- The resident worker caches loaded scripts: after editing `index.js`/`client.js`, reload the plugin in the Plugins page; after editing `cad-worker.ps1`/`dump.lsp`/`review.lsp`, wait for the worker to restart.
-- Integration tests create and close **temporary drawings** and never touch your drawings; the plotting steps may open test PDFs in the system PDF reader, so prefer running them unattended.
-- Releasing: `node scripts/release.mjs patch|minor|major` (GitHub + CNB remotes, tag creation and asset checks; a bump also syncs the Chinese README's hero/badge/current-version markers, with rollback on failure; see the script header).
+**Can it damage my drawings?** Writes are backed up first (the backup holds the last saved version on disk; restoring a snapshot closes the drawing and discards unsaved edits, so save first), abort if the backup fails, and multi-step edits can roll back; saved drawings are plotted from temporary copies. Snapshot important drawings and review deliverables manually.
 
-## Versions and updates
+**It says some fonts are missing — what now?** Ask the AI to "check and fix missing fonts" (`cad_fonts` with `fix`), or open the panel's delivery preflight to see exactly which fonts are missing. A backup is taken before fixing.
 
-- The version source of truth is `package.json`; the Chinese [README.md](README.md#版本与更新) shows the current version (its hero, badge and "current version" line are synced by the release script and validated by `npm test`). This English README intentionally does not hard-code a version, to avoid a second place to drift.
-- Changelog: [CHANGELOG.md](CHANGELOG.md) · Releases: [GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
-- Repository docs and the plugin UI are currently in Chinese; this English README is the translated entry point.
+**Plotting is slow, or it reports content overflow.** Batch plotting takes about 4–6 s per sheet; an overflowing 1:1 area fails loudly instead of producing a clipped PDF. Ask the AI to fit a larger sheet and crop back (`autoFitPaper`), a different scale, or a different frame.
 
-## License and disclaimers
+**Are drawings uploaded to the cloud?** The plugin operates AutoCAD locally through its automation interface and never uploads DWG files. Text, drawing names and entity statistics returned by tools do enter the conversation context and are handled by the model service you use.
 
-This project is released under the **MIT License** — free to use, modify, distribute and use commercially (keep the copyright and license notice); see [LICENSE](LICENSE).
+**Is it free? Can I use it at work?** Yes — MIT licensed, free for commercial use; keep the copyright and license notice.
 
-- **Not affiliated with the official products (important)** — this is an independently maintained third-party open-source project. It has **no affiliation, partnership, authorization or endorsement relationship** with the official **DeepSeek (深度求索)** team, and **no affiliation, partnership, authorization or endorsement relationship** with **Autodesk** (the maker of AutoCAD). It receives no sponsorship, approval or technical support from either company.
-- **Trademarks** — AutoCAD and Autodesk are trademarks of Autodesk, Inc.; DeepSeek, DeepSeek Harness and related names belong to 深度求索. They appear here only to describe compatibility/runtime environments and do not imply any connection, authorization or endorsement.
-- **Safety and risk** — the plugin operates on **real drawings and the AutoCAD process**. Use it in a controlled environment, keep version backups (`cad_snapshot`), and review important deliverables manually before shipping. Provided "as is" under the MIT License, without any warranty; use at your own risk.
+## Need exact control? All 37 tools
+
+<details>
+<summary>Show all 37 tools</summary>
+
+| Category | Tools | Purpose |
+| --- | --- | --- |
+| Connect & diagnose | `cad_connect` `cad_status` | Attach to or start AutoCAD; read environment, current drawing, layouts, plot devices |
+| Read & inspect | `cad_query` `cad_inspect` `cad_title` `cad_bench` `cad_preview` | Query entities/text/layers/blocks/styles, drawing audit, title-block detection, benchmark, PNG preview |
+| Draw & edit | `cad_draw` `cad_edit` `cad_layer` `cad_dim` `cad_text` `cad_hatch` `cad_symbol` `cad_part` `cad_frame` `cad_lisp` `cad_command` `cad_undo` `cad_transaction` | Batch drawing, edit by handle/filter, layer and dimension maintenance, find & replace, hatching, GB symbols, parametric parts, frames, LISP, command line, undo, transactions |
+| Files & plotting | `cad_file` `cad_batch_plot` `cad_layout` `cad_package` `cad_plot_style` `cad_pdf` `cad_snapshot` | New/open/save/save-as/export, PDF plotting, layouts and viewports, delivery packages, plot styles, PDF merge/split/watermark, snapshots |
+| Delivery & docs | `cad_bom` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM export/write-back, GB styles, missing-font check and repair, batch rename, duplicate/zero-length cleanup |
+| Compare & maintain | `cad_diff` `cad_xref` `cad_batch_attr` `cad_selftest` `cad_workspace` | Revision diff (HTML report / marked DWG), external references, batch block-attribute edits, self-test, per-task output folders |
+
+</details>
+
+## Docs & feedback
+
+- **[docs/guide.md](docs/guide.md)** — user guide: parameters, examples and notes for every tool (Chinese).
+- **[docs/limits.md](docs/limits.md)** — the full list of 60+ known limits (Chinese).
+- **[docs/layer-colors.md](docs/layer-colors.md)** — layer and colour conventions (Chinese).
+- **[CHANGELOG.md](CHANGELOG.md)** — what changed in each version.
+- Found a bug or want a feature? Open a [GitHub issue](https://github.com/HCY-PNG-png/dsh-auto-cad/issues).
+- Want to contribute? See [CONTRIBUTING.md](CONTRIBUTING.md) (Chinese).
+
+## Version and license
+
+- The version source of truth is `package.json`; see [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases).
+- **MIT License** — free to use, modify, distribute and use commercially (keep the copyright and license notice); see [LICENSE](LICENSE).
+- **No affiliation (important)** — this is an independently maintained third-party open-source project. It has **no affiliation, partnership, authorization or endorsement relationship** with the official **DeepSeek (深度求索)** team, and none with **Autodesk** (the maker of AutoCAD). It receives no sponsorship, approval or technical support from either company.
+- **Trademarks** — AutoCAD and Autodesk are trademarks of Autodesk, Inc.; DeepSeek, DeepSeek Harness and related names belong to 深度求索. They appear here only to describe compatibility and runtime environments, without implying any connection, authorization or endorsement.
+- **Safety and risk** — the plugin operates on **real drawings and the AutoCAD process**. Use it in a controlled environment, keep version backups (`cad_snapshot`), and review important deliverables manually. Provided "as is" under the MIT License, without any warranty; use at your own risk.
