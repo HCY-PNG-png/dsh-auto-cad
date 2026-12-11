@@ -154,6 +154,14 @@ function Handle-Request($req) {
       $data.plotWithPlotStyles = $a.plotWithPlotStyles
       $data.styleSheet = $a.plotStyle
       $data.plotAnswersVersion = 2
+      # A3: the real worker plots a raster preview next to the PDF when asked; the
+      # host must then replace it with a render of the delivered page.
+      if ($a.previewPng -eq $true) {
+        $pngTarget = [System.IO.Path]::ChangeExtension($target, '.png')
+        Copy-Item -LiteralPath ([string]$env:DSH_FAKE_PNG_SRC) -Destination $pngTarget -Force
+        $data.previewPng = $pngTarget
+        $data.previewBytes = (Get-Item -LiteralPath $pngTarget).Length
+      }
     } elseif ($action -eq 'close') {
       $data.name = $target
       $data.discarded = [bool]$a.discard
@@ -163,6 +171,65 @@ function Handle-Request($req) {
   } elseif ($op -eq 'layouts') {
     $data.layouts = @([ordered]@{ name = 'Sheet'; isModel = $false })
     $data.activeLayout = 'Model'
+  } elseif ($op -eq 'batch_plot') {
+    # A3: the model-mode batch plot. Every "plot" is a real PDF fixture so the
+    # host's crop + preview-from-PDF path runs for real; the raster preview is
+    # produced only when asked, exactly like the real worker.
+    $outDir = [string]$a.outputDir
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+    $names = @()
+    if ($null -ne $a.drawings) { $names = @($a.drawings) }
+    elseif ($null -ne $a.paths) { $names = @($a.paths) }
+    $results = @()
+    $index = 0
+    foreach ($name in $names) {
+      $index += 1
+      $text = [string]$name
+      if (-not $text) { continue }
+      $base = [System.IO.Path]::GetFileNameWithoutExtension($text)
+      if (-not $base) { $base = 'drawing' + $index }
+      $pdfPath = Join-Path $outDir ($base + '.pdf')
+      Copy-Item -LiteralPath (Join-Path ([string]$env:DSH_FAKE_PDF_DIR) 'a3-page.pdf') -Destination $pdfPath -Force
+      $entry = [ordered]@{
+        name = [System.IO.Path]::GetFileName($text)
+        path = $text
+        pdfPath = $pdfPath
+        bytes = (Get-Item -LiteralPath $pdfPath).Length
+        widthMm = 420
+        heightMm = 297
+        drawingWidthMm = 420
+        drawingHeightMm = 297
+        units = 'mm'
+        sheet = 'A3'
+        plotSheet = 'A3'
+        media = 'ISO_A3_(420.00_x_297.00_MM)'
+        orientation = 'landscape'
+        scale = '1:1'
+        plotWithLineweights = $a.plotWithLineweights
+        plotWithPlotStyles = $a.plotWithPlotStyles
+        styleSheet = $a.plotStyle
+        plotAnswersVersion = 2
+        temporaryCopy = $false
+        sourceUntouched = $false
+        title = ''
+        titleSource = ''
+      }
+      if ($a.previewPng -eq $true) {
+        $previewDir = Join-Path $outDir ([string][char]0x9884 + [string][char]0x89C8)
+        if (-not (Test-Path -LiteralPath $previewDir)) { New-Item -ItemType Directory -Force -Path $previewDir | Out-Null }
+        $pngPath = Join-Path $previewDir ($base + '.png')
+        Copy-Item -LiteralPath ([string]$env:DSH_FAKE_PNG_SRC) -Destination $pngPath -Force
+        $entry['pngPath'] = $pngPath
+        $entry['pngBytes'] = (Get-Item -LiteralPath $pngPath).Length
+        $entry['pngSize'] = 'fhd'
+      }
+      $results += $entry
+    }
+    $data.results = $results
+    $data.failures = @()
+    $data.total = $results.Count
+    $data.done = $results.Count
+    $data.plotAnswersVersion = 2
   } elseif ($op -eq 'preview') {
     $target = [string]$a.path
     $dir = [System.IO.Path]::GetDirectoryName($target)
@@ -1584,6 +1651,109 @@ try {
   check('A1: layouts items report the style table', layoutPlot.items?.[0]?.styleSheet, 'monochrome.ctb')
   check('A1: layouts items report the answers version', layoutPlot.items?.[0]?.plotAnswersVersion, 2)
   check('A1: the layouts result carries the answers version', layoutPlot.plotAnswersVersion, 2)
+
+  // =====================================================================
+  // A3: the delivered PDF is the fact source. `cad_pdf info` reports what the
+  // file really contains, `cad_pdf render` renders one page to PNG, and the
+  // plot previews are rendered FROM the finished (cropped) PDF — with the old
+  // -PLOT raster only as the fallback.
+  // =====================================================================
+  const A3_PNG = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('a3-rendered-page', 'ascii'),
+  ])
+  const workerPngBytes = readFileSync(pngSource)
+  // 1) export_pdf: the preview next to the PDF is the rendered delivered page.
+  clearLog()
+  const previewCalls = []
+  internals.setPdfPageRendererForTest(async (input, output, options) => {
+    previewCalls.push({ input, output, ...options })
+    writeFileSync(output, A3_PNG)
+  })
+  const previewed = await runTool('cad_file', {
+    action: 'export_pdf', path: 'a3-preview.pdf', paperSize: A2_MEDIA, scale: '1:1', previewPng: true,
+  })
+  check('A3: export_pdf reports a PDF-rendered preview', previewed.previewSource, 'pdf')
+  check('A3: the preview path is next to the delivered PDF', previewed.previewPng, `${previewed.path.slice(0, -4)}.png`)
+  check('A3: the preview bytes are the rendered page', previewed.previewBytes, A3_PNG.length)
+  check('A3: the renderer is asked for page 1', previewCalls[0]?.page, 1)
+  check('A3: the preview is rendered from the delivered PDF', previewCalls[0]?.input, previewed.path)
+  check('A3: the renderer gets the default fhd width', previewCalls[0]?.width, 1920)
+  check('A3: the worker raster is still requested as the fallback', requestsOf(readLog(), 'file', 'export_pdf')[0]?.args?.previewPng, true)
+  checkTrue('A3: the final PNG is the rendered page', readFileSync(previewed.previewPng).equals(A3_PNG))
+  checkTrue('A3: the rendered PNG replaces the worker raster', readFileSync(previewed.previewPng).equals(workerPngBytes) === false)
+
+  // 2) A renderer failure keeps the old raster and says so.
+  clearLog()
+  internals.setPdfPageRendererForTest(async () => { throw new Error('simulated renderer outage') })
+  const fallbackPreview = await runTool('cad_file', {
+    action: 'export_pdf', path: 'a3-preview-fallback.pdf', paperSize: A2_MEDIA, scale: '1:1', previewPng: true,
+  })
+  check('A3: a renderer failure keeps the old raster', fallbackPreview.previewSource, 'raster')
+  checkTrue('A3: the fallback warns PREVIEW_FALLBACK_RASTER with the dependency',
+    (fallbackPreview.warnings ?? []).some(text => text.includes('PREVIEW_FALLBACK_RASTER') && /Windows PowerShell 5\.1/.test(text)))
+  checkTrue('A3: the fallback PNG is the worker raster', readFileSync(fallbackPreview.previewPng).equals(workerPngBytes))
+
+  // 3) The rollback switch never renders and reports the raster source.
+  clearLog()
+  let switchCalls = 0
+  internals.setPdfPageRendererForTest(async (input, output) => { switchCalls += 1; writeFileSync(output, A3_PNG) })
+  const previewEnvBefore = process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF
+  try {
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '0'
+    const oldChain = await runTool('cad_file', {
+      action: 'export_pdf', path: 'a3-old-chain.pdf', paperSize: A2_MEDIA, scale: '1:1', previewPng: true,
+    })
+    check('A3: the rollback switch never renders', switchCalls, 0)
+    check('A3: the rollback switch reports the raster source', oldChain.previewSource, 'raster')
+    check('A3: the rollback switch adds no fallback warning', (oldChain.warnings ?? []).some(text => text.includes('PREVIEW_FALLBACK_RASTER')), false)
+    checkTrue('A3: the rollback switch keeps the worker PNG', readFileSync(oldChain.previewPng).equals(workerPngBytes))
+  } finally {
+    if (previewEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF
+    else process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = previewEnvBefore
+  }
+
+  // 4) Model-mode batch plot: every preview comes from that drawing's cropped page.
+  clearLog()
+  const batchPreviewCalls = []
+  internals.setPdfPageRendererForTest(async (input, output, options) => {
+    batchPreviewCalls.push({ input, output, ...options })
+    writeFileSync(output, A3_PNG)
+  })
+  const batchPreviewed = await runTool('cad_batch_plot', {
+    paths: [makeDwg('a3-batch-1.dwg'), makeDwg('a3-batch-2.dwg')],
+    previewPng: true,
+  })
+  check('A3 batch: both drawings are plotted', batchPreviewed.count, 2)
+  check('A3 batch: every item preview comes from the PDF', batchPreviewed.items.map(item => item.previewSource).join(','), 'pdf,pdf')
+  check('A3 batch: each item got its own render', batchPreviewCalls.length, 2)
+  checkTrue('A3 batch: the renderer got the cropped page', batchPreviewCalls.every(call => /裁切/.test(String(call.input))))
+  checkTrue('A3 batch: the preview lives in the preview folder', batchPreviewed.items.every(item => /预览/.test(String(item.previewPng))))
+  check('A3 batch: the previews list carries the source', batchPreviewed.previews.map(item => item.source).join(','), 'pdf,pdf')
+  check('A3 batch: the merged PDF still has both pages', batchPreviewed.merged?.pages, 2)
+  checkTrue('A3 batch: the preview file is the rendered page', readFileSync(batchPreviewed.items[0].previewPng).equals(A3_PNG))
+
+  // 5) cad_pdf render / info on the delivered PDF.
+  clearLog()
+  internals.setPdfPageRendererForTest(async (input, output) => { writeFileSync(output, A3_PNG) })
+  const renderedPdf = await runTool('cad_pdf', { action: 'render', path: previewed.path, page: 1, width: 800 })
+  check('A3: cad_pdf render reports a PNG', renderedPdf.validPng, true)
+  check('A3: cad_pdf render reports the width', renderedPdf.width, 800)
+  check('A3: cad_pdf render defaults to 中间/', /中间/.test(String(renderedPdf.path)), true)
+  checkTrue('A3: cad_pdf render writes the rendered bytes', readFileSync(renderedPdf.path).equals(A3_PNG))
+  let renderBadPage = ''
+  try {
+    await runTool('cad_pdf', { action: 'render', path: previewed.path, page: 5 })
+  } catch (error) {
+    renderBadPage = String(error?.message ?? error)
+  }
+  checkTrue('A3: cad_pdf render rejects an out-of-range page', /只有 1 页/.test(renderBadPage))
+  const infoOnDelivered = await runTool('cad_pdf', { action: 'info', paths: [previewed.path] })
+  check('A3: info reports the delivered page size', JSON.stringify(infoOnDelivered.files[0].pageSizesMm), JSON.stringify([[594, 420]]))
+  check('A3: info reports the drawn line widths', JSON.stringify(infoOnDelivered.files[0].lineWidths.map(item => item.widthMm)), JSON.stringify([0.35]))
+  check('A3: info reports the content box', infoOnDelivered.files[0].contentBBoxMm.length, 1)
+  check('A3: info keeps the pre-A3 fields', `${infoOnDelivered.files[0].pages}/${JSON.stringify(infoOnDelivered.files[0].firstPageSizeMm)}`, `1/${JSON.stringify([594, 420])}`)
+  internals.setPdfPageRendererForTest(null)
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)

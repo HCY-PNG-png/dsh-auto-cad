@@ -52,12 +52,14 @@ const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ??
 // plotWithPlotStyles / plotStyle on export_pdf and cad_batch_plot, plus
 // plotWithLineweights on cad_preview): the measured tool face went 31,982 →
 // 32,599 chars. A2 added four more (autoFitPaper / marginMm on export_pdf and
-// cad_layout export): 32,599 → 33,157. The schema part cannot shrink without
-// dropping the parameters (they are how the layout-following answers and the
-// overflow escapes are controlled), so the whole-face budget moves to 33,500
-// for now; v0.52 (P5 描述瘦身, measure-cost.mjs in CI) brings the face back
-// down and this ceiling gets tightened again. Descriptions alone keep their
-// stricter 6,000 ceiling below.
+// cad_layout export): 32,599 → 33,157. A3 added `render` plus page/width/kind on
+// cad_pdf; the schema part grew but the description/tag wording was trimmed in
+// the same change, keeping the measured face at **33,477** — so the v0.45.0
+// ceiling of 33,500 still holds. The schema part cannot shrink further without
+// dropping the parameters (they are how the layout-following answers, the
+// overflow escapes and the PDF renderer are controlled); v0.52 (P5 描述瘦身,
+// measure-cost.mjs in CI) brings the face back down and this ceiling gets
+// tightened again. Descriptions alone keep their stricter 6,000 ceiling below.
 check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33500, true)
 check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
 
@@ -1822,6 +1824,52 @@ const a2Verification = existsSync(a2VerificationPath) ? readFileSync(a2Verificat
 checkTrue('the A2 record states the baseline and the fixed content coverage', a2Verification.includes('87') && a2Verification.includes('99.9'))
 checkTrue('the A2 record documents the refuted 0.12 assumption', a2Verification.includes('0.12') && a2Verification.includes('600 dpi'))
 checkTrue('the A2 record documents the impossible x=-2000 auto-fit case', a2Verification.includes('2594') && a2Verification.includes('不静默改比例'))
+
+// ------------------------------------------------ A3: PDF facts / render / previews
+// A3 is host-side only: the same analyser A3.1 added feeds `cad_pdf info`, and
+// the previews are rendered from the delivered PDF with the panel renderer
+// (pdf-render.ps1). The worker must stay untouched — no new worker op, no second
+// plot pass for previews.
+checkTrue('A3 adds the info fact builder', source.includes('function buildPdfInfoFacts') && source.includes('const PDF_INFO_ANALYZED_PAGES = 50'))
+checkTrue('info analyses with the A3.1 content analyser', source.includes('analyzePdfContent(buffer, { pages: limit })'))
+checkTrue('info reports the new fact fields',
+  ['pageSizesMm', 'contentBBoxMm', 'lineWidths', 'pagesAnalyzed', 'pagesTruncated', 'textCount'].every(field => source.includes(field)))
+checkTrue('A3 adds the render action', source.includes("const rendered = await renderPdfPagePng(sourcePath, output.absolutePath, { page, width })"))
+checkTrue('render reuses the panel renderer script',
+  source.includes('async function renderPdfPagePng') && source.includes('await runPdfPageRendererQueued(source, tempPath, page, width)') && source.includes("path.join(packageDir, 'pdf-render.ps1')"))
+checkTrue('render replaces the target atomically', source.includes('.tmp.png') && source.includes('renameSync(tempPath, target)'))
+checkTrue('render verifies the PNG signature', source.includes('function isPngFile') && source.includes('PNG_SIGNATURE'))
+checkTrue('render failure names Windows PowerShell 5.1 and Windows.Data.Pdf',
+  source.includes('function pdfRenderFailureText') && source.includes('Windows.Data.Pdf'))
+checkTrue('export_pdf upgrades its preview from the delivered PDF', source.includes('await attachExportPdfPreview(value, args)'))
+checkTrue('batch plot upgrades every preview from its cropped page', source.includes('await attachBatchPlotPreviews(items, {') && source.includes('pdfPreviewSizeWidth(previewSize)'))
+checkTrue('the preview result reports where it came from', source.includes("value.previewSource = 'pdf'") && source.includes('previewSource: item.pngSource ?? null'))
+checkTrue('the raster fallback keeps its documented warning', source.includes('PREVIEW_FALLBACK_RASTER') && source.includes('已沿用旧 -PLOT 光栅图'))
+checkTrue('the preview rollback switch exists', source.includes('function pdfPreviewFromDeliveredEnabled()') && source.includes('DSH_AUTO_CAD_PREVIEW_FROM_PDF'))
+checkTrue('a failed batch preview caps its warnings', source.includes('另有 ${failed - 3} 张图'))
+checkTrue('A3 stays host-side: the worker never learns about the PDF renderer',
+  !workerText.includes('PREVIEW_FROM_PDF') && !workerText.includes('analyzePdfContent') && !workerText.includes('pdf-render.ps1'))
+// The tool face may not grow a tool: render is a new action on cad_pdf.
+checkTrue('cad_pdf advertises the render action',
+  /enum: \['info', 'merge', 'extract', 'split', 'stamp', 'cover', 'rotate', 'reorder', 'render'\]/.test(source))
+checkTrue('cad_pdf advertises page/width/kind', /page: \{\s*type: 'integer'/.test(source) && /width: \{\s*type: 'integer'/.test(source) && /kind: \{\s*type: 'string',\s*enum: \['deliverable', 'test'\]/.test(source))
+// A3.6: the offline fixtures the acceptance record relies on live in test-pdf-ops.
+const pdfOpsText = readFileSync(path.join(root, 'scripts', 'test-pdf-ops.mjs'), 'utf8')
+checkTrue('the all-zero-w N2 fixture is tracked', pdfOpsText.includes('strokes with "0 w" report lineWidthsPt {"0":2}'))
+checkTrue('the multi-width fixture is tracked', pdfOpsText.includes('stroke widths are physicalised through the CTM'))
+checkTrue('the content-bbox fixture is tracked', pdfOpsText.includes('contentBBoxMm is the stroke path bbox'))
+checkTrue('guide documents cad_pdf render and the fact fields',
+  guideText.includes('action:"render"') && guideText.includes('pageSizesMm') && guideText.includes('lineWidths'))
+checkTrue('guide documents the preview-from-PDF behaviour and its switch',
+  guideText.includes('PREVIEW_FALLBACK_RASTER') && guideText.includes('DSH_AUTO_CAD_PREVIEW_FROM_PDF'))
+checkTrue('limits documents the renderer dependency', limitsText.includes('Windows.Data.Pdf') && limitsText.includes('50 页'))
+checkTrue('CHANGELOG has the A3 section', /A3 PDF 事实源|A3 预览同源|A3: PDF 事实源/.test(changelogText))
+checkTrue('CHANGELOG marks the A3 preview change in bold', /\*\*出图预览改为从成品 PDF 渲染\*\*/.test(changelogText))
+const a3VerificationPath = path.join(root, 'docs', 'verification', 'a3-pdf-facts.md')
+checkTrue('the A3 real-machine record is tracked with the package', existsSync(a3VerificationPath))
+const a3Verification = existsSync(a3VerificationPath) ? readFileSync(a3VerificationPath, 'utf8') : ''
+checkTrue('the A3 record states the rendered preview geometry', a3Verification.includes('1920') && a3Verification.includes('1358'))
+checkTrue('the A3 record states the fact-source numbers', a3Verification.includes('0.508') && a3Verification.includes('pagesAnalyzed'))
 
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.

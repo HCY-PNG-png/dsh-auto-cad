@@ -22,6 +22,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -1426,6 +1427,9 @@ async function callCad(op, args, exec, hardTimeoutMs) {
       // batch path all come through here) is read back from the delivered PDF.
       if (op === 'file' && String(args?.action ?? '').toLowerCase() === 'export_pdf') {
         finalizeExportPdfResult(value, args)
+        // A3.4: and the requested preview is re-rendered from that same PDF, so
+        // the PNG the caller gets is the page the caller receives.
+        await attachExportPdfPreview(value, args)
       }
       // The after probe may only use what is left of the tool budget: a slow write
       // must not be pushed past the Host timeout by the summary.
@@ -7438,6 +7442,139 @@ function runPdfPageRenderer(inputPath, outputPath, page, width) {
   })
 }
 
+// -------------------------------------------- A3: the delivered PDF is the source
+// A preview used to be a second -PLOT raster pass (`PublishToWeb PNG.pc3`), which
+// could disagree with what was delivered: the raster shows the un-cropped device
+// page for an autoFitPaper plot, the un-cropped page for a batch item, and a
+// different rasterisation of the line widths. A3 renders previews FROM the
+// finished PDF with the same Windows.Data.Pdf renderer the panel uses, so "what
+// you see" is "what you delivered". The raster produced inside the plot call is
+// kept as the fallback — it is the only preview available on a machine without
+// Windows PowerShell 5.1 / Windows.Data.Pdf, and it is already paid for.
+const PDF_RENDER_MIN_WIDTH = 200
+const PDF_RENDER_MAX_WIDTH = 4000
+const PDF_RENDER_DEFAULT_WIDTH = 1600
+// previewSize -> pixel width, mirroring the raster presets the worker offers. The
+// 8k preset is capped at the renderer's own 4000 px ceiling (pdf-render.ps1
+// refuses anything larger).
+const PDF_PREVIEW_SIZE_WIDTHS = Object.freeze({
+  preview: 1600,
+  standard: 1600,
+  hd: 1280,
+  fhd: 1920,
+  qhd: 2560,
+  '4k': 3840,
+  '8k': PDF_RENDER_MAX_WIDTH,
+})
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+// Test seam: offline suites must never spawn Windows PowerShell to render a page.
+let pdfPageRendererOverride = null
+
+/** `DSH_AUTO_CAD_PREVIEW_FROM_PDF=0` restores the pre-A3 preview chain. */
+function pdfPreviewFromDeliveredEnabled() {
+  const raw = String(process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF ?? '').trim().toLowerCase()
+  return !(raw === '0' || raw === 'false' || raw === 'off' || raw === 'no')
+}
+
+/** previewSize (auto|preview|hd|fhd|qhd|4k|8k) -> PNG width in pixels. */
+function pdfPreviewSizeWidth(size) {
+  const key = String(size ?? '').trim().toLowerCase()
+  if (!key || key === 'auto') return PDF_PREVIEW_SIZE_WIDTHS.fhd
+  return PDF_PREVIEW_SIZE_WIDTHS[key] ?? PDF_PREVIEW_SIZE_WIDTHS.fhd
+}
+
+/** Validate a render width; pdf-render.ps1 enforces the same 200–4000 bounds. */
+function resolvePdfRenderWidth(value, fallback = PDF_RENDER_DEFAULT_WIDTH) {
+  const text = String(value ?? '').trim()
+  const parsed = text ? Number(text) : NaN
+  const width = Number.isFinite(parsed) ? Math.trunc(parsed) : fallback
+  if (!Number.isFinite(width)) return PDF_RENDER_DEFAULT_WIDTH
+  if (width < PDF_RENDER_MIN_WIDTH || width > PDF_RENDER_MAX_WIDTH) {
+    throw invalidArgument(`PDF 渲染宽度必须在 ${PDF_RENDER_MIN_WIDTH}–${PDF_RENDER_MAX_WIDTH} 像素之间（收到 ${width}）。`)
+  }
+  return width
+}
+
+/** The PNG that belongs next to a PDF: same folder, same stem. */
+function pdfPreviewPngPath(pdfPath) {
+  const target = String(pdfPath ?? '')
+  const extension = path.extname(target)
+  return extension ? `${target.slice(0, -extension.length)}.png` : `${target}.png`
+}
+
+/** Cheap PNG signature check (the renderer already verifies, this is the host's own). */
+function isPngFile(filePath) {
+  let handle = null
+  try {
+    handle = openSync(filePath, 'r')
+    const head = Buffer.alloc(8)
+    const read = readSync(handle, head, 0, 8, 0)
+    return read === 8 && head.equals(PNG_SIGNATURE)
+  } catch {
+    return false
+  } finally {
+    if (handle !== null) {
+      try { closeSync(handle) } catch { /* already closed */ }
+    }
+  }
+}
+
+/** The documented A3 wording for a render failure (PS 5.1 + Windows.Data.Pdf). */
+function pdfRenderFailureText(error) {
+  const detail = String(error?.message ?? error ?? '').trim()
+  const reason = detail || '未知原因'
+  return `PDF 页面渲染失败：${reason}。渲染复用面板的 pdf-render.ps1，需要 Windows PowerShell 5.1 与 Windows.Data.Pdf（Windows 10/11 自带；只有 PowerShell 7 的机器不支持）；缺依赖时出图预览会沿用旧 -PLOT 光栅图并 warning PREVIEW_FALLBACK_RASTER。`
+}
+
+/**
+ * Render one page of a PDF to a PNG file (A3.3 render action + A3.4 previews).
+ * The page is rendered to a temporary file and only then renamed over the
+ * target, so a failed render never leaves a half-written or stale PNG behind.
+ * @param {string} pdfPath source PDF (must exist).
+ * @param {string} pngPath target .png (parent folders are created).
+ * @param {{page?:number,width?:number}} [options] 1-based page and pixel width.
+ * @returns {Promise<{path:string,bytes:number,width:number,page:number}>}
+ */
+async function renderPdfPagePng(pdfPath, pngPath, options = {}) {
+  const page = options.page === undefined ? 1 : Number(options.page)
+  if (!Number.isSafeInteger(page) || page < 1) {
+    throw invalidArgument(`PDF 页码必须是从 1 开始的整数（收到 ${options.page}）。`)
+  }
+  const width = resolvePdfRenderWidth(options.width)
+  const source = path.resolve(String(pdfPath ?? '').trim() || '.')
+  if (!String(pdfPath ?? '').trim() || !existsSync(source)) {
+    throw new Error(`PDF 不存在：${String(pdfPath ?? '').trim() || '(空路径)'}`)
+  }
+  const rawTarget = String(pngPath ?? '').trim()
+  if (!rawTarget) throw new Error('PNG 输出路径不能为空。')
+  const target = path.resolve(rawTarget)
+  if (path.extname(target).toLowerCase() !== '.png') {
+    throw new Error(`PDF 渲染输出必须是 .png 文件：${target}`)
+  }
+  mkdirSync(path.dirname(target), { recursive: true })
+  const tempPath = `${target}.${process.pid}-${Date.now()}.tmp.png`
+  try {
+    if (typeof pdfPageRendererOverride === 'function') {
+      await pdfPageRendererOverride(source, tempPath, { page, width })
+    } else {
+      await runPdfPageRendererQueued(source, tempPath, page, width)
+    }
+    if (!existsSync(tempPath)) throw new Error('渲染器没有写出 PNG')
+    if (statSync(tempPath).size <= 0) throw new Error('渲染器写出的 PNG 是空文件')
+    if (!isPngFile(tempPath)) throw new Error('渲染结果不是合法的 PNG（文件头不对）')
+    try {
+      renameSync(tempPath, target)
+    } catch (error) {
+      try { copyFileSync(tempPath, target) } catch { throw error }
+    }
+    return { path: target, bytes: statSync(target).size, width, page }
+  } catch (error) {
+    throw new Error(pdfRenderFailureText(error))
+  } finally {
+    try { rmSync(tempPath, { force: true }) } catch { /* temp only */ }
+  }
+}
+
 /**
  * Validate the requested PDF preview page against the real page count. The old
  * code clamped to 200, so a 250-page PDF silently rendered page 200 for every
@@ -10484,6 +10621,109 @@ function finalizeExportPdfResult(value, args) {
   return value
 }
 
+/** Append a warning to a tool result without dropping existing ones. */
+function pushToolWarning(value, text) {
+  if (!value || typeof value !== 'object') return value
+  const warnings = Array.isArray(value.warnings) ? value.warnings : []
+  if (!warnings.includes(text)) warnings.push(text)
+  value.warnings = warnings
+  return value
+}
+
+/**
+ * A3.4: rebuild the export_pdf preview from the DELIVERED page. The raster the
+ * worker plotted inside the plot call stays as the fallback, so this can only
+ * improve the PNG next to the PDF. Never throws: the PDF itself is already good.
+ *
+ * `previewSource` reports what actually produced the PNG: `"pdf"` (rendered from
+ * the finished/cropped PDF, the A3 default), `"raster"` (old -PLOT raster, kept
+ * because the PDF renderer is unavailable or failed), or `"none"`.
+ */
+async function attachExportPdfPreview(value, args) {
+  if (!value || typeof value !== 'object') return value
+  if (args?.previewPng !== true) return value
+  const pdfPath = typeof value.path === 'string' ? value.path.trim() : ''
+  if (!pdfPath) return value
+  const raster = typeof value.previewPng === 'string' && value.previewPng ? value.previewPng : ''
+  if (!fileExists(pdfPath)) {
+    value.previewSource = raster ? 'raster' : 'none'
+    return value
+  }
+  if (!pdfPreviewFromDeliveredEnabled()) {
+    // Explicit old chain: never spend a render on it.
+    value.previewSource = raster ? 'raster' : 'none'
+    return value
+  }
+  const pngPath = pdfPreviewPngPath(pdfPath)
+  try {
+    const rendered = await renderPdfPagePng(pdfPath, pngPath, {
+      page: 1,
+      width: pdfPreviewSizeWidth(args.previewSize),
+    })
+    value.previewPng = rendered.path
+    value.previewBytes = rendered.bytes
+    value.previewSource = 'pdf'
+    value.previewPage = 1
+  } catch (error) {
+    value.previewSource = raster ? 'raster' : 'none'
+    const fallback = raster
+      ? '本次预览沿用旧 -PLOT 光栅图（可能与成品页不完全一致）'
+      : '本次没有生成预览图'
+    pushToolWarning(value, `PREVIEW_FALLBACK_RASTER: ${fallback}。${error?.message ?? error}`)
+  }
+  return value
+}
+
+/**
+ * A3.4 for `cad_batch_plot`: every item's preview is rendered from its own
+ * CROPPED page (the worker raster shows the un-cropped device page). The worker
+ * raster path is reused when it exists so a drawing keeps exactly one preview
+ * file; a render failure keeps the raster and warns per drawing (capped so a
+ * large batch does not return 100 identical warnings).
+ */
+async function attachBatchPlotPreviews(items, { outputDir, previewSize, warnings = [] } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return items
+  if (!pdfPreviewFromDeliveredEnabled()) {
+    for (const item of items) item.pngSource = item.pngPath ? 'raster' : 'none'
+    return items
+  }
+  const width = pdfPreviewSizeWidth(previewSize)
+  const previewDir = path.join(outputDir, '预览')
+  let failed = 0
+  for (const item of items) {
+    const croppedPath = typeof item.croppedPath === 'string' ? item.croppedPath : ''
+    const raster = typeof item.pngPath === 'string' && item.pngPath ? item.pngPath : ''
+    if (!croppedPath || !fileExists(croppedPath)) {
+      item.pngSource = raster ? 'raster' : 'none'
+      continue
+    }
+    const target = raster && path.extname(raster).toLowerCase() === '.png'
+      ? raster
+      : uniqueOutputPath(previewDir, safePdfBase(item.name), '.png')
+    try {
+      const rendered = await renderPdfPagePng(croppedPath, target, { page: 1, width })
+      item.pngPath = rendered.path
+      item.pngBytes = rendered.bytes
+      item.pngSource = 'pdf'
+    } catch (error) {
+      item.pngSource = raster ? 'raster' : 'none'
+      failed += 1
+      if (failed <= 3) {
+        warnings.push(`PREVIEW_FALLBACK_RASTER: 「${item.name ?? '图纸'}」的预览没能从裁切后的成品页渲染（${error?.message ?? error}）；${raster ? '已沿用旧 -PLOT 光栅图' : '本次没有预览图'}。`)
+      }
+    }
+  }
+  if (failed > 3) {
+    warnings.push(`PREVIEW_FALLBACK_RASTER: 另有 ${failed - 3} 张图的预览也没能从成品页渲染（共 ${failed} 张），均沿用旧 -PLOT 光栅图或留空。`)
+  }
+  return items
+}
+
+/** `existsSync` with a string guard (the paths above may be null). */
+function fileExists(target) {
+  return typeof target === 'string' && target.length > 0 && existsSync(target)
+}
+
 /** Host-only PDF tool: info / merge / extract / split, no AutoCAD involved. */
 /**
  * Build a PDF with cover and/or table-of-contents pages prepended. Used by the
@@ -10581,6 +10821,87 @@ function pdfPageRotations(buffer) {
   }
 }
 
+// A3.2: how many pages `cad_pdf info` analyses. A plot is one to a few pages, and
+// the analysis inflates content streams, so a 300-page album must stay cheap; the
+// file still reports its real page count and `pagesAnalyzed`/`pagesTruncated`.
+const PDF_INFO_ANALYZED_PAGES = 50
+
+function roundPdfMm(value) {
+  return Math.round(Number(value) * 100) / 100
+}
+
+/**
+ * A3.2: the "PDF facts" block of `cad_pdf info` — what the file really contains,
+ * not what the plot was asked for. Reuses the A3.1 content-stream analyser
+ * (pure JS, no rendering) and degrades to empty lists + `analysisError` instead
+ * of failing the whole info action, because info is the diagnostic tool.
+ *
+ * Fields (all additive):
+ * - `pageSizesMm`: [w,h] per analysed page (MediaBox).
+ * - `contentBBoxMm`: [x0,y0,x1,y1] per analysed page, normalised to the page
+ *   origin (same convention as export_pdf's `contentBBoxMm`); null for a page
+ *   with no measurable paths (e.g. text-only).
+ * - `lineWidths`: physical stroke widths actually drawn, `[{widthMm,widthPt,count}]`
+ *   sorted by width (the A1 evidence: 0.508/0.254/0.169 mm instead of all-zero).
+ * - `pagesAnalyzed` / `pagesTruncated`: how many pages were read (cap 50).
+ * - `textCount`: text objects found (a plotted CAD page has some; a scan has none).
+ * @param {Buffer} buffer PDF bytes.
+ * @param {{maxPages?:number}} [options] analysis cap (tests use the default).
+ */
+function buildPdfInfoFacts(buffer, { maxPages = PDF_INFO_ANALYZED_PAGES } = {}) {
+  const limit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : PDF_INFO_ANALYZED_PAGES
+  const empty = {
+    pageSizesMm: [],
+    contentBBoxMm: [],
+    lineWidths: [],
+    pagesAnalyzed: 0,
+    pagesTruncated: false,
+    textCount: 0,
+    analysisError: null,
+  }
+  let analysis = null
+  try {
+    analysis = analyzePdfContent(buffer, { pages: limit })
+  } catch (error) {
+    return { ...empty, analysisError: String(error?.message ?? error) }
+  }
+  const pages = Array.isArray(analysis?.pages) ? analysis.pages : []
+  const pageSizesMm = pages.map((page) => {
+    const box = page?.mediaBoxMm
+    return box ? [roundPdfMm(box.widthMm), roundPdfMm(box.heightMm)] : null
+  })
+  const contentBBoxMm = pages.map((page) => {
+    const box = page?.contentBBoxMm
+    const media = page?.mediaBoxMm
+    if (!box || !media) return null
+    return [
+      roundPdfMm(box.x0 - media.x0),
+      roundPdfMm(box.y0 - media.y0),
+      roundPdfMm(box.x1 - media.x0),
+      roundPdfMm(box.y1 - media.y0),
+    ]
+  })
+  const lineWidths = Object.entries(analysis?.summary?.lineWidthsPt ?? {})
+    .map(([widthPt, count]) => ({
+      widthPt: Number(widthPt),
+      widthMm: roundPdfMm((Number(widthPt) * 25.4) / 72),
+      count: Number(count),
+    }))
+    .filter(item => Number.isFinite(item.widthPt) && Number.isFinite(item.count))
+    .sort((a, b) => a.widthPt - b.widthPt)
+  const pagesAnalyzed = Number(analysis?.summary?.pagesAnalyzed ?? pages.length)
+  const totalPages = Number(analysis?.summary?.pages ?? pagesAnalyzed)
+  return {
+    pageSizesMm,
+    contentBBoxMm,
+    lineWidths,
+    pagesAnalyzed,
+    pagesTruncated: Number.isFinite(totalPages) && totalPages > pagesAnalyzed,
+    textCount: Number(analysis?.summary?.textCount ?? 0),
+    analysisError: null,
+  }
+}
+
 async function runPdfTool(args, exec) {
   const action = String(args.action ?? '').toLowerCase()
   const workspaceDir = resolveWorkspaceDir(exec)
@@ -10608,15 +10929,55 @@ async function runPdfTool(args, exec) {
         const box = readPdfPageBox(buffer)
         pageSizeMm = [Math.round(box.widthMm * 100) / 100, Math.round(box.heightMm * 100) / 100]
       } catch { pageSizeMm = null }
+      // A3.2: page sizes / content boxes / physical line widths per page (first 50).
+      const facts = buildPdfInfoFacts(buffer, { maxPages: PDF_INFO_ANALYZED_PAGES })
       files.push({
         path: target,
         name: path.basename(target),
         bytes: buffer.length,
         pages: readPdfPageCount(buffer),
         firstPageSizeMm: pageSizeMm,
+        ...facts,
       })
     }
-    return { ok: true, action, files, count: files.length }
+    return { ok: true, action, files, count: files.length, analyzedPagesMax: PDF_INFO_ANALYZED_PAGES }
+  }
+  if (action === 'render') {
+    // A3.3: render one page of a PDF to PNG. Host-only (no AutoCAD), reusing the
+    // panel's pdf-render.ps1 / Windows.Data.Pdf renderer.
+    const sourcePath = resolveInput(args.path)
+    if (!existsSync(sourcePath)) throw new Error(`PDF 不存在：${sourcePath}`)
+    if (!/\.pdf$/i.test(sourcePath)) throw new Error(`render 只能渲染 .pdf 文件：${sourcePath}`)
+    const pageCount = readPdfPageCountFromFile(sourcePath)
+    if (!Number.isFinite(pageCount) || pageCount < 1) {
+      throw new Error(`不是有效的 PDF（没有页面）：${sourcePath}。请确认文件是 PDF；损坏或空 PDF 请重新出图。`)
+    }
+    const page = args.page === undefined ? 1 : Number(args.page)
+    if (!Number.isSafeInteger(page) || page < 1) {
+      throw invalidArgument(`page 必须是从 1 开始的整数（收到 ${args.page}）。`)
+    }
+    if (page > pageCount) throw new Error(`PDF 只有 ${pageCount} 页（请求第 ${page} 页）。`)
+    const width = resolvePdfRenderWidth(args.width)
+    const kind = args.kind === 'deliverable' ? 'deliverable' : 'test'
+    const base = path.basename(sourcePath, path.extname(sourcePath))
+    const requestedName = typeof args.name === 'string' && args.name.trim()
+      ? args.name.trim()
+      : `${base}-第${page}页-${stamp}.png`
+    const finalName = /\.png$/i.test(requestedName) ? requestedName : `${requestedName}.png`
+    const output = await resolveOutputPath(finalName, kind, exec)
+    const rendered = await renderPdfPagePng(sourcePath, output.absolutePath, { page, width })
+    return {
+      ok: true,
+      action,
+      path: rendered.path,
+      source: sourcePath,
+      page,
+      width: rendered.width,
+      bytes: rendered.bytes,
+      pages: pageCount,
+      kind,
+      validPng: true,
+    }
   }
   if (action === 'merge') {
     const raws = Array.isArray(args.paths) ? args.paths.filter(item => typeof item === 'string' && item.trim()) : []
@@ -10821,7 +11182,7 @@ async function runPdfTool(args, exec) {
       firstPageSizeMm: built.pageSizeMm,
     }
   }
-  throw new Error('action 必须是 info、merge、extract、split、stamp、cover、rotate 或 reorder')
+  throw new Error('action 必须是 info、merge、extract、split、stamp、cover、rotate、reorder 或 render')
 }
 
 // ------------------------------------------------------------ package titles
@@ -13904,6 +14265,21 @@ const tools = [
       if (items.length === 0 && !cancelled) {
         throw new Error(`所有图纸都没有成功出图：${failures.map(failure => `${failure.target}: ${failure.error}`).join('；') || '未知错误'}`)
       }
+      // A3.4: each preview is rendered from that drawing's CROPPED page. The
+      // worker raster (if the plot produced one) is the fallback only.
+      const previewWarnings = []
+      if (args.previewPng === true && !cancelled) {
+        updateActiveJob({ phase: 'preview', done: job.total, total: job.total, label: '从成品页渲染预览' })
+        await attachBatchPlotPreviews(items, {
+          outputDir,
+          previewSize: args.previewSize ?? 'fhd',
+          warnings: previewWarnings,
+        })
+      }
+      const resultWarnings = [
+        ...(cancelled ? [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] : []),
+        ...previewWarnings,
+      ]
 
       const deliverableDir = merged.routed ? merged.deliverableDir : path.dirname(merged.absolutePath)
       let mergedResult = null
@@ -13951,16 +14327,22 @@ const tools = [
           sourceUntouched: item.sourceUntouched,
           previewPng: item.pngPath ?? null,
           previewBytes: item.pngBytes ?? null,
+          // A3.4: "pdf" = rendered from the cropped delivered page, "raster" =
+          // the old -PLOT raster (fallback), "none" = no preview was produced.
+          previewSource: item.pngSource ?? null,
         })),
         previews: items
           .filter(item => item.pngPath)
-          .map(item => ({ drawing: item.name, path: item.pngPath, bytes: item.pngBytes ?? null })),
+          .map(item => ({
+            drawing: item.name,
+            path: item.pngPath,
+            bytes: item.pngBytes ?? null,
+            source: item.pngSource ?? null,
+          })),
         titles: items.map(item => item.title ?? null),
         plotAnswersVersion: raw.plotAnswersVersion ?? null,
         failures,
-        ...(cancelled
-          ? { warnings: [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] }
-          : {}),
+        ...(resultWarnings.length > 0 ? { warnings: resultWarnings } : {}),
         workspace: {
           root: probe.root,
           task: probe.task,
@@ -15238,12 +15620,12 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS 的 PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover；支持书签、水印（Latin-1）、页码、封面与目录；输入 path/paths，输出 name（相对路径落 交付/）。不依赖 AutoCAD。',
+        description: '纯 JS 的 PDF 工具：info（页框/内容框/线宽事实）/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面与目录；输入 path/paths，输出 name（相对路径落 交付/）。不依赖 AutoCAD。',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover', 'rotate', 'reorder'],
+        enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover', 'rotate', 'reorder', 'render'],
         description: '要执行的操作。',
       },
       paths: {
@@ -15255,6 +15637,22 @@ const tools = [
       },
       pages: {
         type: 'string',
+      },
+      page: {
+        type: 'integer',
+        minimum: 1,
+        description: 'render 页码，默认 1。',
+      },
+      width: {
+        type: 'integer',
+        minimum: 200,
+        maximum: 4000,
+        description: 'render 的 PNG 宽度（像素），默认 1600。',
+      },
+      kind: {
+        type: 'string',
+        enum: ['deliverable', 'test'],
+        description: 'render 输出目录：省略落 中间/，deliverable 落 交付/。',
       },
       order: {
         type: 'string',
@@ -16428,6 +16826,19 @@ export const __test = {
   buildPlotPostcheck,
   formatPlotPageMm,
   finalizeExportPdfResult,
+  // A3 PDF facts / render / preview-from-delivered-PDF (offline units + fake worker).
+  runPdfTool,
+  buildPdfInfoFacts,
+  renderPdfPagePng,
+  attachExportPdfPreview,
+  attachBatchPlotPreviews,
+  pdfPreviewPngPath,
+  pdfPreviewSizeWidth,
+  resolvePdfRenderWidth,
+  pdfPreviewFromDeliveredEnabled,
+  isPngFile,
+  setPdfPageRendererForTest: value => { pdfPageRendererOverride = typeof value === 'function' ? value : null },
+  pdfInfoAnalyzedPages: () => PDF_INFO_ANALYZED_PAGES,
   invalidateDrawingCaches,
   registerPanelRoutes,
   // P0 safety helpers (offline regression tests)

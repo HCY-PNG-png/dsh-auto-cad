@@ -12,6 +12,7 @@ import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
+import { createTextPdfPage } from '../pdf-tools.js'
 import { __test } from '../index.js'
 
 let failures = 0
@@ -5401,6 +5402,274 @@ try {
   checkThrows('A2: a negative marginMm is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', marginMm: -1 }), /marginMm/)
   checkThrows('A2: cad_layout export validates the same controls', () => __test.validateToolArgs('cad_layout', { action: 'export', layout: 'Sheet', path: 'a.pdf', marginMm: 99 }), /marginMm/)
   check('A2: PLOT_CONTENT_CLIPPED keeps its own code', __test.classifyCadError(new Error('PLOT_CONTENT_CLIPPED: content is 594x420 mm')).code, 'PLOT_CONTENT_CLIPPED')
+}
+
+// ------------------------------------------------- A3: PDF facts, render, previews
+// A3.1's content-stream analyser is the factual basis: `cad_pdf info` reports
+// page sizes / content boxes / physical line widths, `cad_pdf render` and the
+// plot previews reuse the panel's PDF renderer (pdf-render.ps1). The renderer
+// process is stubbed here — the assertions pin the host contract (validation,
+// atomic replace, fallback semantics), not Windows.Data.Pdf itself.
+{
+  const A3_PNG = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('a3-rendered-page', 'ascii'),
+  ])
+  const a3Dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-cad-a3-'))
+  const savedPreviewEnv = process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF
+  const restorePreviewEnv = () => {
+    if (savedPreviewEnv === undefined) delete process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF
+    else process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = savedPreviewEnv
+  }
+  try {
+    // ---------------------------------------------------------------- units
+    check('A3: previewSize auto maps to fhd pixels', __test.pdfPreviewSizeWidth('auto'), 1920)
+    check('A3: previewSize fhd maps to 1920', __test.pdfPreviewSizeWidth('fhd'), 1920)
+    check('A3: previewSize hd maps to 1280', __test.pdfPreviewSizeWidth('hd'), 1280)
+    check('A3: previewSize preview maps to 1600', __test.pdfPreviewSizeWidth('preview'), 1600)
+    check('A3: previewSize qhd maps to 2560', __test.pdfPreviewSizeWidth('qhd'), 2560)
+    check('A3: previewSize 4k maps to 3840', __test.pdfPreviewSizeWidth('4k'), 3840)
+    check('A3: previewSize 8k is capped at the renderer limit', __test.pdfPreviewSizeWidth('8k'), 4000)
+    check('A3: an unknown previewSize falls back to fhd', __test.pdfPreviewSizeWidth('giant'), 1920)
+    check('A3: an absent previewSize falls back to fhd', __test.pdfPreviewSizeWidth(undefined), 1920)
+    check('A3: render width defaults to 1600', __test.resolvePdfRenderWidth(undefined), 1600)
+    check('A3: render width accepts a numeric string', __test.resolvePdfRenderWidth('800'), 800)
+    check('A3: render width accepts the minimum', __test.resolvePdfRenderWidth(200), 200)
+    check('A3: render width accepts the maximum', __test.resolvePdfRenderWidth(4000), 4000)
+    checkThrows('A3: render width below 200 is rejected', () => __test.resolvePdfRenderWidth(199), /200–4000/)
+    checkThrows('A3: render width above 4000 is rejected', () => __test.resolvePdfRenderWidth(4001), /200–4000/)
+    check('A3: the preview PNG sits next to the PDF', __test.pdfPreviewPngPath('C:/任务/交付/图.pdf'), 'C:/任务/交付/图.png')
+    check('A3: the preview PNG keeps dots in the folder name', __test.pdfPreviewPngPath('C:/a/b.c/x.PDF'), 'C:/a/b.c/x.png')
+    check('A3: an extensionless target becomes .png', __test.pdfPreviewPngPath('C:/a/x'), 'C:/a/x.png')
+    check('A3: previews from the PDF are on by default', __test.pdfPreviewFromDeliveredEnabled(), true)
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '0'
+    check('A3: DSH_AUTO_CAD_PREVIEW_FROM_PDF=0 disables it', __test.pdfPreviewFromDeliveredEnabled(), false)
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '1'
+    check('A3: any other value keeps it enabled', __test.pdfPreviewFromDeliveredEnabled(), true)
+    restorePreviewEnv()
+    check('A3: a real PNG passes the signature check', __test.isPngFile(path.join(import.meta.dirname, '..', 'docs', 'architecture.png')), true)
+    const notPng = path.join(a3Dir, 'not-a.png')
+    writeFileSync(notPng, 'hello', 'ascii')
+    check('A3: a text file fails the signature check', __test.isPngFile(notPng), false)
+    check('A3: a missing file fails the signature check', __test.isPngFile(path.join(a3Dir, 'missing.png')), false)
+
+    // ------------------------------------------------- info facts (A3.2)
+    // Page 1: a 594x420 mm page with a 1 pt and a 1.44 pt rule, page 2: same size
+    // with one 2 pt rule. `lineWidths` must be the physical widths in mm/pt.
+    const mmToPt = 72 / 25.4
+    const pageOne = createTextPdfPage([
+      { type: 'rule', x1: 0, y1: 0, x2: 100, y2: 50, width: 1 },
+      { type: 'rule', x1: 10, y1: 10, x2: 80, y2: 40, width: 1.44 },
+      { text: 'A3', size: 12, x: 20, y: 200 },
+    ], { widthPt: 594 * mmToPt, heightPt: 420 * mmToPt })
+    const pageTwo = createTextPdfPage([
+      { type: 'rule', x1: 5, y1: 5, x2: 200, y2: 300, width: 2 },
+    ], { widthPt: 594 * mmToPt, heightPt: 420 * mmToPt })
+    const multiPage = (await import('../pdf-tools.js')).mergePdfs([pageOne, pageTwo], { titles: ['一', '二'] })
+    const facts = __test.buildPdfInfoFacts(multiPage)
+    check('A3 info: every analysed page contributes a size', JSON.stringify(facts.pageSizesMm), JSON.stringify([[594, 420], [594, 420]]))
+    check('A3 info: pages analysed is truthful', facts.pagesAnalyzed, 2)
+    check('A3 info: a two-page document is not truncated', facts.pagesTruncated, false)
+    check('A3 info: text objects are counted', facts.textCount >= 1, true)
+    check('A3 info: the stroke widths are physical mm', JSON.stringify(facts.lineWidths.map(item => item.widthMm)), JSON.stringify([0.35, 0.51, 0.71]))
+    check('A3 info: the stroke widths keep their pt values', JSON.stringify(facts.lineWidths.map(item => item.widthPt)), JSON.stringify([1, 1.44, 2]))
+    check('A3 info: the stroke counts aggregate per width', JSON.stringify(facts.lineWidths.map(item => item.count)), JSON.stringify([1, 1, 1]))
+    check('A3 info: content bbox is page-relative', JSON.stringify(facts.contentBBoxMm[0]), JSON.stringify([0, 0, 35.28, 17.64]))
+    check('A3 info: page 2 has its own content bbox', JSON.stringify(facts.contentBBoxMm[1]), JSON.stringify([1.76, 1.76, 70.56, 105.83]))
+    const capped = __test.buildPdfInfoFacts(multiPage, { maxPages: 1 })
+    check('A3 info: the page cap is honoured', capped.pagesAnalyzed, 1)
+    check('A3 info: a capped analysis is reported as truncated', capped.pagesTruncated, true)
+    check('A3 info: the default cap matches the tool contract', __test.pdfInfoAnalyzedPages(), 50)
+    const broken = __test.buildPdfInfoFacts(Buffer.from('%PDF-1.4 broken', 'ascii'))
+    check('A3 info: a corrupt PDF degrades to empty facts', JSON.stringify(broken.pageSizesMm), '[]')
+    check('A3 info: a corrupt PDF reports why', typeof broken.analysisError === 'string' && broken.analysisError.length > 0, true)
+
+    // ------------------------------------------------ render (A3.3, unit)
+    const sourcePdf = path.join(a3Dir, 'source.pdf')
+    writeFileSync(sourcePdf, multiPage)
+    const targetPng = path.join(a3Dir, 'render.png')
+    const renderCalls = []
+    __test.setPdfPageRendererForTest(async (input, output, options) => {
+      renderCalls.push({ input, output, ...options })
+      writeFileSync(output, A3_PNG)
+    })
+    const rendered = await __test.renderPdfPagePng(sourcePdf, targetPng, { page: 2, width: 900 })
+    check('A3 render: the renderer got the requested page', renderCalls[0]?.page, 2)
+    check('A3 render: the renderer got the requested width', renderCalls[0]?.width, 900)
+    check('A3 render: the file lands on the target path', rendered.path, path.resolve(targetPng))
+    check('A3 render: the byte count is the rendered file', rendered.bytes, A3_PNG.length)
+    check('A3 render: the PNG is a real PNG', __test.isPngFile(targetPng), true)
+    check('A3 render: no temporary PNG is left behind',
+      readdirSync(a3Dir).filter(name => name.includes('.tmp.png')).length, 0)
+    // A stale target is replaced atomically (never appended to).
+    writeFileSync(targetPng, Buffer.from('stale', 'ascii'))
+    await __test.renderPdfPagePng(sourcePdf, targetPng, { width: 320 })
+    check('A3 render: an existing target is replaced', readFileSync(targetPng).length, A3_PNG.length)
+    let badPage = ''
+    try { await __test.renderPdfPagePng(sourcePdf, targetPng, { page: 0 }) } catch (error) { badPage = String(error?.message ?? error) }
+    checkTrue('A3 render: page 0 is rejected', /页码/.test(badPage))
+    let badWidth = ''
+    try { await __test.renderPdfPagePng(sourcePdf, targetPng, { width: 10 }) } catch (error) { badWidth = String(error?.message ?? error) }
+    checkTrue('A3 render: a tiny width is rejected', /200–4000/.test(badWidth))
+    let missingSource = ''
+    try { await __test.renderPdfPagePng(path.join(a3Dir, 'nope.pdf'), targetPng, {}) } catch (error) { missingSource = String(error?.message ?? error) }
+    checkTrue('A3 render: a missing PDF is rejected', /PDF 不存在/.test(missingSource))
+    let badTarget = ''
+    try { await __test.renderPdfPagePng(sourcePdf, path.join(a3Dir, 'x.jpg'), {}) } catch (error) { badTarget = String(error?.message ?? error) }
+    checkTrue('A3 render: a non-PNG target is rejected', /\.png/.test(badTarget))
+    __test.setPdfPageRendererForTest(async (input, output) => { writeFileSync(output, Buffer.from('not a png', 'ascii')) })
+    let badSignature = ''
+    try { await __test.renderPdfPagePng(sourcePdf, targetPng, {}) } catch (error) { badSignature = String(error?.message ?? error) }
+    checkTrue('A3 render: a non-PNG render is rejected', /不是合法的 PNG/.test(badSignature))
+    __test.setPdfPageRendererForTest(async () => { throw new Error('simulated renderer outage') })
+    let renderFailure = ''
+    try { await __test.renderPdfPagePng(sourcePdf, targetPng, {}) } catch (error) { renderFailure = String(error?.message ?? error) }
+    checkTrue('A3 render: a renderer failure names the dependency', /Windows PowerShell 5\.1/.test(renderFailure) && /Windows\.Data\.Pdf/.test(renderFailure))
+    checkTrue('A3 render: a renderer failure keeps the old target', __test.isPngFile(targetPng))
+    __test.setPdfPageRendererForTest(null)
+
+    // ------------------------------------- export_pdf preview (A3.4, unit)
+    const previewPdf = path.join(a3Dir, '交付', '图.pdf')
+    mkdirSync(path.dirname(previewPdf), { recursive: true })
+    writeFileSync(previewPdf, multiPage)
+    const workerRaster = __test.pdfPreviewPngPath(previewPdf)
+    const rasterBytes = Buffer.from('old raster png', 'ascii')
+    __test.setPdfPageRendererForTest(async (input, output) => { writeFileSync(output, A3_PNG) })
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '1'
+    const upgraded = await __test.attachExportPdfPreview({
+      ok: true,
+      path: previewPdf,
+      previewPng: workerRaster,
+      previewBytes: rasterBytes.length,
+    }, { previewPng: true })
+    check('A3 preview: the preview is reported as rendered from the PDF', upgraded.previewSource, 'pdf')
+    check('A3 preview: the preview path is next to the PDF', upgraded.previewPng, workerRaster)
+    check('A3 preview: the preview bytes are the rendered page', upgraded.previewBytes, A3_PNG.length)
+    check('A3 preview: the preview page is page 1', upgraded.previewPage, 1)
+    check('A3 preview: no warning on a successful render', upgraded.warnings, undefined)
+    const untouched = await __test.attachExportPdfPreview({ ok: true, path: previewPdf }, {})
+    check('A3 preview: a plot without previewPng is untouched', untouched.previewSource, undefined)
+
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '0'
+    let oldChainCalls = 0
+    __test.setPdfPageRendererForTest(async (input, output) => { oldChainCalls += 1; writeFileSync(output, A3_PNG) })
+    const oldChain = await __test.attachExportPdfPreview({ ok: true, path: previewPdf, previewPng: workerRaster }, { previewPng: true })
+    check('A3 preview: the rollback switch never renders', oldChainCalls, 0)
+    check('A3 preview: the rollback switch reports the raster source', oldChain.previewSource, 'raster')
+    check('A3 preview: the rollback switch keeps the raster path', oldChain.previewPng, workerRaster)
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '1'
+
+    __test.setPdfPageRendererForTest(async () => { throw new Error('simulated renderer outage') })
+    writeFileSync(workerRaster, rasterBytes)
+    const fellBack = await __test.attachExportPdfPreview({ ok: true, path: previewPdf, previewPng: workerRaster }, { previewPng: true })
+    check('A3 preview: a failed render falls back to the raster', fellBack.previewSource, 'raster')
+    check('A3 preview: the fallback keeps the raster file', fellBack.previewPng, workerRaster)
+    checkTrue('A3 preview: the fallback warns PREVIEW_FALLBACK_RASTER',
+      (fellBack.warnings ?? []).some(text => text.includes('PREVIEW_FALLBACK_RASTER') && /旧 -PLOT 光栅图/.test(text)))
+    rmSync(workerRaster, { force: true })
+    const noRaster = await __test.attachExportPdfPreview({ ok: true, path: previewPdf }, { previewPng: true })
+    check('A3 preview: no raster means no preview', noRaster.previewSource, 'none')
+    checkTrue('A3 preview: the missing-preview warning says so',
+      (noRaster.warnings ?? []).some(text => text.includes('PREVIEW_FALLBACK_RASTER') && /没有生成预览图/.test(text)))
+
+    // ------------------------------------- batch previews (A3.4, unit)
+    const batchCrops = []
+    const batchItems = []
+    for (const index of [1, 2]) {
+      const cropped = path.join(a3Dir, '裁切', `图${index}.pdf`)
+      mkdirSync(path.dirname(cropped), { recursive: true })
+      writeFileSync(cropped, multiPage)
+      batchCrops.push(cropped)
+      batchItems.push({ name: `图${index}.dwg`, croppedPath: cropped, pngPath: path.join(a3Dir, '预览', `图${index}.png`) })
+    }
+    __test.setPdfPageRendererForTest(async (input, output) => { writeFileSync(output, A3_PNG) })
+    const batchWarnings = []
+    await __test.attachBatchPlotPreviews(batchItems, { outputDir: a3Dir, previewSize: 'hd', warnings: batchWarnings })
+    check('A3 batch: every item preview comes from the cropped page', batchItems.map(item => item.pngSource).join(','), 'pdf,pdf')
+    check('A3 batch: a successful batch has no fallback warning', batchWarnings.length, 0)
+    check('A3 batch: the preview files exist', batchItems.every(item => __test.isPngFile(item.pngPath)), true)
+    check('A3 batch: the worker raster path is reused', batchItems.every(item => /预览[/\\]图/.test(item.pngPath)), true)
+
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '0'
+    const oldBatch = [{ name: '旧.dwg', croppedPath: batchCrops[0], pngPath: path.join(a3Dir, '预览', '旧.png') }]
+    __test.setPdfPageRendererForTest(async () => { throw new Error('must not render') })
+    await __test.attachBatchPlotPreviews(oldBatch, { outputDir: a3Dir, warnings: batchWarnings })
+    check('A3 batch: the rollback switch keeps the raster source', oldBatch[0].pngSource, 'raster')
+    process.env.DSH_AUTO_CAD_PREVIEW_FROM_PDF = '1'
+
+    __test.setPdfPageRendererForTest(async () => { throw new Error('simulated renderer outage') })
+    const failing = batchItems.map((item, index) => ({
+      name: `失败${index + 1}.dwg`,
+      croppedPath: item.croppedPath,
+      pngPath: path.join(a3Dir, '预览', `失败${index + 1}.png`),
+    }))
+    for (let index = 0; index < 6; index += 1) {
+      failing.push({ name: `失败${index + 7}.dwg`, croppedPath: batchCrops[0], pngPath: path.join(a3Dir, '预览', `失败${index + 7}.png`) })
+    }
+    const failingWarnings = []
+    await __test.attachBatchPlotPreviews(failing, { outputDir: a3Dir, warnings: failingWarnings })
+    check('A3 batch: failures stay on the raster source', failing.every(item => item.pngSource === 'raster'), true)
+    check('A3 batch: at most three per-item warnings are returned', failingWarnings.filter(text => /「失败/.test(text)).length, 3)
+    checkTrue('A3 batch: the overflow is summarised once',
+      failingWarnings.some(text => /另有 5 张图/.test(text)))
+    const noCrop = [{ name: '无裁切.pdf', pngPath: '' }]
+    await __test.attachBatchPlotPreviews(noCrop, { outputDir: a3Dir, warnings: [] })
+    check('A3 batch: an item without a cropped page reports no preview', noCrop[0].pngSource, 'none')
+    __test.setPdfPageRendererForTest(null)
+
+    // --------------------------------------------- cad_pdf tool contract (A3.5)
+    const pdfTool = __test.findTool('cad_pdf')
+    check('A3: cad_pdf advertises the render action', pdfTool.parameters.action.enum.includes('render'), true)
+    check('A3: cad_pdf advertises page', pdfTool.parameters.page?.type, 'integer')
+    check('A3: cad_pdf advertises width bounds', `${pdfTool.parameters.width.minimum}-${pdfTool.parameters.width.maximum}`, '200-4000')
+    check('A3: cad_pdf advertises kind', JSON.stringify(pdfTool.parameters.kind.enum), JSON.stringify(['deliverable', 'test']))
+    checkTrue('A3: the cad_pdf description names render and info facts',
+      pdfTool.description.includes('render') && pdfTool.description.includes('info'))
+    check('A3: the tool count is unchanged', __test.selectedTools().length, 37)
+
+    const renderExec = { workspaceDir: a3Dir }
+    __test.ensureTask(a3Dir, 'A3任务')
+    __test.setPdfPageRendererForTest(async (input, output) => { writeFileSync(output, A3_PNG) })
+    const renderedByTool = await __test.runPdfTool({ action: 'render', path: sourcePdf, page: 2, width: 640 }, renderExec)
+    check('A3 render action: the page is reported', renderedByTool.page, 2)
+    check('A3 render action: the width is reported', renderedByTool.width, 640)
+    check('A3 render action: the result is a PNG', renderedByTool.validPng, true)
+    checkTrue('A3 render action: the default output lands in 中间/', /中间[/\\]/.test(renderedByTool.path) && existsSync(renderedByTool.path))
+    check('A3 render action: the page count is reported', renderedByTool.pages, 2)
+    const deliverableRender = await __test.runPdfTool(
+      { action: 'render', path: sourcePdf, kind: 'deliverable', name: '彩页' },
+      renderExec,
+    )
+    checkTrue('A3 render action: deliverable lands in 交付/ and gets .png',
+      /交付[/\\]彩页\.png$/.test(deliverableRender.path) && existsSync(deliverableRender.path))
+    let renderNoPath = ''
+    try { await __test.runPdfTool({ action: 'render' }, renderExec) } catch (error) { renderNoPath = String(error?.message ?? error) }
+    checkTrue('A3 render action: path is required', /PDF 路径不能为空/.test(renderNoPath))
+    let renderNotPdf = ''
+    const textFile = path.join(a3Dir, 'note.txt')
+    writeFileSync(textFile, 'x', 'ascii')
+    try { await __test.runPdfTool({ action: 'render', path: textFile }, renderExec) } catch (error) { renderNotPdf = String(error?.message ?? error) }
+    checkTrue('A3 render action: only .pdf files are rendered', /只能渲染 \.pdf/.test(renderNotPdf))
+    let renderBadPage = ''
+    try { await __test.runPdfTool({ action: 'render', path: sourcePdf, page: 9 }, renderExec) } catch (error) { renderBadPage = String(error?.message ?? error) }
+    checkTrue('A3 render action: an out-of-range page names the page count', /只有 2 页/.test(renderBadPage))
+    let renderBadWidth = ''
+    try { await __test.runPdfTool({ action: 'render', path: sourcePdf, width: 9000 }, renderExec) } catch (error) { renderBadWidth = String(error?.message ?? error) }
+    checkTrue('A3 render action: the width is bounded', /200–4000/.test(renderBadWidth))
+
+    const infoResult = await __test.runPdfTool({ action: 'info', paths: [sourcePdf] }, renderExec)
+    check('A3 info action: the file count is unchanged', infoResult.count, 1)
+    check('A3 info action: the existing fields stay', `${infoResult.files[0].pages}/${JSON.stringify(infoResult.files[0].firstPageSizeMm)}`, `2/${JSON.stringify([594, 420])}`)
+    check('A3 info action: page sizes are reported', JSON.stringify(infoResult.files[0].pageSizesMm), JSON.stringify([[594, 420], [594, 420]]))
+    check('A3 info action: content boxes are reported', infoResult.files[0].contentBBoxMm.length, 2)
+    check('A3 info action: line widths are reported', infoResult.files[0].lineWidths.length, 3)
+    check('A3 info action: the analysis cap is advertised', infoResult.analyzedPagesMax, 50)
+    __test.setPdfPageRendererForTest(null)
+  } finally {
+    __test.setPdfPageRendererForTest(null)
+    restorePreviewEnv()
+    try { rmSync(a3Dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* best effort */ }
+  }
 }
 
 if (failures > 0) {

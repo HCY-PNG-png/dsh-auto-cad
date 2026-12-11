@@ -60,7 +60,7 @@
 - 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切结果只会写回 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
 - 预览结果按图纸指纹 + 渲染参数缓存（约 0.2 秒命中）；v0.45.0 起缓存 key 包含 `plotWithLineweights`，换这个参数一定会重新渲染，不会拿到旧图；`media`/`size`/`rotation`/`window` 同样在 key 里。
 - 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置、也不保存图纸**；但 `-PLOT` 在个别 AutoCAD 构建上会把图纸标记为已修改，结果的 `drawingModified` 会如实返回（为 true 时给 warning，属环境行为，预览没有改你的图）。
-- **线宽默认跟随布局**（v0.45.0，A1）：预览回答的「是否打印线宽」取自布局的 `PlotWithLineweights`（旧版本写死「否」——这正是 0.25mm 细线在缩略图里消失的原因）。可显式传 `plotWithLineweights:false` 关掉；结果返回实际生效值 `plotWithLineweights` 与 `plotAnswersVersion:2`。打印样式仍按兼容方式答「开、无样式表」（预览只用于看几何，A3 会把预览改成从成品 PDF 渲染）。`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 同样回退到旧答案。
+- **线宽默认跟随布局**（v0.45.0，A1）：预览回答的「是否打印线宽」取自布局的 `PlotWithLineweights`（旧版本写死「否」——这正是 0.25mm 细线在缩略图里消失的原因）。可显式传 `plotWithLineweights:false` 关掉；结果返回实际生效值 `plotWithLineweights` 与 `plotAnswersVersion:2`。打印样式仍按兼容方式答「开、无样式表」（`cad_preview` 是"看几何"的独立截图，v0.45.0 的 A3 只把**出图预览 PNG**改成从成品 PDF 渲染，见「出图」章节的「预览与成品同源」）。`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 同样回退到旧答案。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
 - 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
 - 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字（`cad_status` 会返回当前打印设备的可用 media 列表）。
@@ -120,7 +120,7 @@
   - **回退**：设环境变量 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 可恢复 v0.44 的旧答案（不打印线宽、样式表固定无），结果里会带 warning（worker 只输出英文，宿主原样合并）；该开关保留一版。
 - **已保存且未修改的图纸在临时副本上出图**：副本优先放在 DWG 同目录（保证相对外部参照/图片路径能解析），目录不可写时退回 `%TEMP%`；出图后关闭并删除副本，原图保持「已保存」。图纸有未保存修改（或从未保存过）时就地出图，结果 `temporaryCopy:false`、图纸仍保持已修改状态。
 - 比例用 `scale`：`"fit"` 或 `"1:1"`、`"1:2"`、`"2:1"` 等任意 `N:M`。`scaleEnum` 已废弃（命令行引擎不支持直接传 StandardScale 枚举，传了会明确报错）。实测 A3 页面上 120×80 mm 的图形 1:1 输出正好 120.0×80.0 mm。
-- 其余参数：`rotation`（0/90/180/270，映射为纵向/横向 + 上下颠倒）、`center`（模型空间默认 true；图纸空间本身居中、提示里没有 Center 选项）、`plotArea`（extents/display/limits/layout；布局固定按整页 layout 出图）、`paperSize`（DWG To PDF 规范名，省略则接受布局当前纸张）、`plotConfig`（默认 `DWG To PDF.pc3`）、`previewPng`（仅 Model 布局）。
+- 其余参数：`rotation`（0/90/180/270，映射为纵向/横向 + 上下颠倒）、`center`（模型空间默认 true；图纸空间本身居中、提示里没有 Center 选项）、`plotArea`（extents/display/limits/layout；布局固定按整页 layout 出图）、`paperSize`（DWG To PDF 规范名，省略则接受布局当前纸张）、`plotConfig`（默认 `DWG To PDF.pc3`）、`previewPng`（v0.45.0 起 PNG 由成品 PDF 渲染，见下「预览与成品同源」）。
 - 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，以及 v0.45.0 新增的**实际生效值** `plotWithLineweights / plotWithPlotStyles / styleSheet` 与 `plotAnswersVersion:2`（`styleSheet` 为空表示无样式表）。
 - 出图是同步的：脚本等 PDF 写完（大小稳定）再返回；命令若停在提示符（纸张名或设备不对），会检查 `CMDACTIVE`、按 Esc 清场，并报出停在哪个提示。
 - **交付的是副本**：`-PLOT` 先把 PDF 写到 `%TEMP%\dsh-cad-plot-<id>.pdf`，校验后再复制到你指定的路径。交付文件是全新副本、不带系统 PDF 阅读器的句柄，所以**同一路径可以反复导出覆盖**；出图用的临时文件可能被阅读器短暂占用，插件每次导出会顺带清理 10 分钟前的同类临时文件。
@@ -131,6 +131,7 @@
   - `DSH_AUTO_CAD_PLOT_OVERFLOW=warn` 可恢复旧行为：照出裁切页并带 warning（保留一版）。
   预检只对「模型空间 + `plotArea:"extents"` + 显式 `scale`（非 `fit`）+ `DWG To PDF.pc3` + 能解析物理尺寸的 media（MM/Inches）」生效；其它设备/自定义图幅/`fit`/`display`/`limits`/布局出图一律跳过（`preflight.status:"skipped"` + `reason`，不猜）。
 - **成品页回读**（v0.45.0，A2）：每次出图后用纯 JS 分析器回读交付的 PDF，返回 `pageSizeMm`、`requestedPageSizeMm`、`mediaApplied`、`contentBBoxMm`（页内坐标，mm）、`contentCoverage`；`media` 现在是**设备实际值**（请求命中时是规范 media 名；设备换页时是实际页面尺寸，如 `420x297 mm`），请求值保留在 `mediaRequested`。页面与请求不一致 → warning `PLOT_MEDIA_MISMATCH`；内容 bbox 面积不足页面 85% 且未主动裁切 → warning `PLOT_CONTENT_SHRUNK`（「看起来正常但缺图框」的可检测信号）；回读失败只 warning `PLOT_VERIFY_FAILED`，不影响已落盘的 PDF。`cad_layout {action:"export"}` 支持同样的 `autoFitPaper` / `marginMm` 并共用这套校验。
+- **预览与成品同源**（v0.45.0，A3）：`previewPng:true` 的 PNG 不再来自另一次 `-PLOT` 光栅（那会拿到未裁切的大图幅页、且与 PDF 的线宽渲染不同），而是**出图 + 裁切完成后，用面板同一个渲染器把成品 PDF 的第 1 页渲成 PNG**，写在 PDF 同目录的同名 `.png`。返回值新增 `previewSource`：`"pdf"`（从成品页渲染，默认）、`"raster"`（回退到旧 `-PLOT` 光栅图）、`"none"`（本次没有预览）。渲染依赖 **Windows PowerShell 5.1 + Windows.Data.Pdf**（Windows 10/11 自带；只有 PowerShell 7 的机器不支持）；缺依赖或渲染失败时**不会**让出图失败，而是保留旧光栅图并 warning `PREVIEW_FALLBACK_RASTER`（warning 里写明依赖与回退原因）。要回到纯旧链路设 `DSH_AUTO_CAD_PREVIEW_FROM_PDF=0`（不再渲染、`previewSource:"raster"`、无 warning）。`cad_layout export` 没有 `previewPng` 参数，不受影响。
 - **常见迁移示例**（v0.45.0 起 1:1/1:N 越界默认报错）：
 
   ```text
@@ -155,6 +156,7 @@
 - 默认合并成一份带书签的 PDF（每张图一条）写入 `交付/`；原始 PDF 与单张裁切 PDF 留在 `中间/出图-<时间>/`。
 - `merge=false` 只输出单张裁切 PDF 到 `交付/`；`marginMm` 可额外留边（0–20 mm）；`media` 可强制指定图幅；`layout` 目前只支持 Model。
 - **线宽/打印样式逐张/逐页跟随各自布局**（v0.45.0，A1）：模型模式每张图按自己的 Model 布局回答 `是否打印线宽 / 是否按样式打印 / 样式表名称`；layouts 模式把 `plotWithLineweights` / `plotWithPlotStyles` / `plotStyle` 转发给每页 `export_pdf`，逐页跟随各布局的页面设置。两种模式每张图/每页的结果都新增 `plotWithLineweights / plotWithPlotStyles / styleSheet / plotAnswersVersion`，顶层也带 `plotAnswersVersion`。想恢复旧行为设 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy`。
+- **预览取自裁切后的成品页**（v0.45.0，A3）：`previewPng:true` 时，每张图的 PNG 在**裁切完成后**从 `<中间>/出图-<时间>/裁切/<图名>.pdf` 的第 1 页渲染（旧版给的是裁切前的大图幅光栅，页面尺寸都和交付页不一样）。每张图的结果新增 `previewSource`（`"pdf"` / `"raster"` / `"none"`），`previews[]` 的每项也带 `source`；某个渲染失败只影响它的预览（保留旧光栅并给 `PREVIEW_FALLBACK_RASTER` warning，>3 张失败折成一条汇总），不影响出图与合并。回退开关同 `export_pdf`（`DSH_AUTO_CAD_PREVIEW_FROM_PDF=0`）。layouts 模式仍忽略 `previewPng`。
 - 实测 3 张图（A3+A3+A2）约 15–17 秒；合并 PDF 3 页，页面尺寸分别为 420×297、420×297、594×420 mm，书签指向正确，`sourceUntouched:true`。
 - 限制：仅模型空间；大于 A0 可打印区的图会报错；每张图会多占一个临时 DWG 的空间。
 
@@ -585,9 +587,16 @@ cad_pdf {action:"merge", paths:["装配图.pdf","零件图.pdf"], name:"图册.p
 cad_pdf {action:"extract", path:"图册.pdf", pages:"2-3", name:"摘页.pdf"}
 cad_pdf {action:"split", path:"图册.pdf"}                 # 逐页拆
 cad_pdf {action:"split", path:"图册.pdf", pages:"1-2,4"}  # 按范围拆
+cad_pdf {action:"render", path:"图册.pdf", page:2, width:1920, kind:"deliverable"}  # 某页渲成 PNG
 ```
 - 纯 JavaScript（复用 `pdf-tools.js`），不依赖 AutoCAD；merge 保留图层并给每页加书签，extract/split 也会重建书签。
 - 输入相对路径按会话工作区解析，输出默认落到当前任务的 `交付/`；split 输出到 `交付/<文件名>-拆页-<时间>/`。
+- **`info` 报事实而不是请求值**（v0.45.0，A3）：除原有的 `pages` / `bytes` / `firstPageSizeMm` 外，每个文件新增
+  `pageSizesMm[]`（每页 MediaBox，mm）、`contentBBoxMm[]`（每页内容包围盒，页内坐标 `[x0,y0,x1,y1]`）、
+  `lineWidths`（**实际描边线宽**分布 `[{widthMm,widthPt,count}]`，按宽度升序；全部 0 宽的 PDF 会是 `[{widthMm:0,...}]`）、
+  `pagesAnalyzed`、`pagesTruncated`、`textCount`，以及分析失败时的 `analysisError`（info 不因此失败）。
+  只分析**前 50 页**（`analyzedPagesMax:50`），更长的图册给 `pagesTruncated:true` 和真实的 `pages`；这些数字来自内容流分析器（路径 + 裁剪近似，不渲染）。
+- **`action:"render"` 把某页渲成 PNG**（v0.45.0，A3）：`path`（必需）、`page`（默认 1）、`width`（默认 1600，200–4000 像素）、`kind`（省略落 `中间/`，`deliverable` 落 `交付/`）、`name`（省略为 `<文件名>-第N页-<时间>.png`）。复用面板的 `pdf-render.ps1`（Windows.Data.Pdf）：先渲到临时文件、验 PNG 魔数、再原子替换目标，失败不留下半张 PNG；返回 `path/page/width/bytes/pages/validPng`。依赖 **Windows PowerShell 5.1 + Windows.Data.Pdf**，缺依赖时错误信息会写明原因与替代办法。
 
 ### 一键交付包（`cad_package`）
 ```text
