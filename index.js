@@ -34,7 +34,7 @@ import { Readable } from 'node:stream'
 import { deflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, readPdfPageCountFromFile, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
+import { analyzePdfContent, createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, readPdfPageCountFromFile, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell, resolveHeaderRow } from './bom-tools.js'
 import { checkDshVersion, detectDshVersion } from './dsh-version.js'
@@ -1422,6 +1422,11 @@ async function callCad(op, args, exec, hardTimeoutMs) {
     const before = beforeTimeout > 0 ? await readPanelDeltaSummary(exec, beforeTimeout) : null
     try {
       const value = await runCadCall(op, args, exec, hardTimeoutMs, started)
+      // A2: every export_pdf (cad_file, cad_layout export and the layouts-mode
+      // batch path all come through here) is read back from the delivered PDF.
+      if (op === 'file' && String(args?.action ?? '').toLowerCase() === 'export_pdf') {
+        finalizeExportPdfResult(value, args)
+      }
       // The after probe may only use what is left of the tool budget: a slow write
       // must not be pushed past the Host timeout by the summary.
       const afterTimeout = before ? panelDeltaProbeTimeout(op, started) : 0
@@ -1454,6 +1459,7 @@ const CAD_ERROR_CODES = [
   ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
   ['LAYOUT_NOT_FOUND', /layout\s+['"].*['"]\s+does\s+not\s+exist|布局.*不存在/i],
+  ['PLOT_CONTENT_CLIPPED', /PLOT_CONTENT_CLIPPED/i],
   ['PLOT_STYLE_NOT_FOUND', /PLOT_STYLE_NOT_FOUND|plot\s+style\s+table?.*(?:was\s+)?not\s+found|打印样式表.*(?:不存在|找不到)/i],
   ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
   ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
@@ -8303,6 +8309,20 @@ function validatePlotAnswerArgs(name, args) {
   }
 }
 
+/**
+ * A2 overflow controls shared by `cad_file export_pdf` and `cad_layout export`
+ * (same names/meaning as `cad_batch_plot`). Checked on the host so a bad value
+ * fails before the temporary plot copy is opened or the plot engine runs.
+ */
+function validatePlotOverflowArgs(name, args) {
+  if (args.autoFitPaper !== undefined && typeof args.autoFitPaper !== 'boolean') {
+    throw invalidArgument(`${name} autoFitPaper 必须是 true 或 false（收到 ${describeValue(args.autoFitPaper)}）。`)
+  }
+  if (args.marginMm !== undefined) {
+    assertNumberRange(args.marginMm, `${name} marginMm`, 0, 20)
+  }
+}
+
 function validateToolArgs(name, args) {
   if (args === undefined || args === null) args = {}
   if (typeof args !== 'object' || Array.isArray(args)) {
@@ -8368,6 +8388,7 @@ function validateToolArgs(name, args) {
       if (action === 'export') {
         if (typeof args.layout !== 'string' || !args.layout.trim()) throw invalidArgument('cad_layout action="export" 需要 layout（要出图的布局名）。')
         if (typeof args.path !== 'string' || !args.path.trim()) throw invalidArgument('cad_layout action="export" 需要 path（PDF 输出路径）。')
+        validatePlotOverflowArgs('cad_layout export', args)
       }
       break
     }
@@ -8385,6 +8406,7 @@ function validateToolArgs(name, args) {
       if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_batch_plot paths')
       if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_batch_plot drawings')
       validatePlotAnswerArgs('cad_batch_plot', args)
+      validatePlotOverflowArgs('cad_batch_plot', { marginMm: args.marginMm })
       // Request-size caps: one call holds the AutoCAD bridge (and a progress
       // stream) for minutes; huge lists used to run past every timeout. Layout
       // mode is capped harder because each drawing contributes all its layouts.
@@ -8459,7 +8481,10 @@ function validateToolArgs(name, args) {
       if ((action === 'save_as' || action === 'export_dxf') && args.version !== undefined) {
         assertEnum(String(args.version).toLowerCase(), 'cad_file version', ['native', '2018', '2013', '2000'])
       }
-      if (action === 'export_pdf') validatePlotAnswerArgs('cad_file export_pdf', args)
+      if (action === 'export_pdf') {
+        validatePlotAnswerArgs('cad_file export_pdf', args)
+        validatePlotOverflowArgs('cad_file export_pdf', args)
+      }
       break
     }
     case 'cad_snapshot':
@@ -10271,6 +10296,192 @@ function createZip(entries, targetPath) {
     try { if (fd !== null) closeSync(fd) } catch { /* best effort */ }
   }
   return { entries: prepared.length, bytes: offset }
+}
+
+// ------------------------------------------------ A2 plot read-back (host)
+// The worker reports what it ASKED the plot device for; only the delivered PDF
+// proves what the device produced. After an export_pdf the host therefore reads
+// the PDF back (page box + painted content box), crops an autoFitPaper page back
+// to the requested size and reports the facts. The "will it be clipped?"
+// prediction lives in the worker (New-PlotPreflight); this is the delivery-side
+// half of A2 (N1 / X5).
+const PLOT_MEDIA_TOLERANCE_MM = 0.5
+const PLOT_CONTENT_COVERAGE_MIN = 0.85
+
+function roundPlotMm(value) {
+  const number = Number(value)
+  return Number.isFinite(number) ? Math.round(number * 100) / 100 : null
+}
+
+/** "594x420 mm" - the device page size when no canonical media name is known. */
+function formatPlotPageMm(widthMm, heightMm) {
+  const width = roundPlotMm(widthMm)
+  const height = roundPlotMm(heightMm)
+  if (width === null || height === null) return ''
+  return `${width}x${height} mm`
+}
+
+/**
+ * Pure: build the A2 export_pdf read-back contract from measured numbers.
+ *
+ * @param {object} input
+ *   pageSizeMm          delivered page [w,h]
+ *   requestedPageSizeMm nominal size of the requested media [w,h] (null when unknown)
+ *   marginMm            extra border kept by the autoFitPaper crop (0 otherwise)
+ *   mediaRequested      media name the caller asked for ('' when none)
+ *   mediaDevice         media name the worker answered to -PLOT ('' when none)
+ *   autoFitApplied      true when the page was plotted one sheet up and cropped
+ *   contentBBoxMm       visible painted content box [x0,y0,x1,y1] in page mm
+ *   contentCoverage     content box area / page area (0..1)
+ * @returns {{ fields: object, warnings: string[] }} additive fields + warnings.
+ */
+function buildPlotPostcheck(input) {
+  const data = input ?? {}
+  const pageSizeMm = Array.isArray(data.pageSizeMm) && data.pageSizeMm.length === 2
+    ? data.pageSizeMm.map(roundPlotMm)
+    : null
+  const requestedPageSizeMm = Array.isArray(data.requestedPageSizeMm) && data.requestedPageSizeMm.length === 2
+    ? data.requestedPageSizeMm.map(roundPlotMm)
+    : null
+  const mediaRequested = typeof data.mediaRequested === 'string' ? data.mediaRequested : ''
+  const mediaDevice = typeof data.mediaDevice === 'string' ? data.mediaDevice : ''
+  const autoFitApplied = data.autoFitApplied === true
+  const marginMm = Number.isFinite(Number(data.marginMm)) ? Math.max(0, Number(data.marginMm)) : 0
+  const contentBBoxMm = Array.isArray(data.contentBBoxMm) && data.contentBBoxMm.length === 4
+    ? data.contentBBoxMm.map(roundPlotMm)
+    : null
+  const coverage = Number(data.contentCoverage)
+  const contentCoverage = Number.isFinite(coverage) ? Math.round(coverage * 10000) / 10000 : null
+  const warnings = []
+  // mediaApplied compares the DELIVERED page to the page the caller asked for,
+  // ignoring the intentional marginMm padding. null = the request named no media
+  // (the layout had none either), so there is nothing to compare against.
+  let mediaApplied = null
+  if (pageSizeMm && requestedPageSizeMm) {
+    const padding = autoFitApplied ? marginMm * 2 : 0
+    mediaApplied = Math.abs(pageSizeMm[0] - (requestedPageSizeMm[0] + padding)) <= PLOT_MEDIA_TOLERANCE_MM
+      && Math.abs(pageSizeMm[1] - (requestedPageSizeMm[1] + padding)) <= PLOT_MEDIA_TOLERANCE_MM
+  }
+  // X5: `media` is what the delivered page really is, never just the request.
+  let media = ''
+  if (mediaApplied === true) {
+    media = mediaRequested || mediaDevice || formatPlotPageMm(pageSizeMm?.[0], pageSizeMm?.[1])
+  } else if (pageSizeMm) {
+    media = formatPlotPageMm(pageSizeMm[0], pageSizeMm[1])
+  } else {
+    media = mediaRequested || mediaDevice
+  }
+  if (mediaApplied === false && !autoFitApplied) {
+    const requestedText = mediaRequested || formatPlotPageMm(requestedPageSizeMm?.[0], requestedPageSizeMm?.[1])
+    warnings.push(`PLOT_MEDIA_MISMATCH: 请求的图幅是 ${requestedText}（${requestedPageSizeMm[0]}x${requestedPageSizeMm[1]} mm），设备实际产出的页面是 ${formatPlotPageMm(pageSizeMm[0], pageSizeMm[1])}（mediaApplied=false）。设备/布局可能拒绝了该图幅，请用 cad_plot_style {action:"check"} 复核页面设置。`)
+  }
+  if (contentCoverage !== null && contentCoverage < PLOT_CONTENT_COVERAGE_MIN && !autoFitApplied) {
+    warnings.push(`PLOT_CONTENT_SHRUNK: 内容只覆盖成品页面的 ${Math.round(contentCoverage * 10000) / 100}%（低于 85%），可能被缩放到可打印区内或图纸范围过大；这是 N1「看起来正常但缺图框」的可检测信号。1:1 出图请用 autoFitPaper:true（打大一号图幅再裁回），或检查 plotArea / 图纸范围。`)
+  }
+  return {
+    fields: {
+      pageSizeMm,
+      requestedPageSizeMm,
+      mediaApplied,
+      contentBBoxMm,
+      contentCoverage,
+      media,
+      mediaRequested,
+    },
+    warnings,
+  }
+}
+
+/** Replace a file in one step so a locked target cannot leave a half-written PDF. */
+function replaceFileAtomic(targetPath, buffer) {
+  const tempPath = `${targetPath}.dsh-${process.pid}-${Date.now()}.tmp`
+  writeFileSync(tempPath, buffer)
+  try {
+    renameSync(tempPath, targetPath)
+  } catch (error) {
+    try { rmSync(tempPath, { force: true }) } catch { /* temp only */ }
+    throw error
+  }
+}
+
+/**
+ * A2 delivery half: crop an autoFitPaper plot back to the promised page, read the
+ * final PDF back and attach pageSizeMm / requestedPageSizeMm / mediaApplied /
+ * contentBBoxMm / media (device actual). Never throws: a read-back failure only
+ * warns, because the PDF itself is already on disk.
+ */
+function finalizeExportPdfResult(value, args) {
+  if (!value || typeof value !== 'object' || typeof value.path !== 'string' || !value.path) return value
+  const warnings = Array.isArray(value.warnings) ? value.warnings : []
+  const autoFit = value.autoFitPaper && value.autoFitPaper.applied === true ? value.autoFitPaper : null
+  const marginMm = Number.isFinite(Number(args?.marginMm))
+    ? Math.min(Math.max(Number(args.marginMm), 0), 20)
+    : (Number.isFinite(Number(autoFit?.marginMm)) ? Number(autoFit.marginMm) : 0)
+  let buffer = null
+  try {
+    if (!existsSync(value.path)) throw new Error(`PDF 不存在：${value.path}`)
+    buffer = readFileSync(value.path)
+    if (autoFit) {
+      const target = Array.isArray(autoFit.cropTargetMm) && autoFit.cropTargetMm.length === 2
+        ? autoFit.cropTargetMm
+        : null
+      if (!target) {
+        warnings.push('PLOT_CROP_SKIPPED: autoFitPaper 方案缺少裁切目标尺寸，成品页未裁切（保持设备页面）。')
+      } else {
+        const cropped = cropPdf(buffer, { widthMm: target[0], heightMm: target[1], marginMm })
+        if (cropped.cropped) {
+          replaceFileAtomic(value.path, cropped.buffer)
+          buffer = cropped.buffer
+          value.bytes = cropped.buffer.length
+          value.autoFitPaper = {
+            ...autoFit,
+            cropped: true,
+            marginMm,
+            pageSizeMm: [roundPlotMm(cropped.widthMm), roundPlotMm(cropped.heightMm)],
+          }
+        } else {
+          warnings.push(`PLOT_CROP_SKIPPED: 出图页（${formatPlotPageMm(autoFit.plotPageSizeMm?.[0], autoFit.plotPageSizeMm?.[1])}）不比裁切目标（${formatPlotPageMm(target[0], target[1])}）大，未裁切。`)
+          value.autoFitPaper = { ...autoFit, cropped: false, marginMm }
+        }
+      }
+    }
+    const analysis = analyzePdfContent(buffer, { pages: 1 })
+    const page = Array.isArray(analysis?.pages) ? analysis.pages[0] : null
+    const mediaBox = page?.mediaBoxMm ?? null
+    const pageSizeMm = mediaBox ? [roundPlotMm(mediaBox.widthMm), roundPlotMm(mediaBox.heightMm)] : null
+    let contentBBoxMm = null
+    let contentCoverage = null
+    const rawBox = page?.contentBBoxMm ?? null
+    if (rawBox && mediaBox) {
+      // Normalise to the page origin: a cropped PDF keeps its original
+      // coordinate system, but callers expect a box inside 0..pageSize.
+      contentBBoxMm = [
+        roundPlotMm(rawBox.x0 - mediaBox.x0),
+        roundPlotMm(rawBox.y0 - mediaBox.y0),
+        roundPlotMm(rawBox.x1 - mediaBox.x0),
+        roundPlotMm(rawBox.y1 - mediaBox.y0),
+      ]
+      const pageArea = mediaBox.widthMm * mediaBox.heightMm
+      const contentArea = (rawBox.x1 - rawBox.x0) * (rawBox.y1 - rawBox.y0)
+      if (pageArea > 0) contentCoverage = contentArea / pageArea
+    }
+    const postcheck = buildPlotPostcheck({
+      pageSizeMm,
+      requestedPageSizeMm: value.requestedPageSizeMm,
+      marginMm,
+      mediaRequested: value.mediaRequested ?? value.media ?? '',
+      mediaDevice: value.media ?? '',
+      autoFitApplied: Boolean(autoFit),
+      contentBBoxMm,
+      contentCoverage,
+    })
+    Object.assign(value, postcheck.fields)
+    for (const warning of postcheck.warnings) warnings.push(warning)
+  } catch (error) {
+    warnings.push(`PLOT_VERIFY_FAILED: 出图成功但回读成品 PDF 失败（${error?.message ?? error}）；页尺寸/内容框字段不可用，请用 cad_pdf info 复核。`)
+  }
+  if (warnings.length > 0) value.warnings = warnings
+  return value
 }
 
 /** Host-only PDF tool: info / merge / extract / split, no AutoCAD involved. */
@@ -14179,7 +14390,7 @@ const tools = [
   },
   {
     name: 'cad_layout',
-        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建布局；viewport 按比例建视口；export 按 1:1 出 PDF。预览只支持模型空间，布局出图用 export。',
+        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建布局；viewport 按比例建视口；export 按 1:1 出 PDF（越界默认报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅再裁回）。预览只支持模型空间，布局出图用 export。',
     parameters: {
       action: {
         type: 'string',
@@ -14241,6 +14452,16 @@ const tools = [
         type: 'string',
         description: 'export 的打印比例，默认 1:1。',
       },
+      autoFitPaper: {
+        type: 'boolean',
+        description: 'export 越界时：true=打大一号图幅再裁回；省略/false=报 PLOT_CONTENT_CLIPPED。',
+      },
+      marginMm: {
+        type: 'number',
+        minimum: 0,
+        maximum: 20,
+        description: '自动换纸裁回时额外白边（0–20mm），默认 0。',
+      },
       kind: {
         type: 'string',
         enum: ['deliverable', 'test'],
@@ -14268,6 +14489,10 @@ const tools = [
           paperSize: args.paperSize,
           plotArea: 'layout',
           scale: args.plotScale ?? '1:1',
+          // A2 overflow controls: same meaning as cad_file export_pdf (the
+          // postcheck/read-back is shared through callCad).
+          ...(typeof args.autoFitPaper === 'boolean' ? { autoFitPaper: args.autoFitPaper } : {}),
+          ...(Number.isFinite(Number(args.marginMm)) ? { marginMm: Number(args.marginMm) } : {}),
         }
         if (typeof args.drawing === 'string' && args.drawing.trim()) request.drawing = args.drawing.trim()
         const result = await callCad('file', request, exec)
@@ -15550,7 +15775,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/打印设备/预览图；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/打印设备/预览图；1:1 越界默认报 PLOT_CONTENT_CLIPPED（不静默裁切），autoFitPaper 打大一号图幅再裁回请求页面；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -15614,6 +15839,16 @@ const tools = [
       plotStyle: {
         type: 'string',
         description: 'export_pdf 的打印样式表名（如 monochrome.ctb）；省略时跟随布局；"." 表示无。',
+      },
+      autoFitPaper: {
+        type: 'boolean',
+        description: 'export_pdf 越界时：true=打大一号图幅再裁回请求页面；省略/false=硬报 PLOT_CONTENT_CLIPPED（不静默裁切）。',
+      },
+      marginMm: {
+        type: 'number',
+        minimum: 0,
+        maximum: 20,
+        description: '自动换纸裁回时额外白边（0–20mm），默认 0（同 cad_batch_plot）。',
       },
       discard: {
         type: 'boolean',
@@ -16190,6 +16425,9 @@ export const __test = {
   coreToolNames: () => Array.from(CORE_TOOL_NAMES),
   selectedTools: () => selectedTools().map(tool => tool.name),
   pdfFileName,
+  buildPlotPostcheck,
+  formatPlotPageMm,
+  finalizeExportPdfResult,
   invalidateDrawingCaches,
   registerPanelRoutes,
   // P0 safety helpers (offline regression tests)

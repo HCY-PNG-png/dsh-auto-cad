@@ -5305,6 +5305,102 @@ try {
   checkThrows('A1: batch plot rejects an over-long plotStyle too',
     () => __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], plotStyle: `${'x'.repeat(129)}.ctb` }), /128/)
   check('A1: PLOT_STYLE_NOT_FOUND keeps its own code', __test.classifyCadError(new Error('PLOT_STYLE_NOT_FOUND: x')).code, 'PLOT_STYLE_NOT_FOUND')
+
+  // ---------------------------------------------------------------- A2: read-back
+  // The export_pdf contract is built by a pure helper so the whole matrix can be
+  // pinned without a worker: page size, requested size, mediaApplied, the X5
+  // "media is the device actual value" rule and the two delivery warnings.
+  function postcheck(input) {
+    return __test.buildPlotPostcheck(input)
+  }
+  const applied = postcheck({
+    pageSizeMm: [594, 420],
+    requestedPageSizeMm: [594, 420],
+    mediaRequested: 'ISO_A2_(594.00_x_420.00_MM)',
+    mediaDevice: 'ISO_A2_(594.00_x_420.00_MM)',
+    contentBBoxMm: [0, 0, 594, 420],
+    contentCoverage: 1,
+  })
+  check('A2: a matching page reports mediaApplied=true', applied.fields.mediaApplied, true)
+  check('A2: media keeps the applied canonical name', applied.fields.media, 'ISO_A2_(594.00_x_420.00_MM)')
+  check('A2: a full page has no delivery warning', applied.warnings.length, 0)
+
+  // X5: with no requested media (the layout had none either) the result must say
+  // what the device really produced instead of echoing an empty request.
+  const unknownRequest = postcheck({ pageSizeMm: [594.08, 420.16], contentBBoxMm: [0, 0, 594.08, 420.16], contentCoverage: 1 })
+  check('A2: an unknown request has mediaApplied=null', unknownRequest.fields.mediaApplied, null)
+  check('A2: an unknown request reports the actual page as media', unknownRequest.fields.media, '594.08x420.16 mm')
+
+  // A device that silently falls back to another sheet (X5 / N9 symptom) must say so.
+  const fallback = postcheck({
+    pageSizeMm: [420, 297],
+    requestedPageSizeMm: [594, 420],
+    mediaRequested: 'ISO_A2_(594.00_x_420.00_MM)',
+    mediaDevice: 'ISO_A2_(594.00_x_420.00_MM)',
+    contentBBoxMm: [0, 0, 420, 297],
+    contentCoverage: 1,
+  })
+  check('A2: a device fallback reports mediaApplied=false', fallback.fields.mediaApplied, false)
+  check('A2: a device fallback warns PLOT_MEDIA_MISMATCH', fallback.warnings.some(text => text.includes('PLOT_MEDIA_MISMATCH')), true)
+  check('A2: a device fallback reports the actual page as media', fallback.fields.media, '420x297 mm')
+
+  // autoFitPaper + marginMm: the delivered page is requested + 2*margin, and that
+  // intentional padding must NOT read as a media mismatch.
+  const padded = postcheck({
+    pageSizeMm: [614, 440],
+    requestedPageSizeMm: [594, 420],
+    marginMm: 10,
+    mediaRequested: 'ISO_A2_(594.00_x_420.00_MM)',
+    mediaDevice: 'ISO_A1_(841.00_x_594.00_MM)',
+    autoFitApplied: true,
+    contentBBoxMm: [10, 10, 604, 430],
+    contentCoverage: 0.923,
+  })
+  check('A2: autoFitPaper padding still counts as applied', padded.fields.mediaApplied, true)
+  check('A2: autoFitPaper with padding has no mismatch warning', padded.warnings.length, 0)
+  check('A2: autoFitPaper reports the requested media as the delivered media', padded.fields.media, 'ISO_A2_(594.00_x_420.00_MM)')
+
+  // A drawing bigger than the requested page is delivered on its own (content
+  // sized) page: that is deliberate, not a mismatch warning.
+  const grown = postcheck({
+    pageSizeMm: [700, 500],
+    requestedPageSizeMm: [594, 420],
+    mediaRequested: 'ISO_A2_(594.00_x_420.00_MM)',
+    autoFitApplied: true,
+    contentBBoxMm: [0, 0, 700, 500],
+    contentCoverage: 1,
+  })
+  check('A2: a content-grown autoFit page reports mediaApplied=false', grown.fields.mediaApplied, false)
+  check('A2: a content-grown autoFit page is not flagged as a device mismatch', grown.warnings.some(text => text.includes('PLOT_MEDIA_MISMATCH')), false)
+
+  // N1's "looks normal but missing frame" signal: content below 85% of the page.
+  const shrunk = postcheck({
+    pageSizeMm: [420, 297],
+    requestedPageSizeMm: [420, 297],
+    mediaRequested: 'ISO_A3_(420.00_x_297.00_MM)',
+    contentBBoxMm: [24, 17, 396, 280],
+    contentCoverage: 0.78,
+  })
+  check('A2: content below 85% warns PLOT_CONTENT_SHRUNK', shrunk.warnings.some(text => text.includes('PLOT_CONTENT_SHRUNK')), true)
+  check('A2: the shrink warning names the measured ratio', /78%/.test(shrunk.warnings.find(text => text.includes('PLOT_CONTENT_SHRUNK')) ?? ''), true)
+  const shrunkAutoFit = postcheck({
+    pageSizeMm: [420, 297],
+    requestedPageSizeMm: [420, 297],
+    mediaRequested: 'ISO_A3_(420.00_x_297.00_MM)',
+    autoFitApplied: true,
+    contentBBoxMm: [0, 0, 420, 297],
+    contentCoverage: 1,
+  })
+  check('A2: an intentional autoFit crop is not a shrink warning', shrunkAutoFit.warnings.length, 0)
+
+  // Arguments: A2's overflow controls are optional, typed and bounded.
+  check('A2: autoFitPaper accepts a boolean', __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', autoFitPaper: true }), undefined)
+  checkThrows('A2: a non-boolean autoFitPaper is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', autoFitPaper: 'yes' }), /必须是 true 或 false/)
+  check('A2: marginMm 0-20 is accepted', __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', marginMm: 10 }), undefined)
+  checkThrows('A2: marginMm above 20 is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', marginMm: 21 }), /marginMm/)
+  checkThrows('A2: a negative marginMm is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', marginMm: -1 }), /marginMm/)
+  checkThrows('A2: cad_layout export validates the same controls', () => __test.validateToolArgs('cad_layout', { action: 'export', layout: 'Sheet', path: 'a.pdf', marginMm: 99 }), /marginMm/)
+  check('A2: PLOT_CONTENT_CLIPPED keeps its own code', __test.classifyCadError(new Error('PLOT_CONTENT_CLIPPED: content is 594x420 mm')).code, 'PLOT_CONTENT_CLIPPED')
 }
 
 if (failures > 0) {

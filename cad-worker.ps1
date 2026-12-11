@@ -4267,6 +4267,16 @@ function Op-File($app, $a) {
             $rotationValue = 0
             if ($null -ne $a.rotation) { $rotationValue = ConvertTo-IntStrict -Value $a.rotation -Label 'rotation' }
             if (@(0, 90, 180, 270) -notcontains $rotationValue) { throw ("rotation must be 0, 90, 180 or 270 (got " + $rotationValue + ")") }
+            # A2 overflow controls. autoFitPaper only changes the SHEET (plot one
+            # size up, then the host crops the delivered PDF back to the requested
+            # page); marginMm is the extra white border kept by that crop (same
+            # name and meaning as cad_batch_plot). Both are validated before the
+            # temporary plot copy is opened or the plot engine runs.
+            $autoFitPaper = $false
+            if ($null -ne $a.autoFitPaper) { $autoFitPaper = ConvertTo-BoolStrict -Value $a.autoFitPaper -Label 'autoFitPaper' }
+            $marginMm = 0.0
+            if ($null -ne $a.marginMm) { $marginMm = ConvertTo-NumberStrict -Value $a.marginMm -Label 'marginMm' }
+            if ($marginMm -lt 0 -or $marginMm -gt 20) { throw ('[INVALID_ARGUMENT] marginMm must be between 0 and 20 millimetres (got ' + $marginMm + ').') }
             $dir = [System.IO.Path]::GetDirectoryName($path)
             if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
             # The plot is written to a unique temporary name and then copied to the
@@ -4451,6 +4461,82 @@ function Op-File($app, $a) {
                 $offsetArg = ''
                 if (-not $isPaperLayout -and $centerValue) { $offsetArg = '_C' }
 
+                # --- A2 plot-overflow preflight -------------------------------
+                # A 1:N -PLOT bigger than the device printable area is clipped
+                # SILENTLY (the page keeps the nominal media size), which is N1.
+                # Predict it here. Default: hard PLOT_CONTENT_CLIPPED. Escape
+                # hatches: autoFitPaper:true (plot one sheet up; the host crops
+                # the delivered PDF back) and DSH_AUTO_CAD_PLOT_OVERFLOW=warn
+                # (plot the clipped page with a warning).
+                $preflight = $null
+                $autoFitInfo = $null
+                $plotMediaName = $usedMedia
+                $orientationMode = 'landscape'
+                if ($orientationValue -eq '_P') { $orientationMode = 'portrait' }
+                if ($isPaperLayout) {
+                    $preflight = New-PlotPreflight -ExtentsWidth $null -ExtentsHeight $null -ScaleText $scaleText -MediaName $usedMedia -Device $configName -Orientation $orientationMode -PaperLayout
+                } else {
+                    # Extents are read only when the preflight can actually apply
+                    # (explicit ratio + measured device + parseable media): the
+                    # default export uses `fit`, which never clips, and reading
+                    # them needs a temporary layout switch (EXTMIN is per space).
+                    $preflight = New-PlotPreflight -ExtentsWidth $null -ExtentsHeight $null -ScaleText $scaleText -MediaName $usedMedia -Device $configName -Orientation $orientationMode
+                    if ($preflight.status -eq 'skipped' -and $preflight.reason -eq 'no-extents') {
+                        $extents = $null
+                        try { $extents = Get-ModelSpaceExtents -Document $doc } catch { $extents = $null }
+                        if ($null -ne $extents) {
+                            $preflight = New-PlotPreflight -ExtentsWidth ([double]$extents.widthMm) -ExtentsHeight ([double]$extents.heightMm) -ScaleText $scaleText -MediaName $usedMedia -Device $configName -Orientation $orientationMode
+                        }
+                    }
+                    if ($preflight.status -eq 'overflow') {
+                        $contentText = ([string][math]::Round([double]$preflight.contentMm[0], 1)) + 'x' + ([string][math]::Round([double]$preflight.contentMm[1], 1)) + ' mm'
+                        $printableText = ([string][math]::Round([double]$preflight.printableMm[0], 1)) + 'x' + ([string][math]::Round([double]$preflight.printableMm[1], 1)) + ' mm'
+                        $detail = 'the 1:N plot is ' + $contentText + ' (content at scale ' + $scaleText + ') but the printable area of ' + [string]$usedMedia + ' on ' + $configName + ' is only ' + $printableText
+                        $overflowWarn = ([string]$env:DSH_AUTO_CAD_PLOT_OVERFLOW).Trim().ToLowerInvariant() -eq 'warn'
+                        $fit = $null
+                        $requestedPage = $null
+                        if ($autoFitPaper) {
+                            $requestedPage = Convert-MediaNameToSizeMm -MediaName $usedMedia
+                            $family = 'landscape'
+                            if ($null -ne $requestedPage -and [double]$requestedPage[1] -gt [double]$requestedPage[0]) { $family = 'portrait' }
+                            $fit = Select-PlotFitMedia -ContentWidthMm ([double]$preflight.contentMm[0]) -ContentHeightMm ([double]$preflight.contentMm[1]) -Family $family -Device $configName
+                        }
+                        if ($null -ne $fit) {
+                            if (-not $centerValue) {
+                                throw '[INVALID_ARGUMENT] autoFitPaper requires center:true: the host crops the plotted page around its centre, so an off-centre plot cannot be cropped safely. Remove center:false or use autoFitPaper:false.'
+                            }
+                            # The delivered page is at least the requested page; when the
+                            # content is bigger than the requested media (a drawing that
+                            # simply does not fit that paper) it grows to the content size
+                            # so nothing is lost.
+                            $cropWidth = [double]$preflight.contentMm[0]
+                            $cropHeight = [double]$preflight.contentMm[1]
+                            if ([double]$requestedPage[0] -gt $cropWidth) { $cropWidth = [double]$requestedPage[0] }
+                            if ([double]$requestedPage[1] -gt $cropHeight) { $cropHeight = [double]$requestedPage[1] }
+                            $plotMediaName = [string]$fit.media
+                            $paperSize = $plotMediaName
+                            $autoFitInfo = [ordered]@{
+                                applied            = $true
+                                requestedMedia     = [string]$usedMedia
+                                plotMedia          = $plotMediaName
+                                requestedPageSizeMm = @([math]::Round([double]$requestedPage[0], 3), [math]::Round([double]$requestedPage[1], 3))
+                                plotPageSizeMm     = @([double]$fit.widthMm, [double]$fit.heightMm)
+                                cropTargetMm       = @([math]::Round($cropWidth, 3), [math]::Round($cropHeight, 3))
+                                marginMm           = [double]$marginMm
+                            }
+                            $preflight['status'] = 'auto-fit'
+                            $preflight['autoFitMedia'] = $plotMediaName
+                        } elseif ($autoFitPaper) {
+                            throw ('PLOT_CONTENT_CLIPPED: ' + $detail + '; no standard A-series sheet on this device is large enough (AutoCAD does not scale a 1:N plot), so autoFitPaper cannot keep the content complete. Use a smaller scale (scale:"fit" or e.g. "1:2"), pass a bigger paperSize/plotConfig, or export with autoFitPaper:false and accept a clipped page.')
+                        } elseif ($overflowWarn) {
+                            $preflight['status'] = 'overflow-warned'
+                            Warn ('PLOT_CONTENT_CLIPPED: ' + $detail + '; the plot will be clipped at the printable border while the page keeps the nominal media size (allowed by DSH_AUTO_CAD_PLOT_OVERFLOW=warn).')
+                        } else {
+                            throw ('PLOT_CONTENT_CLIPPED: ' + $detail + '. Use autoFitPaper:true (plot one sheet up and crop back to the requested page), a bigger paperSize, a smaller plot scale (e.g. "fit" or "1:2"), or DSH_AUTO_CAD_PLOT_OVERFLOW=warn to plot the clipped page anyway.')
+                        }
+                    }
+                }
+
                 $savedBefore = $true
                 try { $savedBefore = [bool](Com { $doc.Saved }).Value } catch { }
 
@@ -4573,6 +4659,8 @@ function Op-File($app, $a) {
                         }
                     }
                 }
+                $requestedPageSizeMm = Convert-MediaNameToSizeMm -MediaName $usedMedia
+                $plotPageSizeMm = Convert-MediaNameToSizeMm -MediaName $plotMediaName
                 $result = [ordered]@{
                     action          = 'export_pdf'
                     path            = $path
@@ -4581,7 +4669,17 @@ function Op-File($app, $a) {
                     validPdf        = $true
                     layout          = $layoutNative
                     plotConfig      = $configName
-                    media           = $usedMedia
+                    # A2/X5: `media` is the media the device was actually asked
+                    # for (the bigger sheet when autoFitPaper changed it), and
+                    # `mediaRequested` keeps the caller's request. The host
+                    # replaces `media` with the value read back from the final
+                    # PDF page.
+                    media           = $plotMediaName
+                    mediaRequested  = $usedMedia
+                    requestedPageSizeMm = $requestedPageSizeMm
+                    plotPageSizeMm  = $plotPageSizeMm
+                    preflight       = $preflight
+                    autoFitPaper    = $autoFitInfo
                     standardScale   = $standardScale
                     scale           = $scaleText
                     rotation        = $rotationValue
@@ -6380,6 +6478,47 @@ function Get-DocumentExtents {
     throw 'the drawing has no usable extents (it may be empty); batch plot needs model-space geometry'
 }
 
+# The A2 preflight needs the MODEL-space extents even when a paper layout is
+# currently active: EXTMIN/EXTMAX are per active space (verified on AutoCAD 2026:
+# with a paper layout active they report the paper-space extents, after
+# activating Model they report the model-space ones). The layout is switched for
+# the read and the previous layout/space is restored afterwards - the caller
+# usually runs this on the temporary plot copy, but it is safe on the user's
+# drawing too.
+function Get-ModelSpaceExtents {
+    param($Document)
+    $previousLayout = $null
+    $previousSpace = $null
+    try { $previousLayout = (Com { $Document.ActiveLayout }).Value } catch { $previousLayout = $null }
+    try { $previousSpace = [bool](Com { $Document.MSpace }).Value } catch { $previousSpace = $null }
+    $modelLayout = $null
+    try { $modelLayout = (Com { $Document.Layouts.Item('Model') }).Value } catch { $modelLayout = $null }
+    $switched = $false
+    if ($null -ne $modelLayout) {
+        try {
+            $null = Com { $Document.ActiveLayout = $modelLayout }
+            $null = Wait-ModelSpace -Document $Document -TimeoutMs 5000
+            $switched = $true
+        } catch { $switched = $false }
+    }
+    try {
+        return Get-DocumentExtents -Document $Document
+    } finally {
+        if ($switched) {
+            if ($null -ne $previousLayout) {
+                try { $null = Com { $Document.ActiveLayout = $previousLayout } } catch { }
+            }
+            # Setting MSpace to the value it already has throws "invalid mode" on
+            # this build, so only touch it when the space really differs.
+            $currentSpace = $null
+            try { $currentSpace = [bool](Com { $Document.MSpace }).Value } catch { $currentSpace = $null }
+            if ($null -ne $previousSpace -and $null -ne $currentSpace -and $currentSpace -ne $previousSpace) {
+                try { $null = Com { $Document.MSpace = $previousSpace } } catch { }
+            }
+        }
+    }
+}
+
 # The ISO sheet table is shared by batch plotting (which detects the sheet from
 # the extents) and by the plot style op (which sets an explicit A0-A4 paper).
 # INSUNITS describes what one drawing unit means; EXTMIN/EXTMAX are drawing
@@ -6473,6 +6612,211 @@ function Get-PlotMediaPlan {
         }
     }
     return [ordered]@{ Media = ''; Detected = $detected; PlotSheet = $null; TooLarge = $true; TooLargeDetail = '' }
+}
+
+# ------------------------------------------------- plot overflow preflight (A2)
+# -PLOT does NOT warn when a 1:N plot is bigger than the device printable area:
+# the PDF page keeps the nominal media size, the plot is silently clipped at the
+# printable border, and the lost border is invisible in a thumbnail (N1). These
+# helpers predict that before the -PLOT command runs. They are pure (no COM) so
+# the whole matrix is unit-testable offline.
+#
+# The margins below were measured on AutoCAD 2026 R25.1 (25.1s, Simplified
+# Chinese) on 2026-12-11 by plotting a solid fill covering the whole sheet with
+# DWG To PDF.pc3 and reading the visible content box back from the PDF:
+#   A2 landscape 594x420 -> 584x386 mm
+#   A3 landscape 420x297 -> 410x263 mm
+#   A3 portrait  297x420 -> 287x386 mm
+# i.e. 5 mm on each side of the paper X axis and 17 mm on each side of the Y
+# axis, for every media. Other plot devices were not measured, so the preflight
+# is SKIPPED for them (a guessed margin would reject valid plots).
+function Get-PlotDeviceMarginsTable {
+    # Kept as a function (not a script variable) so the offline test harness can
+    # copy the pure helpers out of this file without the script scope.
+    return @{
+        'dwg to pdf.pc3' = @(5.0, 17.0)
+    }
+}
+
+function Get-PlotPreflightToleranceMm {
+    return 0.5
+}
+
+function Get-PlotDeviceMarginMm {
+    param([string]$Device)
+    $name = ([string]$Device).Trim()
+    if (-not $name) { return $null }
+    $leaf = $name
+    try { $leaf = [System.IO.Path]::GetFileName($name) } catch { }
+    $key = $leaf.ToLowerInvariant()
+    $table = Get-PlotDeviceMarginsTable
+    if ($table.ContainsKey($key)) {
+        $pair = $table[$key]
+        return [ordered]@{ xMm = [double]$pair[0]; yMm = [double]$pair[1]; device = $leaf; source = 'measured' }
+    }
+    return $null
+}
+
+# Media name -> physical size in mm. Handles the metric names DWG To PDF uses
+# ("ISO_A2_(594.00_x_420.00_MM)") and inch-based names, but returns $null for
+# pixel/device-defined media (there is no physical size to compare against).
+# This is deliberately separate from Convert-MediaNameToSize, which drives the
+# batch-plot sheet choice and only knows MM (changing that one would change the
+# batch matrix; this one is only read by the preflight).
+function Convert-MediaNameToSizeMm {
+    param([string]$MediaName)
+    $name = ([string]$MediaName).Trim()
+    if (-not $name) { return $null }
+    $match = [regex]::Match($name, '\(([0-9]+(?:\.[0-9]+)?)_x_([0-9]+(?:\.[0-9]+)?)_(MM|Inches)\)')
+    if (-not $match.Success) { return $null }
+    $factor = 1.0
+    if ($match.Groups[3].Value.ToLowerInvariant() -eq 'inches') { $factor = 25.4 }
+    $width = [double]$match.Groups[1].Value * $factor
+    $height = [double]$match.Groups[2].Value * $factor
+    if ($width -le 0 -or $height -le 0) { return $null }
+    return @([math]::Round($width, 3), [math]::Round($height, 3))
+}
+
+# Will a 1:N plot of the model-space extents be clipped by the printable area?
+# Extents are drawing units; a 1:N -PLOT answer maps N drawing units to 1 paper
+# millimetre, so the paper size needed is extents * (a/b) for the answer "a:b".
+# `Orientation` is the page orientation the answers ask for ('landscape' or
+# 'portrait'); a portrait page rotates the content by 90 degrees, which swaps
+# the content width/height on the page.
+#
+# Returns an ordered map with status fits|overflow|skipped. It never throws for
+# the "cannot know" cases (fit scale, paper layout, unknown device/media) - the
+# caller decides what a skip means.
+function New-PlotPreflight {
+    param(
+        $ExtentsWidth,
+        $ExtentsHeight,
+        [string]$ScaleText,
+        [string]$MediaName,
+        [string]$Device,
+        [string]$Orientation,
+        [switch]$PaperLayout
+    )
+    $result = [ordered]@{
+        status      = 'skipped'
+        reason      = ''
+        scale       = [string]$ScaleText
+        device      = [string]$Device
+        media       = [string]$MediaName
+        extentsMm   = $null
+        contentMm   = $null
+        mediaMm     = $null
+        printableMm = $null
+        marginsMm   = $null
+        overflowMm  = $null
+    }
+    if ($PaperLayout) { $result.reason = 'paper-layout'; return $result }
+    if ($null -eq $ExtentsWidth -or $null -eq $ExtentsHeight) { $result.reason = 'no-extents'; return $result }
+    $scale = ([string]$ScaleText).Trim().ToLowerInvariant()
+    if (-not $scale -or $scale -eq 'fit') { $result.reason = 'fit-scale'; return $result }
+    $ratio = [regex]::Match($scale, '^([0-9]+(?:\.[0-9]+)?):([0-9]+(?:\.[0-9]+)?)$')
+    if (-not $ratio.Success) { $result.reason = 'unparsable-scale'; return $result }
+    $numerator = [double]$ratio.Groups[1].Value
+    $denominator = [double]$ratio.Groups[2].Value
+    if ($numerator -le 0 -or $denominator -le 0) { $result.reason = 'unparsable-scale'; return $result }
+    $margins = Get-PlotDeviceMarginMm -Device $Device
+    if ($null -eq $margins) { $result.reason = 'unknown-device'; return $result }
+    $media = Convert-MediaNameToSizeMm -MediaName $MediaName
+    if ($null -eq $media -or $media.Count -lt 2) { $result.reason = 'unparsable-media'; return $result }
+    $printableWidth = [double]$media[0] - 2.0 * [double]$margins.xMm
+    $printableHeight = [double]$media[1] - 2.0 * [double]$margins.yMm
+    if ($printableWidth -le 0 -or $printableHeight -le 0) { $result.reason = 'media-smaller-than-margins'; return $result }
+    $factor = $numerator / $denominator
+    $contentWidth = [double]$ExtentsWidth * $factor
+    $contentHeight = [double]$ExtentsHeight * $factor
+    if (([string]$Orientation).Trim().ToLowerInvariant() -eq 'portrait') {
+        $swap = $contentWidth
+        $contentWidth = $contentHeight
+        $contentHeight = $swap
+    }
+    $result.extentsMm = @([math]::Round([double]$ExtentsWidth, 3), [math]::Round([double]$ExtentsHeight, 3))
+    $result.contentMm = @([math]::Round($contentWidth, 3), [math]::Round($contentHeight, 3))
+    $result.mediaMm = @([double]$media[0], [double]$media[1])
+    $result.printableMm = @([math]::Round($printableWidth, 3), [math]::Round($printableHeight, 3))
+    $result.marginsMm = @([double]$margins.xMm, [double]$margins.yMm)
+    $tolerance = [double](Get-PlotPreflightToleranceMm)
+    $overflowWidth = [math]::Max(0.0, $contentWidth - $printableWidth)
+    $overflowHeight = [math]::Max(0.0, $contentHeight - $printableHeight)
+    if ($overflowWidth -le $tolerance -and $overflowHeight -le $tolerance) {
+        $result.status = 'fits'
+    } else {
+        $result.status = 'overflow'
+        $result.overflowMm = @([math]::Round($overflowWidth, 3), [math]::Round($overflowHeight, 3))
+    }
+    return $result
+}
+
+# Sheets that the A2 autoFitPaper may propose, verified against the actual
+# DWG To PDF.pc3 media list of AutoCAD 2026 (25.1s) on 2026-12-11:
+#   ISO A4/A3/A2/A1 exist in BOTH orientations,
+#   ISO A0 exists ONLY as 841x1189 mm - there is no "ISO_A0_(1189.00_x_841.00_MM)"
+#   on this device (a plot answered with that name writes no PDF at all, which is
+#   how the missing landscape A0 was found while testing the A2 auto-fit path).
+# `Get-PlotMediaNames` keeps its historical A0 landscape entry for the other
+# callers (they have their own limitations); the preflight only proposes names
+# from this measured list so it cannot steer a plot into a non-existent media.
+# A0 portrait is offered for the portrait family only.
+function Get-PlotFitMediaTable {
+    return [ordered]@{
+        landscape = @(
+            [ordered]@{ sheet = 'A4'; media = 'ISO_A4_(297.00_x_210.00_MM)' },
+            [ordered]@{ sheet = 'A3'; media = 'ISO_A3_(420.00_x_297.00_MM)' },
+            [ordered]@{ sheet = 'A2'; media = 'ISO_A2_(594.00_x_420.00_MM)' },
+            [ordered]@{ sheet = 'A1'; media = 'ISO_A1_(841.00_x_594.00_MM)' }
+        )
+        portrait = @(
+            [ordered]@{ sheet = 'A4'; media = 'ISO_A4_(210.00_x_297.00_MM)' },
+            [ordered]@{ sheet = 'A3'; media = 'ISO_A3_(297.00_x_420.00_MM)' },
+            [ordered]@{ sheet = 'A2'; media = 'ISO_A2_(420.00_x_594.00_MM)' },
+            [ordered]@{ sheet = 'A1'; media = 'ISO_A1_(594.00_x_841.00_MM)' },
+            [ordered]@{ sheet = 'A0'; media = 'ISO_A0_(841.00_x_1189.00_MM)' }
+        )
+    }
+}
+
+# Pick the smallest standard A-series sheet of the same orientation family whose
+# printable area can hold the already-oriented content. $null when no measured
+# sheet is large enough (the caller then reports PLOT_CONTENT_CLIPPED instead of
+# silently scaling the plot, because -PLOT would not scale it either).
+function Select-PlotFitMedia {
+    param([double]$ContentWidthMm, [double]$ContentHeightMm, [string]$Family, [string]$Device)
+    $margins = Get-PlotDeviceMarginMm -Device $Device
+    if ($null -eq $margins) { return $null }
+    $familyKey = 'landscape'
+    if (([string]$Family).Trim().ToLowerInvariant() -eq 'portrait') { $familyKey = 'portrait' }
+    $table = (Get-PlotFitMediaTable)[$familyKey]
+    $candidates = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @($table)) {
+        $mediaName = [string]$entry.media
+        $size = Convert-MediaNameToSizeMm -MediaName $mediaName
+        if ($null -eq $size) { continue }
+        $candidates.Add([ordered]@{
+            sheet              = [string]$entry.sheet
+            media              = $mediaName
+            widthMm            = [double]$size[0]
+            heightMm           = [double]$size[1]
+            printableWidthMm   = [double]$size[0] - 2.0 * [double]$margins.xMm
+            printableHeightMm  = [double]$size[1] - 2.0 * [double]$margins.yMm
+        })
+    }
+    $ordered = @($candidates | Sort-Object -Property @{ Expression = { [double]$_.widthMm * [double]$_.heightMm } })
+    foreach ($candidate in $ordered) {
+        if ($ContentWidthMm -le $candidate.printableWidthMm + (Get-PlotPreflightToleranceMm) -and $ContentHeightMm -le $candidate.printableHeightMm + (Get-PlotPreflightToleranceMm)) {
+            return [ordered]@{
+                media       = [string]$candidate.media
+                sheet       = [string]$candidate.sheet
+                widthMm     = [math]::Round([double]$candidate.widthMm, 3)
+                heightMm    = [math]::Round([double]$candidate.heightMm, 3)
+                printableMm = @([math]::Round([double]$candidate.printableWidthMm, 3), [math]::Round([double]$candidate.printableHeightMm, 3))
+            }
+        }
+    }
+    return $null
 }
 
 function Get-SafeFileBase([string]$Name) {

@@ -51,12 +51,14 @@ const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ??
 // v0.45.0 A1 added seven plotting parameters (plotWithLineweights /
 // plotWithPlotStyles / plotStyle on export_pdf and cad_batch_plot, plus
 // plotWithLineweights on cad_preview): the measured tool face went 31,982 →
-// 32,599 chars. The schema part cannot shrink without dropping the parameters
-// (they are how the layout-following answers are overridden), so the whole-face
-// budget moves to 33,000 for now; v0.52 (P5 描述瘦身, measure-cost.mjs in CI)
-// brings the face back down and this ceiling gets tightened again. Descriptions
-// alone keep their stricter 6,000 ceiling below.
-check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33000, true)
+// 32,599 chars. A2 added four more (autoFitPaper / marginMm on export_pdf and
+// cad_layout export): 32,599 → 33,157. The schema part cannot shrink without
+// dropping the parameters (they are how the layout-following answers and the
+// overflow escapes are controlled), so the whole-face budget moves to 33,500
+// for now; v0.52 (P5 描述瘦身, measure-cost.mjs in CI) brings the face back
+// down and this ceiling gets tightened again. Descriptions alone keep their
+// stricter 6,000 ceiling below.
+check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33500, true)
 check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
 
 // ------------------------------------------------------------- docs layout
@@ -1772,6 +1774,54 @@ const a1Verification = existsSync(a1VerificationPath) ? readFileSync(a1Verificat
 checkTrue('the A1 record states the measured line widths', a1Verification.includes('0.508') && a1Verification.includes('0.254') && a1Verification.includes('0.169'))
 checkTrue('the A1 record explains the refuted prompt-count assumption', a1Verification.includes('被推翻的假设'))
 checkTrue('the A1 record names the three prompt-sequence sizes', a1Verification.includes('17') && a1Verification.includes('19') && a1Verification.includes('16'))
+
+// ------------------------------------------------- A2: plot read-back + preflight
+// The preflight lives in the worker (pure helpers) and the crop/read-back on the
+// host; both halves plus the docs/tests must stay wired.
+checkTrue('the worker has the overflow preflight', workerText.includes('function New-PlotPreflight'))
+checkTrue('the worker reports PLOT_CONTENT_CLIPPED', workerText.includes("throw ('PLOT_CONTENT_CLIPPED: '"))
+checkTrue('the worker documents the DSH_AUTO_CAD_PLOT_OVERFLOW rollback', workerText.includes('DSH_AUTO_CAD_PLOT_OVERFLOW'))
+checkTrue('the worker selects a bigger sheet for autoFitPaper', workerText.includes('function Select-PlotFitMedia') && workerText.includes('autoFitInfo'))
+checkTrue('the worker export_pdf result carries the read-back inputs',
+  workerText.includes('requestedPageSizeMm = $requestedPageSizeMm') && workerText.includes('preflight       = $preflight'))
+checkTrue('the host analyses the delivered PDF', source.includes("import { analyzePdfContent,"))
+checkTrue('the host has the A2 postcheck builder', source.includes('function buildPlotPostcheck'))
+checkTrue('the host crops autoFitPaper pages back', source.includes('function finalizeExportPdfResult') && source.includes('cropPdf(buffer, { widthMm: target[0], heightMm: target[1], marginMm })'))
+checkTrue('every export_pdf result is read back (one callCad hook)', source.includes("if (op === 'file' && String(args?.action ?? '').toLowerCase() === 'export_pdf')"))
+checkTrue('the host maps PLOT_CONTENT_CLIPPED to its own code', source.includes("['PLOT_CONTENT_CLIPPED',"))
+checkTrue('the host warns PLOT_MEDIA_MISMATCH', source.includes('PLOT_MEDIA_MISMATCH'))
+checkTrue('the host warns PLOT_CONTENT_SHRUNK below 85%', source.includes('PLOT_CONTENT_SHRUNK') && source.includes('PLOT_CONTENT_COVERAGE_MIN = 0.85'))
+checkTrue('the host warns PLOT_VERIFY_FAILED when the PDF cannot be read', source.includes('PLOT_VERIFY_FAILED'))
+checkTrue('cad_file advertises autoFitPaper and marginMm', /autoFitPaper: \{\s*type: 'boolean'/.test(source) && /marginMm: \{\s*type: 'number'/.test(source))
+checkTrue('cad_layout export forwards the overflow controls', source.includes('...(typeof args.autoFitPaper === \'boolean\' ? { autoFitPaper: args.autoFitPaper } : {})'))
+checkTrue('the host rejects autoFitPaper with center:false', workerText.includes('autoFitPaper requires center:true'))
+checkTrue('the measured printable-area margins are pinned in the worker', /'dwg to pdf\.pc3' = @\(5\.0, 17\.0\)/.test(workerText))
+// EXTMIN/EXTMAX are per active space: the preflight must switch to Model for the
+// read, or a paper layout that happens to be active disables the preflight.
+checkTrue('the preflight reads the model-space extents', workerText.includes('function Get-ModelSpaceExtents') && workerText.includes('$extents = Get-ModelSpaceExtents -Document $doc'))
+checkTrue('the fit-media table never proposes the non-existent landscape ISO A0',
+  (() => {
+    const table = /function Get-PlotFitMediaTable \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+    const landscape = /landscape = @\(([\s\S]*?)\)\s*\n\s*portrait/.exec(table)?.[1] ?? ''
+    return landscape.length > 0 && !/A0/.test(landscape) && /ISO_A0_\(841\.00_x_1189\.00_MM\)/.test(table)
+  })())
+checkTrue('the A2 overflow suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-plot-overflow.mjs'))
+checkTrue('guide documents autoFitPaper and the clipped error', guideText.includes('autoFitPaper') && guideText.includes('PLOT_CONTENT_CLIPPED'))
+checkTrue('guide documents the measured margins and the read-back fields',
+  guideText.includes('5 mm') && guideText.includes('17 mm') && guideText.includes('mediaApplied') && guideText.includes('contentBBoxMm'))
+checkTrue('guide documents the overflow rollback switch', guideText.includes('DSH_AUTO_CAD_PLOT_OVERFLOW=warn'))
+checkTrue('limits documents the preflight applicability', limitsText.includes('A2 预检的适用面') && limitsText.includes('A2 回读是近似值'))
+checkTrue('limits documents the shrink warning threshold', limitsText.includes('PLOT_CONTENT_SHRUNK') && limitsText.includes('85%'))
+checkTrue('limits documents the measured printable-area rule', limitsText.includes('584×386') && limitsText.includes('410×263'))
+checkTrue('CHANGELOG has the A2 section', changelogText.includes('A2 出图前预检') || changelogText.includes('A2 根因'))
+checkTrue('CHANGELOG records the autoFitPaper contract', changelogText.includes('autoFitPaper') && changelogText.includes('PLOT_MEDIA_MISMATCH') && changelogText.includes('PLOT_CONTENT_SHRUNK'))
+checkTrue('CHANGELOG marks the A2 default change in bold', /\*\*1:1 出图内容超出可打印区现在会失败\*\*/.test(changelogText))
+const a2VerificationPath = path.join(root, 'docs', 'verification', 'a2-plot-overflow.md')
+checkTrue('the A2 real-machine record is tracked with the package', existsSync(a2VerificationPath))
+const a2Verification = existsSync(a2VerificationPath) ? readFileSync(a2VerificationPath, 'utf8') : ''
+checkTrue('the A2 record states the baseline and the fixed content coverage', a2Verification.includes('87') && a2Verification.includes('99.9'))
+checkTrue('the A2 record documents the refuted 0.12 assumption', a2Verification.includes('0.12') && a2Verification.includes('600 dpi'))
+checkTrue('the A2 record documents the impossible x=-2000 auto-fit case', a2Verification.includes('2594') && a2Verification.includes('不静默改比例'))
 
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.

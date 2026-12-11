@@ -124,7 +124,26 @@
 - 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，以及 v0.45.0 新增的**实际生效值** `plotWithLineweights / plotWithPlotStyles / styleSheet` 与 `plotAnswersVersion:2`（`styleSheet` 为空表示无样式表）。
 - 出图是同步的：脚本等 PDF 写完（大小稳定）再返回；命令若停在提示符（纸张名或设备不对），会检查 `CMDACTIVE`、按 Esc 清场，并报出停在哪个提示。
 - **交付的是副本**：`-PLOT` 先把 PDF 写到 `%TEMP%\dsh-cad-plot-<id>.pdf`，校验后再复制到你指定的路径。交付文件是全新副本、不带系统 PDF 阅读器的句柄，所以**同一路径可以反复导出覆盖**；出图用的临时文件可能被阅读器短暂占用，插件每次导出会顺带清理 10 分钟前的同类临时文件。
-- **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox（`cad_batch_plot` 已自动这样做）。
+- **打印边距与 1:1 预检**（v0.45.0，A2）：`DWG To PDF.pc3` 每个图幅固定吃掉可打印区——实测 X 轴左右各 **5 mm**、Y 轴上下各 **17 mm**（A3 横向 420×297 → 410×263；A2 594×420 → 584×386；纵向同理，如 A3 纵向 297×420 → 287×386）。所以 A2 图框按 1:1 打到 A2 会裁掉外边框，旧版静默交付。现在 `export_pdf` 在出图**前**按 `scale` 把模型范围换算成成品尺寸，与目标图幅的可打印区比较：
+  - 放得下 → 直接出图（结果 `preflight.status:"fits"`）；
+  - 放不下 → **默认硬报 `PLOT_CONTENT_CLIPPED`**，错误里给内容尺寸、可打印区与三条出路（换大图幅 / `autoFitPaper` / 改小比例）；
+  - `autoFitPaper:true` → 自动挑**能容纳内容的最小标准 A 系列图幅**（如 A2 图框打 A1）按原比例出图，再由宿主居中**裁回请求页面**；`marginMm`（0–20）可额外留白边。连 A0 可打印区都放不下（例如越界图元让内容变成 2594 mm）会明确报错并建议改小比例——**不会静默改比例**；`autoFitPaper` 与 `center:false` 冲突在参数层即被拒；
+  - `DSH_AUTO_CAD_PLOT_OVERFLOW=warn` 可恢复旧行为：照出裁切页并带 warning（保留一版）。
+  预检只对「模型空间 + `plotArea:"extents"` + 显式 `scale`（非 `fit`）+ `DWG To PDF.pc3` + 能解析物理尺寸的 media（MM/Inches）」生效；其它设备/自定义图幅/`fit`/`display`/`limits`/布局出图一律跳过（`preflight.status:"skipped"` + `reason`，不猜）。
+- **成品页回读**（v0.45.0，A2）：每次出图后用纯 JS 分析器回读交付的 PDF，返回 `pageSizeMm`、`requestedPageSizeMm`、`mediaApplied`、`contentBBoxMm`（页内坐标，mm）、`contentCoverage`；`media` 现在是**设备实际值**（请求命中时是规范 media 名；设备换页时是实际页面尺寸，如 `420x297 mm`），请求值保留在 `mediaRequested`。页面与请求不一致 → warning `PLOT_MEDIA_MISMATCH`；内容 bbox 面积不足页面 85% 且未主动裁切 → warning `PLOT_CONTENT_SHRUNK`（「看起来正常但缺图框」的可检测信号）；回读失败只 warning `PLOT_VERIFY_FAILED`，不影响已落盘的 PDF。`cad_layout {action:"export"}` 支持同样的 `autoFitPaper` / `marginMm` 并共用这套校验。
+- **常见迁移示例**（v0.45.0 起 1:1/1:N 越界默认报错）：
+
+  ```text
+  # A2 图框 1:1 出 A2：旧版静默裁 10/34mm，现在默认报 PLOT_CONTENT_CLIPPED
+  cad_file {action:"export_pdf", path:"A2图.pdf", paperSize:"ISO_A2_(594.00_x_420.00_MM)", scale:"1:1", autoFitPaper:true}
+  # 输出：打 A1 → 居中裁回 594×420，页面 594×420、内容完整（marginMm 可留 0–20mm 白边）
+
+  # 只想先看效果 / 接受缩放：用 fit（默认比例），只会得到 PLOT_CONTENT_SHRUNK 告警
+  cad_file {action:"export_pdf", path:"预览.pdf", paperSize:"ISO_A2_(594.00_x_420.00_MM)"}
+
+  # 明确接受裁切页（旧行为）：设环境变量
+  # DSH_AUTO_CAD_PLOT_OVERFLOW=warn
+  ```
 
 ## 批量出图与合并（`cad_batch_plot`）
 
@@ -239,7 +258,7 @@ cad_layout {action:"export", layout:"装配图-A3", path:"装配图-A3.pdf"}
 
 - `create`：新建布局，自动设 `DWG To PDF.pc3`、A0–A4 图纸尺寸、`PaperUnits=mm`、布局打印类型，并把新布局设为当前。
 - `viewport`：默认在可打印区（距纸边 `margin=10mm`）建一个矩形视口，目标点为模型范围中心，按 `scale=1:2` 设置视口比例并锁定。可用 `bounds=[x0,y0,x1,y1]` 指定图纸范围，或用 `viewCenter=[x,y]` 指定模型目标点。默认会先清掉布局里已有的视口（`clear=false` 可保留）。
-- `export`：从指定布局按 1:1 出 PDF。统一同步打印，不会留下后台作业与后续预览冲突，结果里的 `layout`/`media` 可核对。
+- `export`：从指定布局按 1:1 出 PDF。统一同步打印，不会留下后台作业与后续预览冲突，结果里的 `layout`/`media` 可核对；超出可打印区时报 `PLOT_CONTENT_CLIPPED`（`autoFitPaper` / `marginMm` 与 `cad_file export_pdf` 同名同义），成品页回读字段（`pageSizeMm`/`mediaApplied`/`contentBBoxMm` 等）与 `cad_file export_pdf` 一致。
 
 > 预览 `cad_preview` 仍只支持模型空间；布局请用 `export`。视口的自动居中/比例已按模型范围计算，若你的图不在原点或希望留特定边距，用 `viewCenter`/`bounds` 微调；也可以在 AutoCAD 的布局里直接拖动视口。
 
@@ -255,7 +274,7 @@ cad_frame {paper:"A3", scale:"1:2", fields:{title:"减速器装配图", drawingN
 - 边距：默认装订边左 25mm；A0/A1 其他边 10mm，A2–A4 其他边 5mm；可用 `marginLeft` 等覆盖。
 - 图框线放在 `FRAME` 层、文字放在 `TEXT` 层；只新增图元，不清理已有内容，所以建议在空白图纸或副本上先试。
 - 标题栏字段：`title`、`drawingNo`、`designer`、`date`、`scaleText`、`reviewer`、`material`、`school`、`sheetCount`；`date` 默认当天，`scaleText` 默认跟随 `scale`。
-- 例如 A3 + 1:2 会在模型空间画 840×594 的框，打印在 A3 上正好是标准图幅。
+- 例如 A3 + 1:2 会在模型空间画 840×594 的框，打印在 A3 上正好是标准图幅——但 `DWG To PDF` 的 A3 可打印区只有 410×263 mm，直接按 `scale:"1:2"` 出 A3 会被裁掉外边框（v0.45.0 起 `export_pdf` 会先报 `PLOT_CONTENT_CLIPPED`，不再静默裁切）。要完整图框请用 `export_pdf {paperSize:"ISO_A3_(420.00_x_297.00_MM)", scale:"1:2", autoFitPaper:true}`（打 A2 再裁回 A3），或把图框改成 1:1 + `autoFitPaper`。
 
 ## DWG 版本降级与 DXF 检查（`cad_file`）
 

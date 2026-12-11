@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { analyzePdfContent, cropPdf } from '../pdf-tools.js'
 
 if (process.env.DSH_AUTO_CAD_IT !== '1') {
   console.log('SKIP - set DSH_AUTO_CAD_IT=1 to run the AutoCAD worker integration test')
@@ -1196,8 +1197,15 @@ async function main() {
     action: 'export_pdf',
     path: pdfPath,
     layout: 'Model',
-    paperSize: 'ISO_A3_(420.00_x_297.00_MM)',
-    scale: '1:1',
+    // A2: this long-lived test drawing has grown to >1000x2000 mm (entities from
+    // every earlier step accumulate), so no A-series sheet can hold it at a fixed
+    // 1:N ratio; `fit` keeps this step testing the command-line plot pipeline
+    // itself. A1 (not A0) is used: this device has only a PORTRAIT ISO A0, and the
+    // A2 preflight deliberately never proposes the historical landscape A0 name.
+    // The 1:1 preflight / autoFitPaper / A3 regression matrix lives in the
+    // dedicated A2 block below with its own small drawings.
+    paperSize: 'ISO_A1_(841.00_x_594.00_MM)',
+    scale: 'fit',
     plotArea: 'extents',
   }, 240000)
   assert(existsSync(pdfPath), 'export_pdf did not create the PDF')
@@ -1212,8 +1220,8 @@ async function main() {
     action: 'export_pdf',
     path: pdfPath,
     layout: 'Model',
-    paperSize: 'ISO_A3_(420.00_x_297.00_MM)',
-    scale: '1:1',
+    paperSize: 'ISO_A1_(841.00_x_594.00_MM)',
+    scale: 'fit',
     plotArea: 'extents',
   }, 240000)
   assert(exportedAgain.validPdf === true, 'second export_pdf to the same path failed')
@@ -1241,6 +1249,112 @@ async function main() {
     assert(readFileSync(sheetPdf).subarray(0, 4).toString('ascii') === '%PDF', 'paper-layout export_pdf wrote a file that is not a PDF')
     assert(sheetExport.plotArea === 'layout', `paper-layout export_pdf reported plotArea ${sheetExport.plotArea}`)
   }
+
+  // ------------------------------------------------------------------
+  // A2: plot-overflow preflight + autoFitPaper + post-plot read-back.
+  // Reuses the long-lived test drawing (cleared and redrawn between cases) so
+  // the plot section never has to create/close extra documents - `file new`
+  // right after several plots was observed to fail transiently on the shared
+  // AutoCAD instance (worker: "cannot call a method on a null-valued
+  // expression" at Documents.Add). Step 6 below clears it again and step 7
+  // closes it, so nothing from this block leaks out of the run.
+  // ------------------------------------------------------------------
+  const expectPlotError = async (label, args, pattern) => {
+    let message = ''
+    try {
+      await request('file', args, 240000)
+    } catch (error) {
+      message = String(error?.message ?? error)
+    }
+    assert(message, `${label} was accepted silently (expected a plot error)`)
+    assert(pattern.test(message), `${label} failed with an unexpected message: ${message}`)
+  }
+  const redrawModel = async (entities) => {
+    await request('file', { action: 'clear', layout: 'Model', save: false })
+    await request('draw', { entities })
+    // Saved drawings plot from a temporary copy, which is the normal export path.
+    await request('file', { action: 'save' })
+  }
+  // A2-1: a real A2 frame at 1:1 is bigger than the A2 printable area (584x386
+  // measured on DWG To PDF.pc3): the preflight must refuse it instead of
+  // delivering the silently clipped page N1 describes.
+  await redrawModel([
+    { type: 'polyline', points: [[0, 0], [594, 0], [594, 420], [0, 420], [0, 0]], closed: true },
+  ])
+  await expectPlotError('A2 overflow default', {
+    action: 'export_pdf',
+    path: path.join(tempDir, 'worker-a2-overflow.pdf'),
+    layout: 'Model',
+    paperSize: 'ISO_A2_(594.00_x_420.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+  }, /PLOT_CONTENT_CLIPPED/)
+  // A2-2: autoFitPaper plots one sheet up (A1) and promises a 594x420 crop; the
+  // host crop + read-back is simulated here with the same pdf-tools helpers.
+  const a2PlotPath = path.join(tempDir, 'worker-a2-autofit.pdf')
+  const autoFit = await request('file', {
+    action: 'export_pdf',
+    path: a2PlotPath,
+    layout: 'Model',
+    paperSize: 'ISO_A2_(594.00_x_420.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+    autoFitPaper: true,
+    marginMm: 0,
+  }, 240000)
+  assert(autoFit.preflight && autoFit.preflight.status === 'auto-fit', `A2 preflight status: ${JSON.stringify(autoFit.preflight)}`)
+  assert(autoFit.autoFitPaper && autoFit.autoFitPaper.applied === true, 'autoFitPaper was not applied')
+  assert(autoFit.autoFitPaper.plotMedia === 'ISO_A1_(841.00_x_594.00_MM)', `autoFitPaper media: ${JSON.stringify(autoFit.autoFitPaper.plotMedia)}`)
+  assert(JSON.stringify(autoFit.autoFitPaper.cropTargetMm) === JSON.stringify([594, 420]), `crop target: ${JSON.stringify(autoFit.autoFitPaper.cropTargetMm)}`)
+  assert(existsSync(a2PlotPath), 'autoFitPaper export did not create the PDF')
+  const a2Cropped = cropPdf(readFileSync(a2PlotPath), { widthMm: 594, heightMm: 420, marginMm: 0 })
+  assert(a2Cropped.cropped === true, 'the A1 autoFit page was not cropped to 594x420')
+  const a2Analysis = analyzePdfContent(a2Cropped.buffer, { pages: 1 })
+  const a2Page = a2Analysis.pages[0]
+  const a2Box = a2Page.contentBBoxMm
+  assert(a2Box, 'the fixed A2 PDF has no content box')
+  assert(Math.abs(a2Page.mediaBoxMm.widthMm - 594) <= 0.5 && Math.abs(a2Page.mediaBoxMm.heightMm - 420) <= 0.5,
+    `fixed page is ${a2Page.mediaBoxMm.widthMm}x${a2Page.mediaBoxMm.heightMm} mm, expected 594x420`)
+  const a2Coverage = ((a2Box.x1 - a2Box.x0) * (a2Box.y1 - a2Box.y0)) / (a2Page.mediaBoxMm.widthMm * a2Page.mediaBoxMm.heightMm)
+  assert(a2Coverage >= 0.95, `fixed content covers ${(a2Coverage * 100).toFixed(1)}% of the page, expected >=95%`)
+  // A2-3: a stray entity 2000 mm outside the frame makes the plot far bigger
+  // than any A-series sheet; the default AND autoFitPaper must report it
+  // instead of delivering a clipped page (no sheet can hold 2594 mm at 1:1).
+  const stray = await request('draw', { entities: [{ type: 'line', start: [-2000, 0], end: [-2000, 100] }] })
+  assert(stray.created && stray.created.length === 1, 'could not draw the stray entity')
+  await expectPlotError('A2 stray entity default', {
+    action: 'export_pdf',
+    path: path.join(tempDir, 'worker-a2-stray.pdf'),
+    layout: 'Model',
+    paperSize: 'ISO_A2_(594.00_x_420.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+  }, /PLOT_CONTENT_CLIPPED/)
+  await expectPlotError('A2 stray entity autoFitPaper', {
+    action: 'export_pdf',
+    path: path.join(tempDir, 'worker-a2-stray-autofit.pdf'),
+    layout: 'Model',
+    paperSize: 'ISO_A2_(594.00_x_420.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+    autoFitPaper: true,
+  }, /no standard A-series sheet/)
+  // A2-4: the A3 regression — content that fits the printable area must still be
+  // plotted at 1:1 without the preflight rejecting it.
+  await redrawModel([
+    { type: 'polyline', points: [[0, 0], [400, 0], [400, 260], [0, 260], [0, 0]], closed: true },
+  ])
+  const a3Pdf = path.join(tempDir, 'worker-a3-fits.pdf')
+  const a3Fits = await request('file', {
+    action: 'export_pdf',
+    path: a3Pdf,
+    layout: 'Model',
+    paperSize: 'ISO_A3_(420.00_x_297.00_MM)',
+    scale: '1:1',
+    plotArea: 'extents',
+  }, 240000)
+  assert(a3Fits.preflight && a3Fits.preflight.status === 'fits', `A3 fits preflight: ${JSON.stringify(a3Fits.preflight)}`)
+  assert(existsSync(a3Pdf), 'the A3 regression export did not create the PDF')
   const plotVarsAfter = await request('query', { what: 'variables', names: ['FILEDIA', 'BACKGROUNDPLOT'] })
   assert(
     plotVarsAfter.variables?.FILEDIA === plotVarsBefore.variables?.FILEDIA,

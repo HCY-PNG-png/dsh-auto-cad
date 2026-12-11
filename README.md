@@ -140,7 +140,7 @@ DSH 插件页自带一个面板，显示当前任务、环境健康条（红黄�
 ## 兼容性与已知限制（摘要）
 
 - 仅支持 **Windows + AutoCAD 2026**；同一插件进程内工具串行执行；执行期间不要手动操作 CAD 窗口。
-- 出图依赖 AutoCAD 的 `DWG To PDF.pc3` / `PublishToWeb PNG.pc3`，不同机器的纸张/边距可能略有差异。
+- 出图依赖 AutoCAD 的 `DWG To PDF.pc3` / `PublishToWeb PNG.pc3`，不同机器的纸张/边距可能略有差异；`export_pdf` 的 1:1 越界预检按本机实测的 DWG To PDF 边距（X 各 5 mm / Y 各 17 mm）判断，其它打印设备跳过预检。
 - `cad_batch_plot`/`cad_package` 逐张出图较慢（每张约 4–6 秒）；大图（>20000 图元/布局）的体检/对比会明确提示截断。
 - PDF 工具只支持经典 xref 结构的 PDF，不支持加密 PDF；`cad_pdf stamp` 只支持 Latin-1 水印。
 - 完整 60+ 条限制见 **[docs/limits.md](docs/limits.md)**。
@@ -166,7 +166,7 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
-- **v0.45.0**：A1「出图答案序列参数化」——`-PLOT` 的线宽/打印样式答案不再写死，改为**默认跟随布局页面设置**（`plotWithLineweights` / `plotWithPlotStyles` / `styleSheet`），`cad_plot_style apply` 设的样式表第一次真正生效，PDF 里终于有真实线宽（旧版全部 `w 0`）；`cad_batch_plot` 逐张跟随、`cad_preview` 线宽跟随。新增 `plotStyle` 与 `.ctb` 预校验（缺失报 `PLOT_STYLE_NOT_FOUND` 并列出可用样式，不再停在提示符），`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 可回退旧答案；三种 profile 的提示序列（17/19/16 答）已在 AutoCAD 2026 真机核对。工具/worker op/面板路由数不变；A2–A4 随后续补丁进入 v0.45.x。详见 CHANGELOG。
+- **v0.45.0**：A1+A2「出图可信」——A1：`-PLOT` 的线宽/打印样式答案不再写死，改为**默认跟随布局页面设置**（`plotWithLineweights` / `plotWithPlotStyles` / `styleSheet`），`cad_plot_style apply` 设的样式表第一次真正生效，PDF 里终于有真实线宽（旧版全部 `w 0`）；`cad_batch_plot` 逐张跟随、`cad_preview` 线宽跟随。新增 `plotStyle` 与 `.ctb` 预校验（缺失报 `PLOT_STYLE_NOT_FOUND` 并列出可用样式，不再停在提示符），`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 可回退旧答案；三种 profile 的提示序列（17/19/16 答）已在 AutoCAD 2026 真机核对。A2：`export_pdf` 出图前按成品尺寸预检可打印区，1:1 内容越界**默认硬报 `PLOT_CONTENT_CLIPPED`**（不再静默交付被裁的图），`autoFitPaper:true` 打大一号图幅再裁回请求页面、`marginMm` 留白边、`DSH_AUTO_CAD_PLOT_OVERFLOW=warn` 可回退；每次出图后回读成品 PDF，返回 `pageSizeMm` / `mediaApplied` / `contentBBoxMm` / `contentCoverage`，`media` 改为设备实际值（X5），不一致/内容占比过低分别告警 `PLOT_MEDIA_MISMATCH` / `PLOT_CONTENT_SHRUNK`；`cad_layout export` 同样支持。工具/worker op/面板路由数不变；A3–A4 随后续补丁进入 v0.45.x。详见 CHANGELOG。
 - **v0.44.0**：C3 浅版「时间线复制可复现提示词」——操作时间线每行新增 ⧉ 按钮，点一下把该次调用的工具名 + 参数 JSON + 记录工作区 + 任务名拼成提示词复制到剪贴板，粘贴回主对话即可按原参数重跑；参数由 token 保护的 `POST /dsh-auto-cad/operation-prompt` 返回，`/panel` 仍不带参数/路径；只对可重跑的行显示，参数超长会截断并提示改用 ↻。面板路由 15→16，工具/worker op 数不变；全量「跳回会话」依赖 DSH API，未做。详见 CHANGELOG。
 - **v0.43.1**：C1 收口补丁（**无行为变化**）——发版后补做的真机 UI 验收随包留档（真实 Chrome + 真实面板路由 + 真实 AutoCAD，证据与结论见 `docs/verification/c1-ui-acceptance.md`），并补 `queue-cancel` 路由端到端、丢唤醒被动等待、`test-host-safety` 并行 flake 三处测试缺口；37 工具 / 40 worker op / 15 条面板路由不变。详见 CHANGELOG。
 - **v0.43.0**：面板「命令队列（C1）」——AutoCAD 忙（长任务/打包/体检/回滚/另一条重跑）时点重跑不再报 409，而是进入进程级 FIFO：面板在长任务卡片下方显示位次、工具、参数摘要、等待时长，**只队首可取消**，空闲后按位次依次执行；队列命令走与对话调用同一条 `runTool` 链路（事务守卫/时间线/变更摘要/预演开关照常），执行失败会以「队列命令失败」提示，删除任务会清空该任务的排队项，重载插件在队列非空时拒绝（避免丢命令）。新增 `POST /dsh-auto-cad/queue-cancel`，面板路由 14→15，工具/worker op 数不变；`DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 可恢复旧的 409 行为。详见 CHANGELOG。
