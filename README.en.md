@@ -49,18 +49,50 @@ Say these directly; the tool names only show what happens behind the scenes:
 | Compare revisions | "Compare these two revisions and show what changed" | `cad_diff` |
 | Check before delivery | "Are any fonts missing? Do the layers and title block follow the GB standard?" | `cad_fonts` `cad_standard` `cad_title` |
 
-## Quick start
+## Install
 
-### Requirements
+> **Recommended: let the AI install it.** Send this to a DSH Agent that can operate your machine:
 
-- **Windows 10 / 11**
-- **AutoCAD 2026**, installed and launched at least once (so the COM automation interface is registered)
-- **DeepSeek Harness 0.2.2** (including its release candidates; 0.2.1 and 0.2.3+ are rejected by the plugin manager) — this is a DSH plugin, not a standalone application
+```text
+Install dsh-auto-cad for me: https://github.com/HCY-PNG-png/dsh-auto-cad
+Read the README "Install" section first: Windows 10/11 + AutoCAD 2026 + DSH 0.2.2 only.
+Download the latest dsh-auto-cad-<version>.tgz release; use the DSH plugin manager if you can,
+otherwise put the tgz in a fixed folder and give me its absolute path and the "Plugins → Add plugin" steps.
+Verify with cad_status afterwards; record any old version before upgrading.
+Do not change my other profile settings; tell me before quitting or restarting DSH — I will restart.
+```
 
-### Install
+**Requirements**: Windows 10 / 11; AutoCAD 2026, installed and launched at least once; DeepSeek Harness **0.2.2** (including its release candidates; 0.2.1 and 0.2.3+ are rejected). This is a DSH plugin, not a standalone application.
 
-1. In DSH's **Plugins** page, click **Add plugin** and select the extracted plugin folder — **its root must contain `package.json`**. Alternatively, download `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases), extract it and select that folder.
-2. The plugin usually activates immediately. If the `cad_*` tools do not appear, reload it or restart DSH. On first load the plugin tries to install the GB A1–A4 frame templates into AutoCAD's template folder (**existing templates with the same names are never overwritten**); if the templates are missing, start AutoCAD once and reload the plugin.
+### Option 1: DSH UI (recommended)
+
+1. Download the latest `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases).
+2. Open DSH's **Plugins** page → **Add plugin**, and paste the **absolute path** to the tgz (or an extracted folder); confirm the plugin name is `dsh-auto-cad`.
+3. Click **Install**. It is usually active immediately; if the `cad_*` tools do not appear, reload the plugin or restart DSH.
+
+### Option 2: DSH CLI
+
+Prefer option 1 on Desktop. The commands below suit CLI/Web users who already run `dsh`; on Desktop, fully quit DSH first and reopen it afterwards.
+
+```powershell
+# use the profile you actually run: Desktop uses desktop, CLI/Web often web
+dsh plugin --profile desktop add "D:\downloads\dsh-auto-cad-<version>.tgz"
+# or an extracted folder, the release tgz URL, or the Git repository (latest code):
+dsh plugin --profile desktop add "D:\dsh-auto-cad"
+dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
+```
+
+- DSH 0.2.2 only, and the plugin is not on npm: `add` takes a tgz / folder / Git address, never the bare name `dsh-auto-cad`; another DSH version fails to install or cannot be enabled.
+- Reopen DSH and run `dsh plugin --profile desktop list dsh-auto-cad` to check the version; if the plugin is installed but not enabled, switch it on.
+
+### What installation changes, and how to verify
+
+- **DSH** — adds a `dsh-auto-cad` dependency and selects its bundle in the current profile; it installs no system service and changes neither PATH nor global npm.
+- **AutoCAD** — on first load it tries to copy the GB A1–A4 frame templates into AutoCAD's template folder (existing same-name templates are **never overwritten**); on uninstall you can keep or remove them.
+- **Verify** — check the version on the plugin page; ask the AI to run `cad_status` for the DSH/AutoCAD versions and active drawing; `cad_selftest` runs the full chain on a temporary drawing (about 30–40 s).
+- **Uninstall / roll back** — remove it on the plugin page, or run `dsh plugin --profile desktop remove dsh-auto-cad`; a failed install rolls the profile back; to go back, uninstall and install the previous Release tgz.
+
+## First use
 
 ### Your first request
 

@@ -25,7 +25,7 @@
 
 ## 本地开发
 
-1. 在 DSH 的「插件」页点「添加插件」，选择本仓库目录；安装后按提示重载。
+1. 在 DSH 的「插件」页点「添加插件」，粘贴本仓库目录的绝对路径；安装后按提示重载。
 2. 改 `index.js` 后重载插件；改 `client.js` 后刷新页面（`Ctrl+R`）或重载插件即可看到新面板。
 3. 常驻 worker 会缓存已加载的脚本：改 `cad-worker.ps1`、`dump.lsp`、`review.lsp`、`pdf-tools.js` 后需要等 worker 重启（或重载插件）才生效。
 4. 调试时可以用 `DSH_AUTO_CAD_TOOLSET=core` 只加载常用工具，减少上下文开销。
