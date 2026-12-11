@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * dsh-auto-cad one-command release helper (GitHub + CNB).
+ * dsh-auto-cad one-command release helper (GitHub + CNB + npm).
  *
  * Usage:
  *   node scripts/release.mjs patch                # dry run: checks + plan only
- *   node scripts/release.mjs patch --yes          # bump, test, commit, tag, push to all remotes, Release on each
+ *   node scripts/release.mjs patch --yes          # bump, test, commit, tag, push, publish to npm, Release on each host
  *   node scripts/release.mjs 0.33.0 --yes
  *   node scripts/release.mjs minor --yes --skip-tests
+ *   node scripts/release.mjs patch --yes --otp=123456         # npm 2FA code (TOTP)
+ *   node scripts/release.mjs patch --yes --no-npm             # skip npm, still push + Releases
  *   node scripts/release.mjs patch --yes --remote=origin      # only one remote
  *   node scripts/release.mjs patch --yes --no-push            # local commit + tag only
- *   node scripts/release.mjs patch --yes --no-release         # push, but no Releases
- *   node scripts/release.mjs --resume --yes                   # continue after a failed push
+ *   node scripts/release.mjs patch --yes --no-release         # push only (no npm, no Releases)
+ *   node scripts/release.mjs --resume --yes                   # continue after a failed push/npm/Release
  *   node scripts/release.mjs --current --yes                  # release the version already committed in package.json
  *   node scripts/release.mjs patch --verify-download          # also download each asset back and compare hashes
  *   node scripts/release.mjs patch --integration              # also run the AutoCAD test
@@ -19,15 +21,18 @@
  * Workflow: write the CHANGELOG section for the target version and commit it
  * first (the helper requires a clean tree), then run this script. It updates
  * package.json, runs the offline tests, commits, tags, pushes the branch and
- * tag to every detected GitHub/CNB remote, then packs once and attaches the
- * same tarball to a Release on each host with an upload verification.
+ * tag to every detected GitHub/CNB remote, publishes the same packed tarball to
+ * npm, then attaches it to a Release on each host with an upload verification.
  *
  * Remotes are auto-detected by URL: github.com -> GitHub, cnb.cool -> CNB.
- * Use --remote=<name> to restrict the release to a single remote.
+ * Use --remote=<name> to restrict the release to a single remote. npm is not a
+ * git remote; it is published unless --no-npm/--no-push/--no-release is given.
  *
  * Tokens: GITHUB_TOKEN / GH_TOKEN / CNB_TOKEN, otherwise the token stored by
  * `git credential fill` (Git Credential Manager) for github.com / cnb.cool.
- * Nothing is written to disk or to .git/config.
+ * npm uses the current `npm login` / user .npmrc credential; pass --otp=<code>
+ * for TOTP 2FA, or let npm prompt interactively (security keys). Nothing is
+ * written to disk or to .git/config.
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -167,6 +172,8 @@ const DEFAULT_FLAGS = {
   allowMissingChangelog: false,
   verifyDownload: false,
   keepTarball: false,
+  noNpm: false,
+  otp: '',
   remote: '',
   remoteGiven: false,
 }
@@ -179,19 +186,31 @@ const DEFAULT_FLAGS = {
 function parseArgs(argv) {
   const flags = { ...DEFAULT_FLAGS }
   const positional = []
-  for (const arg of argv) {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
     if (arg === '--yes' || arg === '-y') flags.yes = true
     else if (arg === '--dry-run') flags.dryRun = true
     else if (arg === '--skip-tests') flags.skipTests = true
     else if (arg === '--integration') flags.integration = true
     else if (arg === '--no-push') flags.noPush = true
     else if (arg === '--no-release') flags.noRelease = true
+    else if (arg === '--no-npm') flags.noNpm = true
     else if (arg === '--resume') flags.resume = true
     else if (arg === '--current') flags.current = true
     else if (arg === '--allow-missing-changelog') flags.allowMissingChangelog = true
     else if (arg === '--verify-download') flags.verifyDownload = true
     else if (arg === '--keep-tarball') flags.keepTarball = true
-    else if (arg.startsWith('--remote=')) {
+    else if (arg === '--otp') {
+      const value = argv[index + 1]
+      if (value === undefined || value === '' || value.startsWith('-')) {
+        throw new UsageError('--otp 需要一个 6 位数字验证码（例如 --otp=123456）')
+      }
+      flags.otp = value.trim()
+      index += 1
+    } else if (arg.startsWith('--otp=')) {
+      flags.otp = arg.slice('--otp='.length).trim()
+      if (!flags.otp) throw new UsageError('--otp 需要一个 6 位数字验证码（例如 --otp=123456）')
+    } else if (arg.startsWith('--remote=')) {
       flags.remoteGiven = true
       flags.remote = arg.slice('--remote='.length).trim()
     } else if (arg.startsWith('-')) throw new UsageError(`未知参数：${arg}`)
@@ -202,6 +221,9 @@ function parseArgs(argv) {
   // error, not a request for the default.
   if (flags.remoteGiven && !flags.remote) {
     throw new UsageError('--remote 需要一个远端名（例如 --remote=origin）；传空值不会再默认发布到所有远端')
+  }
+  if (flags.otp && !/^\d{6}$/.test(flags.otp)) {
+    throw new UsageError('--otp 需要 6 位数字（npm 2FA 验证码）')
   }
   if (flags.dryRun) flags.yes = false
   return { flags, positional }
@@ -295,6 +317,23 @@ function npmRun(args, options = {}) {
     })
   }
   return sh('npm', args, options)
+}
+
+/** npm is published only for a real push/release run, and only if not opted out. */
+function npmPublishEnabled(flags = FLAGS) {
+  return !flags.noNpm && !flags.noRelease && !flags.noPush
+}
+
+/**
+ * `npm publish` arguments for the tarball built by `npm pack`. The tarball is
+ * published directly so the bytes on npm are exactly the bytes attached to the
+ * GitHub/CNB Releases. `--otp` is only added when the caller supplied one; with
+ * a bypass token or an interactive terminal npm can authenticate without it.
+ */
+function npmPublishArgs(tarballPath, otp = '') {
+  const args = ['publish', tarballPath, '--access', 'public', '--tag', 'latest']
+  if (otp) args.push(`--otp=${otp}`)
+  return args
 }
 
 function git(...args) {
@@ -713,6 +752,49 @@ async function collectState() {
       targetInfo.apiError = error.status ? `HTTP ${error.status}：${error.message}` : error.message
     }
   }
+
+  // npm is a third publishing target, but it is not a git remote. Check its auth
+  // and whether this exact version already exists so a resumed release skips the
+  // published step instead of failing with "cannot publish over".
+  if (npmPublishEnabled()) {
+    const npm = {
+      name: String(pkg.name ?? '').trim(),
+      version: targetText,
+      enabled: true,
+      private: pkg.private === true,
+      exists: false,
+      authUser: '',
+      authError: '',
+      error: '',
+    }
+    if (!npm.name) {
+      npm.error = 'package.json 没有 name 字段'
+    } else {
+      try {
+        npm.authUser = npmRun(['whoami']).trim()
+      } catch (error) {
+        npm.authError = error.message
+      }
+      try {
+        const output = npmRun(['view', `${npm.name}@${npm.version}`, 'version', '--json']).trim()
+        npm.exists = output.replace(/^"|"$/g, '') === npm.version
+      } catch (error) {
+        // A missing version/package is the normal first-publish path. Any other
+        // failure (network, auth, registry) is a preflight error instead of an
+        // E404 false negative.
+        if (!/E404|404|not found|is not in this registry/i.test(error.message)) {
+          npm.error = error.message
+        }
+      }
+    }
+    state.npm = npm
+  } else {
+    state.npm = {
+      name: String(pkg.name ?? '').trim(),
+      version: targetText,
+      enabled: false,
+    }
+  }
   return state
 }
 
@@ -746,6 +828,20 @@ function printPlan(state) {
     else tokenText = '令牌 未找到'
     if (target.remoteTagError) tokenText += '；远端标签查询 ✖'
     lines.push(`    · ${target.label}  [remote ${target.remote}]  ${push} + ${release}  ${tokenText}`)
+  }
+  if (state.npm?.enabled) {
+    let npmState = '发布'
+    if (state.npm.private) npmState = 'private ✖'
+    else if (state.npm.exists) npmState = '已存在，跳过'
+    else if (state.npm.authError) npmState = '未登录 ✖'
+    else if (state.npm.error) npmState = '检查失败 ✖'
+    lines.push(`  npm      : ${state.npm.name || '(无 name)'}@${state.npm.version}（${npmState}）`)
+  } else if (FLAGS.noNpm) {
+    lines.push('  npm      : 跳过（--no-npm）')
+  } else if (FLAGS.noRelease) {
+    lines.push('  npm      : 跳过（--no-release）')
+  } else if (FLAGS.noPush) {
+    lines.push('  npm      : 跳过（--no-push）')
   }
   if (FLAGS.verifyDownload) lines.push('  校验     : 上传后会下载附件并比对 SHA256')
   log(lines.join('\n'))
@@ -823,6 +919,23 @@ function printIssues(state, flags = FLAGS, logger = log) {
     }
   }
 
+  const npmActive = Boolean(state.npm?.enabled) && !flags.noNpm && !flags.noRelease && !flags.noPush
+  if (npmActive) {
+    if (state.npm.private && !state.npm.exists) {
+      errors.push('npm 发布要求去掉 package.json 里的 "private": true')
+    }
+    if (!state.npm.exists) {
+      if (state.npm.authError) {
+        errors.push(`npm 未登录：${state.npm.authError}；先运行 npm login，或加 --no-npm 跳过 npm`)
+      }
+      if (state.npm.error) {
+        errors.push(`npm 版本检查失败：${state.npm.error}`)
+      }
+    } else {
+      warnings.push(`npm 上已存在 ${state.npm.name}@${state.npm.version}，本轮跳过 npm 发布`)
+    }
+  }
+
   if (warnings.length > 0) {
     logger('\n提醒：')
     for (const warning of warnings) logger(`  · ${warning}`)
@@ -861,6 +974,9 @@ function releaseBody(state, tarballName, sha256, { commitSubjects: listCommitSub
     sections.push(subjects.length > 0 ? subjects.join('\n') : `- 版本 ${state.targetText}`)
   }
   const mirrors = state.targets.map(target => `- ${target.kind === 'github' ? 'GitHub' : 'CNB'}：${target.webUrl}`)
+  if (state.npm?.enabled && state.npm?.name && (state.npm.published || state.npm.exists)) {
+    mirrors.push(`- npm：https://www.npmjs.com/package/${state.npm.name}`)
+  }
   sections.push([
     '---',
     '## 附件',
@@ -1215,9 +1331,33 @@ async function main() {
     sha256 = createHash('sha256').update(readFileSync(tarballPath)).digest('hex').toUpperCase()
     log(`  附件：${tarballName}（${(readFileSync(tarballPath).length / 1024 / 1024).toFixed(2)} MB，SHA256 ${sha256}）`)
 
-    // 5. Release per remote
-    const body = releaseBody(state, tarballName, sha256)
+    // 5. npm publish the exact packed bytes. This runs before the GitHub/CNB
+    // Releases so an OTP/auth failure leaves no half-published host pair; a
+    // resumed run sees the version on npm and skips this step.
     const failures = []
+    if (state.npm?.enabled) {
+      log(`\n> npm 发布：${state.npm.name}@${state.npm.version}`)
+      if (state.npm.exists) {
+        state.npm.skipped = true
+        log('  已存在，跳过 npm 发布')
+      } else {
+        try {
+          npmRun(npmPublishArgs(tarballPath, FLAGS.otp), { stdio: 'inherit' })
+          state.npm.published = true
+          log('  npm 发布成功')
+        } catch (error) {
+          state.npm.failed = error.message
+          failures.push(`npm ${state.npm.name}@${state.npm.version}：${error.message}`)
+          log(`  ✖ npm 发布失败：${error.message}`)
+          log('    如果 npm 要求 2FA：加 --otp=<6位验证码> 后运行 npm 发布；或先 npm login 再重跑 --resume')
+        }
+      }
+    } else {
+      log('\n> 跳过 npm 发布（--no-npm / --no-release / --no-push）')
+    }
+
+    // 6. Release per remote
+    const body = releaseBody(state, tarballName, sha256)
     for (const target of state.targets) {
       log(`\n> ${target.label}：Release ${tagName}`)
       if (FLAGS.noRelease) {
@@ -1261,12 +1401,19 @@ async function main() {
       }
     }
 
-    // 6. summary
+    // 7. summary
     const summary = ['', failures.length === 0 ? '✅ 发版完成' : '⚠ 部分完成（有失败项）']
     summary.push(`  版本    : ${state.targetText}`)
     summary.push(`  标签    : ${tagName}${FLAGS.noPush ? '（未推送）' : ''}`)
     if (commitCreated) summary.push(`  提交    : chore: ${tagName}`)
     summary.push(`  SHA256  : ${sha256}`)
+    if (state.npm?.enabled) {
+      const npmStatus = state.npm.published ? '已发布' : state.npm.skipped ? '已存在，跳过' : state.npm.failed ? '失败' : '未执行'
+      summary.push(`  npm     : ${state.npm.name}@${state.npm.version}（${npmStatus}）`)
+      if (state.npm.published || state.npm.exists) {
+        summary.push(`  npm 页面: https://www.npmjs.com/package/${state.npm.name}`)
+      }
+    }
     summary.push(`  本地包  : ${tarballPath}${FLAGS.keepTarball ? '（--keep-tarball 保留）' : '（临时目录结束后清理）'}`)
     for (const target of state.targets) {
       summary.push(`  ${target.label}`)
@@ -1324,6 +1471,8 @@ export const __test = {
   quoteCommandArg,
   npmCommandLine,
   npmRun,
+  npmPublishEnabled,
+  npmPublishArgs,
   detectTargets,
   githubSlug,
   cnbSlug,

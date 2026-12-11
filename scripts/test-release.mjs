@@ -62,6 +62,25 @@ check('--dry-run forces the preview by clearing --yes', githubOnly.flags.yes, fa
 check('parseArgs leaves DEFAULT_FLAGS untouched', __test.DEFAULT_FLAGS.yes, false)
 checkThrows('unknown flags are rejected', () => __test.parseArgs(['--bogus']), /未知参数：--bogus/)
 
+// npm is a third publish target: --no-npm skips it, --otp is validated, and the
+// publish args must target the exact tarball npm pack produced.
+const npmParsed = __test.parseArgs(['patch', '--yes', '--no-npm', '--otp=123456'])
+check('--no-npm is parsed', npmParsed.flags.noNpm, true)
+check('--otp=<code> is parsed', npmParsed.flags.otp, '123456')
+check('--otp does not become a positional', npmParsed.positional.join(','), 'patch')
+const otpSpace = __test.parseArgs(['patch', '--otp', '654321'])
+check('--otp <code> consumes its value', otpSpace.flags.otp, '654321')
+checkThrows('--otp without a value is rejected', () => __test.parseArgs(['patch', '--otp']), /--otp 需要/)
+checkThrows('an empty --otp= is rejected', () => __test.parseArgs(['patch', '--otp=']), /--otp 需要/)
+checkThrows('a non-numeric --otp is rejected', () => __test.parseArgs(['patch', '--otp=abcdef']), /6 位数字/)
+checkThrows('a short --otp is rejected', () => __test.parseArgs(['patch', '--otp=123']), /6 位数字/)
+check('npm publish args target the packed tarball', __test.npmPublishArgs('C:\\T\\pkg.tgz', '123456').join('|'), 'publish|C:\\T\\pkg.tgz|--access|public|--tag|latest|--otp=123456')
+check('npm publish args omit an empty OTP', __test.npmPublishArgs('pkg.tgz').includes('--otp='), false)
+check('npm publish is on for a normal run', __test.npmPublishEnabled({}), true)
+check('--no-npm disables npm', __test.npmPublishEnabled({ noNpm: true }), false)
+check('--no-release disables npm', __test.npmPublishEnabled({ noRelease: true }), false)
+check('--no-push disables npm', __test.npmPublishEnabled({ noPush: true }), false)
+
 // ------------------------------------------------------- remote targets
 // GitHub/CNB remotes are injected: no `git remote`, credential helper or HTTP
 // request runs here (H22 must not regress into "repo 404 looks like no tag").
@@ -168,6 +187,21 @@ check('releaseBody never uses the newly created tag', seenTag === 'v0.36.0', fal
 check('releaseBody includes the git log subjects', fallbackBody.includes('- fix: first\n- fix: second'), true)
 check('releaseBody includes the tarball name and sha256', fallbackBody.includes('`dsh-auto-cad-0.36.0.tgz`') && fallbackBody.includes('ABCDEF'), true)
 check('releaseBody lists every mirror', fallbackBody.includes('https://github.com/example/dsh-auto-cad') && fallbackBody.includes('https://cnb.cool/example/dsh-auto-cad'), true)
+
+const npmBody = __test.releaseBody(
+  { ...releaseState, npm: { enabled: true, name: '@example/dsh-auto-cad', published: true } },
+  'a.tgz',
+  'SHA',
+  { commitSubjects: () => [] },
+)
+check('releaseBody links npm when the package was published', npmBody.includes('https://www.npmjs.com/package/@example/dsh-auto-cad'), true)
+const noNpmBody = __test.releaseBody(
+  { ...releaseState, npm: { enabled: false, name: '@example/dsh-auto-cad' } },
+  'a.tgz',
+  'SHA',
+  { commitSubjects: () => [] },
+)
+check('releaseBody omits npm when publishing is disabled', noNpmBody.includes('https://www.npmjs.com/package/'), false)
 
 let changelogLogCalls = 0
 const changelogBody = __test.releaseBody(
@@ -313,6 +347,25 @@ checkTrue('--allow-missing-changelog warns about the git log fallback', prefligh
 
 const withChangelog = { ...preflightState, changelog: { title: 'demo', body: '- line' }, targetText: '0.36.0', tagName: 'v0.36.0' }
 check('a CHANGELOG section passes the preflight', __test.printIssues(withChangelog, { ...__test.DEFAULT_FLAGS }, silent), true)
+
+// npm is a publish target too: a logged-out or private package blocks the real
+// run, an already-published version only warns, and --no-npm opts out.
+const npmLoggedOut = {
+  ...withChangelog,
+  npm: { enabled: true, name: '@example/dsh-auto-cad', version: '0.36.0', exists: false, authError: 'code ENEEDAUTH' },
+}
+check('a logged-out npm blocks the run', __test.printIssues(npmLoggedOut, { ...__test.DEFAULT_FLAGS }, silent), false)
+check('--no-npm lets a logged-out npm run continue', __test.printIssues(npmLoggedOut, { ...__test.DEFAULT_FLAGS, noNpm: true }, silent), true)
+const npmPrivate = {
+  ...withChangelog,
+  npm: { enabled: true, name: '@example/dsh-auto-cad', version: '0.36.0', exists: false, private: true },
+}
+check('a private package blocks the npm publish', __test.printIssues(npmPrivate, { ...__test.DEFAULT_FLAGS }, silent), false)
+const npmExisting = {
+  ...withChangelog,
+  npm: { enabled: true, name: '@example/dsh-auto-cad', version: '0.36.0', exists: true },
+}
+check('an already-published npm version only warns', __test.printIssues(npmExisting, { ...__test.DEFAULT_FLAGS }, silent), true)
 
 // H22: an unreadable target (apiError) must block the run unless the caller
 // explicitly opted out of creating Releases.

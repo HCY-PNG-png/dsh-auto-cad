@@ -50,15 +50,17 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026
 
 ## 发版
 
-发版用仓库自带的脚本，会同时处理 GitHub 与 CNB 两个远端：
+发版用仓库自带的脚本，会同时处理 GitHub、CNB 两个远端和 npm：
 
 ```bash
 node scripts/release.mjs patch|minor|major   # 默认 dry-run，确认后加 --yes
+node scripts/release.mjs patch --yes --otp=123456   # npm 2FA 是 TOTP 时
 ```
 
-- 脚本会升 `package.json`、同步 `README.md` 的首屏版本号 / version 徽章 / 「当前版本」行，以及 `docs/architecture.html` 的版本标记，然后提交、打 tag、推送并在两个远端创建 Release、上传 `npm pack` 生成的 tgz。
-- 任一环节失败会回滚已改的版本文件；支持 `--current`（发布已提交版本）、`--resume`、`--remote`、`--verify-download` 等参数，细节见 `scripts/release.mjs` 头部注释。
-- 需要 `GITHUB_TOKEN` / `CNB_TOKEN`（或本机 git credential）；脚本不会读取交互式凭据提示。
+- 脚本会升 `package.json`、同步 `README.md` 的首屏版本号 / version 徽章 / 「当前版本」行，以及 `docs/architecture.html` 的版本标记，然后提交、打 tag、推送、`npm publish` 同一个 tgz，再在两个远端创建 Release 并上传附件。
+- npm 使用本机 `npm login` 的登录态；2FA 是 TOTP 时传 `--otp=123456`，安全密钥则按 npm 的交互提示完成。`--no-npm` 跳过 npm，`--no-release` / `--no-push` 也会跳过 npm 发布。
+- 任一环节失败会回滚已改的版本文件；npm 发布失败后可用 `--resume` 重试，已存在于 npm 的版本会自动跳过。支持 `--current`（发布已提交版本）、`--remote`、`--verify-download` 等参数，细节见 `scripts/release.mjs` 头部注释。
+- 需要 `GITHUB_TOKEN` / `CNB_TOKEN`（或本机 git credential），npm 需要本机登录态；脚本不会读取 git 的交互式凭据提示，npm 自己的 2FA 提示仍会出现。
 
 ## 提交 PR
 
