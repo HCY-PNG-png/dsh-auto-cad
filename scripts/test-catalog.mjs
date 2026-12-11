@@ -48,7 +48,15 @@ check('no tool description exceeds 400 chars', oversized.length, 0)
 const totalDescription = descriptionLengths.reduce((sum, item) => sum + item.length, 0)
 check('total tool descriptions stay under the token budget', totalDescription <= 6000, true)
 const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ?? 0), 0)
-check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 32000, true)
+// v0.45.0 A1 added seven plotting parameters (plotWithLineweights /
+// plotWithPlotStyles / plotStyle on export_pdf and cad_batch_plot, plus
+// plotWithLineweights on cad_preview): the measured tool face went 31,982 →
+// 32,599 chars. The schema part cannot shrink without dropping the parameters
+// (they are how the layout-following answers are overridden), so the whole-face
+// budget moves to 33,000 for now; v0.52 (P5 描述瘦身, measure-cost.mjs in CI)
+// brings the face back down and this ceiling gets tightened again. Descriptions
+// alone keep their stricter 6,000 ceiling below.
+check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33000, true)
 check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
 
 // ------------------------------------------------------------- docs layout
@@ -1711,6 +1719,59 @@ checkTrue('export_pdf no longer calls COM Plot.PlotToFile', !workerText.includes
 checkTrue('export_pdf plots saved drawings from a temporary copy', workerText.includes('dsh-export-'))
 checkTrue('export_pdf plots to a temporary file and copies the PDF out', workerText.includes('dsh-cad-plot-') && workerText.includes('Copy-Item -LiteralPath $plotPath -Destination $path'))
 checkTrue('command-line plot checks CMDACTIVE and LASTPROMPT', workerText.includes('(getvar "CMDACTIVE")') && workerText.includes('LASTPROMPT'))
+
+// ------------------------------------------------- A1 plot answer sequence
+// One builder owns the -PLOT answers (N2/P10: the style-table and lineweight
+// answers used to be hard-coded at three call sites, so every PDF had w 0).
+check('New-PlotAnswers is defined once', (workerText.match(/^function New-PlotAnswers \{/gm) ?? []).length, 1)
+check('all three plot call sites use New-PlotAnswers', (workerText.match(/New-PlotAnswers -Profile /g) ?? []).length, 3)
+check('all three plot call sites resolve the answers from the layout', (workerText.match(/Resolve-PlotToggles -Explicit \$a /g) ?? []).length, 3)
+checkTrue('plot answers carry a version marker', workerText.includes('$script:PlotAnswersVersion = 2'))
+checkTrue('the builder reads PlotWithLineweights from the layout', workerText.includes('LayoutSettings.plotWithLineweights'))
+checkTrue('the builder reads PlotWithPlotStyles from the layout', workerText.includes('LayoutSettings.plotWithPlotStyles'))
+checkTrue('the builder reads StyleSheet from the layout', workerText.includes('LayoutSettings.style'))
+checkTrue('paper layouts read ScaleLineweights from the layout', workerText.includes('LayoutSettings.scaleLineweights'))
+checkTrue('the legacy answer switch exists', workerText.includes('DSH_AUTO_CAD_PLOT_ANSWERS') && workerText.includes("'legacy'"))
+checkTrue('a style table is pre-checked before the plot command', workerText.includes('function Resolve-PlotStyleTable') && workerText.includes('PLOT_STYLE_NOT_FOUND'))
+checkTrue('the resolved style table is used for the -PLOT answer', workerText.includes("Resolve-PlotStyleTable -Style") && workerText.includes("$plotToggles['styleSheet']"))
+checkTrue('a short style name is expanded to the full file name', workerText.includes('is ambiguous on this machine'))
+checkTrue('the legacy warning is surfaced to the caller', workerText.includes('pre-0.45 answers'))
+// The hand-written sequences must be gone for good.
+checkTrue('no hard-coded export_pdf answer list remains', !workerText.includes("$plotAnswers.Add('_N')"))
+checkTrue('no hard-coded preview answer list remains', !workerText.includes('"_A" "$baseArg" "_N" "_Y"'))
+checkTrue('no hard-coded batch answer list remains', !workerText.includes('"_A" "$escapedBase" "_N" "_Y"'))
+checkTrue('the host maps PLOT_STYLE_NOT_FOUND to its own code', source.includes("['PLOT_STYLE_NOT_FOUND',"))
+check('the model and layouts batch paths both forward the plot answers', (source.match(/typeof args\.plotWithLineweights === 'boolean' \? \{ plotWithLineweights/g) ?? []).length, 2)
+checkTrue('the preview cache key includes plotWithLineweights', source.includes('plotWithLineweights: typeof args.plotWithLineweights'))
+checkTrue('the host mirrors the worker plotStyle limits', source.includes('plotStyle 不能超过 128') && source.includes('plotStyle 不能包含引号'))
+checkTrue('layouts items expose the effective plot values', source.includes('plotAnswersVersion: plotted.plotAnswersVersion'))
+checkTrue('cad_file advertises the plotStyle parameter', source.includes('plotStyle: {') && source.includes('plotWithLineweights: {'))
+checkTrue('cad_preview advertises plotWithLineweights', /plotWithLineweights: \{\s*type: 'boolean'/.test(source))
+checkTrue('the new plot-answer suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-plot-answers.mjs'))
+// Documentation must state the new defaults and the rollback switch (guide +
+// limits + CHANGELOG are the three places the plan requires).
+const guidePath = path.join(root, 'docs', 'guide.md')
+const limitsPath = path.join(root, 'docs', 'limits.md')
+const guideText = existsSync(guidePath) ? readFileSync(guidePath, 'utf8') : ''
+const limitsText = existsSync(limitsPath) ? readFileSync(limitsPath, 'utf8') : ''
+const changelogText = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
+checkTrue('guide documents the plot answer overrides', ['plotWithLineweights', 'plotWithPlotStyles', 'plotStyle'].every(token => guideText.includes(token)))
+checkTrue('guide documents the legacy rollback switch', guideText.includes('DSH_AUTO_CAD_PLOT_ANSWERS'))
+checkTrue('guide documents PLOT_STYLE_NOT_FOUND', guideText.includes('PLOT_STYLE_NOT_FOUND'))
+checkTrue('limits documents that lineweights follow the layout', limitsText.includes('线宽') && limitsText.includes('跟随布局'))
+checkTrue('limits documents the verified prompt count', limitsText.includes('17') && limitsText.includes('19') && limitsText.includes('16'))
+checkTrue('limits documents the legacy rollback', limitsText.includes('DSH_AUTO_CAD_PLOT_ANSWERS=legacy'))
+checkTrue('CHANGELOG has the v0.45.0 A1 section', /^## v0\.45\.0/m.test(changelogText) && changelogText.includes('A1'))
+checkTrue('CHANGELOG records the plotAnswersVersion contract', changelogText.includes('plotAnswersVersion'))
+checkTrue('CHANGELOG marks the default change in bold', /\*\*[^*]*线宽[^*]*跟随布局[^*]*\*\*/.test(changelogText))
+// The real-machine A1 acceptance record (PDF widths, prompt sequences, the
+// refuted "one answer shorter" assumption) must ship with the package.
+const a1VerificationPath = path.join(root, 'docs', 'verification', 'a1-plot-answers.md')
+checkTrue('the A1 real-machine record is tracked with the package', existsSync(a1VerificationPath))
+const a1Verification = existsSync(a1VerificationPath) ? readFileSync(a1VerificationPath, 'utf8') : ''
+checkTrue('the A1 record states the measured line widths', a1Verification.includes('0.508') && a1Verification.includes('0.254') && a1Verification.includes('0.169'))
+checkTrue('the A1 record explains the refuted prompt-count assumption', a1Verification.includes('被推翻的假设'))
+checkTrue('the A1 record names the three prompt-sequence sizes', a1Verification.includes('17') && a1Verification.includes('19') && a1Verification.includes('16'))
 
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.

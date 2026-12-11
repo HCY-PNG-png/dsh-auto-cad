@@ -118,6 +118,12 @@ function Handle-Request($req) {
       $data.validPdf = $true
       $data.media = 'ISO_A3'
       $data.engine = 'command-line'
+      # A1: echo the plot-answer values back the way the real worker does, so the
+      # host's return-field mapping can be asserted end to end.
+      $data.plotWithLineweights = $a.plotWithLineweights
+      $data.plotWithPlotStyles = $a.plotWithPlotStyles
+      $data.styleSheet = $a.plotStyle
+      $data.plotAnswersVersion = 2
     } elseif ($action -eq 'close') {
       $data.name = $target
       $data.discarded = [bool]$a.discard
@@ -137,6 +143,8 @@ function Handle-Request($req) {
     $data.height = 8
     $data.validPng = $true
     $data.extents = [ordered]@{ min = @(0, 0); max = @(8, 8); widthMm = 8; heightMm = 8 }
+    $data.plotWithLineweights = $a.plotWithLineweights
+    $data.plotAnswersVersion = 2
   } elseif ($op -eq 'fonts') {
     $data.missingCount = 0
     $data.styles = @()
@@ -1350,6 +1358,87 @@ try {
       clearLog()
     }
   }
+
+  // -------------------------------------- A1 plot answers reach the worker
+  // The new plot parameters must travel from the tool call to the worker
+  // request unchanged (the worker then resolves them against the layout).
+  clearLog()
+  const previewWithLineweights = await runTool('cad_preview', { path: 'a1-preview.png', plotWithLineweights: false })
+  checkTrue('A1: preview with plotWithLineweights succeeds', previewWithLineweights.ok === true)
+  const previewRequest = requestsOf(readLog(), 'preview')[0]
+  check('A1: preview forwards plotWithLineweights', previewRequest?.args?.plotWithLineweights, false)
+
+  clearLog()
+  const exportWithPlotAnswers = await runTool('cad_file', {
+    action: 'export_pdf',
+    path: 'a1-export.pdf',
+    plotWithLineweights: false,
+    plotWithPlotStyles: true,
+    plotStyle: 'monochrome.ctb',
+  })
+  checkTrue('A1: export_pdf with plot answers succeeds', exportWithPlotAnswers.ok === true)
+  const exportRequest = requestsOf(readLog(), 'file', 'export_pdf')[0]
+  check('A1: export_pdf forwards plotWithLineweights', exportRequest?.args?.plotWithLineweights, false)
+  check('A1: export_pdf forwards plotWithPlotStyles', exportRequest?.args?.plotWithPlotStyles, true)
+  check('A1: export_pdf forwards plotStyle', exportRequest?.args?.plotStyle, 'monochrome.ctb')
+
+  clearLog()
+  try {
+    await runTool('cad_batch_plot', {
+      paths: [makeDwg('a1-batch.dwg')],
+      merge: false,
+      previewPng: false,
+      plotWithLineweights: false,
+      plotWithPlotStyles: true,
+      plotStyle: 'monochrome.ctb',
+    })
+  } catch { /* the fake worker's %PDF stub is not croppable; the request is what matters */ }
+  const batchRequest = requestsOf(readLog(), 'batch_plot')[0]
+  check('A1: batch plot forwards plotWithLineweights', batchRequest?.args?.plotWithLineweights, false)
+  check('A1: batch plot forwards plotWithPlotStyles', batchRequest?.args?.plotWithPlotStyles, true)
+  check('A1: batch plot forwards plotStyle', batchRequest?.args?.plotStyle, 'monochrome.ctb')
+
+  // A contradictory combination is rejected on the host before any worker call.
+  clearLog()
+  let conflictRejected = ''
+  try {
+    await runTool('cad_file', { action: 'export_pdf', path: 'a1-conflict.pdf', plotWithPlotStyles: false, plotStyle: 'monochrome.ctb' })
+  } catch (error) {
+    conflictRejected = String(error?.message ?? error)
+  }
+  checkTrue('A1: a style table with plotWithPlotStyles=false is rejected', /冲突/.test(conflictRejected))
+  check('A1: the rejected call never reaches the worker', readLog().length, 0)
+
+  // The preview result cache must not serve a PNG across plotWithLineweights
+  // values: the cached response also carries the old effective value.
+  clearLog()
+  await runTool('cad_preview', { path: 'a1-cache-a.png', view: 'extents' })
+  clearLog()
+  const cacheMissPreview = await runTool('cad_preview', { path: 'a1-cache-b.png', view: 'extents', plotWithLineweights: false })
+  const secondPreviewRequests = requestsOf(readLog(), 'preview')
+  checkTrue('A1: changing plotWithLineweights is a preview cache miss', secondPreviewRequests.length >= 1)
+  check('A1: the cache-miss preview forwards the new value', secondPreviewRequests[0]?.args?.plotWithLineweights, false)
+  check('A1: the cache-miss preview reports the new value', cacheMissPreview.plotWithLineweights, false)
+
+  // Layouts-mode batch plotting forwards the plot answers to every per-layout
+  // export_pdf and reports the effective values on each item.
+  clearLog()
+  const layoutPlot = await runTool('cad_batch_plot', {
+    paths: [makeDwg('a1-layouts.dwg')],
+    layouts: ['Sheet'],
+    merge: false,
+    plotWithLineweights: false,
+    plotWithPlotStyles: true,
+    plotStyle: 'monochrome.ctb',
+  })
+  const layoutExport = requestsOf(readLog(), 'file', 'export_pdf')[0]
+  check('A1: layouts mode forwards plotWithLineweights', layoutExport?.args?.plotWithLineweights, false)
+  check('A1: layouts mode forwards plotWithPlotStyles', layoutExport?.args?.plotWithPlotStyles, true)
+  check('A1: layouts mode forwards plotStyle', layoutExport?.args?.plotStyle, 'monochrome.ctb')
+  check('A1: layouts items report the lineweight answer', layoutPlot.items?.[0]?.plotWithLineweights, false)
+  check('A1: layouts items report the style table', layoutPlot.items?.[0]?.styleSheet, 'monochrome.ctb')
+  check('A1: layouts items report the answers version', layoutPlot.items?.[0]?.plotAnswersVersion, 2)
+  check('A1: the layouts result carries the answers version', layoutPlot.plotAnswersVersion, 2)
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)

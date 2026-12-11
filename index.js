@@ -1454,6 +1454,7 @@ const CAD_ERROR_CODES = [
   ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
   ['LAYOUT_NOT_FOUND', /layout\s+['"].*['"]\s+does\s+not\s+exist|布局.*不存在/i],
+  ['PLOT_STYLE_NOT_FOUND', /PLOT_STYLE_NOT_FOUND|plot\s+style\s+table?.*(?:was\s+)?not\s+found|打印样式表.*(?:不存在|找不到)/i],
   ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
   ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
   ['FILE_LOCKED', /being\s+used\s+by\s+another\s+process|cannot\s+access\s+the\s+file|文件被占用|另一个程序|正在使用/i],
@@ -8271,6 +8272,37 @@ function validatePositionalArrayArgs(name, args, label, key, count) {
   if (args[key] !== undefined) assertExactPoint(args[key], `${name} ${label ?? key}`, count)
 }
 
+/**
+ * The plot-style / lineweight overrides shared by `cad_file export_pdf`,
+ * `cad_batch_plot` and (lineweights only) `cad_preview`. Checked on the host
+ * because the worker would otherwise reject a bad value only after a temporary
+ * copy was opened, and because a style table plus `plotWithPlotStyles:false`
+ * contradicts itself: the table could never take effect.
+ */
+function validatePlotAnswerArgs(name, args) {
+  for (const key of ['plotWithLineweights', 'plotWithPlotStyles']) {
+    const value = args[key]
+    if (value !== undefined && typeof value !== 'boolean') {
+      throw invalidArgument(`${name} ${key} 必须是 true 或 false（收到 ${describeValue(value)}）。`)
+    }
+  }
+  if (args.plotStyle !== undefined && typeof args.plotStyle !== 'string') {
+    throw invalidArgument(`${name} plotStyle 必须是字符串（打印样式表文件名，如 monochrome.ctb；收到 ${describeValue(args.plotStyle)}）。`)
+  }
+  const style = typeof args.plotStyle === 'string' ? args.plotStyle.trim() : ''
+  // Mirror the worker's limits so a bad name fails before a temporary copy is
+  // opened (and, for cad_batch_plot, before the first drawing of the batch).
+  if (style.length > 128) {
+    throw invalidArgument(`${name} plotStyle 不能超过 128 个字符（收到 ${style.length} 个）。`)
+  }
+  if (/["\u0000-\u001f]/.test(style)) {
+    throw invalidArgument(`${name} plotStyle 不能包含引号或控制字符（收到「${describeValue(args.plotStyle)}」）。`)
+  }
+  if (style && args.plotWithPlotStyles === false && !/^(?:\.|none|\(none\))$/i.test(style)) {
+    throw invalidArgument(`${name} plotStyle="${style}" 与 plotWithPlotStyles=false 冲突：打印样式表只在打印样式打开时生效。请去掉其中一个（要无样式请用 plotStyle:"." 或 plotWithPlotStyles:false）。`)
+  }
+}
+
 function validateToolArgs(name, args) {
   if (args === undefined || args === null) args = {}
   if (typeof args !== 'object' || Array.isArray(args)) {
@@ -8347,10 +8379,12 @@ function validateToolArgs(name, args) {
       break
     case 'cad_preview':
       if (args.window !== undefined) assertExactPoint(args.window, 'cad_preview window', 4)
+      validatePlotAnswerArgs('cad_preview', { plotWithLineweights: args.plotWithLineweights })
       break
     case 'cad_batch_plot': {
       if (args.paths !== undefined) assertNonEmptyArray(args.paths, 'cad_batch_plot paths')
       if (args.drawings !== undefined) assertNonEmptyArray(args.drawings, 'cad_batch_plot drawings')
+      validatePlotAnswerArgs('cad_batch_plot', args)
       // Request-size caps: one call holds the AutoCAD bridge (and a progress
       // stream) for minutes; huge lists used to run past every timeout. Layout
       // mode is capped harder because each drawing contributes all its layouts.
@@ -8425,6 +8459,7 @@ function validateToolArgs(name, args) {
       if ((action === 'save_as' || action === 'export_dxf') && args.version !== undefined) {
         assertEnum(String(args.version).toLowerCase(), 'cad_file version', ['native', '2018', '2013', '2000'])
       }
+      if (action === 'export_pdf') validatePlotAnswerArgs('cad_file export_pdf', args)
       break
     }
     case 'cad_snapshot':
@@ -11340,6 +11375,11 @@ async function runLayoutBatchPlot(args, exec) {
               scale,
               plotArea: 'layout',
               drawing: source.kind === 'path' ? undefined : source.target,
+              // A1: the plot-style/lineweight overrides apply per layout page too
+              // (each page follows its own layout when a value is not given).
+              ...(typeof args.plotWithLineweights === 'boolean' ? { plotWithLineweights: args.plotWithLineweights } : {}),
+              ...(typeof args.plotWithPlotStyles === 'boolean' ? { plotWithPlotStyles: args.plotWithPlotStyles } : {}),
+              ...(typeof args.plotStyle === 'string' ? { plotStyle: args.plotStyle.trim() } : {}),
               // A `paths` source is already an opened temporary copy, so the
               // worker must not open a second copy for every layout page. A
               // `drawings` source is the user's own open drawing: leave the copy
@@ -11366,6 +11406,10 @@ async function runLayoutBatchPlot(args, exec) {
               pageSizeMm,
               bytes: buffer.length,
               pdfPath,
+              plotWithLineweights: plotted.plotWithLineweights ?? null,
+              plotWithPlotStyles: plotted.plotWithPlotStyles ?? null,
+              styleSheet: plotted.styleSheet ?? null,
+              plotAnswersVersion: plotted.plotAnswersVersion ?? null,
             })
             buffers.push({ buffer, title: `${source.label} - ${layoutName}` })
           } catch (error) {
@@ -11425,9 +11469,14 @@ async function runLayoutBatchPlot(args, exec) {
         media: item.media,
         pageSizeMm: item.pageSizeMm,
         bytes: item.bytes,
+        plotWithLineweights: item.plotWithLineweights,
+        plotWithPlotStyles: item.plotWithPlotStyles,
+        styleSheet: item.styleSheet,
+        plotAnswersVersion: item.plotAnswersVersion,
         deliverablePath: item.deliverablePath,
       })),
       layouts: inventory,
+      plotAnswersVersion: items.length > 0 ? items[0].plotAnswersVersion ?? null : null,
       failures,
       ...(ignoredWarnings.length > 0 || modifiedWarnings.length > 0
         ? { warnings: [...ignoredWarnings, ...modifiedWarnings] }
@@ -12784,6 +12833,10 @@ const tools = [
         type: 'string',
         description: '直接指定 AutoCAD 的 canonical media 名称（高级用法，优先用 size）。',
       },
+      plotWithLineweights: {
+        type: 'boolean',
+        description: '是否打印线宽；省略时跟随布局（细线不会在缩略图里消失）。',
+      },
       rotation: {
         type: 'integer',
         enum: [0, 90, 180, 270],
@@ -12838,6 +12891,10 @@ const tools = [
           media: args.media ?? '',
           rotation,
           window,
+          // A1: the lineweight answer changes the pixels, so a cache hit must
+          // never cross between plotWithLineweights values (the returned
+          // plotWithLineweights would then lie about the cached image too).
+          plotWithLineweights: typeof args.plotWithLineweights === 'boolean' ? args.plotWithLineweights : null,
         })}`
         : ''
       if (!refresh && cacheKey) {
@@ -12870,6 +12927,7 @@ const tools = [
         layout: args.layout,
         size: args.size ?? 'auto',
         media: args.media,
+        plotWithLineweights: args.plotWithLineweights,
         rotation: args.rotation,
         drawing: args.drawing,
         ...(refresh ? { refresh: true } : {}),
@@ -13482,6 +13540,18 @@ const tools = [
         type: 'string',
         description: 'layouts 模式打印比例，默认 1:1。',
       },
+      plotWithLineweights: {
+        type: 'boolean',
+        description: '模型模式是否打印线宽；省略时逐张跟随布局。',
+      },
+      plotWithPlotStyles: {
+        type: 'boolean',
+        description: '模型模式是否按打印样式表打印；省略时逐张跟随布局。',
+      },
+      plotStyle: {
+        type: 'string',
+        description: '模型模式的打印样式表名（如 monochrome.ctb）；省略时逐张跟随布局；"." 表示无。',
+      },
       previewPng: {
         type: 'boolean',
       },
@@ -13564,6 +13634,11 @@ const tools = [
         media: args.media,
         layout,
         cancelFile: job.cancelFile,
+        // Plot-style / lineweight overrides (A1): forwarded only when the caller
+        // named them, so every drawing otherwise follows its own Model layout.
+        ...(typeof args.plotWithLineweights === 'boolean' ? { plotWithLineweights: args.plotWithLineweights } : {}),
+        ...(typeof args.plotWithPlotStyles === 'boolean' ? { plotWithPlotStyles: args.plotWithPlotStyles } : {}),
+        ...(typeof args.plotStyle === 'string' ? { plotStyle: args.plotStyle.trim() } : {}),
         ...(args.previewPng === true ? { previewPng: true, previewSize: args.previewSize ?? 'fhd' } : {}),
         ...(readTitle ? { readTitle: true, ...(args.titleTag ? { titleTag: String(args.titleTag) } : {}) } : {}),
       }, exec)
@@ -13658,6 +13733,10 @@ const tools = [
           pdfPath: item.pdfPath,
           bytes: item.bytes,
           scale: item.scale,
+          plotWithLineweights: item.plotWithLineweights ?? null,
+          plotWithPlotStyles: item.plotWithPlotStyles ?? null,
+          styleSheet: item.styleSheet ?? null,
+          plotAnswersVersion: item.plotAnswersVersion ?? null,
           sourceUntouched: item.sourceUntouched,
           previewPng: item.pngPath ?? null,
           previewBytes: item.pngBytes ?? null,
@@ -13666,6 +13745,7 @@ const tools = [
           .filter(item => item.pngPath)
           .map(item => ({ drawing: item.name, path: item.pngPath, bytes: item.pngBytes ?? null })),
         titles: items.map(item => item.title ?? null),
+        plotAnswersVersion: raw.plotAnswersVersion ?? null,
         failures,
         ...(cancelled
           ? { warnings: [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] }
@@ -15522,6 +15602,18 @@ const tools = [
       plotConfig: {
         type: 'string',
         description: 'export_pdf 的打印设备，默认 DWG To PDF.pc3。',
+      },
+      plotWithLineweights: {
+        type: 'boolean',
+        description: 'export_pdf 是否打印线宽；省略时跟随布局。',
+      },
+      plotWithPlotStyles: {
+        type: 'boolean',
+        description: 'export_pdf 是否按打印样式表打印；省略时跟随布局。',
+      },
+      plotStyle: {
+        type: 'string',
+        description: 'export_pdf 的打印样式表名（如 monochrome.ctb）；省略时跟随布局；"." 表示无。',
       },
       discard: {
         type: 'boolean',

@@ -58,7 +58,9 @@
   `px = (x - origin[0]) * scale`，`py = (origin[1] - y) * scale`。`mappingBasis:"extents-fit"` 表示按“图形范围等比适配整图”计算。
 - **窗口预览**：`window=[x0,y0,x1,y1]`（图纸坐标 mm）只渲染局部；内部先出 extents 图，再按上面的映射裁切，返回裁切后的 `scale`/`origin`/`crop`。A2 图截主视图时无需先 `_.ZOOM` 改视图，也不会因此产生备份。`window` 仅支持 `rotation=0`。
 - 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切结果只会写回 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
+- 预览结果按图纸指纹 + 渲染参数缓存（约 0.2 秒命中）；v0.45.0 起缓存 key 包含 `plotWithLineweights`，换这个参数一定会重新渲染，不会拿到旧图；`media`/`size`/`rotation`/`window` 同样在 key 里。
 - 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置、也不保存图纸**；但 `-PLOT` 在个别 AutoCAD 构建上会把图纸标记为已修改，结果的 `drawingModified` 会如实返回（为 true 时给 warning，属环境行为，预览没有改你的图）。
+- **线宽默认跟随布局**（v0.45.0，A1）：预览回答的「是否打印线宽」取自布局的 `PlotWithLineweights`（旧版本写死「否」——这正是 0.25mm 细线在缩略图里消失的原因）。可显式传 `plotWithLineweights:false` 关掉；结果返回实际生效值 `plotWithLineweights` 与 `plotAnswersVersion:2`。打印样式仍按兼容方式答「开、无样式表」（预览只用于看几何，A3 会把预览改成从成品 PDF 渲染）。`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 同样回退到旧答案。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
 - 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
 - 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字（`cad_status` 会返回当前打印设备的可用 media 列表）。
@@ -110,11 +112,16 @@
 
 ## 出图（`cad_file export_pdf`）
 
-- 出图引擎是 AutoCAD 命令行 `-PLOT`（与 `cad_preview`、`cad_batch_plot` 同一套命令），不再使用 COM `PlotToFile`：不会卡「打印作业进度」，也不会把布局的页面设置写进图纸（命令里对「保存对页面设置的修改」回答「否」）。命令行的提示序列模型空间 17 条、图纸空间布局 19 条（多出线宽比例、先打印图纸空间、隐藏图纸空间对象三问），插件按空间分别作答。
+- 出图引擎是 AutoCAD 命令行 `-PLOT`（与 `cad_preview`、`cad_batch_plot` 同一套命令），不再使用 COM `PlotToFile`：不会卡「打印作业进度」，也不会把布局的页面设置写进图纸（命令里对「保存对页面设置的修改」回答「否」）。答案序列由 worker 里**唯一**的 `New-PlotAnswers` 构造，按三种 profile 分开：模型空间 17 答、图纸空间布局 19 答（线宽之后多出线宽比例、先打印图纸空间、隐藏图纸空间对象三问）、光栅预览 16 答（`PublishToWeb PNG.pc3` 没有「图纸单位」一问）。三个序列都在 AutoCAD 2026（简体中文）上真机逐条核对过；「是否按样式打印？」回答否**不会**减少「样式表名称」那一问，所以两种状态的答案数量相同、后续答案不会错位。
+- **线宽与打印样式默认跟随布局**（v0.45.0，A1）：出图回答的 `是否打印线宽` / `是否按样式打印` / `样式表名称` / `按比例缩放线宽` 取自布局的 `PlotWithLineweights` / `PlotWithPlotStyles` / `StyleSheet` / `ScaleLineweights`，不再是写死的「否」+「无样式表」。所以 `cad_plot_style apply` 设置过的样式表真的会生效，布局要求打印线宽的图纸 PDF 里也有真实线宽（旧版本 PDF 的 `w` 全是 0）。
+  - 三个覆盖参数（只增）：`plotWithLineweights`、`plotWithPlotStyles`、`plotStyle`（样式表文件名，如 `monochrome.ctb`；`"."` 或 `"none"` 表示无）。优先级：显式参数 > 布局页面设置 > 兼容默认（样式开、线宽开、样式表无）。**显式给 `plotStyle` 就按它来**：`"."`/`"none"`/`""` 表示明确不要样式表、会覆盖布局里已有的 `StyleSheet`；只有完全不传才跟随布局。
+  - 显式传非空 `plotStyle` 即隐含「按样式表打印」；`plotStyle` 与 `plotWithPlotStyles:false` 同时传是参数错误（样式表不可能生效）；含引号/控制字符或超过 128 字符在宿主即被拒。
+  - 样式名会先在 `cad_plot_style list` 同一套 CTB/STB 目录里解析成**完整文件名**再交给命令；接受简写（`monochrome` → `monochrome.ctb`），但简写同时命中 `.ctb` 与 `.stb` 时会拒绝并列出候选（本机 `monochrome` 即如此，请写全名）。不存在直接报 `PLOT_STYLE_NOT_FOUND` 并列出可用样式，不会让出图命令停在样式表提示符上。目录扫描结果缓存 120 秒（大批量出图提速）。
+  - **回退**：设环境变量 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 可恢复 v0.44 的旧答案（不打印线宽、样式表固定无），结果里会带 warning（worker 只输出英文，宿主原样合并）；该开关保留一版。
 - **已保存且未修改的图纸在临时副本上出图**：副本优先放在 DWG 同目录（保证相对外部参照/图片路径能解析），目录不可写时退回 `%TEMP%`；出图后关闭并删除副本，原图保持「已保存」。图纸有未保存修改（或从未保存过）时就地出图，结果 `temporaryCopy:false`、图纸仍保持已修改状态。
 - 比例用 `scale`：`"fit"` 或 `"1:1"`、`"1:2"`、`"2:1"` 等任意 `N:M`。`scaleEnum` 已废弃（命令行引擎不支持直接传 StandardScale 枚举，传了会明确报错）。实测 A3 页面上 120×80 mm 的图形 1:1 输出正好 120.0×80.0 mm。
 - 其余参数：`rotation`（0/90/180/270，映射为纵向/横向 + 上下颠倒）、`center`（模型空间默认 true；图纸空间本身居中、提示里没有 Center 选项）、`plotArea`（extents/display/limits/layout；布局固定按整页 layout 出图）、`paperSize`（DWG To PDF 规范名，省略则接受布局当前纸张）、`plotConfig`（默认 `DWG To PDF.pc3`）、`previewPng`（仅 Model 布局）。
-- 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，便于核对走了哪条路径。
+- 结果带回 `layout / plotConfig / media / standardScale / scale / rotation / centered / plotArea / engine:"command-line" / drawingModified / temporaryCopy / sourceUntouched / openedByTool / elapsedMs`，以及 v0.45.0 新增的**实际生效值** `plotWithLineweights / plotWithPlotStyles / styleSheet` 与 `plotAnswersVersion:2`（`styleSheet` 为空表示无样式表）。
 - 出图是同步的：脚本等 PDF 写完（大小稳定）再返回；命令若停在提示符（纸张名或设备不对），会检查 `CMDACTIVE`、按 Esc 清场，并报出停在哪个提示。
 - **交付的是副本**：`-PLOT` 先把 PDF 写到 `%TEMP%\dsh-cad-plot-<id>.pdf`，校验后再复制到你指定的路径。交付文件是全新副本、不带系统 PDF 阅读器的句柄，所以**同一路径可以反复导出覆盖**；出图用的临时文件可能被阅读器短暂占用，插件每次导出会顺带清理 10 分钟前的同类临时文件。
 - **打印边距**：`DWG To PDF.pc3` 的 A3 可打印区约 420×263 mm（上下各约 17 mm）。1:1 打印标准 A3 图框时上下会被裁掉；需要像素级完整图框时，用更大图幅 1:1 出图后裁切 MediaBox（`cad_batch_plot` 已自动这样做）。
@@ -128,6 +135,7 @@
 - 再用 `EXTMIN/EXTMAX` 把每页 MediaBox 居中裁到图形范围；裁切与合并由 [pdf-tools.js](pdf-tools.js) 完成（纯 JS、无外部依赖，重写 xref，不改变内容）。
 - 默认合并成一份带书签的 PDF（每张图一条）写入 `交付/`；原始 PDF 与单张裁切 PDF 留在 `中间/出图-<时间>/`。
 - `merge=false` 只输出单张裁切 PDF 到 `交付/`；`marginMm` 可额外留边（0–20 mm）；`media` 可强制指定图幅；`layout` 目前只支持 Model。
+- **线宽/打印样式逐张/逐页跟随各自布局**（v0.45.0，A1）：模型模式每张图按自己的 Model 布局回答 `是否打印线宽 / 是否按样式打印 / 样式表名称`；layouts 模式把 `plotWithLineweights` / `plotWithPlotStyles` / `plotStyle` 转发给每页 `export_pdf`，逐页跟随各布局的页面设置。两种模式每张图/每页的结果都新增 `plotWithLineweights / plotWithPlotStyles / styleSheet / plotAnswersVersion`，顶层也带 `plotAnswersVersion`。想恢复旧行为设 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy`。
 - 实测 3 张图（A3+A3+A2）约 15–17 秒；合并 PDF 3 页，页面尺寸分别为 420×297、420×297、594×420 mm，书签指向正确，`sourceUntouched:true`。
 - 限制：仅模型空间；大于 A0 可打印区的图会报错；每张图会多占一个临时 DWG 的空间。
 

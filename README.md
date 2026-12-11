@@ -5,12 +5,12 @@
 <h1 align="center">dsh-auto-cad</h1>
 
 <p align="center">
-  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.44.0</b><br/>
+  <b>让 AI Agent 直接操作 AutoCAD 2026 的插件</b> · <b>v0.45.0</b><br/>
   37 个 <code>cad_*</code> 工具 —— 看图、体检、画图、改图、出图、交付、BOM、国标图框，一句话完成。
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.44.0-blue.svg" alt="version"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.45.0-blue.svg" alt="version"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
@@ -160,12 +160,13 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD：在临
 
 ## 版本与更新
 
-- 当前版本：**v0.44.0**（2026-12）
+- 当前版本：**v0.45.0**（2026-12）
 - 版本号规则：`package.json` 是唯一版本源；本 README 的首屏版本号、version 徽章与上面的「当前版本」由发版脚本自动同步，`npm test` 会校验它与 `package.json` 一致（防止文档版本漂移）。
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 发布包与历史版本：[GitHub Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 
 近期版本重点：
+- **v0.45.0**：A1「出图答案序列参数化」——`-PLOT` 的线宽/打印样式答案不再写死，改为**默认跟随布局页面设置**（`plotWithLineweights` / `plotWithPlotStyles` / `styleSheet`），`cad_plot_style apply` 设的样式表第一次真正生效，PDF 里终于有真实线宽（旧版全部 `w 0`）；`cad_batch_plot` 逐张跟随、`cad_preview` 线宽跟随。新增 `plotStyle` 与 `.ctb` 预校验（缺失报 `PLOT_STYLE_NOT_FOUND` 并列出可用样式，不再停在提示符），`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 可回退旧答案；三种 profile 的提示序列（17/19/16 答）已在 AutoCAD 2026 真机核对。工具/worker op/面板路由数不变；A2–A4 随后续补丁进入 v0.45.x。详见 CHANGELOG。
 - **v0.44.0**：C3 浅版「时间线复制可复现提示词」——操作时间线每行新增 ⧉ 按钮，点一下把该次调用的工具名 + 参数 JSON + 记录工作区 + 任务名拼成提示词复制到剪贴板，粘贴回主对话即可按原参数重跑；参数由 token 保护的 `POST /dsh-auto-cad/operation-prompt` 返回，`/panel` 仍不带参数/路径；只对可重跑的行显示，参数超长会截断并提示改用 ↻。面板路由 15→16，工具/worker op 数不变；全量「跳回会话」依赖 DSH API，未做。详见 CHANGELOG。
 - **v0.43.1**：C1 收口补丁（**无行为变化**）——发版后补做的真机 UI 验收随包留档（真实 Chrome + 真实面板路由 + 真实 AutoCAD，证据与结论见 `docs/verification/c1-ui-acceptance.md`），并补 `queue-cancel` 路由端到端、丢唤醒被动等待、`test-host-safety` 并行 flake 三处测试缺口；37 工具 / 40 worker op / 15 条面板路由不变。详见 CHANGELOG。
 - **v0.43.0**：面板「命令队列（C1）」——AutoCAD 忙（长任务/打包/体检/回滚/另一条重跑）时点重跑不再报 409，而是进入进程级 FIFO：面板在长任务卡片下方显示位次、工具、参数摘要、等待时长，**只队首可取消**，空闲后按位次依次执行；队列命令走与对话调用同一条 `runTool` 链路（事务守卫/时间线/变更摘要/预演开关照常），执行失败会以「队列命令失败」提示，删除任务会清空该任务的排队项，重载插件在队列非空时拒绝（避免丢命令）。新增 `POST /dsh-auto-cad/queue-cancel`，面板路由 14→15，工具/worker op 数不变；`DSH_AUTO_CAD_NO_PANEL_QUEUE=1` 可恢复旧的 409 行为。详见 CHANGELOG。

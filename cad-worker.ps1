@@ -3850,6 +3850,256 @@ function Get-StandardScaleEnum {
     if ($table.ContainsKey($key)) { return $table[$key] }
     return $null
 }
+
+# ---------------------------------------------------------------- plot answers
+# New-PlotAnswers is the ONLY place that builds the -PLOT answer sequence. The
+# three call sites (export_pdf, cad_preview, cad_batch_plot) pass a spec instead
+# of hand-writing the answers. They used to hard-code "_Y" / "." / "_N" (the
+# plot-with-styles, style-table and plot-with-lineweights answers), so every
+# plotted PDF had w = 0 and the layout's plot style table was never used (N2,
+# P10).
+#
+# The sequences were verified on AutoCAD 2026 (25.1s, Simplified Chinese UI) on
+# 2026-12-11 with a full plot to PDF/PNG, not guessed:
+#   model  : 17 answers - DWG To PDF.pc3, model space
+#   paper  : 19 answers - DWG To PDF.pc3, paper-space layout: after the
+#            lineweight question there are three more (scale lineweights with
+#            the plot scale, plot paperspace first, hide paperspace objects)
+#   raster : 16 answers - PublishToWeb PNG.pc3, model space: this device has no
+#            paper-units question, so the units answer is skipped
+# The "plot with plot styles?" question was verified separately: answering No
+# does NOT remove the "plot style table name" question on this build (the
+# sequence length is unchanged; the table name is then answered "." = none).
+# The builder therefore never shifts the answers between the two states.
+#
+# DSH_AUTO_CAD_PLOT_ANSWERS=legacy restores the pre-0.45 answers for one
+# release (plot styles yes + table ".", plot-with-lineweights no); every plot
+# reports the effective values so the caller can prove which answers ran.
+$script:PlotAnswersVersion = 2
+
+function Test-PlotBoolArg {
+    param($Value, [string]$Label)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [bool]) { return $Value }
+    throw ('[INVALID_ARGUMENT] ' + $Label + ' must be true or false (got ' + ($Value.GetType().Name) + ').')
+}
+
+# '' / '.' / 'none' / '(none)' all mean "no plot style table" (answered as ".").
+function Get-PlotStyleName {
+    param([string]$Style)
+    $name = ''
+    if ($null -ne $Style) { $name = ([string]$Style).Trim() }
+    if (-not $name) { return '' }
+    if ($name.Length -gt 128) { throw '[INVALID_ARGUMENT] plotStyle is longer than 128 characters.' }
+    if ($name -match '["\x00-\x1f]') { throw '[INVALID_ARGUMENT] plotStyle must not contain quotes or control characters.' }
+    $lower = $name.ToLowerInvariant()
+    if ($lower -eq '.' -or $lower -eq 'none' -or $lower -eq '(none)') { return '' }
+    return $name
+}
+
+# Resolve the plot-style / lineweight answers. Priority: explicit parameter >
+# layout page setup > compatibility default. Pure (no COM): the caller passes
+# the layout values it has already read, so the whole matrix is unit-testable
+# offline. `Explicit` is the request object (plotWithPlotStyles,
+# plotWithLineweights, plotStyle); `LayoutSettings` is Get-LayoutPlotSettings.
+function Resolve-PlotToggles {
+    param($Explicit, $LayoutSettings, [string]$Profile)
+    if (@('model', 'paper', 'raster') -notcontains $Profile) {
+        throw ("[INVALID_ARGUMENT] unknown plot profile '" + $Profile + "' (use model, paper or raster).")
+    }
+    $legacy = ([string]$env:DSH_AUTO_CAD_PLOT_ANSWERS).Trim().ToLowerInvariant() -eq 'legacy'
+    if ($legacy) {
+        return [ordered]@{
+            plotStyles       = $true
+            styleSheet       = ''
+            lineweights      = $false
+            scaleLineweights = $false
+            legacy           = $true
+            warnings         = @('DSH_AUTO_CAD_PLOT_ANSWERS=legacy is set: this plot uses the pre-0.45 answers (plot styles with no table, plot with lineweights off). Remove the variable to follow the layout again.')
+        }
+    }
+
+    $layoutStyles = $null
+    $layoutSheet = ''
+    $layoutLineweights = $null
+    $layoutScaleLineweights = $null
+    if ($null -ne $LayoutSettings) {
+        if ($null -ne $LayoutSettings.plotWithPlotStyles) { $layoutStyles = [bool]$LayoutSettings.plotWithPlotStyles }
+        if ($null -ne $LayoutSettings.style) { $layoutSheet = [string]$LayoutSettings.style }
+        if ($null -ne $LayoutSettings.plotWithLineweights) { $layoutLineweights = [bool]$LayoutSettings.plotWithLineweights }
+        if ($null -ne $LayoutSettings.scaleLineweights) { $layoutScaleLineweights = [bool]$LayoutSettings.scaleLineweights }
+    }
+
+    $explicitStyles = $null
+    $explicitLineweights = $null
+    $explicitSheet = ''
+    $sheetProvided = $false
+    if ($null -ne $Explicit) {
+        $explicitStyles = Test-PlotBoolArg -Value $Explicit.plotWithPlotStyles -Label 'plotWithPlotStyles'
+        $explicitLineweights = Test-PlotBoolArg -Value $Explicit.plotWithLineweights -Label 'plotWithLineweights'
+        $sheetValue = ''
+        if ($null -ne $Explicit.plotStyle) {
+            if ($Explicit.plotStyle -isnot [string]) {
+                throw ('[INVALID_ARGUMENT] plotStyle must be a string (got ' + ($Explicit.plotStyle.GetType().Name) + ').')
+            }
+            $sheetValue = [string]$Explicit.plotStyle
+            $sheetProvided = $true
+        }
+        $explicitSheet = Get-PlotStyleName -Style $sheetValue
+    }
+    # A style table given explicitly means "plot with plot styles" unless the
+    # caller said otherwise; a table plus plotWithPlotStyles=false contradicts
+    # itself and is rejected instead of silently dropped.
+    if ($null -ne $explicitStyles -and -not $explicitStyles -and $explicitSheet) {
+        throw ('[INVALID_ARGUMENT] plotStyle "' + $explicitSheet + '" conflicts with plotWithPlotStyles=false; keep only one of them (a style table needs plot styles enabled).')
+    }
+    if ($null -eq $explicitStyles -and $explicitSheet) { $explicitStyles = $true }
+
+    $plotStyles = $true
+    if ($null -ne $explicitStyles) { $plotStyles = $explicitStyles }
+    elseif ($null -ne $layoutStyles) { $plotStyles = $layoutStyles }
+    $lineweights = $true
+    if ($null -ne $explicitLineweights) { $lineweights = $explicitLineweights }
+    elseif ($null -ne $layoutLineweights) { $lineweights = $layoutLineweights }
+    $scaleLineweights = $false
+    if ($Profile -eq 'paper' -and $null -ne $layoutScaleLineweights) { $scaleLineweights = $layoutScaleLineweights }
+    $styleSheet = ''
+    if ($plotStyles) {
+        if ($explicitSheet) { $styleSheet = $explicitSheet }
+        elseif ($sheetProvided) { $styleSheet = '' }   # explicit "." / "none" disables the layout's table too
+        elseif ($layoutSheet) { $styleSheet = Get-PlotStyleName -Style $layoutSheet }
+    }
+    if ($Profile -eq 'raster') {
+        # The preview keeps the compatibility answers for the style questions
+        # (styles on, no table); P10 only needed the lineweight answer fixed.
+        $plotStyles = $true
+        $styleSheet = ''
+    }
+    return [ordered]@{
+        plotStyles       = [bool]$plotStyles
+        styleSheet       = [string]$styleSheet
+        lineweights      = [bool]$lineweights
+        scaleLineweights = [bool]$scaleLineweights
+        legacy           = $false
+        warnings         = @()
+    }
+}
+
+# Build the answer list for one profile. Spec keys: layout, device, media,
+# orientation (_L/_P), upsideDown (_Y/_N), area (_E/_D/_L/_W), scale (_F or
+# N:M), offset (_C or ''), fileName, plotStyles, styleSheet, lineweights,
+# scaleLineweights.
+function New-PlotAnswers {
+    param($Spec, [string]$Profile)
+    if (@('model', 'paper', 'raster') -notcontains $Profile) {
+        throw ("[INVALID_ARGUMENT] unknown plot profile '" + $Profile + "' (use model, paper or raster).")
+    }
+    if ($null -eq $Spec) { throw '[INVALID_ARGUMENT] plot spec is missing.' }
+    $answers = New-Object System.Collections.Generic.List[string]
+    $answers.Add('_Y')                                  # detailed plot configuration
+    $answers.Add([string]$Spec.layout)
+    $answers.Add([string]$Spec.device)
+    $answers.Add([string]$Spec.media)
+    if ($Profile -ne 'raster') { $answers.Add('_M') }    # paper units: millimetres (raster has no such question)
+    $answers.Add([string]$Spec.orientation)             # _L / _P
+    $answers.Add([string]$Spec.upsideDown)              # _Y / _N
+    $answers.Add([string]$Spec.area)                    # _E / _D / _L / _W
+    $answers.Add([string]$Spec.scale)                   # _F or N:M
+    $answers.Add([string]$Spec.offset)                  # _C, or '' (a paper layout has no Center option)
+    $plotStyles = [bool]$Spec.plotStyles
+    $answers.Add($(if ($plotStyles) { '_Y' } else { '_N' }))
+    $styleSheetAnswer = '.'
+    if ($plotStyles) {
+        $name = Get-PlotStyleName -Style ([string]$Spec.styleSheet)
+        if ($name) { $styleSheetAnswer = $name }
+    }
+    $answers.Add($styleSheetAnswer)                     # "." = no plot style table
+    $answers.Add($(if ([bool]$Spec.lineweights) { '_Y' } else { '_N' }))
+    if ($Profile -eq 'paper') {
+        $answers.Add($(if ([bool]$Spec.scaleLineweights) { '_Y' } else { '_N' }))
+        $answers.Add('_N')                              # plot paperspace first: no
+        $answers.Add('_N')                              # hide paperspace objects: no
+    } else {
+        $answers.Add('_A')                              # shade plot: as displayed
+    }
+    $answers.Add([string]$Spec.fileName)
+    $answers.Add('_N')                                  # save changes to the page setup: no
+    $answers.Add('_Y')                                  # proceed with the plot
+    return [ordered]@{
+        version          = [int]$script:PlotAnswersVersion
+        profile          = $Profile
+        answers          = @($answers)
+        answerCount      = [int]$answers.Count
+        plotStyles       = $plotStyles
+        styleSheet       = $(if ($styleSheetAnswer -eq '.') { '' } else { $styleSheetAnswer })
+        styleSheetAnswer = $styleSheetAnswer
+        lineweights      = [bool]$Spec.lineweights
+        scaleLineweights = [bool]$Spec.scaleLineweights
+    }
+}
+
+# A missing CTB/STB file would leave the plot command waiting at the style-table
+# prompt (and every later answer would be typed as a command), so the name is
+# resolved against the style tables on this machine first. The RETURN value is
+# the canonical file name (the -PLOT prompt wants the full name including the
+# extension even though cad_plot_style accepts the short form). Pure: the caller
+# passes the catalog it read with Get-PlotStyleCatalog.
+function Resolve-PlotStyleTable {
+    param([string]$Style, $Catalog)
+    $name = Get-PlotStyleName -Style $Style
+    if (-not $name) { return '' }
+    $available = @()
+    if ($null -ne $Catalog -and $null -ne $Catalog.files) { $available = @($Catalog.files.Keys | Sort-Object) }
+    if ($available.Length -eq 0) {
+        throw ('PLOT_STYLE_NOT_FOUND: the plot style table "' + $name + '" was not found: no CTB/STB file is available on this machine. Use plotStyle:"." (or plotWithPlotStyles:false) for no style table, or install the table.')
+    }
+    foreach ($candidate in $available) {
+        if ([string]::Equals([string]$candidate, $name, [System.StringComparison]::OrdinalIgnoreCase)) { return [string]$candidate }
+    }
+    # cad_plot_style apply accepts the short form ("monochrome" for
+    # monochrome.ctb); accept the same here so both tools agree, but refuse an
+    # ambiguous short name instead of guessing between .ctb and .stb.
+    if (-not [System.IO.Path]::GetExtension($name)) {
+        $derived = New-Object System.Collections.Generic.List[string]
+        foreach ($extension in @('.ctb', '.stb')) {
+            $wanted = $name + $extension
+            foreach ($candidate in $available) {
+                if ([string]::Equals([string]$candidate, $wanted, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $derived.Add([string]$candidate)
+                    break
+                }
+            }
+        }
+        if ($derived.Count -eq 1) { return [string]$derived[0] }
+        if ($derived.Count -gt 1) {
+            throw ('PLOT_STYLE_NOT_FOUND: the plot style table name "' + $name + '" is ambiguous on this machine (' + (@($derived) -join ', ') + '). Pass the full file name, for example "' + @($derived)[0] + '".')
+        }
+    }
+    $sample = @($available | Select-Object -First 12) -join ', '
+    if ($available.Length -gt 12) { $sample = $sample + ', ... (' + $available.Length + ' available in total)' }
+    throw ('PLOT_STYLE_NOT_FOUND: the plot style table "' + $name + '" was not found on this machine. Available: ' + $sample + '. Use plotStyle:"." (or plotWithPlotStyles:false) for no style table.')
+}
+
+# The catalog is a directory scan (plus one COM read of the printer style path).
+# Layouts-mode batch plotting runs one export_pdf per layout, so the same scan
+# would repeat for every page; a positive result is reused for a short window.
+$script:PlotStyleCatalogCache = $null
+$script:PlotStyleCatalogCacheAt = [DateTime]::MinValue
+$script:PlotStyleCatalogTtlMs = 120000
+
+function Get-PlotStyleCatalogCached {
+    param($App)
+    if ($null -ne $script:PlotStyleCatalogCache) {
+        if (([DateTime]::UtcNow - $script:PlotStyleCatalogCacheAt).TotalMilliseconds -lt $script:PlotStyleCatalogTtlMs) {
+            return $script:PlotStyleCatalogCache
+        }
+    }
+    $catalog = Get-PlotStyleCatalog -App $App
+    $script:PlotStyleCatalogCache = $catalog
+    $script:PlotStyleCatalogCacheAt = [DateTime]::UtcNow
+    return $catalog
+}
+
 # The -PLOT command is driven through AutoLISP so the drawing's page setup is
 # left untouched (the command answers "No" to saving it), which keeps a saved
 # drawing unmodified. A prompt mismatch (unknown paper size, a non-file plot
@@ -4209,40 +4459,33 @@ function Op-File($app, $a) {
                     return $Text.Replace('\', '\\').Replace('"', '\"')
                 }
                 $baseArg = & $escape ($plotPath.Substring(0, $plotPath.Length - 4).Replace('\', '/'))
-                # Verified prompt sequences on AutoCAD 2026 (Chinese UI):
-                #   model  : config, layout, device, media, units, orientation,
-                #            upside down, area, scale, offset, styles, style table,
-                #            lineweights, shade plot, file name, save setup, proceed
-                #   layout : the same through lineweights, then scale lineweights,
-                #            plot paperspace first, hide paperspace objects, file
-                #            name, save setup, proceed. Its offset prompt has no
-                #            [Center] keyword and a sheet's area keyword is L.
-                $plotAnswers = New-Object System.Collections.Generic.List[string]
-                $plotAnswers.Add('_Y')
-                $plotAnswers.Add($layoutNative)
-                $plotAnswers.Add($configName)
-                $plotAnswers.Add($paperSize)
-                $plotAnswers.Add('_M')
-                $plotAnswers.Add($orientationValue)
-                $plotAnswers.Add($upsideDownValue)
-                $plotAnswers.Add($areaArg)
-                $plotAnswers.Add($scaleArg)
-                $plotAnswers.Add($offsetArg)
-                $plotAnswers.Add('_Y')
-                $plotAnswers.Add('.')
-                $plotAnswers.Add('_N')
-                if ($isPaperLayout) {
-                    $plotAnswers.Add('_N')   # scale lineweights with the plot scale
-                    $plotAnswers.Add('_N')   # plot paperspace first
-                    $plotAnswers.Add('_N')   # hide paperspace objects
-                } else {
-                    $plotAnswers.Add('_A')   # shade plot: as displayed
+                # The answers come from New-PlotAnswers (one builder for all three
+                # plot call sites). Verified prompt sequences on AutoCAD 2026
+                # (Chinese UI): model 17 answers, paper-space layout 19, raster 16.
+                $plotProfile = 'model'
+                if ($isPaperLayout) { $plotProfile = 'paper' }
+                $plotToggles = Resolve-PlotToggles -Explicit $a -LayoutSettings (Get-LayoutPlotSettings -Layout $layout) -Profile $plotProfile
+                foreach ($plotWarning in @($plotToggles.warnings)) { if ($plotWarning) { Warn ([string]$plotWarning) } }
+                if ($plotToggles.styleSheet) {
+                    $plotToggles['styleSheet'] = Resolve-PlotStyleTable -Style $plotToggles.styleSheet -Catalog (Get-PlotStyleCatalogCached -App $app)
                 }
-                $plotAnswers.Add($baseArg)
-                $plotAnswers.Add('_N')       # save changes to the page setup: no
-                $plotAnswers.Add('_Y')       # proceed with the plot
-                $plotArgText = ($plotAnswers | ForEach-Object { '"' + (& $escape $_) + '"' }) -join ' '
-                $hintText = & $escape (" (check the layout name, the plot device '" + $configName + "' and the paper size '" + $paperSize + "')")
+                $plot = New-PlotAnswers -Profile $plotProfile -Spec ([ordered]@{
+                    layout           = $layoutNative
+                    device           = $configName
+                    media            = $paperSize
+                    orientation      = $orientationValue
+                    upsideDown       = $upsideDownValue
+                    area             = $areaArg
+                    scale            = $scaleArg
+                    offset           = $offsetArg
+                    fileName         = $baseArg
+                    plotStyles       = $plotToggles.plotStyles
+                    styleSheet       = $plotToggles.styleSheet
+                    lineweights      = $plotToggles.lineweights
+                    scaleLineweights = $plotToggles.scaleLineweights
+                })
+                $plotArgText = ($plot.answers | ForEach-Object { '"' + (& $escape $_) + '"' }) -join ' '
+                $hintText = & $escape (" (check the layout name, the plot device '" + $configName + "', the paper size '" + $paperSize + "' and the plot style table '" + [string]$plot.styleSheet + "')")
 
                 $code = @"
 (setq *dsh-ep-oldf* (getvar "FILEDIA"))
@@ -4319,7 +4562,7 @@ function Op-File($app, $a) {
                         try { $previousLayout = (Com { $doc.ActiveLayout }).Value } catch { }
                         try {
                             $null = Com { $doc.ActiveLayout = $layout }
-                            $previewArguments = [ordered]@{ path = $pngPath; view = 'extents' }
+                            $previewArguments = [ordered]@{ path = $pngPath; view = 'extents'; plotWithLineweights = [bool]$plot.lineweights }
                             if ($previewSize) { $previewArguments['size'] = $previewSize }
                             Start-Sleep -Milliseconds 300
                             $preview = Invoke-PreviewWithRetry -App $app -Arguments ([pscustomobject]$previewArguments)
@@ -4345,6 +4588,10 @@ function Op-File($app, $a) {
                     centered        = $centerValue
                     plotArea        = $plotArea
                     engine          = 'command-line'
+                    plotWithLineweights = [bool]$plot.lineweights
+                    plotWithPlotStyles  = [bool]$plot.plotStyles
+                    styleSheet          = [string]$plot.styleSheet
+                    plotAnswersVersion  = [int]$plot.version
                     drawingModified = (-not $usedCopy -and $savedBefore -and -not $savedAfter)
                     temporaryCopy   = $usedCopy
                     sourceUntouched = $usedCopy
@@ -4819,12 +5066,30 @@ function Op-Preview {
         param([string]$Text)
         return $Text.Replace('\', '\\').Replace('"', '\"')
     }
-    $layoutArg = & $escape $layoutName
-    $mediaArg = & $escape $media
-    $baseArg = & $escape ($plotBase.Replace('\', '/'))
-    $orientationArg = $orientation
-    $upsideArg = $upsideDown
-    $areaArg = $areaFlag
+    # The raster preview answers come from the same builder as the PDF exports
+    # (raster profile: no paper-units question). P10: the plot-with-lineweights
+    # answer used to be a hard-coded "_N", which is why 0.25 mm lines vanished
+    # from the preview thumbnail.
+    $previewLayout = $null
+    try { $previewLayout = (Com { $doc.Layouts.Item($layoutName) }).Value } catch { $previewLayout = $null }
+    $previewToggles = Resolve-PlotToggles -Explicit $a -LayoutSettings (Get-LayoutPlotSettings -Layout $previewLayout) -Profile 'raster'
+    foreach ($plotWarning in @($previewToggles.warnings)) { if ($plotWarning) { Warn ([string]$plotWarning) } }
+    $previewPlot = New-PlotAnswers -Profile 'raster' -Spec ([ordered]@{
+        layout           = $layoutName
+        device           = 'PublishToWeb PNG.pc3'
+        media            = $media
+        orientation      = $orientation
+        upsideDown       = $upsideDown
+        area             = $areaFlag
+        scale            = '_F'
+        offset           = '_C'
+        fileName         = $plotBase.Replace('\', '/')
+        plotStyles       = $previewToggles.plotStyles
+        styleSheet       = $previewToggles.styleSheet
+        lineweights      = $previewToggles.lineweights
+        scaleLineweights = $previewToggles.scaleLineweights
+    })
+    $previewArgText = ($previewPlot.answers | ForEach-Object { '"' + (& $escape $_) + '"' }) -join ' '
 
     # Journal FILEDIA/BACKGROUNDPLOT before the LISP lowers them; an interrupted
     # plot leaves them at 0 and the next cad_* call restores them.
@@ -4836,7 +5101,7 @@ function Op-Preview {
 (setq *dsh-p-oldb* (getvar "BACKGROUNDPLOT"))
 (setvar "FILEDIA" 0)
 (setvar "BACKGROUNDPLOT" 0)
-(setq *dsh-p-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" "_Y" "$layoutArg" "PublishToWeb PNG.pc3" "$mediaArg" "$orientationArg" "$upsideArg" "$areaArg" "_F" "_C" "_Y" "." "_N" "_A" "$baseArg" "_N" "_Y"))))
+(setq *dsh-p-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" $previewArgText))))
 (setvar "FILEDIA" *dsh-p-oldf*)
 (setvar "BACKGROUNDPLOT" *dsh-p-oldb*)
 (if (vl-catch-all-error-p *dsh-p-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*)) "OK")
@@ -4948,6 +5213,10 @@ function Op-Preview {
         layout          = $layoutName
         view            = $view
         rotation        = $rotation
+        plotWithLineweights = [bool]$previewPlot.lineweights
+        plotWithPlotStyles  = [bool]$previewPlot.plotStyles
+        styleSheet          = [string]$previewPlot.styleSheet
+        plotAnswersVersion  = [int]$previewPlot.version
         drawingModified = $modified
         elapsedMs       = [int]$sw.ElapsedMilliseconds
     }
@@ -6611,6 +6880,10 @@ function Op-BatchPlot {
     $plotCopies = New-Object System.Collections.Generic.List[object]
     $usedNames = @{}
     $unitWarnings = @{}
+    # Plot answers: the style catalog is scanned at most once per batch, and the
+    # legacy-answers warning is reported once instead of once per drawing.
+    $styleCatalog = $null
+    $batchLegacyWarned = $false
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
 
     foreach ($request in $requests) {
@@ -6732,9 +7005,37 @@ function Op-BatchPlot {
             if (Test-Path -LiteralPath $pdfPath) { Remove-Item -LiteralPath $pdfPath -Force }
             $pdfBase = ($pdfPath.Substring(0, $pdfPath.Length - 4)) -replace '\\', '/'
 
-            $escapedLayout = $layoutName.Replace('\', '\\').Replace('"', '\"')
-            $escapedMedia = ([string]$plan.Media).Replace('\', '\\').Replace('"', '\"')
-            $escapedBase = $pdfBase.Replace('"', '\"')
+            # Same answer builder as export_pdf (model profile). The batch plot
+            # used to hard-code the lineweight answer, so batch PDFs had no
+            # line widths either; now each drawing follows its own Model layout.
+            $batchLayout = $null
+            try { $batchLayout = (Com { $doc.Layouts.Item($layoutName) }).Value } catch { $batchLayout = $null }
+            $batchToggles = Resolve-PlotToggles -Explicit $a -LayoutSettings (Get-LayoutPlotSettings -Layout $batchLayout) -Profile 'model'
+            if (-not $batchLegacyWarned) {
+                foreach ($plotWarning in @($batchToggles.warnings)) {
+                    if ($plotWarning) { Warn ([string]$plotWarning); $batchLegacyWarned = $true }
+                }
+            }
+            if ($batchToggles.styleSheet) {
+                if ($null -eq $styleCatalog) { $styleCatalog = Get-PlotStyleCatalogCached -App $App }
+                $batchToggles['styleSheet'] = Resolve-PlotStyleTable -Style $batchToggles.styleSheet -Catalog $styleCatalog
+            }
+            $batchPlot = New-PlotAnswers -Profile 'model' -Spec ([ordered]@{
+                layout           = $layoutName
+                device           = 'DWG To PDF.pc3'
+                media            = [string]$plan.Media
+                orientation      = $orientation
+                upsideDown       = '_N'
+                area             = '_E'
+                scale            = $plotScaleText
+                offset           = '_C'
+                fileName         = $pdfBase
+                plotStyles       = $batchToggles.plotStyles
+                styleSheet       = $batchToggles.styleSheet
+                lineweights      = $batchToggles.lineweights
+                scaleLineweights = $batchToggles.scaleLineweights
+            })
+            $batchArgText = ($batchPlot.answers | ForEach-Object { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '"' }) -join ' '
             $savedBefore = $true
             try { $savedBefore = [bool](Com { $doc.Saved }).Value } catch { }
             $plotSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -6747,7 +7048,7 @@ function Op-BatchPlot {
 (setq *dsh-bp-oldb* (getvar "BACKGROUNDPLOT"))
 (setvar "FILEDIA" 0)
 (setvar "BACKGROUNDPLOT" 0)
-(setq *dsh-bp-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" "_Y" "$escapedLayout" "DWG To PDF.pc3" "$escapedMedia" "_M" "$orientation" "_N" "_E" "$plotScaleText" "_C" "_Y" "." "_N" "_A" "$escapedBase" "_N" "_Y"))))
+(setq *dsh-bp-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" $batchArgText))))
 (setvar "FILEDIA" *dsh-bp-oldf*)
 (setvar "BACKGROUNDPLOT" *dsh-bp-oldb*)
 (if (vl-catch-all-error-p *dsh-bp-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-bp-r*)) "OK")
@@ -6815,7 +7116,7 @@ function Op-BatchPlot {
                     # LISP); give AutoCAD a short pause before the raster plot and let
                     # the helper retry once so a lingering plot job cannot wedge it.
                     Start-Sleep -Milliseconds 500
-                    $previewArguments = [pscustomobject]@{ path = $pngTarget; size = $previewSize; view = 'extents' }
+                    $previewArguments = [pscustomobject]@{ path = $pngTarget; size = $previewSize; view = 'extents'; plotWithLineweights = [bool]$batchPlot.lineweights }
                     $preview = Invoke-PreviewWithRetry -App $App -Arguments $previewArguments
                     $pngPath = [string]$preview.path
                     $pngBytes = [int]$preview.bytes
@@ -6858,6 +7159,10 @@ function Op-BatchPlot {
                     media           = $plan.Media
                     orientation     = $orientation
                     scale           = $plotScaleText
+                    plotWithLineweights = [bool]$batchPlot.lineweights
+                    plotWithPlotStyles  = [bool]$batchPlot.plotStyles
+                    styleSheet          = [string]$batchPlot.styleSheet
+                    plotAnswersVersion  = [int]$batchPlot.version
                     drawingModified = (-not $temporaryCopy -and $savedBefore -and -not $savedAfter)
                     temporaryCopy   = $temporaryCopy
                     sourceUntouched = $temporaryCopy
@@ -6941,6 +7246,7 @@ function Op-BatchPlot {
         closed          = $closed
         cancelled       = $cancelled
         cancelledBefore = $cancelledBefore
+        plotAnswersVersion = [int]$script:PlotAnswersVersion
         done            = $done
         total           = $total
         elapsedMs       = [int]$clock.ElapsedMilliseconds

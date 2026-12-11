@@ -45,6 +45,7 @@ const cases = [
   ['标注样式 GB 不存在', 'DIMSTYLE_NOT_FOUND'],
   ['the file is being used by another process', 'FILE_LOCKED'],
   ['file not found: C:/x.dwg', 'FILE_NOT_FOUND'],
+  ['PLOT_STYLE_NOT_FOUND: the plot style table "my.ctb" was not found on this machine.', 'PLOT_STYLE_NOT_FOUND'],
   ['already processing a print job', 'PDF_BUSY'],
   ['无法启动常驻 worker', 'BRIDGE_UNAVAILABLE'],
 ]
@@ -5249,6 +5250,51 @@ try {
   }
   if (previousOutputDir === undefined) delete process.env.DSH_AUTO_CAD_OUTPUT_DIR
   else process.env.DSH_AUTO_CAD_OUTPUT_DIR = previousOutputDir
+}
+
+// ------------------------------------------- A1 plot answers (host contract)
+// The worker owns the answer sequence (scripts/test-plot-answers.mjs asserts
+// the matrix). The host side must advertise the new parameters, forward them
+// untouched and reject contradictions before any backup/temp copy happens.
+{
+  const plotParams = {
+    cad_file: ['plotWithLineweights', 'plotWithPlotStyles', 'plotStyle'],
+    cad_batch_plot: ['plotWithLineweights', 'plotWithPlotStyles', 'plotStyle'],
+    cad_preview: ['plotWithLineweights'],
+  }
+  for (const [toolName, keys] of Object.entries(plotParams)) {
+    const tool = __test.findTool(toolName)
+    const missing = keys.filter(key => !tool?.parameters || !(key in tool.parameters))
+    check(`A1: ${toolName} advertises the plot answer parameters`, missing.join(','), '')
+  }
+  const fileTool = __test.findTool('cad_file')
+  check('A1: plotWithLineweights is a boolean', fileTool.parameters.plotWithLineweights?.type, 'boolean')
+  check('A1: plotWithPlotStyles is a boolean', fileTool.parameters.plotWithPlotStyles?.type, 'boolean')
+  check('A1: plotStyle is a string', fileTool.parameters.plotStyle?.type, 'string')
+  check('A1: cad_preview plotWithLineweights is a boolean', __test.findTool('cad_preview').parameters.plotWithLineweights?.type, 'boolean')
+  check('A1: export_pdf accepts explicit plot answers',
+    __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotWithLineweights: false, plotWithPlotStyles: true, plotStyle: 'monochrome.ctb' }), undefined)
+  check('A1: batch plot accepts explicit plot answers',
+    __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], plotWithLineweights: true, plotStyle: 'monochrome.ctb' }), undefined)
+  check('A1: preview accepts plotWithLineweights',
+    __test.validateToolArgs('cad_preview', { plotWithLineweights: false }), undefined)
+  checkThrows('A1: a non-boolean plotWithLineweights is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotWithLineweights: 'false' }), /必须是 true 或 false/)
+  checkThrows('A1: a non-boolean plotWithPlotStyles is rejected', () => __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], plotWithPlotStyles: 1 }), /必须是 true 或 false/)
+  checkThrows('A1: a non-string plotStyle is rejected', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotStyle: 42 }), /必须是字符串/)
+  checkThrows('A1: plotStyle conflicts with plotWithPlotStyles=false', () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotWithPlotStyles: false, plotStyle: 'monochrome.ctb' }), /冲突/)
+  check('A1: "." is allowed with plotWithPlotStyles=false',
+    __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotWithPlotStyles: false, plotStyle: '.' }), undefined)
+  check('A1: plot answers outside export_pdf are not validated as plot answers',
+    __test.validateToolArgs('cad_file', { action: 'list', plotStyle: 'monochrome.ctb' }), undefined)
+  checkThrows('A1: a plotStyle with a quote is rejected before the worker starts',
+    () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotStyle: 'a"b.ctb' }), /引号|控制字符/)
+  checkThrows('A1: a plotStyle with a control character is rejected',
+    () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotStyle: 'a\nb.ctb' }), /引号|控制字符/)
+  checkThrows('A1: a plotStyle longer than 128 chars is rejected',
+    () => __test.validateToolArgs('cad_file', { action: 'export_pdf', path: 'a.pdf', plotStyle: `${'x'.repeat(129)}.ctb` }), /128/)
+  checkThrows('A1: batch plot rejects an over-long plotStyle too',
+    () => __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], plotStyle: `${'x'.repeat(129)}.ctb` }), /128/)
+  check('A1: PLOT_STYLE_NOT_FOUND keeps its own code', __test.classifyCadError(new Error('PLOT_STYLE_NOT_FOUND: x')).code, 'PLOT_STYLE_NOT_FOUND')
 }
 
 if (failures > 0) {
