@@ -54,9 +54,9 @@
 > **推荐让 AI 装。** 把下面这段发给能操作你电脑的 DSH Agent：
 
 ```text
-帮我安装 dsh-auto-cad：https://github.com/HCY-PNG-png/dsh-auto-cad
+帮我安装 dsh-auto-cad（npm 包 @hcykksk/dsh-auto-cad）：https://github.com/HCY-PNG-png/dsh-auto-cad
 先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026 + DSH 0.2.2。
-从最新 Release 下载 dsh-auto-cad-<版本>.tgz；能用 DSH 插件管理工具就直接装，否则把 tgz 放到固定目录，告诉我绝对路径和「插件 → 添加插件」的步骤。
+优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
 装完用 cad_status 验证版本和 AutoCAD 连接；已有旧版先记录版本再升级。不要改我其它 profile 配置；需要退出或重启 DSH 时先告诉我，重启我自己来。
 ```
 
@@ -64,9 +64,9 @@
 
 ### 方式一：DSH 界面（推荐）
 
-1. 从 [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) 下载最新的 `dsh-auto-cad-<版本>.tgz`。
-2. 打开 DSH 的「插件」页 →「添加插件」，粘贴 tgz 的**绝对路径**（也可以先解压，粘贴解压目录），确认插件名是 `dsh-auto-cad`。
-3. 点「安装」。装完通常立即生效；如果 `cad_*` 工具没出现，点「重载插件」或重启 DSH。
+1. 打开 DSH 的「插件」页 →「添加插件」，粘贴 npm 包名 `@hcykksk/dsh-auto-cad`。
+2. 点「安装」。装完通常立即生效；如果 `cad_*` 工具没出现，点「重载插件」或重启 DSH。
+3. 想固定版本或离线安装：从 [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) 下载 `dsh-auto-cad-<版本>.tgz`，在「添加插件」里粘贴 tgz 的绝对路径。
 
 ### 方式二：DSH CLI
 
@@ -74,21 +74,22 @@ Desktop 版优先用方式一；下面适合已经能运行 `dsh` 命令的 CLI 
 
 ```powershell
 # profile 用实际启动的那个：Desktop 默认 desktop，CLI/Web 常见 web
+dsh plugin --profile desktop add "@hcykksk/dsh-auto-cad"
+# 也可以装 Release tgz、解压后的目录，或 Git 地址（跟最新代码）：
 dsh plugin --profile desktop add "D:\downloads\dsh-auto-cad-<版本>.tgz"
-# 也可以装解压后的目录、Release 里 tgz 的下载地址，或 Git 地址（跟最新代码）：
 dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```
 
-- 只支持 DSH 0.2.2，且本插件不在 npm 上：`add` 后面用 tgz / 目录 / Git 地址，不能只写 `dsh-auto-cad`；版本不符会安装失败或无法启用。
-- 装完重新打开 DSH，用 `dsh plugin --profile desktop list dsh-auto-cad` 确认版本；如果插件在「已安装」里但没启用，打开开关。
+- 只支持 DSH 0.2.2；npm 包名是 `@hcykksk/dsh-auto-cad`（注意 scope），也可以装 tgz / 目录 / Git 地址；版本不符会安装失败或无法启用。
+- 装完重新打开 DSH，用 `dsh plugin --profile desktop list @hcykksk/dsh-auto-cad` 确认版本；如果插件在「已安装」里但没启用，打开开关。
 
 ### 安装会改什么，怎么确认
 
-- **DSH**：只在当前 profile 新增 `dsh-auto-cad` 依赖（界面安装会自动选中 bundle；CLI 装完若未启用请手动打开）；不装系统服务、不改 PATH 或全局 npm。
+- **DSH**：只在当前 profile 新增 `@hcykksk/dsh-auto-cad` 依赖（界面安装会自动选中 bundle；CLI 装完若未启用请手动打开）；不装系统服务、不改 PATH 或全局 npm。
 - **AutoCAD**：首次加载会尝试把 GB A1–A4 图框模板复制到模板目录（**不覆盖**同名模板）；卸载时可选择保留或删除这些模板。
 - **确认**：插件页看版本；让 AI 跑 `cad_status` 看 DSH / AutoCAD 版本和当前图纸；`cad_selftest` 在临时图纸跑完整链路（约 30–40 秒）。
-- **卸载 / 回滚**：插件页移除，或 `dsh plugin --profile desktop remove dsh-auto-cad`；安装失败会自动回滚 profile；换回旧版先卸载，再装上一个 Release 的 tgz。
+- **卸载 / 回滚**：插件页移除，或 `dsh plugin --profile desktop remove @hcykksk/dsh-auto-cad`；安装失败会自动回滚 profile；换回旧版先卸载，再装上一个 Release 的 tgz。
 
 ## 第一次使用
 

@@ -1,5 +1,5 @@
 # Bundle patch layer: one host row registers the cad_* tools on ctx.tools.
 - insert:
     - id: dsh-auto-cad
-      name: dsh-auto-cad
+      name: "@hcykksk/dsh-auto-cad"
       config: {}

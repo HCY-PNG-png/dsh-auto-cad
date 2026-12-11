@@ -54,10 +54,9 @@ Say these directly; the tool names only show what happens behind the scenes:
 > **Recommended: let the AI install it.** Send this to a DSH Agent that can operate your machine:
 
 ```text
-Install dsh-auto-cad for me: https://github.com/HCY-PNG-png/dsh-auto-cad
+Install dsh-auto-cad (npm package @hcykksk/dsh-auto-cad) for me: https://github.com/HCY-PNG-png/dsh-auto-cad
 Read the README "Install" section first: Windows 10/11 + AutoCAD 2026 + DSH 0.2.2 only.
-Download the latest dsh-auto-cad-<version>.tgz release; use the DSH plugin manager if you can,
-otherwise put the tgz in a fixed folder and give me its absolute path and the "Plugins → Add plugin" steps.
+Prefer the npm package @hcykksk/dsh-auto-cad; otherwise download the latest dsh-auto-cad-<version>.tgz release and give me its absolute path plus the "Plugins → Add plugin" steps.
 Verify with cad_status afterwards; record any old version before upgrading.
 Do not change my other profile settings; tell me before quitting or restarting DSH — I will restart.
 ```
@@ -66,9 +65,9 @@ Do not change my other profile settings; tell me before quitting or restarting D
 
 ### Option 1: DSH UI (recommended)
 
-1. Download the latest `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases).
-2. Open DSH's **Plugins** page → **Add plugin**, and paste the **absolute path** to the tgz (or an extracted folder); confirm the plugin name is `dsh-auto-cad`.
-3. Click **Install**. It is usually active immediately; if the `cad_*` tools do not appear, reload the plugin or restart DSH.
+1. Open DSH's **Plugins** page → **Add plugin**, and paste the npm package name `@hcykksk/dsh-auto-cad`.
+2. Click **Install**. It is usually active immediately; if the `cad_*` tools do not appear, reload the plugin or restart DSH.
+3. To pin a version or install offline, download `dsh-auto-cad-<version>.tgz` from [Releases](https://github.com/HCY-PNG-png/dsh-auto-cad/releases) and paste its absolute path in **Add plugin**.
 
 ### Option 2: DSH CLI
 
@@ -76,21 +75,22 @@ Prefer option 1 on Desktop. The commands below suit CLI/Web users who already ru
 
 ```powershell
 # use the profile you actually run: Desktop uses desktop, CLI/Web often web
+dsh plugin --profile desktop add "@hcykksk/dsh-auto-cad"
+# or the release tgz, an extracted folder, or the Git repository (latest code):
 dsh plugin --profile desktop add "D:\downloads\dsh-auto-cad-<version>.tgz"
-# or an extracted folder, the release tgz URL, or the Git repository (latest code):
 dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```
 
-- DSH 0.2.2 only, and the plugin is not on npm: `add` takes a tgz / folder / Git address, never the bare name `dsh-auto-cad`; another DSH version fails to install or cannot be enabled.
-- Reopen DSH and run `dsh plugin --profile desktop list dsh-auto-cad` to check the version; if the plugin is installed but not enabled, switch it on.
+- DSH 0.2.2 only; the npm package name is `@hcykksk/dsh-auto-cad` (mind the scope), and a tgz / folder / Git address also works; another DSH version fails to install or cannot be enabled.
+- Reopen DSH and run `dsh plugin --profile desktop list @hcykksk/dsh-auto-cad` to check the version; if the plugin is installed but not enabled, switch it on.
 
 ### What installation changes, and how to verify
 
-- **DSH** — adds a `dsh-auto-cad` dependency and selects its bundle in the current profile; it installs no system service and changes neither PATH nor global npm.
+- **DSH** — adds an `@hcykksk/dsh-auto-cad` dependency and selects its bundle in the current profile; it installs no system service and changes neither PATH nor global npm.
 - **AutoCAD** — on first load it tries to copy the GB A1–A4 frame templates into AutoCAD's template folder (existing same-name templates are **never overwritten**); on uninstall you can keep or remove them.
 - **Verify** — check the version on the plugin page; ask the AI to run `cad_status` for the DSH/AutoCAD versions and active drawing; `cad_selftest` runs the full chain on a temporary drawing (about 30–40 s).
-- **Uninstall / roll back** — remove it on the plugin page, or run `dsh plugin --profile desktop remove dsh-auto-cad`; a failed install rolls the profile back; to go back, uninstall and install the previous Release tgz.
+- **Uninstall / roll back** — remove it on the plugin page, or run `dsh plugin --profile desktop remove @hcykksk/dsh-auto-cad`; a failed install rolls the profile back; to go back, uninstall and install the previous Release tgz.
 
 ## First use
 
