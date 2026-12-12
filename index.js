@@ -5097,7 +5097,7 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
         payload: {
           ok: false,
           error: recorded.ambiguous
-            ? `任务「${task}」在多个工作区里都有记录（${recorded.candidates.join('、')}），无法确定要删除哪一个，已拒绝。请清空面板历史后重试。`
+            ? `任务「${task}」在多个工作区里都有记录（${recorded.candidates.join('、')}），无法确定要删除哪一个，已拒绝。只想清掉面板历史、不动输出文件时，请改用「仅移除记录」；确认这些目录都不再需要，再清空面板历史后重试。（面板最多显示最近 50 条记录，列出的工作区可能来自更早的历史）`
             : `无法确定任务「${task}」的工作区：面板历史里没有记录它的绝对路径。为避免误删其它项目，已拒绝删除文件；可只在面板里删除记录（deleteFiles=false）。`,
           code: 'PANEL_WORKSPACE_UNKNOWN',
           candidates: recorded.candidates,

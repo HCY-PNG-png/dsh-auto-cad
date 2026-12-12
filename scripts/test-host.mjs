@@ -605,6 +605,8 @@ try {
   check('H12: refused delete keeps the history', legacyState.operations.length, 1)
   const ambiguousDelete = await __test.panelTaskDeleteResponse('任务', true, ambiguousState)
   check('H12: deleting an ambiguous task is refused', ambiguousDelete.status, 409)
+  check('H12: ambiguous delete points at the record-only path', /仅移除记录/.test(ambiguousDelete.payload.error), true)
+  check('H12: ambiguous delete admits older records are hidden', /最近 50 条/.test(ambiguousDelete.payload.error), true)
   check('H12: ambiguous delete keeps the history', ambiguousState.operations.length, 2)
 
   const deleteWs = tempWorkspace('dsh-cad-p1-delete-')
