@@ -50,17 +50,24 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026
 
 ## 发版
 
-发版用仓库自带的脚本，会同时处理 GitHub、CNB 两个远端和 npm：
+npm 发布走 **npm Trusted Publishing（OIDC）**：本地只负责升版、测试、tag 与 GitHub/CNB Release，npm 由 GitHub Actions 在 tag 推送后自动发布，**仓库和本机都不保存 npm token**。
+
+一次性配置（npm 包设置 → Trusted Publisher，只在首次发版前需要）：GitHub Actions / Organization or user `HCY-PNG-png` / Repository `dsh-auto-cad` / Workflow filename `publish.yml` / Environment 留空 / 允许 `npm publish`。**新建的绑定必须在 2 天内完成一次成功发布，否则会过期需要重建**；成功发布一次后永久生效。
+
+每次发版：
+
+1. 在 `CHANGELOG.md` 顶部写 `## v<新版本>` 段（脚本会把它用作 Release 说明），提交并推送；确认工作区干净。
+2. 运行：
 
 ```bash
-node scripts/release.mjs patch|minor|major   # 默认 dry-run，确认后加 --yes
-node scripts/release.mjs patch --yes --otp=123456   # npm 2FA 是 TOTP 时
+node scripts/release.mjs patch --yes --no-npm --verify-download   # 0.45.x 补丁；minor/major 同理
 ```
 
-- 脚本会升 `package.json`、同步 `README.md` 的首屏版本号 / version 徽章 / 「当前版本」行，以及 `docs/architecture.html` 的版本标记，然后提交、打 tag、推送、`npm publish` 同一个 tgz，再在两个远端创建 Release 并上传附件。
-- npm 使用本机 `npm login` 的登录态；2FA 是 TOTP 时传 `--otp=123456`，安全密钥则按 npm 的交互提示完成。`--no-npm` 跳过 npm，`--no-release` / `--no-push` 也会跳过 npm 发布。
-- 任一环节失败会回滚已改的版本文件；npm 发布失败后可用 `--resume` 重试，已存在于 npm 的版本会自动跳过。支持 `--current`（发布已提交版本）、`--remote`、`--verify-download` 等参数，细节见 `scripts/release.mjs` 头部注释。
-- 需要 `GITHUB_TOKEN` / `CNB_TOKEN`（或本机 git credential），npm 需要本机登录态；脚本不会读取 git 的交互式凭据提示，npm 自己的 2FA 提示仍会出现。
+脚本会：跑离线测试 → 升 `package.json` 并同步 `README.md` / `docs/architecture.html` 的版本标记 → 提交 `chore: vX.Y.Z` → 打 tag → 推 GitHub + CNB → 打 tgz、在两个远端创建 Release、上传附件并下载回读校验。`--no-npm` 表示 npm 交给 CI（本仓库默认流程）。
+3. tag 推送后 GitHub Actions 的 `publish` workflow（`.github/workflows/publish.yml`）用 OIDC 发布 npm：校验 tag 与 `package.json` 版本一致、`repository.url` 指向本仓库，然后 `npm publish --access public`。到 Actions 页面确认运行成功，再 `npm view @hcykksk/dsh-auto-cad version` 核对（registry 生效可能有几分钟延迟）。
+4. 失败兜底：本地部分失败按脚本提示重跑（`--resume`）；npm 步骤失败直接在 Actions 里 **Re-run jobs**（tag 与版本已固定）。不要手工 `npm publish` 补发，否则绕开 Trusted Publishing 审计。
+
+其它：脚本还支持 `--no-release` / `--no-push` / `--current` / `--remote` / `--verify-download` 等，见 `scripts/release.mjs` 头部注释；GitHub/CNB 需要 `GITHUB_TOKEN` / `CNB_TOKEN` 或本机 git credential。私有仓库下 npm 不生成 provenance（不影响 Trusted Publishing）。``
 
 ## 提交 PR
 

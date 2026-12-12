@@ -11,6 +11,10 @@ v0.45.2 是**发布基建补丁**：产品代码、工具、面板、worker 与 
 - **验证**：`publish` workflow 的手动 dry-run（`npm pack --dry-run`，不发布）已通过；本版为 Trusted Publisher 的**首次真实发布**，成功后该绑定永久有效。
 - **无产品行为变化**：工具/参数/错误码/面板路由/worker op/工具面全部不变；无需迁移，升级说明仅涉及 CI 与发布相关文件、`CHANGELOG`/`README` 版本标记。私有仓库下 npm 不生成 provenance（Trusted Publishing 本身不受影响）。
 
+**发布**：2026-12-12 已发布 —— tag `v0.45.2`（commit `5e83dee`）已推 GitHub + CNB，两个 Release 的附件 `hcykksk-dsh-auto-cad-0.45.2.tgz`（1,368,002 字节，SHA256 `6658EF05F7350C81419F4E0F1B5636EB5D27414524B7C0200106D53CF1196965`）均上传并通过下载回读校验；npm 由 GitHub Actions `publish` workflow 通过 **Trusted Publishing（OIDC）** 发布：[`@hcykksk/dsh-auto-cad@0.45.2`](https://www.npmjs.com/package/@hcykksk/dsh-auto-cad)（`latest`，2026-12-12T15:02:42Z，[run 48988440247](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/48988440247)）。这是 Trusted Publisher 的**首次真实发布**，绑定已验证并永久生效；此后 npm 发布不再使用任何 token/OTP。
+
+> 打包字节说明：npm 侧 tgz 由 CI（Ubuntu，1,363,379 字节，SHA256 `E0D4AD8A58765B7CAE5C19F9EC0785E17120C499D77D15DCE50735B31FECCD2A`）重新打包，与 Release 附件（本地 Windows 打包，1,368,002 字节）**文件集相同（68 个文件）但字节不同**；附件 SHA256 只对应 Release 文件，npm 侧完整性以 registry 的 sha512 integrity 为准。
+
 ## v0.45.1 安全与状态（B1–B6，2026-12-12）
 
 v0.45.1 的主题是「不要改坏图纸、改坏了能说明白、参数不静默」。六个批次全部落地：**B1** 交互命令硬拒绝、**B2** `abort` + `recover` 真校验、**B3** 备份策略收敛、**B4** 多文档路由统一、**B5** 面板错误边界与空状态、**B6** `cad_inspect` 压线误报源。工具数 **37 不变**、面板路由 **16 不变**、worker op **40 → 41**（仅内部 `abort`）、工具面 **33,465** ≤ 33,500。
