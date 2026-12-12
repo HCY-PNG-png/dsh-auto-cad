@@ -195,13 +195,24 @@ const npmBody = __test.releaseBody(
   { commitSubjects: () => [] },
 )
 check('releaseBody links npm when the package was published', npmBody.includes('https://www.npmjs.com/package/@example/dsh-auto-cad'), true)
-const noNpmBody = __test.releaseBody(
-  { ...releaseState, npm: { enabled: false, name: '@example/dsh-auto-cad' } },
+check('releaseBody does not claim CI publishing when the local run published npm', npmBody.includes('Trusted Publishing'), false)
+// `--no-npm` skips the local publish because GitHub Actions publishes on the tag;
+// the Release must still link the npm page, with a note saying CI publishes it.
+const ciNpmBody = __test.releaseBody(
+  { ...releaseState, npm: { enabled: false, name: '@example/dsh-auto-cad', private: false } },
   'a.tgz',
   'SHA',
   { commitSubjects: () => [] },
 )
-check('releaseBody omits npm when publishing is disabled', noNpmBody.includes('https://www.npmjs.com/package/'), false)
+check('releaseBody links npm on the --no-npm / CI path', ciNpmBody.includes('https://www.npmjs.com/package/@example/dsh-auto-cad'), true)
+check('releaseBody marks the CI publishing path', ciNpmBody.includes('GitHub Actions Trusted Publishing'), true)
+const privateNpmBody = __test.releaseBody(
+  { ...releaseState, npm: { enabled: false, name: '@example/private-cad', private: true } },
+  'a.tgz',
+  'SHA',
+  { commitSubjects: () => [] },
+)
+check('releaseBody omits npm for a private package', privateNpmBody.includes('https://www.npmjs.com/package/'), false)
 
 let changelogLogCalls = 0
 const changelogBody = __test.releaseBody(

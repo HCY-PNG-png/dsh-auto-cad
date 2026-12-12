@@ -797,6 +797,7 @@ async function collectState() {
       name: String(pkg.name ?? '').trim(),
       version: targetText,
       enabled: false,
+      private: pkg.private === true,
     }
   }
   return state
@@ -979,8 +980,15 @@ function releaseBody(state, tarballName, sha256, { commitSubjects: listCommitSub
     sections.push(subjects.length > 0 ? subjects.join('\n') : `- 版本 ${state.targetText}`)
   }
   const mirrors = state.targets.map(target => `- ${target.kind === 'github' ? 'GitHub' : 'CNB'}：${target.webUrl}`)
-  if (state.npm?.enabled && state.npm?.name && (state.npm.published || state.npm.exists)) {
-    mirrors.push(`- npm：https://www.npmjs.com/package/${state.npm.name}`)
+  // Link the npm package even when the local run skips npm (`--no-npm`): in this
+  // repository npm is published by the tag-triggered GitHub Actions workflow, so
+  // the Release would otherwise omit the third (and most-used) install channel.
+  // A private package (no registry page) must not get a dead link.
+  const npmName = state.npm?.name
+  if (npmName && state.npm?.private !== true) {
+    const viaCi = !(state.npm.published || state.npm.exists)
+    const suffix = viaCi ? '（由 GitHub Actions Trusted Publishing 发布）' : ''
+    mirrors.push(`- npm：https://www.npmjs.com/package/${npmName}${suffix}`)
   }
   sections.push([
     '---',
