@@ -22,6 +22,8 @@ v0.45.1 的主题是「不要改坏图纸、改坏了能说明白、参数不静
 
 **验证**：离线 14 套件 **4,142** 断言全绿；真机 B1 35 / B2 62 / B3 69 / B4 71 / B6 24 项 + B5 浏览器 6 项全部通过；每批都有修复前基线与独立复审（B5 复审 0 Blocker / 0 High / 2 Medium / 8 Low 全部处理）。证据见 [docs/verification/v0451-safety-state.md](docs/verification/v0451-safety-state.md)。
 
+**发布**：2026-12-12 已发布——tag `v0.45.1`（commit `70e1796`）已推 GitHub + CNB，两个 Release 附件 `hcykksk-dsh-auto-cad-0.45.1.tgz`（1,366,608 字节，SHA256 `7F54F4D2B8FF2C0C2F6EE6B62F791726205C54758D469468992FB9A8E8BE0E68`）均上传并通过下载回读校验；npm [`@hcykksk/dsh-auto-cad@0.45.1`](https://www.npmjs.com/package/@hcykksk/dsh-auto-cad) 已发布（`latest`）。GitHub Release：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.45.1
+
 **兼容与回退**：命令拒绝、recover 如实报告、压线更保守都是不需要回退的安全修正；对应行为可用 `noBackup` / `DSH_AUTO_CAD_NO_BACKUP=1` / `includeManual:true` / `overlapChecks:false` 调整。逐批细节见下方 B5、B6、B4、B2、B1、B3 各段。
 
 ## v0.45.1 B5 面板错误边界与空状态（渲染崩溃不再空白 + 骨架屏/引导页）
