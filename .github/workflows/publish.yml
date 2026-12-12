@@ -1,0 +1,89 @@
+name: publish
+
+# npm Trusted Publishing (OIDC): no NPM_TOKEN exists anywhere. The local release
+# helper (`node scripts/release.mjs patch --yes --no-npm --verify-download`) does
+# the version bump, offline tests, commit, tag and the GitHub/CNB Releases; this
+# workflow is the only npm publisher and runs when a `v*` tag is pushed.
+#
+# One-time npm configuration (package settings -> Trusted Publisher):
+#   Publisher:            GitHub Actions
+#   Organization or user: HCY-PNG-png
+#   Repository:           dsh-auto-cad
+#   Workflow filename:    publish.yml
+#   Environment name:     (leave empty)
+#   Allowed actions:      npm publish  (and npm dist-tag if you want `--tag` management)
+# The workflow file must be committed before the release tag is created: GitHub
+# uses the workflow file from the tagged commit.
+#
+# Private repository note: npm does not generate provenance attestations for
+# private repositories, so this workflow does not pass --provenance. npm's
+# trusted publishing itself works the same (OIDC login + short-lived token).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate packaging only (do not publish)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write # required for OIDC
+
+jobs:
+  publish:
+    # Trusted publishing requires a GitHub-hosted runner (self-hosted is not supported).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      # Trusted publishing needs npm CLI >= 11.5.1 (and its OIDC support).
+      - name: Ensure npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          npm install --global npm@latest
+          npm --version
+
+      # The tag must describe exactly the version that was tested and committed.
+      - name: Verify tag matches package.json
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          echo "package.json version: $version"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag: ${GITHUB_REF_NAME}"
+            if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match package.json v${version}; refusing to publish"
+              exit 1
+            fi
+          fi
+
+      # Trusted publishing binds the package to this repository: package.json's
+      # repository.url must point at the exact GitHub repo.
+      - name: Verify package.json repository matches this repo
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const pkg = require('./package.json')
+          const url = String(pkg.repository && pkg.repository.url || '').toLowerCase()
+          const expected = 'github.com/hcy-png-png/dsh-auto-cad'
+          if (!url.includes(expected)) {
+            console.error(`::error::package.json repository.url does not match ${expected}: ${url}`)
+            process.exit(1)
+          }
+          console.log(`repository.url ok: ${url}`)
+          NODE
+
+      - name: Pack (dry run)
+        run: npm publish --dry-run --access public
+
+      # The tag-push trigger is the real publish; a manual dispatch only packs
+      # unless dry_run is explicitly unchecked.
+      - name: Publish to npm (OIDC)
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        run: npm publish --access public --tag latest
