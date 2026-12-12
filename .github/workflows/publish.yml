@@ -79,8 +79,12 @@ jobs:
           console.log(`repository.url ok: ${url}`)
           NODE
 
-      - name: Pack (dry run)
-        run: npm publish --dry-run --access public
+      # Validate the package manifest/content without touching the registry.
+      # (`npm publish --dry-run` is not usable here: for an already published
+      # version it fails with "cannot publish over the previously published
+      # versions", which would make a manual validation dispatch fail forever.)
+      - name: Pack (validation only)
+        run: npm pack --dry-run
 
       # The tag-push trigger is the real publish; a manual dispatch only packs
       # unless dry_run is explicitly unchecked.
