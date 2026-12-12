@@ -214,6 +214,13 @@ const privateNpmBody = __test.releaseBody(
 )
 check('releaseBody omits npm for a private package', privateNpmBody.includes('https://www.npmjs.com/package/'), false)
 
+// CNB's OpenAPI supports PATCH /{repo}/-/releases/{id}; a resumed release reuses
+// the existing Release, so its notes must be refreshed instead of staying stale.
+const cnbNotesPatch = __test.cnbReleaseBodyUpdate({ id: '42', body: 'old notes' }, 'new notes')
+check('cnbReleaseBodyUpdate returns a PATCH payload for stale notes', JSON.stringify(cnbNotesPatch), JSON.stringify({ id: '42', body: 'new notes' }))
+check('cnbReleaseBodyUpdate skips identical notes', __test.cnbReleaseBodyUpdate({ id: '42', body: 'same' }, 'same'), null)
+check('cnbReleaseBodyUpdate skips releases without an id', __test.cnbReleaseBodyUpdate({}, 'new notes'), null)
+
 let changelogLogCalls = 0
 const changelogBody = __test.releaseBody(
   { ...releaseState, changelog: { title: 'demo', body: '- changelog line' } },
