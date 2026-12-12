@@ -11,7 +11,9 @@ name: publish
 #   Repository:           dsh-auto-cad
 #   Workflow filename:    publish.yml
 #   Environment name:     (leave empty)
-#   Allowed actions:      npm publish  (and npm dist-tag if you want `--tag` management)
+#   Allowed actions:      npm publish (dist-tag permission is NOT needed: a
+#                         normal `npm publish` of a non-prerelease version
+#                         updates `latest` itself)
 # The workflow file must be committed before the release tag is created: GitHub
 # uses the workflow file from the tagged commit.
 #
@@ -90,4 +92,4 @@ jobs:
       # unless dry_run is explicitly unchecked.
       - name: Publish to npm (OIDC)
         if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
-        run: npm publish --access public --tag latest
+        run: npm publish --access public
