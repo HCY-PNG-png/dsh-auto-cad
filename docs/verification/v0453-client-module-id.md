@@ -98,7 +98,7 @@ ok - client module registers under the package name DSH looks up
 
 ## 5. 未覆盖 / 已知限制
 
-- **没有做浏览器 DOM 断言**：桌面 GUI 的 Web 服务需要启动时 token（无头浏览器直接访问返回 401），本轮没有取到可用 token。宿主侧证据（graph row、下发 bundle、HMR 通知）已覆盖「浏览器会拿到修好的模块」；「左侧出现 CAD 图标」需要用户刷新页面后肉眼确认。
+- **没有做浏览器 DOM 断言**：桌面 GUI 的 Web 服务需要启动时 token（无头浏览器直接访问返回 401），本轮没有取到可用 token。宿主侧证据（graph row、下发 bundle、HMR 通知）已覆盖「浏览器会拿到修好的模块」；「左侧出现 CAD 图标」由用户在桌面 GUI **刷新后确认恢复**（2026-12-12）。以后若要自动化这一层，需要拿到 `dsh web` 的带 token 链接（启动时打印）或用干净的临时 profile 起一个验证实例。
 - **profile 残留**：`~/.dsh/profiles/desktop/package.json` 的 `bundles` 里仍有改名前的不带 scope 的 `dsh-auto-cad` 行（与 `node_modules/dsh-auto-cad` junction）。宿主已不加载它（见 4.2），本轮不动 profile；建议下次重装/重载插件时清理，避免以后误判。
 - 门禁只覆盖 `client.js` 这一个注册点；其它包级标识（locale 的 `title`、`README` 的图注）仍是旧名，属展示文案，不影响加载。
 
