@@ -29,6 +29,7 @@
 2. 改 `index.js` 后重载插件；改 `client.js` 后刷新页面（`Ctrl+R`）或重载插件即可看到新面板。
 3. 常驻 worker 会缓存已加载的脚本：改 `cad-worker.ps1`、`dump.lsp`、`review.lsp`、`pdf-tools.js` 后需要等 worker 重启（或重载插件）才生效。
 4. 调试时可以用 `DSH_AUTO_CAD_TOOLSET=core` 只加载常用工具，减少上下文开销。
+5. `client.js` 第 2 行的模块 `id` 必须**逐字等于** `package.json#name`：DSH 用它查浏览器模块，对不上时面板和左侧 CAD 入口都不会注册（工具仍然可用，很难一眼看出）。改包名时一起改，`npm test` 的 `test-catalog` 有门禁。
 
 ## 测试
 

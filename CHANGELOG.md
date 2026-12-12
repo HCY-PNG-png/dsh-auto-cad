@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.45.3 客户端模块 id 与包名对齐（左侧 CAD 入口与面板恢复）
+
+v0.45.3 修一个**只影响界面、不影响工具**的回归：包名从 v0.45.0 起改成 `@hcykksk/dsh-auto-cad`，但 `client.js` 注册浏览器模块时仍用旧名 `dsh-auto-cad`，DSH 按**包名**找这个模块，找不到就不执行它的 `apply()`——面板与左侧 CAD 入口都没有注册（37 个 `cad_*` 工具、16 条面板路由、41 个 worker op 全部照常，只是 UI 消失）。
+
+- **根因**：`dsh.client` 的浏览器模块 id 必须逐字等于 `package.json#name`。`@deepseek-ai/dsh-client-modules` 用**包名**做 client graph row 的 id，浏览器端也按 id 取 factory；改名提交 `82419e6` 只改了 `package.json`，`client.js` 第 2 行的 `id` 留在旧名，factory 便注册到 `dsh-auto-cad` 名下，宿主查 `@hcykksk/dsh-auto-cad` 取不到。
+- **修复**：`client.js` 的注册 id 改为 `@hcykksk/dsh-auto-cad`。`PANEL_ID`、面板/接口路由前缀（`/dsh-auto-cad/…`）、`/panel` payload 全部不变，旧任务、旧面板数据、旧链接都不需要迁移。
+- **门禁**：`test-catalog` 新增断言——`client.js` 的注册 id 必须等于 `package.json#name`（离线 `ok -` 断言 962 → 963）。以后改包名忘了同步会直接测试失败，而不是等用户发现面板没了。
+- **验证**：在运行中的 DSH 宿主上直接取 `plugins/??<包名>/client.js&rev=<rev>`（`@deepseek-ai/dsh-client-modules` 的同一路由）——修复前返回字节里是 `id: 'dsh-auto-cad'`，修复后是 `id: '@hcykksk/dsh-auto-cad'`，`PANEL_ID` 仍为 `dsh-auto-cad`；`client.js` 一改，宿主 HMR 自动重组 client graph（rev `ac6049a5c5da` → `829eb743ad8e`）。
+- **升级**：装 v0.45.3 后**刷新页面**（`Ctrl+R`）或重载插件即可看到左侧 CAD 入口；若仍没有，先在 DSH 的「插件」页确认 `@hcykksk/dsh-auto-cad` 处于启用状态。旧版（0.45.0–0.45.2）只丢 UI，工具调用与产物不受影响，不需要回退任何图纸操作。
+
 ## v0.45.2 发布流程切换（npm Trusted Publishing / OIDC，无产品行为变化）
 
 v0.45.2 是**发布基建补丁**：产品代码、工具、面板、worker 与 v0.45.1 完全一致（37 工具 / 16 面板路由 / 41 worker op / 工具面 33,465），仅把 npm 发布从「本地手工 token/2FA」切换为 **npm Trusted Publishing（OIDC）**。

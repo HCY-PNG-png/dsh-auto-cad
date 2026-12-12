@@ -1,5 +1,9 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-auto-cad',
+  // DSH looks this browser module up by the *package* name declared in
+  // package.json#dsh.client, so the registration id must equal package.json#name
+  // exactly. A stale id (the pre-scope name) makes the loader find no factory and
+  // the whole panel — including the sidebar entry — silently never registers.
+  id: '@hcykksk/dsh-auto-cad',
   factory(require) {
     const React = require('react')
     const h = React.createElement

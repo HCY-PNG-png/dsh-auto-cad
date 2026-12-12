@@ -321,9 +321,15 @@ checkTrue('guide documents the call statistics window', guideSource.includes('è°
 // CadPanel with a fake React and assert the real element nesting instead.
 {
   let factory = null
-  const sandbox = { console, window: { __ModuleLoader__: { load(definition) { factory = definition.factory } } } }
+  let registrationId = null
+  const sandbox = { console, window: { __ModuleLoader__: { load(definition) { factory = definition.factory; registrationId = definition.id } } } }
   vm.runInNewContext(clientSource, sandbox, { filename: 'client.js' })
   checkTrue('client bundle registers its factory on load', typeof factory === 'function')
+  // DSH keys client factories by the package name from package.json#dsh.client, so
+  // an id that drifts from package.json#name hides the entire panel (the sidebar
+  // entry is registered from this module). Scoping the package broke exactly that.
+  const packageName = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).name
+  check('client module registers under the package name DSH looks up', registrationId, packageName)
   const fakeCreateElement = (type, props, ...children) => ({ type, props: props ?? {}, children })
   // B5: minimal class-component support for the panel error boundary. React's
   // contract for a boundary is an instance with props/state/setState plus the two
