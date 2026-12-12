@@ -13,7 +13,7 @@
  * (`reportedCount`) must reach cad_inspect, and cad_layout export / cad_file open
  * must route their paths correctly.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -203,7 +203,12 @@ try {
 
   // Watchdog: a hung op must reject and reset the daemon.
   await expectReject('hung op times out', internals.runWorker('hang', {}, undefined, 600), /没有返回/)
-  check('daemon is reset after a timeout', internals.daemonInfo().childPid, null)
+  // v0.45.1 B2.3: the kill path now runs one internal abort afterwards, which may
+  // already have started a fresh warm worker. What must hold is that the WEDGED
+  // process is gone (a new pid, never the old one).
+  const afterTimeoutInfo = internals.daemonInfo()
+  checkTrue('daemon is reset after a timeout',
+    afterTimeoutInfo.childPid === null || afterTimeoutInfo.childPid !== firstPid)
 
   // The next call must start a fresh daemon; the exit hook must not be re-added.
   const third = await internals.runWorker('ping', {}, undefined, 15000)
@@ -216,7 +221,11 @@ try {
   const aborted = internals.runWorker('hang', {}, controller.signal, 15000)
   setTimeout(() => controller.abort(), 150)
   await expectReject('aborted op rejects', aborted, /已取消/)
-  check('daemon is reset after an abort', internals.daemonInfo().childPid, null)
+  // Same B2.3 caveat as the watchdog case: the cancelled daemon must be gone, but
+  // the automatic abort may already hold a fresh warm worker.
+  const afterAbortInfo = internals.daemonInfo()
+  checkTrue('daemon is reset after an abort',
+    afterAbortInfo.childPid === null || afterAbortInfo.childPid !== firstPid)
 
   // Plugin reload: dispose disables the warm worker; apply() must re-enable it.
   internals.stopDaemon()
@@ -293,6 +302,21 @@ try {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)
 } finally {
+  // v0.45.1 B4 test hygiene: the watchdog/user-cancel cases make the host write
+  // %TEMP%/dsh-cad-recover-needed-<tag>.json. A leftover marker whose host has
+  // exited is "recoverable" for the next real-machine session (it would press Esc
+  // and may report a phantom stuck AutoCAD), so remove only OUR markers.
+  try {
+    const own = internals.sessionId()
+    for (const name of readdirSync(os.tmpdir())) {
+      if (!/^dsh-cad-recover-needed.*\.json$/.test(name)) continue
+      const file = path.join(os.tmpdir(), name)
+      try {
+        const record = JSON.parse(readFileSync(file, 'utf8'))
+        if (String(record.sessionId ?? '') === own) rmSync(file, { force: true })
+      } catch { /* unreadable/legacy marker: leave it alone */ }
+    }
+  } catch { /* best effort */ }
   try { internals.stopDaemon() } catch { /* best effort */ }
   delete process.env.DSH_AUTO_CAD_WORKER
   delete process.env.DSH_FAKE_LOG

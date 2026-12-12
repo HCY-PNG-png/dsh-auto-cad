@@ -508,6 +508,54 @@ window.__ModuleLoader__.load({
 .cadp-pf-fix:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 10%,transparent)}
 .cadp-pf-fix:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:1px}
 @media (prefers-reduced-motion:reduce){.cadp-pf-bar-fill{transition:none}}
+/* B5 page-level states: the skeleton is the first paint (no payload yet); the guide
+   replaces every section when there is no current task and no record at all, so a
+   fresh install never shows three stacked "还没有…" boxes on an empty page. */
+.cadp-skeleton{margin-top:18px;display:flex;flex-direction:column;gap:10px}
+.cadp-skeleton-note{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-skeleton-dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 80%,var(--dsw-alias-label-primary,#111827));animation:cadp-job-pulse 1.7s ease-in-out infinite}
+.cadp-skeleton-bar{height:14px;border-radius:7px;background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 14%,var(--dsw-alias-bg-layer-2,#f5f6f8));animation:cadp-skeleton-breathe 1.6s ease-in-out infinite}
+.cadp-skeleton-bar-wide{width:100%;height:64px}
+.cadp-skeleton-bar-mid{width:78%}
+.cadp-skeleton-bar-short{width:44%}
+@keyframes cadp-skeleton-breathe{0%,100%{opacity:.55}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.cadp-skeleton-bar,.cadp-skeleton-dot{animation:none}}
+.cadp-guide{margin-top:18px;padding:20px 22px 18px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:12px;background:var(--dsw-alias-bg-layer-1,#fff)}
+.cadp-guide-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.cadp-guide-title{margin:0;font-size:16px;font-weight:650}
+.cadp-guide-steps{list-style:none;margin:14px 0 0;padding:0;display:flex;flex-direction:column;gap:12px}
+.cadp-guide-step{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:11px 12px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-guide-num{font-size:16px;line-height:1;color:var(--dsw-alias-label-secondary,#6b7280);flex:0 0 auto}
+.cadp-guide-body{min-width:0;display:flex;flex-direction:column;gap:5px}
+.cadp-guide-label{font-size:13px;font-weight:650;color:var(--dsw-alias-label-primary,#111827)}
+.cadp-guide-cmd{display:inline-block;max-width:100%;padding:3px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:12px;overflow-wrap:anywhere}
+.cadp-guide-example{font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+.cadp-guide-copy{appearance:none;-webkit-appearance:none;flex:0 0 auto;padding:5px 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:12px;line-height:1.4;cursor:pointer;white-space:nowrap}
+.cadp-guide-copy:hover{background:var(--dsw-alias-bg-layer-3,var(--dsw-alias-bg-layer-2,#f5f6f8))}
+.cadp-guide-copy:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-guide-err{margin-top:10px;font-size:12px;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
+.cadp-guide-tip{margin:14px 0 0;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
+`
+
+    // B5: the crash page must survive a CadPanel that never committed (its own
+    // <style> element may not be in the DOM), so the boundary ships its own small
+    // stylesheet and depends on nothing from the panel: no payload, no network.
+    const PANEL_BOUNDARY_CSS = `
+.cadp-crash{box-sizing:border-box;display:flex;align-items:flex-start;justify-content:center;min-height:100%;padding:32px 22px 48px;color:var(--dsw-alias-label-primary,#111827);background:var(--dsw-alias-bg-base,transparent);font:13px/1.6 var(--dsh-font-family-text,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif)}
+.cadp-crash-card{width:100%;max-width:820px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 38%,var(--dsw-alias-border-l1,#e5e7eb));border-radius:12px;padding:20px 22px 18px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 14px 34px rgba(3,7,18,.12)}
+.cadp-crash-badge{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;margin-bottom:8px;font-size:15px;font-weight:700;color:var(--dsw-alias-state-error-primary,#dc2626);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 14%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 40%,transparent)}
+.cadp-crash-title{margin:0 0 6px;font-size:17px;font-weight:650}
+.cadp-crash-sub{margin:0 0 12px;font-size:12px;color:var(--dsw-alias-label-secondary,#6b7280)}
+.cadp-crash-msg{padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 30%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 7%,transparent);font-size:12px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626);overflow-wrap:anywhere}
+.cadp-crash-stack{margin:12px 0 0;padding:10px 12px;max-height:280px;overflow:auto;border-radius:8px;border:1px solid var(--dsw-alias-border-l1,#e5e7eb);background:var(--dsw-alias-bg-layer-2,#f5f6f8);color:var(--dsw-alias-label-secondary,#6b7280);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.cadp-crash-stack:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:1px}
+.cadp-crash-hint{margin:10px 0 0;font-size:12px;color:var(--dsw-alias-state-warning-primary,#b45309);overflow-wrap:anywhere}
+.cadp-crash-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px}
+.cadp-crash-btn{appearance:none;-webkit-appearance:none;padding:6px 13px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#d1d5db);background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#111827);font:inherit;font-size:12px;line-height:1.4;cursor:pointer}
+.cadp-crash-btn:hover{background:var(--dsw-alias-bg-layer-2,#f5f6f8)}
+.cadp-crash-btn:focus-visible{outline:2px solid var(--dsw-alias-label-primary,#111827);outline-offset:2px}
+.cadp-crash-btn-primary{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 55%,var(--dsw-alias-border-l2,#d1d5db));background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 10%,var(--dsw-alias-bg-layer-1,#fff))}
+.cadp-crash-btn-primary:hover{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#2563eb) 18%,var(--dsw-alias-bg-layer-1,#fff))}
 `
 
     function formatTime(value) {
@@ -2242,6 +2290,9 @@ window.__ModuleLoader__.load({
         deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError,
         packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun,
         notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics,
+        // B5: CadPanel's snapshot-confirm effects call setNotice; without it here the
+        // effect threw a ReferenceError instead of closing a stale confirmation.
+        setNotice,
         rerunOperation, cancelQueuedCommand, copyOperationPrompt, deleteTask, restoreSnapshot, probeDeliverable,
         packageTask, runPreflight, copyPreflightPrompt,
       }
@@ -3724,8 +3775,273 @@ window.__ModuleLoader__.load({
             }))))
     }
 
+    // ------------------------------------------------ B5 panel page states
+    // The panel used to render every section unconditionally: before the first
+    // payload arrived it showed three empty boxes pinned to "还没有…", and a
+    // brand-new install (or one whose last task had just been removed) showed the
+    // same mostly-blank page with no way to learn what to do next. The page-level
+    // state machine below picks between a skeleton, an onboarding guide and the
+    // normal page; each section keeps its own finer-grained EmptyState for the
+    // "task exists, this block is empty" case.
+    const PANEL_GUIDE_STEPS = [
+      { key: 'connect', label: '连接 AutoCAD', command: 'cad_connect {start:true}', copyLabel: '复制' },
+      { key: 'workspace', label: '建一个任务', command: 'cad_workspace begin', copyLabel: '复制' },
+      { key: 'draw', label: '直接说要画什么', example: 'A3 图框 + 标题栏，画一个 m2 z20 齿轮', copyLabel: '复制示例' },
+    ]
+
+    // The exact text a guide button writes to the clipboard: a step with a command
+    // copies the command, the "直接说要画什么" step copies its example prompt.
+    function panelGuideCopyText(step) {
+      if (!step || typeof step !== 'object') return ''
+      if (typeof step.command === 'string' && step.command) return step.command
+      if (typeof step.example === 'string' && step.example) return step.example
+      return ''
+    }
+
+    /**
+     * Decide the page-level state. `skeleton` only before the very first payload
+     * (data === null while the initial read is in flight); an error without data
+     * keeps the normal page so its error banner and retry button stay reachable.
+     * `guide` requires a loaded payload, no current task and no record at all —
+     * "删光全部任务" therefore lands on the guide only when the history is really
+     * empty (records without a task are still records and keep the normal page).
+     */
+    function panelPageState(data, loading, plots, operations) {
+      if (data === null || data === undefined) return loading === true ? 'skeleton' : 'ready'
+      const currentTask = typeof data.currentTask === 'string' ? data.currentTask.trim() : ''
+      const plotCount = Array.isArray(plots) ? plots.length : 0
+      const operationCount = Array.isArray(operations) ? operations.length : 0
+      return !currentTask && plotCount === 0 && operationCount === 0 ? 'guide' : 'ready'
+    }
+
+    // The brand mark is shared by the normal header and the reduced headers, so the
+    // skeleton/guide still look like the CAD panel instead of a different page.
+    function PanelBrandIcon() {
+      return h('svg', {
+        width: 21, height: 21, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      },
+      h('rect', { x: 2.8, y: 4.8, width: 18.4, height: 14.4, rx: 2 }),
+      h('path', { d: 'M7 15.5v-7h3.1l2.2 2.7 2.2-2.7H18v7M7 11.6h3.1M13.9 11.6H18' }))
+    }
+
+    // Reduced header of the page-level states: brand + subtitle. No action row —
+    // the skeleton has nothing to act on and the guide carries its own refresh
+    // button inside the card.
+    function PanelReducedHead({ sub }) {
+      return h('div', { className: 'cadp-head' },
+        h('div', { className: 'cadp-brand' },
+          h('div', { className: 'cadp-brand-icon' }, h(PanelBrandIcon)),
+          h('div', { style: { minWidth: 0 } },
+            h('h1', { className: 'cadp-title' }, 'CAD 出图面板'),
+            h('div', { className: 'cadp-sub' }, sub))))
+    }
+
+    function PanelSkeleton() {
+      return h(React.Fragment, null,
+        h('style', { key: 'cadp-style' }, PANEL_CSS),
+        h('div', { className: 'cadp-root' },
+          h('div', { className: 'cadp-wrap' },
+            h(PanelReducedHead, { sub: 'dsh-auto-cad · 首次读取中' }),
+            h('div', { className: 'cadp-skeleton', role: 'status', 'aria-live': 'polite' },
+              h('div', { className: 'cadp-skeleton-note' },
+                h('span', { className: 'cadp-skeleton-dot', 'aria-hidden': 'true' }),
+                h('span', null, '正在读取面板数据…')),
+              h('div', { className: 'cadp-skeleton-bar cadp-skeleton-bar-wide', 'aria-hidden': 'true' }),
+              h('div', { className: 'cadp-skeleton-bar cadp-skeleton-bar-mid', 'aria-hidden': 'true' }),
+              h('div', { className: 'cadp-skeleton-bar cadp-skeleton-bar-short', 'aria-hidden': 'true' })))))
+    }
+
+    // Notice/error banners shared by the normal page and the guide page: the guide
+    // replaces every section, but a "task deleted with warnings" notice or a failed
+    // /panel poll must not vanish with them (and the error must stay retryable).
+    function PanelNoticeBanners({ notice, noticeIsWarning, error }) {
+      return h(React.Fragment, null,
+        notice ? h('div', {
+          className: noticeIsWarning ? 'cadp-banner cadp-banner-warn' : 'cadp-banner',
+          role: 'status',
+          'aria-live': 'polite',
+        },
+        h('span', {
+          className: 'cadp-dot',
+          style: {
+            background: noticeIsWarning
+              ? 'var(--dsw-alias-state-warning-primary,#b45309)'
+              : 'var(--dsw-alias-state-business-primary,#2563eb)',
+            marginTop: '5px',
+          },
+        }),
+        h('span', null, notice)) : null,
+        error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
+          h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null)
+    }
+
+    // Onboarding guide for a panel with no task and no record. The panel has no
+    // tool-call channel, so each button only copies text (paste into the chat);
+    // the live /panel polling switches back to the normal page on the first cad_*
+    // call without a manual refresh.
+    function PanelGuide({ copiedKey, copyError, notice, noticeIsWarning, error, onCopy, onRefresh, refreshing }) {
+      return h(React.Fragment, null,
+        h('style', { key: 'cadp-style' }, PANEL_CSS),
+        h('div', { className: 'cadp-root' },
+          h('div', { className: 'cadp-wrap' },
+            h(PanelReducedHead, { sub: '还没有记录 · 从这里开始' }),
+            h(PanelNoticeBanners, { notice, noticeIsWarning, error }),
+            h('div', { className: 'cadp-guide', role: 'region', 'aria-label': '开始使用 CAD 面板' },
+              h('div', { className: 'cadp-guide-head' },
+                h('h2', { className: 'cadp-guide-title' }, '还没有开始画图'),
+                h('button', {
+                  type: 'button',
+                  className: 'cadp-btn',
+                  onClick: () => { if (typeof onRefresh === 'function') onRefresh() },
+                  disabled: refreshing === true,
+                  title: '重新读取面板数据',
+                }, h(RefreshIcon, { spinning: refreshing === true }), h('span', null, refreshing === true ? '刷新中…' : '刷新'))),
+              h('ol', { className: 'cadp-guide-steps' }, PANEL_GUIDE_STEPS.map((step, index) => {
+                const copyText = panelGuideCopyText(step)
+                const copied = copiedKey === step.key
+                return h('li', { key: step.key, className: 'cadp-guide-step' },
+                  h('span', { className: 'cadp-guide-num', 'aria-hidden': 'true' }, '①②③'[index] ?? String(index + 1)),
+                  h('div', { className: 'cadp-guide-body' },
+                    h('div', { className: 'cadp-guide-label' }, step.label),
+                    step.command
+                      ? h('code', { className: 'cadp-guide-cmd' }, step.command)
+                      : h('span', { className: 'cadp-guide-example' }, `例：${step.example}`)),
+                  h('button', {
+                    type: 'button',
+                    className: 'cadp-guide-copy',
+                    onClick: () => (typeof onCopy === 'function' ? onCopy(step) : undefined),
+                    title: copyText ? `复制：${copyText}` : `复制：${step.label}`,
+                    'aria-label': `复制：${step.label}`,
+                  }, copied ? '已复制' : (step.copyLabel || '复制')))
+              })),
+              copyError ? h('div', { className: 'cadp-guide-err', role: 'alert' }, copyError) : null,
+              h('p', { className: 'cadp-guide-tip' }, '提示：第一次调用 cad_* 后，这里会自动出现任务、进度与交付。')))))
+    }
+
+    // Text the crash page copies: message + stack + component stack. Kept pure so
+    // the offline suite can assert the clipboard content without a browser.
+    function panelErrorReport(error, componentStack) {
+      const message = error && typeof error.message === 'string' && error.message ? error.message : String(error ?? '未知错误')
+      const stack = error && typeof error.stack === 'string' ? error.stack.trim() : ''
+      const component = typeof componentStack === 'string' ? componentStack.trim() : ''
+      const lines = ['【CAD 面板渲染失败】', `错误：${message}`]
+      lines.push(stack ? `堆栈：\n${stack}` : '堆栈：（浏览器未提供）')
+      if (component) lines.push(`组件栈：\n${component}`)
+      return lines.join('\n\n')
+    }
+
+    /**
+     * Error boundary around the panel slot entry. React 18 (the DSH web frontend
+     * ships react-dom 18.3.1) requires a class component with
+     * getDerivedStateFromError; the crash page shows the message and a copyable
+     * stack instead of a silently blank slot. It reads no panel data and makes no
+     * network call — it must keep rendering when everything else is broken.
+     */
+    class PanelBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null, componentStack: '', copied: false, copyFailed: false, copySelected: false }
+        this.stackNode = null
+      }
+
+      static getDerivedStateFromError(error) {
+        // A cross-realm thrown value (iframe/vm or an error created by another
+        // bundle) is not `instanceof` this realm's Error, so normalize by shape and
+        // keep the stack when the value has one.
+        if (error instanceof Error) return { error }
+        const message = error && typeof error.message === 'string' && error.message
+          ? error.message
+          : String(error ?? '未知错误')
+        const wrapped = new Error(message)
+        if (error && typeof error.stack === 'string' && error.stack) wrapped.stack = error.stack
+        return { error: wrapped }
+      }
+
+      componentDidCatch(_error, info) {
+        const stack = info && typeof info.componentStack === 'string' ? info.componentStack : ''
+        if (stack) this.setState({ componentStack: stack })
+      }
+
+      // Select the visible stack so Ctrl+C still works when the clipboard API is
+      // blocked (loopback is usually a secure context, but a desktop shell may
+      // refuse writeText). Returns whether a selection was actually made; the
+      // failure hint must not claim it when the selection API is unavailable.
+      selectStackText() {
+        try {
+          if (!this.stackNode) return false
+          if (typeof window === 'undefined' || typeof document === 'undefined') return false
+          const range = document.createRange()
+          range.selectNodeContents(this.stackNode)
+          const selection = window.getSelection()
+          if (!selection) return false
+          selection.removeAllRanges()
+          selection.addRange(range)
+          if (typeof this.stackNode.focus === 'function') this.stackNode.focus()
+          return true
+        } catch { return false }
+      }
+
+      async copyReport() {
+        const report = panelErrorReport(this.state.error, this.state.componentStack)
+        let copied = false
+        try { copied = await copyTextToClipboard(report) } catch { copied = false }
+        if (copied) {
+          this.setState({ copied: true, copyFailed: false, copySelected: false })
+          return
+        }
+        const selected = this.selectStackText()
+        this.setState({ copied: false, copyFailed: true, copySelected: selected })
+      }
+
+      reloadPage() {
+        try {
+          if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+            window.location.reload()
+          }
+        } catch { /* a blocked reload leaves the copy button available */ }
+      }
+
+      render() {
+        const { error, componentStack, copied, copyFailed, copySelected } = this.state
+        if (!error) {
+          const children = this.props ? this.props.children : null
+          return children === undefined ? null : children
+        }
+        const message = typeof error.message === 'string' && error.message ? error.message : '未知错误'
+        return h(React.Fragment, null,
+          h('style', { key: 'cadp-boundary-style' }, PANEL_BOUNDARY_CSS),
+          h('div', { className: 'cadp-crash', role: 'alert' },
+            h('div', { className: 'cadp-crash-card' },
+              h('div', { className: 'cadp-crash-badge', 'aria-hidden': 'true' }, '!'),
+              h('h1', { className: 'cadp-crash-title' }, 'CAD 面板渲染失败'),
+              h('p', { className: 'cadp-crash-sub' }, '这个错误只影响 CAD 面板，对话和其它面板不受影响。请复制下面的信息反馈，或刷新页面重试。'),
+              h('div', { className: 'cadp-crash-msg' }, message),
+              h('pre', {
+                className: 'cadp-crash-stack',
+                tabIndex: 0,
+                ref: node => { this.stackNode = node },
+                'aria-label': '错误堆栈（可选中复制）',
+              }, panelErrorReport(error, componentStack)),
+              copyFailed
+                ? h('p', { className: 'cadp-crash-hint', role: 'status' }, copySelected
+                  ? '复制失败：已选中堆栈文本，请按 Ctrl+C 手动复制；也可以直接刷新页面重试。'
+                  : '复制失败：请手动选中下方堆栈文本后按 Ctrl+C 复制；也可以直接刷新页面重试。')
+                : null,
+              h('div', { className: 'cadp-crash-actions' },
+                h('button', { type: 'button', className: 'cadp-crash-btn', onClick: () => { void this.copyReport() } }, copied ? '已复制' : '复制错误信息'),
+                h('button', { type: 'button', className: 'cadp-crash-btn cadp-crash-btn-primary', onClick: () => this.reloadPage() }, '刷新页面')))))
+      }
+    }
+
+    // The slot registration renders this wrapper: one boundary around the panel
+    // today, and the v0.52 right-column tab reuses the same PanelBoundary.
+    function CadPanelSlotEntry() {
+      return h(PanelBoundary, null, h(CadPanel))
+    }
+
     function CadPanel() {
-      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, cancellingCommand, copyingPromptId, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, cancelQueuedCommand, copyOperationPrompt, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
+      const { data, error, loading, manual, refreshedAt, flash, reloading, confirming, cancelling, exporting, diagnosing, rerunning, cancellingCommand, copyingPromptId, deletingTask, restoringSnapshot, restorePhase, restoreFailure, deliverableBusy, deliverableError, packaging, preflighting, preflightResult, dryRun, dryRunPending, dryRunError, toggleDryRun, notice, setNotice, load, requestReload, cancelJob, exportReport, downloadDiagnostics, rerunOperation, cancelQueuedCommand, copyOperationPrompt, deleteTask, restoreSnapshot, probeDeliverable, packageTask, runPreflight, copyPreflightPrompt } = usePanelData()
       // C1: the hook returns a list of operation ids with a rerun request in
       // flight; a single boolean is all the lock predicates need.
       const rerunPendingIds = Array.isArray(rerunning) ? rerunning : []
@@ -3752,12 +4068,32 @@ window.__ModuleLoader__.load({
       // A1: snapshot whose preview/confirm bar is open, with the dry-run plan the
       // host returned. The file is only overwritten from the confirm button.
       const [confirmRestore, setConfirmRestore] = React.useState(null)
+      // B5: the guide command whose copy succeeded (button shows 已复制) and the
+      // inline hint when the browser refuses the clipboard write.
+      const [guideCopied, setGuideCopied] = React.useState('')
+      const [guideCopyError, setGuideCopyError] = React.useState('')
+      const copyGuideCommand = React.useCallback(async (step) => {
+        const text = panelGuideCopyText(step)
+        let copied = false
+        try { copied = text ? await copyTextToClipboard(text) : false } catch { copied = false }
+        if (copied) {
+          setGuideCopied(step?.key ?? '')
+          setGuideCopyError('')
+          return
+        }
+        setGuideCopied('')
+        setGuideCopyError('复制失败：浏览器不允许访问剪贴板，请手动选中命令文本复制。')
+      }, [])
       const closePreview = React.useCallback(() => setPreview(null), [])
       const rootRef = React.useRef(null)
       const drawingThumb = data?.drawingThumb ?? null
       const dshCheck = data?.dsh && typeof data.dsh === 'object' ? data.dsh : null
       const plots = data?.plots ?? []
       const operations = data?.operations ?? []
+      // B5: page-level state (skeleton / guide / ready). Computed here so the
+      // effects below can react to it; the early returns wait until after every
+      // hook has run (hooks rules).
+      const pageState = panelPageState(data, loading, plots, operations)
       // Host-advertised A1 slice; an older host omits it and the section stays
       // hidden instead of rendering a dead list.
       const snapshots = data && data.snapshots && typeof data.snapshots === 'object' && !Array.isArray(data.snapshots)
@@ -4008,16 +4344,38 @@ window.__ModuleLoader__.load({
         return () => { root.style.overflowY = previous }
       }, [preview])
 
+      // A preview belongs to the loaded page only: if the history is emptied while
+      // one is open (another session deleted the last task), the guide/skeleton page
+      // replaces everything and the stale dialog must not pop back later.
+      React.useEffect(() => {
+        if (pageState !== 'ready' && preview) setPreview(null)
+      }, [pageState, preview])
+
+      // B5: page-level state machine, evaluated before any section is built and
+      // after every hook, so both early returns below follow the hooks rules. The
+      // first paint has no payload yet (skeleton); a panel with no current task and
+      // no record at all gets the onboarding guide instead of three empty boxes.
+      if (pageState === 'skeleton') return h(PanelSkeleton)
+      if (pageState === 'guide') {
+        return h(PanelGuide, {
+          copiedKey: guideCopied,
+          copyError: guideCopyError,
+          notice,
+          noticeIsWarning,
+          error,
+          onCopy: copyGuideCommand,
+          onRefresh: () => load(true),
+          refreshing: manual,
+        })
+      }
+
       return h(React.Fragment, null,
         h('style', { key: 'cadp-style' }, PANEL_CSS),
         h('div', { className: 'cadp-root', ref: rootRef },
           h('div', { className: 'cadp-wrap' },
             h('div', { className: 'cadp-head' },
               h('div', { className: 'cadp-brand' },
-                h('div', { className: 'cadp-brand-icon' },
-                  h('svg', { width: 21, height: 21, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-                    h('rect', { x: 2.8, y: 4.8, width: 18.4, height: 14.4, rx: 2 }),
-                    h('path', { d: 'M7 15.5v-7h3.1l2.2 2.7 2.2-2.7H18v7M7 11.6h3.1M13.9 11.6H18' }))),
+                h('div', { className: 'cadp-brand-icon' }, h(PanelBrandIcon)),
                 h('div', { style: { minWidth: 0 } },
                   h('h1', { className: 'cadp-title' }, 'CAD 出图面板'),
                   h('div', { className: 'cadp-sub' },
@@ -4089,23 +4447,7 @@ window.__ModuleLoader__.load({
               showRunning: !data?.activeJob,
               onCancel: cancelQueuedCommand,
             }),
-            notice ? h('div', {
-              className: noticeIsWarning ? 'cadp-banner cadp-banner-warn' : 'cadp-banner',
-              role: 'status',
-              'aria-live': 'polite',
-            },
-            h('span', {
-              className: 'cadp-dot',
-              style: {
-                background: noticeIsWarning
-                  ? 'var(--dsw-alias-state-warning-primary,#b45309)'
-                  : 'var(--dsw-alias-state-business-primary,#2563eb)',
-                marginTop: '5px',
-              },
-            }),
-            h('span', null, notice)) : null,
-            error ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
-              h('span', null, `面板数据读取失败：${error}。可点「刷新」重试；如果一直失败，确认插件已启用并刷新页面。`)) : null,
+            h(PanelNoticeBanners, { notice, noticeIsWarning, error }),
             dshCheck && dshCheck.status !== 'ok' ? h('div', { className: 'cadp-banner cadp-banner-error', role: 'alert' },
               h('span', { className: 'cadp-dot', style: { background: 'var(--dsw-alias-state-error-primary,#dc2626)', marginTop: '5px' } }),
               h('span', null, `DSH 版本检查：${dshCheck.message || '当前 DSH 版本与本插件验证版本不匹配'}`)) : null,
@@ -4370,7 +4712,9 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         const disposers = [
-          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, CadPanel)),
+          // B5: the slot entry is wrapped in PanelBoundary so a render crash shows
+          // the crash page instead of a silently blank main slot.
+          ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID }, CadPanelSlotEntry)),
           ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
             name: 'sidebar.panellist', id: PANEL_ID, order: 30, label: () => 'CAD',
           }, CadIcon)),
@@ -4387,6 +4731,19 @@ window.__ModuleLoader__.load({
       // the B1 URL builders / probe branches, and renders the preview dialog.
       __test: {
         CadPanel,
+        // B5: panel error boundary + page-level states (skeleton / onboarding guide)
+        // and the registration wrapper the slots entry goes through.
+        PanelBoundary,
+        CadPanelSlotEntry,
+        PanelSkeleton,
+        PanelGuide,
+        PanelReducedHead,
+        PanelNoticeBanners,
+        panelPageState,
+        panelGuideCopyText,
+        panelErrorReport,
+        PANEL_GUIDE_STEPS,
+        PANEL_BOUNDARY_CSS,
         StatsSection,
         HealthBar,
         SnapshotSection,

@@ -46,6 +46,7 @@
 - 语法或运行时错误会作为**工具错误**返回具体信息（如 `LISP error: 输入的列表有缺陷`），不再是黑盒；
 - 中文注释与字符串正常（源文件按 GBK 写，符合 CAD 的读取方式）；
 - 最后一个表达式的值从 `result` 字段返回。
+- **默认先备份再执行**（v0.45.1 B3）：LISP 能写任意内容、无法预判是否改图，所以执行前会把当前 DWG 复制到 `中间/备份/`（文件名带 `-lisp`），返回新增 `backup` 路径；备份失败会**中止执行**（`BACKUP_FAILED`），绝不先跑代码再报备份失败。不需要恢复点（大图批量脚本）时传 `noBackup:true`；从未保存过的图纸没有磁盘文件可备份，会给 warning 后照常执行（依赖 AutoCAD 撤销栈）。
 
 注意：`load` 是**逐条读取求值**的，语法错误之前的那些表达式已经执行过——写多表达式脚本时先自查括号。
 
@@ -99,6 +100,8 @@
 | `explicit-color` / `explicit-linetype` / `explicit-lineweight` | info | 图元单独覆盖了随层属性 |
 | `text-height` | warning | 文字高度小于 `minTextHeight`（默认 2.5 mm） |
 | `text-empty` | warning | 空文字/空多行文字（已去掉 MTEXT 格式码） |
+| `text-line-overlap` | warning | 文字**疑似**压线（近似检测：只报穿透 > 0.3 mm，忽略 `FRAME`/`DEFPOINTS`/关闭冻结层，旋转文字跳过；带 `confidence:"low"` 与 `skippedRotated`，见下） |
+| `circle-overlap` | warning | 同半径圆部分重叠（近似检测，同心/包含不算） |
 | `block-attribute-empty` | warning | 块参照里有空属性（标题栏/明细表没填全） |
 | `dimassoc-off` | warning | 有标注但 `DIMASSOC=0`，尺寸不关联几何 |
 | `units` / `measurement` | warning | 图形单位不是毫米 / 不是公制 |
@@ -108,7 +111,17 @@
 
 结果里的 `samples` 可直接作为 `cad_edit` 的 `handles` 修正；`summary` 还包含图元/图层计数、`byType`/`byLayer`、范围、文字最小高度、块属性统计。体检约 1–2 秒（747 个图元实测）。
 
-规则是启发式的：重复判定按类型+图层+主要几何字段（圆弧暂不比较起止角、文字暂不比较旋转），不同圆弧、同位置不同旋转的文字或有意的重叠都可能被列出；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
+### 压线口径（v0.45.1 B6）
+
+`text-line-overlap` 是**疑似**压线，不是「文字真的压在线上」的证明：
+
+- **文字框是估算的**：按插入点与字高估宽（ASCII 0.6×字高、全角 1.0×字高，上下留 0.2/0.8 字高），不含对齐方式、字体、宽度因子。真框要等 v0.50 C3 换 `vla-GetBoundingBox`。
+- **只报穿透 > 0.3 mm 的相交**：把线段裁到估算框内，框内长度 ≤ 0.3 mm（线头刚戳进框、擦角）不报；0.3 mm 约是 3.5 mm 字高的 1/10。
+- **不参与判定的线**：`FRAME`/`DEFPOINTS` 图层（图框/标题栏表格线、尺寸定义点），以及**关闭**或**冻结**图层上的线——它们不可见或是结构线，不是「该挪开的图形线」。锁定层仍参与（可见、会打印）。
+- **旋转文字跳过并计数**：`rotation` 非 0（容差 0.01°，B6 起 `review.lsp` 才有 rotation 列）的文字不做近似判定，issue 里的 `skippedRotated` 给出跳过了几个；`note` 会写「跳过 N 个旋转文字（近似检测不支持旋转）」。不猜旋转框。
+- **issue 字段（只增）**：`confidence:"low"` 标明是近似结论；`skippedRotated` 是本次因旋转跳过的文字数；`lines` 仍给出命中的线段句柄（最多 30 个）。`overlapChecks:false` 可整体关闭压线/圆重叠检查。
+
+规则是启发式的：重复判定按类型+图层+主要几何字段（圆弧暂不比较起止角、文字暂不比较**对齐**——rotation 从 B6 起有导出但对齐仍缺，所以文字重复仍是低置信），不同圆弧、同位置不同对齐的文字或有意的重叠都可能被列出；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
 
 ## 出图（`cad_file export_pdf`）
 
@@ -163,15 +176,42 @@
 - 实测 3 张图（A3+A3+A2）约 15–17 秒；合并 PDF 3 页，页面尺寸分别为 420×297、420×297、594×420 mm，书签指向正确，`sourceUntouched:true`。
 - 限制：仅模型空间；大于 A0 可打印区的图会报错；每张图会多占一个临时 DWG 的空间。
 
-## 多图纸路由（`drawing` 参数）
+## 多文档路由（v0.45.1 B4）
 
-`cad_query`、`cad_draw`、`cad_edit`、`cad_undo`、`cad_preview`、`cad_inspect`、`cad_lisp`、`cad_command`、`cad_file`（`save`/`save_as`/`export_*`）都支持 `drawing`：传另一张已打开图纸的名字或路径即可操作它，执行完自动切回你原来的活动图纸。
+同时打开多张图纸时，**单图工具统一用 `drawing` 指定目标**（已打开图纸名或完整路径）：worker 临时把目标图设为活动图、执行完再切回你原来的活动图，并报告这次路由的事实。
+
+v0.45.1 补齐了最后 7 个工具：`cad_frame`、`cad_clean`、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_fonts`、`cad_plot_style`（`drawing` 是可选参数，旧调用完全不受影响）。加上此前已有的 `cad_query`、`cad_draw`、`cad_edit`、`cad_layer`、`cad_dim`、`cad_preview`、`cad_lisp`、`cad_command`、`cad_undo`、`cad_inspect`、`cad_title`、`cad_transaction`、`cad_layout`、`cad_xref`、`cad_bench`、`cad_bom`、`cad_standard`、`cad_file` 等，单图工具都支持它。
 
 ```
-cad_query {what:"count", drawing:"01_输入轴.dwg"}
+cad_frame {paper:"A3", drawing:"02_装配图.dwg"}
+cad_part  {type:"gear", params:{m:2, z:20}, drawing:"01_输入轴.dwg"}
+cad_plot_style {action:"apply", style:"monochrome.ctb", drawing:"02_装配图.dwg", save:true}
 ```
 
-这个参数只是临时激活，不会保存或关闭目标图纸。`cad_batch_plot` 不依赖它，自己管理临时副本。
+**返回里的路由事实（B4.2，字段只增）**：
+
+| 字段 | 含义 |
+|---|---|
+| `routedTo` | worker 为这次调用临时激活的图纸名；没传 `drawing`（或该 op 不路由）时不出现 |
+| `activeDrawing` | 调用结束时的活动图纸名（路由已切回）；读不到就不出现 |
+
+两个字段由宿主在**工具出口统一回填**，所以自建结果对象的工具（`cad_inspect`、`cad_symbol`、`cad_part`、`cad_bom` 等）也会带。旧版 worker 不返回这两个字段时，宿主**不伪造**（字段直接缺席）。缓存命中的 `cad_query`/`cad_preview` 不会重放「填缓存那次调用」的旧路由事实，`activeDrawing` 由本次 fingerprint 探测重新给。
+
+**同名图纸与找不到图纸（B4.3，新增错误码 `DRAWING_NOT_FOUND`）**：
+
+- `drawing` 只写文件名、而**多张**已打开图纸同名 → `[DRAWING_NOT_FOUND] several open drawings match 'x.dwg': <全路径1>; <全路径2> …`，请改传完整路径；
+- 没有任何已打开图纸匹配 → `[DRAWING_NOT_FOUND] no open drawing matches '…'. Open drawings: a.dwg, b.dwg.` —— 列表告诉你现在到底开着哪些图；文件还没打开时先 `cad_file {action:"open"}`；
+- 批量工具里的 `drawings` 找不到/重名时复用同一错误码与文案。
+
+**批量工具不重复加单图参数**：`cad_batch_attr`、`cad_text`、`cad_rename` 用 `paths`/`drawings`（或 `scope:"files"`），`cad_pdf`/`cad_package`/`cad_snapshot` 按文件/任务工作。规则：**批量工具用 `paths`/`drawings`，单图工具用 `drawing`**。
+
+**`cad_plot_style` 的特例**：`action:"check"`/`"apply"` 时单图用 `drawing`，与 `paths`/`drawings` **互斥**（同时传会被拒）；单图语义与「当前图纸」一致——`save` 省略时只改内存，`save:true` 才落盘并生成备份。`action:"list"` 只列样式表，不涉及图纸，**不接受** `drawing`（传了报参数错误）。
+
+**类型**：`drawing` 必须是字符串（已打开图纸名或路径）；非字符串会在宿主侧直接报 `[INVALID_ARGUMENT]`，不会静默落回当前活动图。
+
+**兼容**：`drawing` 全部可选；`cad_batch_plot` 的单数 `drawing` 别名（v0.45.0 A4）语义不变，仍由宿主映射成 `drawings:[name]`、不经过 worker 的单图路由。宿主与 worker 同包发布，**不要单独把旧 worker 配给新宿主**：旧 worker 不认 `drawing` 也不会路由，操作会静默落在当前活动图。
+
+> 真机已验证：同时开两张同名不同路径的图纸时 `cad_preview {drawing:"same-name.dwg"}` 报 `DRAWING_NOT_FOUND` 并列出两条全路径；7 个工具各自路由到目标图且原活动图实体/磁盘文件都不动（`中间/v0.45.1-b4-verify.mjs`，71 项断言）。
 
 ## 运行引擎（PowerShell 5.1 / 7）
 
@@ -240,16 +280,96 @@ AutoCAD 没运行或没安装时 `cad_status` **不报错**，而是返回 `conn
 
 - `cad_command` 的 `timeoutSeconds`（默认 20，范围 5–90）现在真正生效：worker 内部按它等待，Host 看门狗在 `timeoutSeconds + 15` 秒兜底，报错会带上**最后发送的命令**。
 - 被看门狗中止时不会执行 `finally`，所以 `variables` 会在改动前写入 `%TEMP%\dsh-cad-pending-vars-<会话tag>.json`，**下一次调用**自动恢复并给出 warning。
-- AutoCAD 停在命令提示符时会拒绝**所有** COM 调用（连 `SendCommand(ESC)` 也拒绝），只有真实键盘 Esc 能解；`cad_connect {recover:true}` 会用 `SetForegroundWindow`（含 `AttachThreadInput` 强制前台）+ `SendKeys {ESC}` 完成解卡。
+- AutoCAD 停在命令提示符时会拒绝**所有** COM 调用（连 `SendCommand(ESC)` 也拒绝），只有真实键盘 Esc 能解；`cad_connect {recover:true}` 会用 `SetForegroundWindow`（含 `AttachThreadInput` 强制前台）+ `SendKeys {ESC}` 完成解卡。v0.45.1 起它还会前后对比图元计数并返回 `documentDirty`（口径见下节「挂起与恢复」）。
 
 ## 稳定性与安全（v0.3）
 
 - **自动恢复**：Host 在 watchdog 中止或检测到调用“停在提示符”时写入 `%TEMP%\dsh-cad-recover-needed-<会话tag>.json`；下一次绘图类调用会先按 Esc 并等待 `CMDACTIVE=0`，恢复后正常执行并给出 warning。恢复失败时标记会保留，需要手动 `cad_connect recover=true`。
-- **交互命令预检**：`cad_command` 发送前拦截已知会卡住的命令——不带参数的 `_.ZOOM`、`_.PLINE`、会弹对话框的 `_.EXPORT`/`_.LAYER`、`_.-HATCH` 等——直接报错并建议 `cad_draw`/`cad_lisp` 或补全参数，不再干等 20 秒。
-- **自动备份**：`cad_edit`、`cad_command`、`cad_file close discard=true` 等写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。v0.34.1 起备份失败是 fail-closed 的：读不到图纸路径或源文件不可达会直接中止写操作（`BACKUP_FAILED`），不再静默跳过。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可关闭。
+- **交互命令预检**：`cad_command` 发送前拦截已知会卡住的命令——不带参数的 `_.ZOOM`、`_.PLINE`、会弹对话框的 `_.EXPORT`/`_.LAYER`、`_.-HATCH` 等——直接报错并建议 `cad_draw`/`cad_lisp` 或补全参数，不再干等 20 秒。v0.45.1 起更严格：**带参数的 `-PLOT` 也一律拒绝**（宿主在生成备份之前就拒），完整名单与替代工具见下节「命令安全」。
+- **自动备份**：会改图的写操作执行前把当前 DWG 复制到当前任务的 `中间/备份/<图纸>-<时间>-<工具>.dwg`（v0.14 起旁边带 `.json` 元数据，可用 `cad_snapshot` 查看/回滚；v0.45.1 起文件名带触发工具）。覆盖范围由宿主唯一一张 `BACKUP_POLICY` 表决定：`cad_edit`、`cad_command`（非只读）、`cad_draw`、`cad_layer`（create/update/move）、`cad_dim`（非 list）、`cad_text`、`cad_batch_attr`、`cad_clean`、`cad_fonts fix`、`cad_bom` 回写/写表、`cad_standard apply`（`save≠false`）、`cad_rename`、`cad_plot_style apply`（`save:true` 或批量默认保存）、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_frame`、`cad_xref`（bind/repair/pack）、`cad_transaction begin`、`cad_file clear`/`save`/`close discard`，以及 **`cad_lisp` 默认备份**（可用 `noBackup:true` 关闭）。只改内存的 `cad_plot_style apply save:false` / `cad_standard apply save:false` 与 `dryRun` 预览不产生磁盘恢复点；`save_as`/`export_dxf`/`export_pdf` 也不备份（AutoCAD 自己维护 `.bak`）。备份是磁盘上最后一次保存的版本，未保存的修改不会包含进去（warning 会说明）。v0.34.1 起备份失败是 fail-closed 的：读不到图纸路径或源文件不可达会直接中止写操作（`BACKUP_FAILED`），不再静默跳过。设 `DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭（优先级最高）。
 - **`cad_selftest`**：在临时图纸里跑 新建 → 绘图 → 读取 → 编辑 → 撤销 → LISP → 预览 →（可选）另存，最后关闭临时图纸并切回原图，不碰你的图纸。本版 AutoCAD 新建临时图纸约需 30 秒，所以自检通常 30–40 秒。
 - **常驻 worker**：默认复用同一个 PowerShell server 进程（`-Server` 模式）处理请求，省掉每次启动 PowerShell + 脚本解析；空闲 10 分钟自动退出，插件停用/重载时也会清理。设 `DSH_AUTO_CAD_NO_DAEMON=1` 可强制回到一次性进程；常驻模式启动失败会自动回退。
 - 实测：`_.ZOOM _W` 卡住被 watchdog 中止后，下一次 `cad_query` 自动按 Esc 恢复；`_.-HATCH` 被预检秒拒；`cad_edit` 产生备份且 `close discard` 时再次备份；`cad_selftest` 8/8 通过（含预览和另存）。
+
+## 命令安全（v0.45.1 B1）
+
+`cad_command` 只负责「一条完整的命令行」。v0.45.1 起先由**宿主**在生成 DWG 备份之前做命令安全预检，worker 再查一遍作为纵深防御；命中直接报 `[INVALID_ARGUMENT]`，AutoCAD 不会被挂住，也不会白复制一份备份。
+
+| 被拒命令 | 原因 | 改用 |
+|---|---|---|
+| `PLOT` / `PUBLISH` / `EXPORT` / `PAGESETUP` | 停在本地化打印提示符或弹打印对话框，可能改坏内存图纸 | `cad_file {action:"export_pdf"}` / `cad_batch_plot` / `cad_layout` |
+| `NEW` / `QNEW` / `OPEN` / `SAVEAS` / `RECOVER` | 弹文件对话框，或切换/覆盖图纸 | `cad_file {action:"new"/"open"/"save_as"}`、`cad_connect {recover:true}` |
+| `XATTACH` / `IMAGEATTACH` | 附着参考/图像要交互选文件 | `cad_xref` |
+| `HATCH` / `BHATCH` | 图案填充会停在选项提示 | `cad_hatch` |
+| `OPTIONS` / `UNITS` / `OSNAP` | 只弹对话框，`-` 形式也会停提示 | `cad_command {variables:{OSMODE:0}}` / `cad_status` |
+
+另外两类仍然拒：
+
+- 需要用户输入的命令（`_.ZOOM`、`_.PLINE`、`_.ERASE` 等）**不带参数**发；请补全参数（`_.ZOOM _E`）或改用 `cad_draw` / `cad_lisp`。
+- 一个元素里塞多条命令：`_.REDRAW ERASE`、`_.REDRAW PLOT` 这类「第一个词之后又出现命令名」会被拒。
+
+**v0.45.1 的行为变化（分几条发的序列）**：以前 `commands` 是多元素数组时，worker 会整体跳过「缺参数」检查，`["_.ZOOM","_E"]` 能发出去（然后很可能停在提示符）。现在**每个元素都必须是一条完整命令行**：`["_.ZOOM","_E"]` 会被拒，请写成 `["_.ZOOM _E"]`；`["-LAYER","_M","0"]` 这种逐段喂参数的方式同样不再支持，改用 `["-LAYER _M 0"]`。
+
+**仍然放行**（可脚本化、有真实用途）：
+
+- `_.ZOOM _E`、`_.REDRAW` 这类完整只读命令（只读命令仍免备份）；
+- `-LAYER _M 0 _C 1 0 ""`、`-DIMSTYLE _S GB`、`-STYLE …` 等 `-命令` 形式（必须一次带全参数）；
+- 一条元素内用 `\r`/`\n` 拆开的多条**完整**命令（如 `"_.REDRAW\r_ERASE _ALL"`），每一行单独检查；
+- `variables` 参数不参与命令预检，只检查 `commands` 的内容。
+
+> **`-LAYER`/`-DIMSTYLE`/`-STYLE` 的实际限制（真机实测）**：这些命令进入「输入选项」循环后需要一次**空 Enter** 才退出，而 `SendCommand` 里 `""` 是字面量、不是 Enter（只有 `cad_lisp` 的 `(command "-LAYER" … "")` 才把空串当 Enter），worker 末尾追加的那个 Enter 又会被最后一个选项吃掉。所以单条 `-LAYER _M 0 _C 1 0 ""` 会被预检放行，但真机会停在「输入选项」提示符直到超时。**请改用对应工具**：`cad_layer`（图层）、`cad_standard`（文字/标注样式模板），或用 `cad_lisp` 的 `(command …)` 驱动。
+
+> 预检是**保守的字符串判断**（不解析 AutoCAD 参数语法）：命令参数里出现 `MOVE`/`PLOT` 这类词也会被当成第二条命令拒掉。要写这些文字，请用 `cad_draw` / `cad_lisp`，不要经 `cad_command` 拼命令行。
+
+## 挂起与恢复（v0.45.1 B2）
+
+AutoCAD 停在命令提示符或模态对话框上时，它会**拒绝所有 COM 调用**（连 `SendCommand(ESC)` 也拒绝），只有真实键盘 Esc/Enter 能解。v0.45.1 把这套解卡做成「内部 `abort` 原语 + `cad_connect {recover:true}` 真校验」两层：
+
+**`abort`（内部 op，不是工具）**：`Esc×2`（仅在检测到 `#32770` 模态框时补 Enter）→ 轮询 `CMDACTIVE` 到 0，最多 5 秒；如果模态框还开着，把 `WM_CLOSE` 发给该 AutoCAD 进程的 `#32770` 窗口（真机实测：主窗口被模态框禁用时 `SendKeys` 敲不进去，`(alert …)` 的对话框不会自己关；只发关闭消息、不替你按「保存」默认按钮），再给 3 秒让 AutoCAD 回来，并返回 `dialogStillOpen`。返回 `cmdactive`、`lastPrompt`、`entities`、`blocks`、`elapsedMs`、`dialogClosed`、`dialogStillOpen`。**幂等**：已经空闲就返回 `needed:false`、不按任何键；不写备份、不写快照、不改图纸（只按 Esc 取消被中断的命令）。COM 连附着都失败时，`abort` 会退化成「只按 Esc」。
+
+**`cad_connect {recover:true}`（三步真校验）**：
+
+1. 先采图元/命名对象计数（模型空间 + 图纸空间，与 `cad_query count` 同口径）；
+2. `abort` 最多 3 次，间隔 1 秒、2 秒；每次把 `cmdactive`/`lastPrompt` 记到 `attempts`；
+3. 再采一次计数并对比：**只有 `CMDACTIVE` 明确读到 0、且（在能对比时）计数与基线一致**，才 `recovered:true`。读不到状态、没有基线、计数变了都**不**报「干净」。
+
+返回字段（全部只增）：
+
+| 字段 | 含义 |
+|---|---|
+| `recovered` | 是否已回到可自动化状态**且**（在能证明时）图纸未被改动。没有证据时一律 `false` |
+| `needed` | 这次是否真的按了键（已空闲为 `false`） |
+| `cmdActive` | 恢复后读到的 `CMDACTIVE`（读不到为 `null`） |
+| `before` / `after` | 恢复前/后的现场计数；挂起时图纸被 COM 隐藏，`before` 常为 `null` |
+| `preOp` | 中断前那次写操作记录的计数（`op`/`at`/`ageSeconds`） |
+| `baselineSource` | 对比用的基线：`pre-op`（中断前记录）/ `live`（现场读）/ `none`（无基线） |
+| `delta` | `after - baseline`（图元/图纸空间/命名对象）；无基线为 `null` |
+| `attempts` | 每次 abort 的 `cmdactive`/`lastPrompt`/`elapsedMs` |
+| `documentDirty` | 是否检测到图纸变化：`true`/`false`/`null`（没有基线可比时不猜） |
+| `countsCompared` | 是否真的做了前后计数对比（`false` 时 `documentDirty` 不可能是「已证明没变」） |
+| `documentVisible` / `noDocumentObserved` | 恢复后能否看到图纸；两个都看不到时无法区分「本来没开图纸」和「仍停在提示符」 |
+| `interruptedCallPending` | 是否还有「调用被杀」的标记未处理（有标记但没有基线时 `documentDirty` 为 `null`） |
+| `attachOnly` | 本次 recover 只完成了连接/启动（调用前 AutoCAD 不在可自动化状态），没有做计数对比 |
+| `recoveryVerdict` / `recoveryLevel` | 宿主补的一句中文结论 + `ok`/`warn`（只有 `ok` 需要正面证据；`warn` 同时进 `warnings`） |
+
+**真机口径（重要）**：AutoCAD 2026 在命令挂起时**不向 COM 暴露图纸**（`Documents.Count` 返回 0、`ActiveDocument` 为 null），所以「恢复前现场计数」在经典挂起形态下读不到。为了仍然能回答「被中断的命令有没有改图」，**每个写操作**（`cad_draw`/`cad_edit`/`cad_command`/`cad_lisp`/`cad_file save` 等，即备份策略里「改图」的全部工具）在执行前都会把当前计数写进 `%TEMP%\dsh-cad-preop-counts-<会话tag>.json`，操作正常结束就删掉；记录留了下来就说明「那次调用没有正常回报」，`recover` 会拿它当基线（`baselineSource:"pre-op"`），报告后消费掉（同一处变化不会重复报）。超过 10 分钟或文档路径/文件名不匹配的记录视为过期/外来，直接忽略。
+
+**四种结论**：
+
+- `recovered:true` + `documentDirty:false` + `countsCompared:true`：解卡成功，且计数与中断前基线一致——可以放心继续。
+- `recovered:true` + `documentDirty:false` + `countsCompared:false`：AutoCAD 本来就空闲，也没有中断的写操作留下记录——没有需要对比的改动。
+- `recovered:false` + `documentDirty:true`：AutoCAD 已回到空闲，但图纸计数变了（`delta` 指出变了多少）。被中断的命令**可能已经改了图**：用 `cad_query` 复核，必要时 `cad_snapshot restore` 回滚或 `cad_file {action:"close", discard:true}` 丢弃未保存修改。
+- `recovered:false` + 读不到 `CMDACTIVE` / `documentDirty:null`（`noDocumentObserved` 或 `interruptedCallPending`）：**无法证明**已解卡或图纸没被改（可能本来没开图纸，也可能仍停在提示符上）。按 Esc 后手动确认，或用 `cad_status` 查状态再重试；别把它当「干净」。
+
+**其余恢复相关行为**：
+
+- **看门狗杀 worker 后自动解卡**（B2.3）：调用被宿主看门狗中止、或因取消被杀时，插件会在返回错误之后按**剩余 Host 超时**调用一次 `abort`（≥8 秒才做，`abort` 自身上限 20 秒；不足时只在宿主日志里警告并留给下一次调用），所以下一次 `cad_status` 通常直接就能看到图纸。真机：`_.UCS` 挂起从看门狗中止（约 20 秒）到 `cad_status` 恢复正常约 27 秒（含自动解卡）。注意：同一 step 里并发排队时，自动解卡排在已排队的调用之后。
+- **`cad_status` 不再把挂起说成「没打开图纸」**：`Documents.Count=0` 但 recover marker 还在（且不是过期/重启前的陈标记）时，结果带 `stuckSuspected:true` 并警告指向 `cad_connect {recover:true}`。
+- **多会话互不踩**：recover marker 文件名带会话 tag、内容带宿主 sessionId；worker 只处理「自己的」和「写入它的宿主进程已不在」的标记，不会替另一个活着的 DSH 会话按 Esc 或删掉它的恢复线索。
+- **`AUTOCAD_BUSY` 收口**（B2.4）：只匹配真正的忙/对话框/提示符证据（`RPC_E`、`CMDACTIVE`、`prompt`、`dialog`），不再把普通的「worker 没有返回可解析结果」当成忙。只读调用遇到忙时改为先 `abort` 再看 `CMDACTIVE`：只有明确读到 0 才重试，读不到/仍忙就如实报错（附 `lastPrompt`），解卡失败也保留原始错误码。
+- 没有打开图纸时 `cad_connect {recover:true}` 会快速返回（真机约 8 秒）并标注 `documentVisible:false`、`noDocumentObserved:true`、`documentDirty:null`、`recovered:false`（无法证明已解卡）；随后仍按老行为新建一张图纸（这是 `cad_connect` 的既有语义，不是 recover 做的）。
+
+> 想看「恢复前后到底变了什么」，优先看 `delta` 与 `baselineSource`，其次看 `attempts[*].lastPrompt`（被中断命令停在哪个提示上）。`countsCompared:false` 时什么都不能证明——不要只看到 `recovered` 就下结论。
 
 ## 布局与视口（`cad_layout`）
 
@@ -293,6 +413,7 @@ cad_file {action:"export_dxf", path:"01_输入轴.dxf", version:"2018"}
 - DWG：`2018` → `AC1032`、`2013` → `AC1027`、`2000` → `AC1015`；不传 `version` 保持当前/native。
 - DXF：默认 2018（`AC1032`），可传 `2013`（`AC1027`）或 `2000`（`AC1015`）。
 - 结果会回传 `version`、`fileVersion` 和 DXF 的 `validDxf`（检查文件头 `$ACADVER` 与结尾 `EOF`）；不完整会给 warning。
+- **`save` 覆写前先备份**（v0.45.1 B3）：`cad_file {action:"save"}` 会先把磁盘上的上一版复制到 `中间/备份/`（文件名带 `-file`）再保存，返回新增 `backup` 路径与中文 `hint`。备份的是**本次保存之前**的磁盘版本，本次要保存的未保存修改不在备份里——回滚会丢掉这些修改（`hint` 会按 `backupDirty` 说明有没有未保存修改）；若该磁盘状态**已有快照**（同一状态只留一份），`backup` 为 `null` 但 `backupSkipped:"dedup"` + `backupExisting` 指出已有恢复点，不会谎报「没有备份」。`save_as`（写新文件）与 `export_pdf`/`export_dxf` 不做这个备份。
 - `export_dxf` 在磁盘 DWG 的临时副本上导出（v0.34.1）：不会把当前文档重指向 `.dxf`，导出后 `save`/自动备份仍针对原 DWG。图纸有未保存修改时 DXF 只含**磁盘上最后一次保存**的版本（结果 warning 说明），需要包含最新修改请先 `cad_file {action:"save"}`；从未保存过的图纸会直接报错。
 - 这组枚举在本机 AutoCAD 2026 上实测得到（不是文档里的通用 `acSaveAsType` 顺序）。
 
@@ -436,6 +557,25 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 - **只对可重跑的行显示**：宿主只为「可重放」的记录保存了参数快照（与时间线 ↻ 是同一份），没有参数记录的旧行/不可重放调用不显示 ⧉——这类行直接用 ↻ 重跑或让 Agent 重新做。
 - **路径在 token 保护的 POST 里**：提示词由 `POST /dsh-auto-cad/operation-prompt`（body `{operationId}`）返回；`/panel` 这个无 token 的引导路由仍然**不带参数与路径**，与 C1 的队列取消一样走同源 token 校验。
 - **边界**：参数特别长时（超过 6000 字符）提示词会截断并提示改用 ↻；剪贴板写入需要页面权限（失败会给提示，不会静默假装成功）；这是**浅版**——不做「跳回会话/填回输入框」，那需要 DSH 暴露 session/message id。
+
+### 面板错误边界与空状态（v0.45.1 B5）
+
+面板以前有两个「看起来像坏了」的形态：**渲染抛错时整块主面板变成空白**（错误只在 DevTools 控制台里，用户无从得知），以及**全新安装/删光任务后只有三块「还没有…」＋一大片空白**、不知道下一步做什么。B5 加了错误边界和页面级状态机，都是纯客户端改动：工具数 37、面板路由 16、`/panel` payload 都不变。
+
+- **渲染失败 → 崩溃页（不再空白）**：主面板注册处包了一层 `PanelBoundary`（React class 错误边界，`static getDerivedStateFromError` + `componentDidCatch`）。CAD 面板渲染抛错时显示标题「CAD 面板渲染失败」、错误消息、可选中/可复制的完整堆栈（含组件栈），以及「复制错误信息」「刷新页面」两个按钮。崩溃页**自带一小份样式表**（不依赖面板 CSS——面板的 `<style>` 可能根本没提交到 DOM），并且**不读面板数据、不发网络请求**，所以面板其它部分与其它插件不受影响。
+  - 复制失败（浏览器拒绝剪贴板）时自动**选中堆栈文本**并提示「请按 Ctrl+C 手动复制」，不会静默失败；CTA 成功时按钮变「已复制」。
+  - 错误边界兜**渲染期与提交期**（渲染、生命周期、`useEffect`）的异常；事件回调、`Promise`、`setTimeout` 等异步回调里抛的错兜不住，仍走浏览器控制台（React 的通用限制）。
+  - v0.52 的右栏 tab 直接复用同一个 `PanelBoundary`。
+- **骨架屏（第一次读取）**：`/panel` 第一次返回前显示品牌头 + 「正在读取面板数据…」＋几条呼吸条，不再先闪「还没有…」的空框。`/panel` 读取失败（`data` 为空但加载已结束）仍显示正常页面的错误横幅与「刷新」，不会被骨架屏挡住。
+- **横幅与预览**：骨架页/引导页也会显示面板的 notice 与「面板数据读取失败」横幅——删除任务带出的 ⚠ 警告不会因为页面切到引导页而消失；离开正常页时打开中的预览对话框会自动关闭，切回后不会突然重现。
+- **引导页（完全空白面板）**：`data` 已加载、**没有当前任务**、`plots` 与 `operations` 也为空时，整页换成「还没有开始画图」引导：
+  1. 连接 AutoCAD —— 复制 `cad_connect {start:true}`；
+  2. 建一个任务 —— 复制 `cad_workspace begin`；
+  3. 直接说要画什么 —— 例：`A3 图框 + 标题栏，画一个 m2 z20 齿轮`（「复制示例」）。
+  - 三个按钮**只复制文本**：面板没有工具调用通道，把命令/示例粘贴到左侧对话即可；复制失败会在引导页内提示手动复制。
+  - 引导页自己继续轮询（5 秒），第一次 `cad_*` 调用出现记录后**自动切回正常页面**；右上角也有「刷新」。
+  - 各区块原有的细粒度空状态（「任务「xxx」下还没有出图记录」等）**保留**：引导页只在**完全没有任何记录**时出现；「有任务但某一块为空」仍显示区块内的空状态。
+  - **真实形态**：面板的「删除任务」只清**该任务归属**的记录，没有任务归属的旧调用记录仍留在时间线里——这种情况下不是引导页，而是正常页面（仍有记录）。想完全回到空白状态需要清空面板历史（`%LOCALAPPDATA%\dsh-auto-cad\panel-state.json`）或重装插件。
 
 ## 批量重命名（`cad_rename`）
 
@@ -749,8 +889,8 @@ cad_plot_style {action:"apply", paper:"A2", layouts:["SZ-A1"],
 ## 版本快照（v0.14）
 
 ### 自动快照与元数据
-- 每个写操作前把当前 DWG 备份到当前任务的 `中间/备份/`，并在 `.dwg` 旁写一份 `.json`：源路径、图纸名、时间、触发工具（label）、源文件大小与 mtime、快照时是否有未保存修改。
-- 覆盖范围：**凡会改图的写操作**（非只读、非 dry-run）执行前都会自动快照，包括 `cad_edit`、`cad_command`、`cad_draw`、`cad_layer`（move）、`cad_dim`、`cad_text`、`cad_batch_attr`、`cad_clean`、`cad_fonts`（fix）、`cad_bom` 回写/写表、`cad_standard`、`cad_rename`、`cad_plot_style`、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_frame`、`cad_xref`、`cad_transaction begin`、`cad_file {clear}`/`{close discard:true}` 等；显式的 `save`/`save_as`/`export_dxf` 不做快照（AutoCAD 自己维护 `.bak`），`cad_lisp` 也无法预判是否改图、不做自动快照。
+- 每个写操作前把当前 DWG 备份到当前任务的 `中间/备份/`，并在 `.dwg` 旁写一份 `.json`：源路径、图纸名、时间、触发工具（label）、源文件大小与 mtime、快照时是否有未保存修改。文件名格式 `<图纸>-<时间戳>-<工具>.dwg`（如 `装配图-20261212-101010-lisp.dwg`；旧版无工具段的文件名仍能 list/restore）。
+- 覆盖范围：**凡会改图的写操作**（非只读、非 dry-run）执行前都会自动快照，包括 `cad_edit`、`cad_command`、`cad_draw`、`cad_layer`（create/update/move）、`cad_dim`、`cad_text`、`cad_batch_attr`、`cad_clean`、`cad_fonts`（fix）、`cad_bom` 回写/写表、`cad_standard`（`save≠false`）、`cad_rename`、`cad_plot_style`（真存盘时）、`cad_hatch`、`cad_symbol`、`cad_part`、`cad_frame`、`cad_xref`、`cad_transaction begin`、`cad_file {clear}`/`{save}`/`{close discard:true}`，以及 v0.45.1 新增的 **`cad_lisp` 默认快照**（`noBackup:true` 可关）。`save_as`/`export_dxf` 不做快照（新增文件/导出，AutoCAD 自己维护 `.bak`）；只改内存的 `save:false` 与 `dryRun` 也不产生恢复点（要恢复点请 `save:true` 或先 `cad_snapshot capture`）。
 - **去重**：同一份未保存状态只留一份快照（源文件大小与 mtime 未变时跳过），所以连续画图不会刷一堆相同的备份；保存后的下一次写操作会再拍一份。
 - 快照只包含**磁盘上最后一次保存**的版本；未保存的修改不在快照里（dirty 时会有 warning）。`DSH_AUTO_CAD_NO_BACKUP=1` 可整体关闭。
 - 旧版本留下的、没有 `.json` 的备份仍然会列出来（label 显示为 `legacy`），但恢复时要显式传 `target`。
@@ -759,14 +899,19 @@ cad_plot_style {action:"apply", paper:"A2", layouts:["SZ-A1"],
 ```text
 cad_snapshot {action:"list"}
 cad_snapshot {action:"capture", label:"改装配图前"}
+cad_snapshot {action:"capture", force:true}                    # 未变化也强制再拍
 cad_snapshot {action:"restore", snapshot:"装配图-20261207-132054.dwg"}          # 只预览
 cad_snapshot {action:"restore", snapshot:"…", dryRun:false}                     # 真正回滚
-cad_snapshot {action:"prune", keep:20}                                          # 只预览
+cad_snapshot {action:"prune", keep:20}                                          # 只预览（manual 受保护）
 cad_snapshot {action:"prune", keep:20, dryRun:false}
+cad_snapshot {action:"prune", keep:20, includeManual:true}                      # manual 也参与淘汰
 ```
 - `list` 按图纸分组，返回每份快照的 id、路径、时间、触发工具、大小、dirty；当前任务的备份目录。
 - `restore` 默认 `dryRun=true` 只预览；执行时先把当前文件再备份一份（label=`restore-before`），若目标图纸在 AutoCAD 中打开会先关闭（未保存修改会丢失并给 warning）、覆盖、重新打开；返回 `closedOpen`、`opened`、`backup`。
-- `prune` 每张图纸保留最近 `keep` 份（默认 20），同时删除 `.json` 元数据；默认只预览。
+- `capture` 默认 `label:"manual"`；图纸自上次快照以来没有变化时返回 `skipped:true` 并提示，`force:true` 会强制再拍一份。
+- `prune` 每张图纸保留最近 `keep` 份（默认 20），同时删除 `.json` 元数据；默认只预览。**`manual` 快照默认全部保留**（返回 `keptManual`），只淘汰自动快照；要连 manual 一起按 `keep` 淘汰请传 `includeManual:true`（manual 仍计入 `total`）。
+- `cad_lisp` / `cad_file save` 的前置备份同样落在这里：`cad_lisp` 可用 `noBackup:true` 跳过（大图批量 LISP 建议显式关闭，磁盘与耗时由调用方权衡）；`cad_lisp` 执行失败时错误信息里会带上已创建的恢复点路径（`restore point: …`）。
+- 快照只接受 **DWG**：图纸当前文件是 `.dxf`/`.dwt`（`save_as` 另存成了这些格式）时不会生成快照（否则会得到一份无法恢复的「假 .dwg 恢复点」），worker 会给 warning。
 - 恢复是**文件级回滚**，不重建 AutoCAD 撤销栈；正在打开的图纸会被重新加载。实测回滚后目标文件 SHA256 与快照完全一致。
 
 ## 面板诊断（v0.29）

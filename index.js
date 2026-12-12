@@ -8,6 +8,7 @@
  * native dependencies and keeps the bridge usable from any Host build.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
@@ -563,6 +564,97 @@ async function resolveBackupDir(exec) {
 }
 
 /**
+ * Canonical backup policy (v0.45.1 B3.1): ONE table decides whether a tool call
+ * gets a pre-write DWG backup in the current task's 中间/备份/. Tool code must
+ * not hand-roll the condition — call resolveBackupDirFor() so a write path
+ * cannot silently skip its restore point. This is the regression B3 closes for
+ * `cad_lisp` and `cad_file save` (both used to write with zero backups).
+ *
+ * Precedence (highest first):
+ *   1. `DSH_AUTO_CAD_NO_BACKUP=1` — resolveBackupDir() returns null (global off);
+ *   2. explicit `noBackup:true` on the call (cad_command / cad_lisp);
+ *   3. this table.
+ * Actions that only change memory (`save:false`) or only read/dry-run are not
+ * writes, so the table itself returns false for them.
+ */
+const BACKUP_POLICY = new Map([
+  // 改图：每次调用都写图纸 -> 必须备份。
+  ['cad_draw', true],
+  ['cad_edit', true],
+  ['cad_hatch', true],
+  ['cad_symbol', true],
+  ['cad_part', true],
+  ['cad_frame', true],
+  // 改图（v0.45.1 补齐的漏网路径）：LISP 可以写任意内容，默认也要恢复点。
+  ['cad_lisp', true],
+  // 命令：readOnly 由第三个参数判定（只读命令不备份）。
+  ['cad_command', true],
+  // 改图，但只写一部分动作。
+  ['cad_layer', args => String(args.action ?? 'list').toLowerCase() !== 'list' && args.dryRun !== true],
+  ['cad_dim', args => String(args.action ?? 'list').toLowerCase() !== 'list'],
+  ['cad_xref', args => String(args.action ?? 'list').toLowerCase() !== 'list'],
+  ['cad_transaction', args => String(args.action ?? '').toLowerCase() === 'begin'],
+  ['cad_fonts', args => args.fix === true],
+  ['cad_clean', args => args.dryRun !== true],
+  ['cad_rename', args => String(args.scope ?? 'drawing') === 'drawing' && args.dryRun === false],
+  ['cad_text', args => args.dryRun === false],
+  ['cad_batch_attr', args => args.dryRun === false],
+  ['cad_bom', args => (String(args.action ?? '').toLowerCase() === 'writeback'
+    || String(args.action ?? '').toLowerCase() === 'write-table') && args.dryRun === false],
+  // 只改内存的 save:false 不产生磁盘恢复点（v0.45.1 新豁免）。
+  ['cad_standard', args => String(args.action ?? 'check').toLowerCase() === 'apply' && args.save !== false],
+  ['cad_plot_style', args => String(args.action ?? '').toLowerCase() === 'apply'
+    && args.dryRun !== true && args.save === true],
+  // 保存类：save 会覆写磁盘（v0.45.1 新增备份）；save_as 是写新文件，不备份。
+  ['cad_file', args => {
+    const action = String(args.action ?? '').toLowerCase()
+    return action === 'save' || action === 'clear' || (action === 'close' && args.discard === true)
+  }],
+  // 只读 / 导出 / 不改图：不备份。
+  ['cad_connect', false],
+  ['cad_status', false],
+  ['cad_query', false],
+  ['cad_preview', false],
+  ['cad_title', false],
+  ['cad_inspect', false],
+  ['cad_bench', false],
+  ['cad_batch_plot', false],
+  ['cad_selftest', false],
+  ['cad_diff', false],
+  ['cad_layout', false],
+  ['cad_pdf', false],
+  ['cad_package', false],
+  ['cad_workspace', false],
+  // 撤销本身就是恢复动作；snapshot 自己就是快照。
+  ['cad_undo', false],
+  ['cad_snapshot', false],
+])
+
+/**
+ * Pure decision (unit-tested): does this call need a DWG backup?
+ * @param {string} tool - cad_* tool name.
+ * @param {object} args - the tool arguments as the caller passed them.
+ * @param {boolean} readOnly - true when the call was classified read-only
+ *   (only cad_command passes it today).
+ */
+function shouldBackup(tool, args = {}, readOnly = false) {
+  if (readOnly === true) return false
+  if (args && args.noBackup === true) return false
+  const rule = BACKUP_POLICY.get(String(tool ?? ''))
+  if (typeof rule === 'function') return rule(args ?? {}) === true
+  return rule === true
+}
+
+/**
+ * The single backup decision+resolve used by every tool: null when the policy
+ * says no backup (or the global switch is on), otherwise the task's 备份 dir.
+ */
+async function resolveBackupDirFor(tool, args, exec, readOnly = false) {
+  if (!shouldBackup(tool, args, readOnly)) return null
+  return await resolveBackupDir(exec)
+}
+
+/**
  * Backup folder of the CURRENT task resolved WITHOUT creating anything.
  * `resolveBackupDir` goes through currentTask()/ensureTask(), which creates the
  * task folder and rewrites the workspace state; read-only snapshot actions
@@ -608,7 +700,19 @@ function readSnapshotRecord(file) {
   const sidecar = snapshotSidecarPath(file)
   let meta = null
   try { meta = JSON.parse(readFileSync(sidecar, 'utf8')) } catch { meta = null }
-  const fallbackBase = path.basename(file, path.extname(file)).replace(/-\d{8}-\d{6}(-\d+)?$/, '')
+  // Legacy names are <dwg>-<stamp>.dwg; v0.45.1 adds <dwg>-<stamp>-<op>.dwg (plus
+  // an optional -N de-dupe suffix). The sidecar is authoritative; this fallback
+  // only names records whose .json is missing. The stamp is the split point, so
+  // ANY op segment (restore-before, a Chinese free-form label, ...) is stripped.
+  const fallbackStem = path.basename(file, path.extname(file))
+  let fallbackBase = fallbackStem
+  {
+    const stampPattern = /-\d{8}-\d{6}/g
+    let match = null
+    let lastStamp = null
+    while ((match = stampPattern.exec(fallbackStem)) !== null) lastStamp = match
+    if (lastStamp && lastStamp.index > 0) fallbackBase = fallbackStem.slice(0, lastStamp.index)
+  }
   return {
     id: path.basename(file),
     path: file,
@@ -809,6 +913,11 @@ function describeBlockingIssues(issues) {
 const HARD_TIMEOUT_MS = {
   connect: 230000,
   recover: 45000,
+  // v0.45.1 B2: the internal abort op (Esc + CMDACTIVE poll + optional dialog
+  // close + counter reads) can take ~13-20 s in the worst case on the real
+  // machine (a modal dialog needs the WM_CLOSE round-trip). Not a tool: only the
+  // auto-abort path and the AUTOCAD_BUSY retry use it, each with its own limit.
+  abort: 30000,
   status: 50000,
   query: 170000,
   draw: 170000,
@@ -944,17 +1053,77 @@ function budgetWarningText(remainingMs) {
 
 // When a call has to be killed while AutoCAD is stuck at a prompt, the worker on
 // the next call sees this marker, presses Esc once and continues. The file name
-// carries the session tag so two sessions cannot consume each other's marker.
+// carries the session tag, and the payload the host sessionId, so a marker from
+// another live DSH session is neither pressed for nor deleted by this one (the
+// worker only acts on markers whose owner host is gone or is itself).
 const RECOVER_MARKER_PATH = path.join(tmpdir(), `dsh-cad-recover-needed-${sessionTag}.json`)
 
 function markRecoverNeeded(reason) {
   try {
-    writeFileSync(RECOVER_MARKER_PATH, JSON.stringify({ reason, at: new Date().toISOString() }), 'utf8')
+    writeFileSync(RECOVER_MARKER_PATH, JSON.stringify({ reason, at: new Date().toISOString(), sessionId }), 'utf8')
   } catch { /* the marker is best-effort */ }
 }
 
 function isPromptStuckError(message) {
   return /not accepting automation|CMDACTIVE|left AutoCAD in a state|was still running after|RPC_E|0x80010001|0x8001010A|prompt|dialog/i.test(String(message ?? ''))
+}
+
+// v0.45.1 B2.3: after the host watchdog kills a worker, AutoCAD usually stays
+// parked at a prompt. The recover marker alone only helps the NEXT drawing op;
+// a read-only call such as cad_status would still see "no drawing open". So the
+// kill path presses Esc once itself through the internal `abort` op. It must
+// never replace the original error: any failure here is only a warning.
+//
+// The bound is what is left of the Host tool timeout, not of the (10 s smaller)
+// worker budget: for the fixed-timeout ops the watchdog fires exactly when the
+// worker budget is spent, so a budget-based check would skip the abort almost
+// everywhere (cad_draw/edit/bom write-back included). The abort runs after the
+// tool has already answered, but queued calls wait for it, so it is still capped.
+const AUTO_ABORT_MIN_REMAINING_MS = 8000
+const AUTO_ABORT_MAX_LIMIT_MS = 20000
+
+/**
+ * Whether a killed call still has Host timeout left for one abort. `startedAt`
+ * is the tool's start time. Returns the abort limit to pass as its own watchdog.
+ */
+function autoAbortDecision(op, startedAt, now = Date.now()) {
+  if (op === 'abort') return { allowed: false, reason: 'abort-op', remainingMs: Infinity, limitMs: 0 }
+  const toolName = OP_TOOL_NAME[op] ?? null
+  const tool = toolName ? tools.find(entry => entry.name === toolName) : null
+  const timeoutMs = Number.isFinite(tool?.timeoutMs) && tool.timeoutMs > 0 ? tool.timeoutMs : null
+  const elapsedMs = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : now))
+  const remainingMs = timeoutMs === null ? Infinity : timeoutMs - elapsedMs
+  const allowed = remainingMs >= AUTO_ABORT_MIN_REMAINING_MS
+  return {
+    allowed,
+    reason: allowed ? '' : 'budget',
+    remainingMs,
+    limitMs: Number.isFinite(remainingMs)
+      ? Math.min(AUTO_ABORT_MAX_LIMIT_MS, Math.max(2000, Math.round(remainingMs)))
+      : AUTO_ABORT_MAX_LIMIT_MS,
+  }
+}
+
+/**
+ * One best-effort abort after a killed worker. Runs without the caller's signal
+ * (that call is already cancelled) and counts as bridge maintenance, not as the
+ * tool's own work. Returns a small verdict for the offline tests.
+ */
+async function abortAfterKilledCall(op, startedAt, reason) {
+  if (disposed) return { attempted: false, reason: 'disposed' }
+  const decision = autoAbortDecision(op, startedAt)
+  if (!decision.allowed) {
+    console.warn(`[dsh-auto-cad] ${reason} 后未自动解卡：${decision.reason === 'abort-op' ? 'abort 自身不再递归' : `AutoCAD 剩余超时不足约 ${Math.max(0, Math.ceil((Number.isFinite(decision.remainingMs) ? decision.remainingMs : 0) / 1000))} 秒`}（下一次 cad_* 调用仍会按 Esc 恢复，或用 cad_connect {recover:true}）。`)
+    return { attempted: false, reason: decision.reason, decision }
+  }
+  try {
+    const value = await callCadSilent('abort', {}, undefined, decision.limitMs, false)
+    return { attempted: true, reason, value, decision }
+  } catch (error) {
+    if (disposed) return { attempted: false, reason: 'disposed' }
+    console.warn(`[dsh-auto-cad] ${reason} 后自动解卡失败：${error?.message ?? error}。AutoCAD 可能仍停在提示符上，用 cad_connect {recover:true} 手动解卡。`)
+    return { attempted: false, reason: 'failed', error, decision }
+  }
 }
 
 // AutoCAD accepts one automation call at a time, so tool calls queue here even
@@ -1012,15 +1181,16 @@ function daemonTimeoutMessage(op, args, limitMs) {
         + '不要直接重复写回；先用 cad_query 读回属性核对，必要时 cad_undo 或 cad_file {action:"save"} 保存已完成的部分。'
       : ''
   return `AutoCAD 桥接在 ${Math.round(limitMs / 1000)} 秒内没有返回，已中止本次调用。`
-    + '这通常是 AutoCAD 停在命令提示符或对话框上；下一次 cad_* 调用会尝试自动按 Esc 恢复，'
-    + '也可以用 cad_connect 并传 recover=true 手动解卡。' + lastCommand + leftover
+    + '这通常是 AutoCAD 停在命令提示符或对话框上；插件会在返回本错误前按剩余时间预算自动按 Esc 解卡一次'
+    + '（跳过的原因会写在警告里），也可以用 cad_connect 并传 recover=true 手动解卡并查看恢复证据。' + lastCommand + leftover
 }
 
 /**
  * Watchdog timeout as an explicit TIMEOUT error. The message above is Chinese, so
  * classifyCadError's worker-side ASCII TIMEOUT patterns would miss it and the
- * generic AUTOCAD_BUSY /没有返回/ pattern would win (P4 H3 audit: host watchdog
- * timeouts must keep the TIMEOUT code).
+ * generic AUTOCAD_BUSY pattern would win (P4 H3 audit: host watchdog timeouts
+ * must keep the TIMEOUT code). v0.45.1 B2.4 removed the "没有返回" alternative
+ * from that pattern, but this explicit code stays the primary reason.
  */
 function daemonTimeoutError(op, args, limitMs) {
   const error = new Error(daemonTimeoutMessage(op, args, limitMs))
@@ -1191,7 +1361,7 @@ function ensureDaemon() {
   return child
 }
 
-function runDaemonRequest(op, args, signal, limitMs) {
+function runDaemonRequest(op, args, signal, limitMs, startedAt) {
   let child
   try {
     child = ensureDaemon()
@@ -1218,6 +1388,8 @@ function runDaemonRequest(op, args, signal, limitMs) {
       // call send Esc so the session is not left at a prompt.
       markRecoverNeeded('user-abort')
       resetDaemon(new Error('已取消'))
+      // v0.45.1 B2.3: do not wait for the next call - release AutoCAD now.
+      void abortAfterKilledCall(op, startedAt, 'user-abort')
     }
     const finish = (deliver) => (value) => {
       if (settled) return
@@ -1229,6 +1401,9 @@ function runDaemonRequest(op, args, signal, limitMs) {
     timer = setTimeout(() => {
       markRecoverNeeded('daemon-watchdog')
       resetDaemon(daemonTimeoutError(op, args, limitMs))
+      // v0.45.1 B2.3: the killed worker cannot press Esc any more; try it here
+      // while the tool still has budget (the original error is already settled).
+      void abortAfterKilledCall(op, startedAt, 'watchdog')
     }, limitMs)
     daemon.pending.set(id, { resolve: finish(resolve), reject: finish(reject), timer, signal, onAbort })
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -1240,7 +1415,7 @@ function runDaemonRequest(op, args, signal, limitMs) {
   })
 }
 
-function runWorkerOnce(op, args, signal, limitMs) {
+function runWorkerOnce(op, args, signal, limitMs, startedAt) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('已取消'))
@@ -1266,17 +1441,26 @@ function runWorkerOnce(op, args, signal, limitMs) {
       deliver(value)
     }
     const onAbort = () => {
+      if (settled) return
       markRecoverNeeded('user-abort')
       // Remove this call's %TEMP% request folder right away instead of waiting
       // for the child's close event: a killed PowerShell may take a moment, and
       // the folder must not survive the call (worker-killed cleanup).
       try { rmSync(workDir, { recursive: true, force: true }) } catch { /* temp only */ }
       child.kill()
+      // Settle like the daemon transport does; otherwise the caller waits for the
+      // close event and may see a misleading "no parseable result" error.
+      settle(reject, new Error('已取消'))
+      // v0.45.1 B2.3: release AutoCAD now instead of waiting for the next call.
+      void abortAfterKilledCall(op, startedAt, 'user-abort')
     }
     watchdog = setTimeout(() => {
+      if (settled) return
       child.kill()
       markRecoverNeeded('watchdog')
       settle(reject, daemonTimeoutError(op, args, limitMs))
+      // v0.45.1 B2.3: the killed worker cannot press Esc any more; try it here.
+      void abortAfterKilledCall(op, startedAt, 'watchdog')
     }, limitMs)
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
@@ -1310,7 +1494,7 @@ function runWorkerOnce(op, args, signal, limitMs) {
   })
 }
 
-function runWorker(op, args, signal, hardTimeoutMs, countAsToolWork = true) {
+function runWorker(op, args, signal, hardTimeoutMs, countAsToolWork = true, startedAt = Date.now()) {
   const limitMs = hardTimeoutMs ?? resolveHardTimeout(op, args)
   const host = probeHostEnvironment()
   if (!host.ok) {
@@ -1325,13 +1509,13 @@ function runWorker(op, args, signal, hardTimeoutMs, countAsToolWork = true) {
   return serialize(async () => {
     if (signal?.aborted) throw new Error('已取消')
     try {
-      if (process.env.DSH_AUTO_CAD_NO_DAEMON === '1') return await runWorkerOnce(op, args, signal, limitMs)
+      if (process.env.DSH_AUTO_CAD_NO_DAEMON === '1') return await runWorkerOnce(op, args, signal, limitMs, startedAt)
       try {
-        return await runDaemonRequest(op, args, signal, limitMs)
+        return await runDaemonRequest(op, args, signal, limitMs, startedAt)
       } catch (error) {
         if (error?.code === 'DAEMON_UNAVAILABLE') {
           daemon.disabled = true
-          return await runWorkerOnce(op, args, signal, limitMs)
+          return await runWorkerOnce(op, args, signal, limitMs, startedAt)
         }
         throw error
       }
@@ -1357,6 +1541,55 @@ function mergeWorkerWarnings(value, payload) {
 }
 
 /**
+ * Worker calls that target a specific open drawing report two facts:
+ *   - `routedTo`: the drawing the worker activated for the operation;
+ *   - `activeDrawing`: the drawing that was active again after the call.
+ *
+ * v0.45.1 B4.2: fill them in at ONE place (the tool boundary) instead of asking
+ * every tool to carry them through its hand-built result object. A tool can make
+ * several worker calls (cad_symbol draws, then fills; cad_inspect probes layouts)
+ * and only the tool boundary knows which result object reaches the caller, so the
+ * facts are collected per tool execution with AsyncLocalStorage: concurrent tool
+ * calls in the same process cannot steal each other's route. An older worker
+ * simply does not send the fields — they then stay absent and are never guessed.
+ */
+const toolCallContext = new AsyncLocalStorage()
+
+/** Record the routing facts a successful worker call reported. */
+function rememberRoutingFacts(value) {
+  const context = toolCallContext.getStore()
+  if (!context || !value || typeof value !== 'object') return
+  if (typeof value.routedTo === 'string' && value.routedTo) context.routedTo = value.routedTo
+  if (typeof value.activeDrawing === 'string' && value.activeDrawing) context.activeDrawing = value.activeDrawing
+}
+
+/** Backfill the tool result with the routing facts collected during its execution. */
+function applyRoutingFacts(value, context) {
+  if (!context || !value || typeof value !== 'object' || Array.isArray(value)) return value
+  // Only fill gaps: a tool that already reported a field (e.g. a nested call that
+  // returns the worker payload) keeps its own value.
+  if (!Object.hasOwn(value, 'routedTo') && context.routedTo) value.routedTo = context.routedTo
+  if (!Object.hasOwn(value, 'activeDrawing') && context.activeDrawing) value.activeDrawing = context.activeDrawing
+  return value
+}
+
+/**
+ * A cached tool result may still carry the routing facts of the worker call that
+ * FILLED the cache. Replaying them on a cache hit would claim "this call routed
+ * to X / ended with Y active" although this call never touched a drawing — and
+ * the active drawing may have changed since. Cache hits return the payload
+ * without the two fields; the host backfills fresh facts from the call's own
+ * fingerprint probe (see the query/preview caches).
+ */
+function withoutRoutingFacts(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const rest = { ...value }
+  delete rest.routedTo
+  delete rest.activeDrawing
+  return rest
+}
+
+/**
  * One worker call plus the AUTOCAD_BUSY recovery retry, without any panel
  * bookkeeping. Split out of callCad so the A2 before/after drawing summary can
  * wrap exactly one logical call (the retry belongs to it and must not produce a
@@ -1364,12 +1597,13 @@ function mergeWorkerWarnings(value, payload) {
  */
 async function runCadCall(op, args, exec, hardTimeoutMs, started) {
   try {
-    const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs)
+    const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs, true, started)
     const value = { ok: true, ...(payload.data ?? {}) }
     // Merge instead of overwrite: worker ops that report result-level warnings
     // (P4: BOM write-back failures) also Warn() to the payload level, and both
     // lists must reach the caller. Duplicates are removed case-sensitively.
     mergeWorkerWarnings(value, payload)
+    rememberRoutingFacts(value)
     return value
   } catch (error) {
     let coded = classifyCadError(error)
@@ -1385,20 +1619,41 @@ async function runCadCall(op, args, exec, hardTimeoutMs, started) {
       if (!retryBudget.allowed) {
         coded.message += `（AUTOCAD_BUSY 自动恢复重试已跳过：剩余时间预算不足约 ${Math.max(0, Math.ceil(retryBudget.remainingMs / 1000))} 秒，重试会超出本次工具的超时上限。请稍后重试，或用 cad_connect {recover:true} 手动解卡后再调用。）`
       } else {
+        // v0.45.1 B2.4: release the prompt with the cheap abort primitive first
+        // and only retry once CMDACTIVE positively reads 0. A null reading means
+        // "not confirmed" (the classic stuck shape hides the drawing), and the old
+        // code retried blindly - pressing Esc again and again against a real job.
+        const recoverLimit = Number.isFinite(retryBudget.remainingMs)
+          ? Math.min(30000, Math.max(2000, Math.round(retryBudget.remainingMs / 2)))
+          : 30000
+        let aborted = null
         try {
-          const recoverLimit = Number.isFinite(retryBudget.remainingMs)
-            ? Math.min(30000, Math.max(2000, Math.round(retryBudget.remainingMs / 2)))
-            : 30000
-          await callCadSilent('recover', {}, exec, recoverLimit)
-          const afterRecover = busyRetryDecision(op, started)
-          const retryLimit = Number.isFinite(afterRecover.remainingMs)
-            ? Math.max(5000, Math.min(hardTimeoutMs ?? resolveHardTimeout(op, args), Math.round(afterRecover.remainingMs)))
-            : hardTimeoutMs
-          const payload = await runWorker(op, args, exec?.signal, retryLimit)
+          aborted = await callCadSilent('abort', {}, exec, recoverLimit)
+        } catch (abortError) {
+          // Keep the original busy verdict: a failed release is not a retry.
+          coded.message += `（自动按 Esc 解卡失败：${abortError?.message ?? abortError}；未重试。等 AutoCAD 空闲后重试，或用 cad_connect {recover:true}。）`
+          throw coded
+        }
+        const confirmedIdle = typeof aborted.cmdactive === 'number' && aborted.cmdactive === 0
+        if (!confirmedIdle) {
+          const detail = typeof aborted.cmdactive === 'number' ? `CMDACTIVE=${aborted.cmdactive}` : '读不到 CMDACTIVE'
+          coded.message += `（已按 Esc 尝试解卡，但 AutoCAD 仍未确认空闲（${detail}）`
+            + (aborted.lastPrompt ? `，最后提示：${aborted.lastPrompt}` : '')
+            + '；未重试。等当前命令结束后重试，或用 cad_connect {recover:true} 查看恢复了什么。）'
+          // Same object, re-thrown below: the catch must not reclassify it.
+          throw coded
+        }
+        const afterRecover = busyRetryDecision(op, started)
+        const retryLimit = Number.isFinite(afterRecover.remainingMs)
+          ? Math.max(5000, Math.min(hardTimeoutMs ?? resolveHardTimeout(op, args), Math.round(afterRecover.remainingMs)))
+          : hardTimeoutMs
+        try {
+          const payload = await runWorker(op, args, exec?.signal, retryLimit, true, started)
           const value = { ok: true, ...(payload.data ?? {}) }
           mergeWorkerWarnings(value, payload)
           if (!Array.isArray(value.warnings)) value.warnings = []
-          value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 恢复并重试成功。')
+          value.warnings.push('AutoCAD 当时忙碌，插件已按 Esc/Enter 解卡并重试成功。')
+          rememberRoutingFacts(value)
           return value
         } catch (retryError) {
           coded = classifyCadError(retryError)
@@ -1448,9 +1703,11 @@ async function callCad(op, args, exec, hardTimeoutMs) {
 
 /** Like callCad but leaves the panel timeline alone (used for cheap probes). */
 async function callCadSilent(op, args, exec, hardTimeoutMs, countAsToolWork = true) {
-  const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs, countAsToolWork)
+  const startedAt = Date.now()
+  const payload = await runWorker(op, args, exec?.signal, hardTimeoutMs, countAsToolWork, startedAt)
   const value = { ok: true, ...(payload.data ?? {}) }
   mergeWorkerWarnings(value, payload)
+  rememberRoutingFacts(value)
   return value
 }
 
@@ -1461,6 +1718,11 @@ const CAD_ERROR_CODES = [
   ['BACKUP_FAILED', /backup failed|backup before|备份失败/i],
   ['PDF_BUSY', /already\s+processing|print\/?publish|print\s+job|打印.*作业|发布.*作业|正在处理.*打印/i],
   ['NO_ACTIVE_DOC', /no\s+active\s+document|no\s+drawing\s+is\s+open|没有活动|没有打开|尚无活动/i],
+  // v0.45.1 B4.3: a `drawing` value that names no open document (or a bare name
+  // matching several open documents) is a caller mistake with a specific fix, not
+  // a generic CAD failure. Both worker wordings list the candidates, so the caller
+  // can retry with a full path without asking cad_status first.
+  ['DRAWING_NOT_FOUND', /no open drawing matches|several open drawings match/i],
   ['DRAWING_LOCKED', /read[- ]?only|drawing\s+is\s+locked|只读|锁定|already\s+open\s+in\s+AutoCAD.*cannot\s+be\s+overwritten/i],
   ['LAYOUT_NOT_FOUND', /layout\s+['"].*['"]\s+does\s+not\s+exist|布局.*不存在/i],
   ['PLOT_CONTENT_CLIPPED', /PLOT_CONTENT_CLIPPED/i],
@@ -1471,7 +1733,11 @@ const CAD_ERROR_CODES = [
   ['FILE_LOCKED', /being\s+used\s+by\s+another\s+process|cannot\s+access\s+the\s+file|文件被占用|另一个程序|正在使用/i],
   ['FILE_NOT_FOUND', /file\s+not\s+found|does\s+not\s+exist|cannot\s+find|不存在|找不到/i],
   ['BRIDGE_UNAVAILABLE', /DAEMON_UNAVAILABLE|无法启动常驻|worker\s+is\s+unavailable/i],
-  ['AUTOCAD_BUSY', /not\s+accepting\s+automation|CMDACTIVE|busy\s+with\s+an\s+active\s+command|RPC_E|0x80010001|0x8001010A|prompt|dialog|没有返回/i],
+  // v0.45.1 B2.4: "没有返回" used to be part of this pattern, so an ordinary
+  // "the worker did not return a parseable result" (a bridge failure, not a busy
+  // AutoCAD) was classified as AUTOCAD_BUSY and sent into the Esc/retry path.
+  // Only real busy/dialog/prompt evidence stays here.
+  ['AUTOCAD_BUSY', /not\s+accepting\s+automation|CMDACTIVE|busy\s+with\s+an\s+active\s+command|RPC_E|0x80010001|0x8001010A|prompt|dialog/i],
 ]
 
 function classifyCadError(error) {
@@ -1524,6 +1790,19 @@ function classifyCadError(error) {
   const result = error instanceof Error ? error : new Error(message)
   result.code = code
   if (!result.message.startsWith(`[${code}]`)) result.message = `[${code}] ${result.message}`
+  if (code === 'BACKUP_FAILED' && !result.message.includes('恢复点')) {
+    // v0.45.1 B3: a failed backup aborts the write (fail-closed). Give the caller
+    // the way out: fix the disk/path, or explicitly accept no restore point.
+    result.message += '（先解决磁盘空间/备份目录权限或路径问题；若确实接受无恢复点：cad_lisp 可传 noBackup:true，'
+      + '或全局设 DSH_AUTO_CAD_NO_BACKUP=1。）'
+  }
+  if (code === 'DRAWING_NOT_FOUND' && !result.message.includes('cad_file action=list')) {
+    // The worker text stays English/ASCII; the actionable next step is host-side.
+    // The route-entry wording already names `cad_file action=open`, so key the
+    // guard on the list hint instead — otherwise the most common case (a routed
+    // tool with a bad drawing name) would silently miss the Chinese hint (B4 M1).
+    result.message += '（用 cad_file action=list 查看已打开图纸；同名图纸请传完整路径；文件未打开时先用 cad_file action=open。）'
+  }
   if (code === 'TIMEOUT' && !result.message.includes('不要立即重发')) {
     // The LISP expression was handed to AutoCAD and cannot be cancelled from this
     // process; retrying immediately would run it a second time (P4 H3). Other
@@ -1827,55 +2106,71 @@ function toolExecutionActive() {
 async function withTransactionGuard(tool, args, exec) {
   const workerCallsBefore = workerCallSeq
   toolExecutionDepth += 1
-  // A3: the panel's dry-run switch ("every dryRun-capable write previews first").
-  // Injected here so it covers the agent's calls AND panel reruns, and only when
-  // the caller did not decide for itself.
-  const dryRunDefault = applyDryRunDefault(tool, args, exec)
-  const effectiveArgs = dryRunDefault.applied ? dryRunDefault.args : args
   try {
-    validateToolArgs(tool.name, effectiveArgs)
-    const value = await tool.execute(effectiveArgs, exec)
-    return dryRunDefault.applied ? annotateDryRunDefaultResult(tool, value) : value
-  } catch (raw) {
-    const error = classifyCadError(raw)
-    // A transaction loaded from ANOTHER session's marker is never auto-rolled
-    // back by a later unrelated tool failure: only an explicit
-    // cad_transaction rollback/commit may clean it up.
-    const foreignOrphan = activeTransaction?.foreignOrphan === true
-    if (activeTransaction && tool.name !== 'cad_transaction' && !foreignOrphan) {
-      const workerTouched = workerCallSeq !== workerCallsBefore
-      // A failed READ-ONLY call, a write tool that failed its host-side argument
-      // checks before any worker call, or a PREVIEW (`dryRun:true`, injected by the
-      // panel switch or passed by the caller) did not touch the drawing: rolling
-      // back would throw away edits the user still wants. Keep the transaction open
-      // and say so. The preview case matters more since A3 made previews the
-      // default path for cad_clean / cad_layer / cad_plot_style.
-      const previewOnly = effectiveArgs?.dryRun === true
-      if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true || previewOnly)) {
-        error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
-        error.transactionStillOpen = true
-      } else {
-        const rollback = await rollbackActiveTransaction(exec)
-        error.message += rollback.rolledBack
-          ? '（事务已自动回滚到最后一次 begin 的标记）'
-          : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）${rollback.hint ?? ''}`
-        error.transactionRolledBack = rollback.rolledBack
-        if (!rollback.rolledBack) {
-          // #56: the marker survives a failed rollback, so the caller can retry
-          // instead of finding the transaction silently gone.
-          error.transactionStillOpen = true
-          error.retryable = true
+    // v0.45.1 B4.2: every tool executes inside one routing context (see
+    // rememberRoutingFacts/applyRoutingFacts). Nested runTool calls get their own
+    // context; the tool boundary is the only place that knows the result object
+    // the caller actually receives.
+    return await toolCallContext.run({ routedTo: '', activeDrawing: '' }, async () => {
+      // A3: the panel's dry-run switch ("every dryRun-capable write previews first").
+      // Injected here so it covers the agent's calls AND panel reruns, and only when
+      // the caller did not decide for itself.
+      const dryRunDefault = applyDryRunDefault(tool, args, exec)
+      const effectiveArgs = dryRunDefault.applied ? dryRunDefault.args : args
+      try {
+        validateToolArgs(tool.name, effectiveArgs)
+        const value = await tool.execute(effectiveArgs, exec)
+        const annotated = dryRunDefault.applied ? annotateDryRunDefaultResult(tool, value) : value
+        return applyRoutingFacts(annotated, toolCallContext.getStore())
+      } catch (raw) {
+        const error = classifyCadError(raw)
+        // A transaction loaded from ANOTHER session's marker is never auto-rolled
+        // back by a later unrelated tool failure: only an explicit
+        // cad_transaction rollback/commit may clean it up.
+        const foreignOrphan = activeTransaction?.foreignOrphan === true
+        if (activeTransaction && tool.name !== 'cad_transaction' && !foreignOrphan) {
+          const workerTouched = workerCallSeq !== workerCallsBefore
+          // A failed READ-ONLY call, a write tool that failed its host-side argument
+          // checks before any worker call, or a PREVIEW (`dryRun:true`, injected by the
+          // panel switch or passed by the caller) did not touch the drawing: rolling
+          // back would throw away edits the user still wants. Keep the transaction open
+          // and say so. The preview case matters more since A3 made previews the
+          // default path for cad_clean / cad_layer / cad_plot_style.
+          const previewOnly = effectiveArgs?.dryRun === true
+          // A bad/ambiguous `drawing` name fails AFTER reaching the worker (the
+          // route runs before the op) but changes nothing, so rolling back the
+          // user's open transaction would discard edits for a typo. Same for
+          // "there is no active drawing": the failure cannot have written (B4 L).
+          const nothingWritten = previewOnly
+            || error.code === 'DRAWING_NOT_FOUND'
+            || error.code === 'NO_ACTIVE_DOC'
+          if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true || nothingWritten)) {
+            error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
+            error.transactionStillOpen = true
+          } else {
+            const rollback = await rollbackActiveTransaction(exec)
+            error.message += rollback.rolledBack
+              ? '（事务已自动回滚到最后一次 begin 的标记）'
+              : `（事务自动回滚失败：${rollback.error ?? rollback.reason}）${rollback.hint ?? ''}`
+            error.transactionRolledBack = rollback.rolledBack
+            if (!rollback.rolledBack) {
+              // #56: the marker survives a failed rollback, so the caller can retry
+              // instead of finding the transaction silently gone.
+              error.transactionStillOpen = true
+              error.retryable = true
+            }
+          }
         }
+        // A3: a failure under the panel's dry-run switch must not read as "the write
+        // failed halfway" — a preview writes nothing by contract. The wording stays
+        // neutral because a validation failure never even reached the preview.
+        if (dryRunDefault.applied) {
+          error.message += '（预演模式已开启：本次调用没有落盘；要真正执行请关闭面板的「预演模式」或显式传 dryRun:false）'
+          error.dryRunDefaultApplied = true
+        }
+        throw error
       }
-    }
-    // A3: a failure under the panel's dry-run switch must not read as "the write
-    // failed halfway" — a preview writes nothing by contract. The wording stays
-    // neutral because a validation failure never even reached the preview.
-    if (dryRunDefault.applied) {
-      error.message += '（预演模式已开启：本次调用没有落盘；要真正执行请关闭面板的「预演模式」或显式传 dryRun:false）'
-      error.dryRunDefaultApplied = true
-    }
-    throw error
+    })
   } finally {
     // Clamp at zero: a plugin reload/apply during a still-running tool must never
     // leave the counter permanently positive (or negative after the late finish).
@@ -1948,7 +2243,7 @@ const previewResultCache = new Map()
 // edit while the drawing is already dirty would otherwise keep a stale cache
 // entry whose fingerprint looks unchanged.
 const READ_ONLY_OPS = new Set([
-  'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover',
+  'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover', 'abort',
   'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff',
 ])
 
@@ -8466,6 +8761,13 @@ function validateToolArgs(name, args) {
   if (typeof args !== 'object' || Array.isArray(args)) {
     throw invalidArgument(`${name} 的参数必须是对象（收到 ${describeValue(args)}）。`)
   }
+  // v0.45.1 B4: `drawing` is always an open-drawing name/path. The advertised
+  // schema says string, but extra/typed arguments can still arrive; a non-string
+  // value used to be silently dropped, so the operation fell back to the ACTIVE
+  // drawing (worse than an argument error).
+  if (args.drawing !== undefined && typeof args.drawing !== 'string') {
+    throw invalidArgument(`${name} drawing 必须是已打开图纸名/路径（字符串，收到 ${describeValue(args.drawing)}）。`)
+  }
   switch (name) {
     case 'cad_connect':
       if (args.timeoutSeconds !== undefined) {
@@ -8760,10 +9062,11 @@ function stripMTextFormatting(text) {
 /**
  * A stable identity for entities that should never be drawn twice.
  *
- * P4 H6 degrade (agreed with the lead): the review dump is a fixed 19-column
- * contract shared with cad-worker.ps1, so it carries no Z, no ARC start/end
- * angles and no TEXT rotation/alignment. Instead of pushing fields through that
- * contract, the duplicate rule reports two confidence buckets:
+ * P4 H6 degrade (agreed with the lead): the review dump is a fixed-width contract
+ * shared with cad-worker.ps1, so it carries no Z, no ARC start/end angles and no
+ * TEXT alignment (v0.45.1 B6 appended TEXT/MTEXT rotation, but alignment is still
+ * missing). Instead of pushing more fields through that contract, the duplicate
+ * rule reports two confidence buckets:
  *   - 'high': every field the dump carries matches (LINE/CIRCLE/POLYLINE and,
  *     once the dump provides them, ARC sweep and TEXT pose);
  *   - 'low' : the dumped fields match but the missing ones above could still
@@ -8803,9 +9106,10 @@ function duplicateKey(entity) {
     case 'MTEXT': {
       const base = `${entity.type}|${layer}|${stripMTextFormatting(entity.text)}|`
         + `${pointKey(entity.x1, entity.y1)}|${roundCoord(entity.height ?? 0)}`
-      // Rotation and alignment define where the text really sits. Its absence is
-      // exactly the false-positive case from the audit, so only a dump that
-      // carries both may claim an exact duplicate.
+      // Rotation and alignment define where the text really sits. The dump now
+      // carries rotation (B6) but still no alignment, so only a caller-supplied
+      // alignment allows the pair to claim an exact duplicate; the review path
+      // therefore stays in the 'low' bucket.
       const rotation = entity.rotation ?? entity.angle
       const alignment = entity.alignment ?? entity.justify ?? entity.halign ?? entity.valign
       if (Number.isFinite(Number(rotation)) && alignment !== undefined && alignment !== null && String(alignment).trim()) {
@@ -8983,6 +9287,23 @@ function uniqueOutputPath(dir, base, extension) {
  * @returns `{ issues, summary }` where issues carry sample handles for cad_edit.
  */
 // ------------------------------------------------------------ review geometry
+// v0.45.1 B6: the text-vs-line check used to report every intersection, which
+// made it flag lines that are not drafting geometry you could move text away
+// from (a GB frame / title-block table grid is drawn on FRAME, dimension
+// definition points live on DEFPOINTS), lines on invisible layers, a line that
+// only grazes the estimated text box, and rotated text whose box cannot be
+// estimated from the dump. Those were the false positives users complained about.
+// The check now:
+//   - ignores lines on FRAME / DEFPOINTS and on switched-off or frozen layers
+//     (locked layers stay: they are still visible and printed);
+//   - only reports a line that runs deeper than TEXT_OVERLAP_MIN_PENETRATION_MM
+//     inside the box;
+//   - skips rotated text (|rotation| > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) and
+//     reports the count as `skippedRotated` instead of guessing a box.
+const TEXT_OVERLAP_IGNORED_LAYERS = new Set(['frame', 'defpoints'])
+const TEXT_OVERLAP_MIN_PENETRATION_MM = 0.3
+const TEXT_OVERLAP_ROTATION_TOLERANCE_DEG = 0.01
+
 /** Approximate text bounding box from the review dump (insertion point + height). */
 function textBoundingBox(entity) {
   const x = Number(entity.x1)
@@ -9009,10 +9330,12 @@ function textBoundingBox(entity) {
   return { x0: x, y0: y - 0.2 * height, x1: x + width, y1: y + 0.8 * height }
 }
 
-/** Segment vs axis-aligned rectangle (Liang-Barsky). */
-function segmentIntersectsRect(ax, ay, bx, by, rect) {
-  const inside = (px, py) => px >= rect.x0 && px <= rect.x1 && py >= rect.y0 && py <= rect.y1
-  if (inside(ax, ay) || inside(bx, by)) return true
+/**
+ * Liang-Barsky clip of segment A→B against an axis-aligned rectangle.
+ * @returns {{t0:number,t1:number}|null} the parametric range [t0,t1] of the
+ *   segment that lies inside `rect` (edges inclusive), or null when it misses it.
+ */
+function clipSegmentToRect(ax, ay, bx, by, rect) {
   const dx = bx - ax
   const dy = by - ay
   let t0 = 0
@@ -9029,11 +9352,23 @@ function segmentIntersectsRect(ax, ay, bx, by, rect) {
     }
     return true
   }
-  return clip(-dx, ax - rect.x0)
-    && clip(dx, rect.x1 - ax)
-    && clip(-dy, ay - rect.y0)
-    && clip(dy, rect.y1 - ay)
-    && t0 <= t1
+  if (!clip(-dx, ax - rect.x0)
+    || !clip(dx, rect.x1 - ax)
+    || !clip(-dy, ay - rect.y0)
+    || !clip(dy, rect.y1 - ay)) return null
+  return t0 <= t1 ? { t0, t1 } : null
+}
+
+/**
+ * How deep (mm) a segment runs inside the rectangle: the length of its clipped
+ * part. A line that merely grazes a corner or ends just inside the box returns a
+ * small length, which is exactly what the overlap check has to ignore.
+ * @returns {number|null} null when the segment does not touch the rectangle.
+ */
+function segmentInsideRectLength(ax, ay, bx, by, rect) {
+  const clipped = clipSegmentToRect(ax, ay, bx, by, rect)
+  if (!clipped) return null
+  return (clipped.t1 - clipped.t0) * Math.hypot(bx - ax, by - ay)
 }
 
 /** Pairs of circles with (almost) equal radius that partially overlap. */
@@ -9150,10 +9485,10 @@ function analyzeDrawing(raw, args = {}) {
 
   // --- exact duplicates ----------------------------------------------------
   // Two confidence buckets (P4 H6 degrade): the review dump has no Z / ARC sweep
-  // / TEXT rotation+alignment, so a match there may still be two different
-  // entities. Those are reported as "uncertain" instead of claiming they are
-  // exact copies; cad_clean runs in LISP on the complete DXF group codes, so its
-  // duplicate rule is stricter than this host-side approximation.
+  // / TEXT alignment, so a match there may still be two different entities.
+  // Those are reported as "uncertain" instead of claiming they are exact copies;
+  // cad_clean runs in LISP on the complete DXF group codes, so its duplicate rule
+  // is stricter than this host-side approximation.
   const duplicateGroups = new Map()
   for (const entity of entities) {
     const identity = duplicateKey(entity)
@@ -9185,7 +9520,7 @@ function analyzeDrawing(raw, args = {}) {
       uncertainDuplicates.length,
       uncertainDuplicates,
       `有 ${uncertainDuplicates.length} 个圆弧或文字的已导出字段完全相同，可能重复；`
-        + 'review dump 不含圆弧起止角、文字旋转/对齐（也不含 Z），无法完全判定，'
+        + 'review dump 不含圆弧起止角、文字对齐（也不含 Z），无法完全判定，'
         + '与 cad_clean 的口径不同（cad_clean 在 LISP 侧比较完整 DXF 组码）。删除前先用 cad_clean {dryRun:true} 核对。',
       { confidence: 'low', note: '与 cad_clean 口径不同：cad_clean 比较完整 DXF 组码' },
     )
@@ -9245,9 +9580,27 @@ function analyzeDrawing(raw, args = {}) {
 
   // --- overlap checks (approximate) ---------------------------------------
   if (args.overlapChecks !== false) {
+    // v0.45.1 B6: only draft geometry can be "spanned by text". A frame/title
+    // block (FRAME), dimension definition points (DEFPOINTS) and anything on an
+    // off or frozen layer is invisible or structural, so a hit there is noise.
+    // Locked layers are kept: the geometry is still visible and printed.
+    const layerByName = new Map()
+    for (const layer of layers) {
+      const name = String(layer?.name ?? '').toLowerCase()
+      if (name && !layerByName.has(name)) layerByName.set(name, layer)
+    }
+    const lineLayerIgnored = (layerName) => {
+      if (TEXT_OVERLAP_IGNORED_LAYERS.has(layerName)) return true
+      const layer = layerByName.get(layerName)
+      if (!layer) return false
+      const color = Number(layer.color)
+      const flags = Number(layer.flags) || 0
+      return (Number.isFinite(color) && color < 0) || (flags & 1) === 1
+    }
     const lines = []
     for (const entity of entities) {
       if (entity.type !== 'LINE') continue
+      if (lineLayerIgnored(String(entity.layer ?? '0').toLowerCase())) continue
       const ax = Number(entity.x1)
       const ay = Number(entity.y1)
       const bx = Number(entity.x2)
@@ -9257,8 +9610,21 @@ function analyzeDrawing(raw, args = {}) {
       lines.push({ entity, ax, ay, bx, by })
       if (lines.length >= 8000) break
     }
+    // Count every rotated text first, so the 800-box cap below cannot hide a
+    // rotated text that sits after 800 horizontal ones (review L3: the count used
+    // to live inside the box loop and silently stopped at the cap).
+    let skippedRotated = 0
+    for (const entity of texts) {
+      const rotation = Number(entity.rotation)
+      if (Number.isFinite(rotation) && Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) skippedRotated += 1
+    }
     const boxedTexts = []
     for (const entity of texts) {
+      // A rotated text box cannot be estimated from the dump (only the insertion
+      // point and height are known), so it is counted and skipped instead of
+      // guessed. A missing rotation field (older dumps) means "assume 0".
+      const rotation = Number(entity.rotation)
+      if (Number.isFinite(rotation) && Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) continue
       const box = textBoundingBox(entity)
       if (box) boxedTexts.push({ entity, box })
       if (boxedTexts.length >= 800) break
@@ -9267,20 +9633,33 @@ function analyzeDrawing(raw, args = {}) {
     const hitLineHandles = []
     for (const item of boxedTexts) {
       for (const line of lines) {
-        if (!segmentIntersectsRect(line.ax, line.ay, line.bx, line.by, item.box)) continue
+        const penetration = segmentInsideRectLength(line.ax, line.ay, line.bx, line.by, item.box)
+        // Grazing counts: a leader that ends 0.2 mm inside the estimated box is
+        // not a text sitting on a line (0.3 mm is ~1/10 of a 3.5 mm text height).
+        // The 1e-9 slack keeps an exactly-0.3 mm chord (computed through floats)
+        // on the "grazing" side so the documented threshold is not off by one ulp.
+        if (penetration === null || penetration <= TEXT_OVERLAP_MIN_PENETRATION_MM + 1e-9) continue
         textHits.push(item.entity)
         if (hitLineHandles.length < 30) hitLineHandles.push(line.entity.handle)
         break
       }
     }
+    const skippedRotatedNote = skippedRotated > 0
+      ? `；跳过 ${skippedRotated} 个旋转文字（近似检测不支持旋转）`
+      : ''
     addIssue(
       'text-line-overlap',
       'warning',
       textHits.length,
       textHits,
-      `有 ${textHits.length} 处文字与线段相交（文字压线，按文字插入点与字高估算的包围盒）。建议挪开文字或调整线条。`,
+      `有 ${textHits.length} 处文字疑似压线（文字与线段相交，按文字插入点与字高估算的包围盒）。建议挪开文字或调整线条。`,
       {
-        note: '近似检测：文字宽度按字高估算，可能误报/漏报；可用 cad_inspect {overlapChecks:false} 关闭。',
+        confidence: 'low',
+        skippedRotated,
+        note: `近似检测：文字宽度按字高估算；只报穿透超过 ${formatMillimeters(TEXT_OVERLAP_MIN_PENETRATION_MM)} mm 的相交，`
+          + 'FRAME/DEFPOINTS 与关闭或冻结图层上的线不参与'
+          + skippedRotatedNote
+          + '；仍可能误报/漏报，可用 cad_inspect {overlapChecks:false} 关闭。',
         lines: hitLineHandles,
       },
     )
@@ -12372,7 +12751,9 @@ async function runBomWriteTable(args, exec) {
     preview: rows.slice(0, 12),
   }
   if (dryRun) return { ...result, hint: 'dryRun=true，未创建 TABLE；确认预览后传 dryRun=false。' }
-  const backupDir = await resolveBackupDir(exec)
+  // v0.45.1 B3.1: backup decisions come from BACKUP_POLICY, not from ad-hoc
+  // conditions in each tool.
+  const backupDir = await resolveBackupDirFor('cad_bom', { ...args, dryRun }, exec)
   if (layer !== '0') {
     try {
       await callCad('layer', {
@@ -12655,7 +13036,7 @@ async function runBomWriteback(args, exec) {
         : '这是预览；确认后用 dryRun=false 写回（每个文件自动备份并保存，逐行校验块名）',
     })
   }
-  const backupDir = await resolveBackupDir(exec)
+  const backupDir = await resolveBackupDirFor('cad_bom', { ...args, dryRun: false }, exec)
   const raw = await callCad('bom_apply', {
     rows: planRows,
     backupDir,
@@ -12981,11 +13362,119 @@ const MUTATING_COMMANDS = new Set([
   'MLINE', 'XLINE', 'RAY', 'TABLE', 'FIELD', 'DIM', 'LEADER', 'QLEADER', 'TOLERANCE',
 ])
 
+// v0.45.1 B1.1: commands that must never be sent through cad_command, even with a
+// complete argument list. Each one stops at a localized prompt or opens a modal
+// dialog, and PLOT/PUBLISH/EXPORT/HATCH can change the in-memory drawing. The
+// value names the supported tool so the refusal is actionable. Mirrors the
+// worker's $neverViaCommand: the host must refuse BEFORE it creates a backup, the
+// worker keeps its copy as defense in depth.
+const NEVER_VIA_COMMAND = new Map([
+  ['PLOT', 'cad_file export_pdf / cad_batch_plot / cad_layout'],
+  ['PUBLISH', 'cad_file export_pdf / cad_batch_plot / cad_layout'],
+  ['EXPORT', 'cad_file export_pdf / cad_batch_plot / cad_layout'],
+  ['PAGESETUP', 'cad_file export_pdf / cad_batch_plot / cad_layout'],
+  ['OPTIONS', 'cad_command 的 variables 参数 / cad_status'],
+  ['UNITS', 'cad_command 的 variables 参数'],
+  ['OSNAP', 'cad_command 的 variables 参数'],
+  ['QNEW', 'cad_file {action:"new"}'],
+  ['NEW', 'cad_file {action:"new"}'],
+  ['OPEN', 'cad_file {action:"open"}'],
+  ['SAVEAS', 'cad_file {action:"save_as"}'],
+  ['RECOVER', 'cad_connect {recover:true} / cad_file {action:"open"}'],
+  ['XATTACH', 'cad_xref'],
+  ['IMAGEATTACH', 'cad_xref'],
+  ['BHATCH', 'cad_hatch'],
+  ['HATCH', 'cad_hatch'],
+])
+
+// Names that open a dialog. Their '-NAME' form with a complete argument list stays
+// allowed for the scriptable ones (-LAYER/-DIMSTYLE/-STYLE); the worker checks the
+// '-NAME' form first for the same reason.
+const DIALOG_COMMANDS = new Set([
+  'IMPORT', 'STYLE', 'DIMSTYLE', 'LAYER', 'LINETYPE', 'XREF', 'IMAGE', 'WBLOCK', 'BLOCK',
+  'INSERT', 'ATTEDIT', 'DDEDIT', 'QSELECT', 'FILTER', 'BOUNDARY',
+])
+
+// Commands that always need more input. A bare name would stop at a prompt even
+// though AutoCAD accepts the command itself; the worker uses the same list.
+const NEEDS_ARGS_COMMANDS = new Set([
+  'ZOOM', 'PAN', 'PLINE', 'SPLINE', 'TRIM', 'EXTEND', 'FILLET', 'CHAMFER', 'OFFSET', 'ARRAY',
+  'MIRROR', 'MOVE', 'COPY', 'ROTATE', 'SCALE', 'STRETCH', 'DIVIDE', 'MEASURE', 'TEXT', 'MTEXT',
+  'POLYGON', 'RECTANG', 'ELLIPSE', 'CIRCLE', 'ARC', 'DONUT', 'BREAK', 'LENGTHEN', 'ERASE',
+  'XLINE', 'XPLODE',
+])
+
+// One-letter/two-letter command aliases: "E" alone still prompts for objects, so
+// the alias must resolve to its command before the no-argument checks run.
+const COMMAND_ALIASES = new Map([
+  ['L', 'PLINE'], ['PL', 'PLINE'], ['M', 'MOVE'], ['C', 'CIRCLE'], ['A', 'ARC'],
+  ['TR', 'TRIM'], ['EX', 'EXTEND'], ['F', 'FILLET'], ['CO', 'COPY'], ['CP', 'COPY'],
+  ['RO', 'ROTATE'], ['SC', 'SCALE'], ['O', 'OFFSET'], ['MI', 'MIRROR'],
+  ['S', 'STRETCH'], ['E', 'ERASE'], ['B', 'BLOCK'], ['I', 'INSERT'], ['H', 'HATCH'],
+  ['DT', 'TEXT'], ['T', 'MTEXT'], ['XL', 'XLINE'], ['AR', 'ARRAY'], ['BR', 'BREAK'],
+  ['X', 'XPLODE'],
+])
+
 function commandLines(command) {
   return String(command ?? '')
     .split(/[\r\n]+/)
     .map(line => line.trim())
     .filter(Boolean)
+}
+
+/**
+ * v0.45.1 B1: host-side command-line pre-check, run BEFORE any backup is created.
+ * Same lists and split rules as the worker's Assert-CommandSafe, so a caller
+ * cannot slip a prompt command past the host and pay for a DWG copy it will never
+ * use. Rules:
+ *  - CR/LF inside one element splits it into separate lines (SendCommand turns
+ *    each into Enter), so every line is judged on its own;
+ *  - `_.`/`.` spelling prefixes and one-letter aliases resolve to the command name;
+ *  - a NEVER_VIA_COMMAND name is refused even when its arguments are complete;
+ *  - the '-NAME' form with arguments is allowed for scriptable commands
+ *    (-LAYER/-DIMSTYLE/-STYLE), but not bare;
+ *  - a multi-element array does NOT relax the no-argument check (B1.2: split
+ *    sequences like ["_.ZOOM","_E"] now must be one complete command per element);
+ *  - a known command word after the first token is refused.
+ * Throws INVALID_ARGUMENT with the replacement tool in the message.
+ */
+function assertCommandsSafe(commands) {
+  if (!Array.isArray(commands) || commands.length === 0) return
+  for (const element of commands) {
+    for (const line of commandLines(element)) {
+      const tokens = line.split(/\s+/)
+      const raw = tokens[0]
+      const commandForm = raw.replace(/^[._]+/, '')
+      const minusForm = commandForm.startsWith('-')
+      const name = commandForm.replace(/^-+/, '').toUpperCase()
+      const canonical = COMMAND_ALIASES.get(name) ?? name
+      const argCount = tokens.length - 1
+      const replacement = NEVER_VIA_COMMAND.get(canonical)
+      if (replacement) {
+        throw invalidArgument(`cad_command 拒绝发送 '${raw}'：这条命令会停在本地化提示符或弹出对话框，可能让 AutoCAD 挂住并改坏内存图纸；请改用 ${replacement}。`)
+      }
+      if (minusForm) {
+        if (argCount === 0) {
+          throw invalidArgument(`cad_command 拒绝发送 '${raw}'：单独的 '-${name}' 仍会停在提示符。请一次给全参数（例如 '_.ZOOM _E'），或改用 cad_lisp / cad_draw。`)
+        }
+        continue
+      }
+      if (DIALOG_COMMANDS.has(canonical)) {
+        throw invalidArgument(`cad_command 拒绝发送 '${raw}'：它会弹出对话框并阻塞自动化。请改用命令行形式 '-${name}' 并一次给全参数，或改用 cad_lisp / cad_edit。`)
+      }
+      if (NEEDS_ARGS_COMMANDS.has(canonical) && argCount === 0) {
+        throw invalidArgument(`cad_command 拒绝发送 '${raw}'：它还需要用户输入（坐标/选项），会停在提示符。请一次给全参数（例如 '_.ZOOM _E'），或改用 cad_lisp / cad_draw。v0.45.1 起多元素数组不再豁免这条检查，分几条发的序列请合并成一条完整命令。`)
+      }
+      if (argCount > 0) {
+        for (let i = 1; i < tokens.length; i += 1) {
+          const other = tokens[i].replace(/^[._-]+/, '').toUpperCase()
+          if (NEVER_VIA_COMMAND.has(other) || DIALOG_COMMANDS.has(other) || NEEDS_ARGS_COMMANDS.has(other)) {
+            throw invalidArgument(`cad_command 拒绝发送 '${raw}'：第一个词之后又出现命令名 '${tokens[i]}'，一个元素只能发一条完整命令。请把每条完整命令分开传，或改用 cad_lisp。`)
+          }
+        }
+      }
+    }
+  }
 }
 
 function commandVerb(command) {
@@ -13237,10 +13726,126 @@ function annotatePlotStyleResult(raw, options = {}) {
   return value
 }
 
+/**
+ * v0.45.1 B3.3: the restore-point wording of a `cad_file save` result.
+ *
+ * `backup` is the pre-save copy. When it is null the worker reports WHY via
+ * `backupSkipped` (older workers report nothing):
+ *   - `'dedup'`       this exact on-disk state already has a snapshot
+ *                     (`backupExisting` names it — that IS the restore point);
+ *   - `'never-saved'` there was no previous file to copy;
+ *   - `'disabled'`    DSH_AUTO_CAD_NO_BACKUP=1.
+ * `backupDirty` says whether the drawing had unsaved edits at backup time, so a
+ * clean save never claims a rollback would lose unsaved changes.
+ */
+function cadFileSaveBackupHint(value = {}) {
+  value = value ?? {}
+  const backup = typeof value.backup === 'string' && value.backup ? value.backup : null
+  if (backup) {
+    return value.backupDirty === true
+      ? `保存前已备份磁盘上的上一版：${backup}。备份不含本次要保存的未保存修改，回滚会丢掉这些修改。`
+      : `保存前已备份磁盘上的上一版：${backup}（保存前没有未保存修改）。`
+  }
+  const existing = typeof value.backupExisting === 'string' && value.backupExisting ? value.backupExisting : null
+  const skipped = String(value.backupSkipped ?? '')
+  if (skipped === 'dedup') {
+    return existing
+      ? `本次保存前的磁盘状态已有快照：${existing}（同一保存状态只留一份，没有重复复制）；回滚可用这份。`
+      : '本次保存前的磁盘状态已有快照（同一保存状态只留一份，没有重复复制）；可在 cad_snapshot list 里找到并回滚。'
+  }
+  if (skipped === 'never-saved') return '图纸从未保存过，没有上一版可备份；本次保存写入了新文件。'
+  if (skipped === 'disabled') return 'DSH_AUTO_CAD_NO_BACKUP=1 已关闭备份：本次保存没有恢复点。'
+  if (skipped === 'not-dwg') return '图纸当前文件不是 .dwg（如 .dxf/.dwt），快照只支持 DWG；本次保存没有 DWG 恢复点。'
+  return '本次保存没有产生备份（旧 worker 未报告原因，或备份被跳过）。'
+}
+
+/**
+ * v0.45.1 B2.2: the Chinese verdict for a `Cad_connect {recover:true}` result.
+ * The worker returns raw evidence (before / preOp / after / delta / attempts /
+ * documentDirty / countsCompared / attachOnly / noDocumentObserved); the caller
+ * gets that plus one sentence that says what was proven and what was not.
+ * `recovered:false` is not a tool failure, so this is a warning, never an error
+ * code. The rule is simple: "ok" requires positive evidence, never absence of
+ * evidence.
+ */
+function describeRecoveryVerdict(value = {}) {
+  value = value ?? {}
+  if (value.recovered === undefined) return null
+  const after = value.after && typeof value.after === 'object' ? value.after : null
+  const attempts = Array.isArray(value.attempts) ? value.attempts : []
+  const lastAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : null
+  const prompt = typeof lastAttempt?.lastPrompt === 'string' && lastAttempt.lastPrompt ? `最后提示：${lastAttempt.lastPrompt}；` : ''
+  const signed = (number) => {
+    const amount = Number(number)
+    if (!Number.isFinite(amount)) return '?'
+    return `${amount >= 0 ? '+' : ''}${amount}`
+  }
+  const deltaText = value.delta && typeof value.delta === 'object'
+    ? `图元 ${signed(value.delta.model)}（模型）/ ${signed(value.delta.paper)}（图纸），命名对象 ${signed(value.delta.namedObjects)}`
+    : ''
+  const sourceText = value.baselineSource === 'pre-op'
+    ? '对比基线是中断前那次写操作记录下来的计数'
+    : value.baselineSource === 'live'
+      ? '对比基线是恢复前现场读取的计数'
+      : '没有可用的对比基线'
+  const countsCompared = value.countsCompared === true
+  if (value.attachOnly === true) {
+    return {
+      level: 'ok',
+      text: '本次只完成了连接/启动：调用前 AutoCAD 不在可自动化状态，没有停在提示符上的命令可清，也没有做计数对比。',
+    }
+  }
+  if (value.recovered === true && value.documentDirty === true) {
+    // Should not happen (the worker downgrades recovered when dirty), but never
+    // let a contradictory payload look clean.
+    return { level: 'warn', text: `AutoCAD 已空闲，但图纸计数有变化（${deltaText}）；${sourceText}。` }
+  }
+  if (value.recovered === true) {
+    if (value.documentDirty === false && countsCompared) {
+      const countsText = after
+        ? `；当前模型空间 ${after.model} 个图元、图纸空间 ${after.paper} 个、命名对象 ${after.namedObjects} 个`
+        : ''
+      return { level: 'ok', text: `已解卡：CMDACTIVE=0，且图纸计数在恢复前后一致（${sourceText}${countsText}）。` }
+    }
+    if (value.documentDirty === false) {
+      return { level: 'ok', text: '已解卡：AutoCAD 本来就空闲，也没有中断的写操作留下计数记录，没有需要对比的改动。' }
+    }
+    if (value.documentVisible === false) {
+      return {
+        level: 'warn',
+        text: '无法确认已解卡：读不到 CMDACTIVE，也没有看到图纸（AutoCAD 可能本来就没打开图纸，也可能仍停在提示符上）。请手动按 Esc，或用 cad_status 查看状态。',
+      }
+    }
+    return {
+      level: 'warn',
+      text: `已解卡：CMDACTIVE=0，但无法证明图纸没被改（${sourceText}）。请用 cad_status / cad_query 复核，必要时 cad_file {action:"close", discard:true} 或 cad_snapshot restore。`,
+    }
+  }
+  if (value.documentDirty === true) {
+    return {
+      level: 'warn',
+      text: `未判定为干净恢复：AutoCAD 已空闲，但挂起期间图纸计数变了（${deltaText}；${sourceText}）——被中断的命令可能改动了图纸。${prompt}请用 cad_query 复核，必要时 cad_snapshot restore 或 cad_file {action:"close", discard:true}。`,
+    }
+  }
+  if (value.noDocumentObserved === true) {
+    return {
+      level: 'warn',
+      text: `无法确认已解卡：按下 Esc 后既读不到 CMDACTIVE 也看不到图纸（AutoCAD 可能本来就没开图纸，也可能仍停在提示符上）。${prompt}请手动按 Esc 或用 cad_status 查看；确认空闲后再调用一次。`,
+    }
+  }
+  if (typeof value.cmdActive === 'number' && value.cmdActive !== 0) {
+    return { level: 'warn', text: `仍未解卡：CMDACTIVE=${value.cmdActive}（${attempts.length} 次按 Esc）；${prompt}请关闭对话框或手动按 Esc，必要时重启 AutoCAD。` }
+  }
+  return {
+    level: 'warn',
+    text: `无法确认已解卡（读不到 CMDACTIVE）：${prompt}请手动按 Esc，或用 cad_status 查看。`,
+  }
+}
+
 const tools = [
   {
     name: 'cad_connect',
-    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 未运行时启动（约 20-40 秒）；recover=true 抢前台按 Esc/Enter 解锁卡住的命令。',
+    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 未运行时启动（约 20-40 秒）；recover=true 按 Esc/Enter 解卡并对比前后图元数（返回 documentDirty）。',
     parameters: {
       start: {
         type: 'boolean',
@@ -13250,7 +13855,7 @@ const tools = [
       },
       acadPath: {
         type: 'string',
-        description: '必须是 acad.exe 的完整路径（存在且是文件；拒绝 .bat/.cmd/.ps1 与目录），未运行时启动用。',
+        description: 'acad.exe 完整路径（存在且是文件；拒绝脚本/目录），未运行时启动用。',
       },
       visible: {
         type: 'boolean',
@@ -13277,13 +13882,28 @@ const tools = [
         // limit (audit low #21).
         timeoutSeconds: connectTimeoutSeconds(args.timeoutSeconds),
       }, exec)
+      // v0.45.1 B2.2: keep the raw evidence and add the Chinese verdict. A
+      // recovery that could not prove it was clean stays a successful call (the
+      // connection itself worked) but carries a warning.
+      const recovery = args.recover === true ? describeRecoveryVerdict(value) : null
+      const result = {
+        ...value,
+        gbTemplates: gbTemplatesSummary(),
+      }
+      if (recovery) {
+        result.recoveryVerdict = recovery.text
+        result.recoveryLevel = recovery.level
+        if (recovery.level !== 'ok') {
+          result.warnings = [...(Array.isArray(value.warnings) ? value.warnings : []), recovery.text]
+        }
+      }
       // The template probe is another worker call; keep it inside the tool's
       // total budget instead of timing out after a successful connect (#99).
       const gb = await ensureGbTemplatesWithinBudget(exec, 'cad_connect', startedAt)
-      const result = { ...value, gbTemplates: gbTemplatesSummary() }
+      result.gbTemplates = gbTemplatesSummary()
       if (gb.skipped) {
         result.warnings = [
-          ...(Array.isArray(value.warnings) ? value.warnings : []),
+          ...(Array.isArray(result.warnings) ? result.warnings : []),
           budgetWarningText(gb.decision.remainingMs),
         ]
       }
@@ -13332,7 +13952,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。读取走 dump 缓存，改图后失效；refresh 跳过缓存。',
+        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
     parameters: {
       what: {
         type: 'string',
@@ -13424,7 +14044,9 @@ const tools = [
         : ''
       if (!refresh && cacheKey) {
         const cached = cacheGet(queryResultCache, cacheKey)
-        if (cached) return { ...cached.value, cache: { hit: true, ageMs: Date.now() - cached.at }, elapsedMs: Date.now() - started }
+        // v0.45.1 B4.2: never replay the routing facts of the call that filled the
+        // cache; this call's fingerprint probe provides fresh ones.
+        if (cached) return { ...withoutRoutingFacts(cached.value), cache: { hit: true, ageMs: Date.now() - cached.at }, elapsedMs: Date.now() - started }
       }
       const value = await callCad('query', args, exec)
       if (cacheKey) {
@@ -13456,7 +14078,7 @@ const tools = [
     timeoutMs: 180000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_draw', args, exec)
       return callCad('draw', {
         entities: args.entities,
         layout: args.layout,
@@ -13481,7 +14103,7 @@ const tools = [
       },
       noBackup: {
         type: 'boolean',
-        description: '为 true 时本次调用不创建 DWG 备份/快照（默认 false；只读命令会自动跳过备份）。',
+        description: '为 true 时本次不创建 DWG 备份（默认 false；只读命令自动跳过）。',
       },
       timeoutSeconds: {
         type: 'integer',
@@ -13490,7 +14112,6 @@ const tools = [
         description: '等待上限，默认 20 秒（5-90）；整次硬上限为本值+15 秒，超时 Esc 取消并报错。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -13504,9 +14125,12 @@ const tools = [
         throw new Error('cad_command 不能执行 (load "...")：AutoCAD 的 SECURELOAD 会静默拦截它，可能让你以为代码没跑。'
           + '请改用 cad_lisp 直接执行代码（cad_lisp {code:"..."}），或把 LSP 文件交给 cad_lisp 加载。')
       }
+      // v0.45.1 B1.3: refuse prompt/dialog commands BEFORE the backup is resolved.
+      // The old order copied the DWG first, then let the worker discover that
+      // "_.-PLOT _Y" cannot be driven from the command line.
+      assertCommandsSafe(commands)
       const readOnly = commandsAreReadOnly(commands)
-      const skipBackup = readOnly || args.noBackup === true
-      const backupDir = skipBackup ? null : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_command', args, exec, readOnly)
       const value = await callCad('command', {
         commands: args.commands,
         variables: args.variables,
@@ -13520,11 +14144,11 @@ const tools = [
   },
   {
     name: 'cad_lisp',
-        description: '执行 AutoLISP（内联 code 或 file=.lsp）并取回结果；临时 SECURELOAD=0、vl-catch-all-apply 包裹，错误带位置；返回 acadMs。多步绘图/批量改属性/遍历实体一次做完。不要调用需要交互输入的命令。',
+        description: '执行 AutoLISP（code 或 file=.lsp）并取回结果；SECURELOAD=0、vl-catch-all-apply 包裹；返回 acadMs。多步绘图/批量改属性一次做完；不要调用需要交互输入的命令。',
     parameters: {
       code: {
         type: 'string',
-        description: '要执行的 AutoLISP 源码，可以包含多个顶层表达式；最后一个表达式的值会作为 result 返回。与 file 二选一。',
+        description: 'AutoLISP 源码，可含多个顶层表达式；最后一个表达式的值作为 result 返回。与 file 二选一。',
       },
       file: {
         type: 'string',
@@ -13537,13 +14161,16 @@ const tools = [
         description: '等待执行完成的上限，默认 30 秒。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
+      },
+      noBackup: {
+        type: 'boolean',
+        description: '为 true 时本次不创建 DWG 备份（默认 false：执行前先备份磁盘上的上一版）。',
       },
     },
     output,
     timeoutMs: 150000,
     isConcurrencySafe: () => false,
-    execute: (args, exec) => {
+    execute: async (args, exec) => {
       const seconds = Math.min(Math.max(Number(args.timeoutSeconds) || 30, 5), 120)
       const request = { drawing: args.drawing, timeoutMs: seconds * 1000 }
       const fileRaw = typeof args.file === 'string' ? args.file.trim() : ''
@@ -13557,6 +14184,12 @@ const tools = [
         if (!code.trim()) throw new Error('cad_lisp 需要 code（源码）或 file（.lsp 路径）之一。')
         request.code = code
       }
+      // v0.45.1 B3.2: cad_lisp writes arbitrary drawing content, so it gets the
+      // same fail-closed pre-write backup as every other write tool. The worker
+      // backs up BEFORE running the LISP (a broken LISP must still leave a
+      // restore point); noBackup:true is the explicit opt-out.
+      const backupDir = await resolveBackupDirFor('cad_lisp', args, exec)
+      if (backupDir) request.backupDir = backupDir
       // Host watchdog = caller timeout + 20s. The worker's own TimeoutMs only
       // bounds the wait around SendCommand: a LISP expression already handed to
       // AutoCAD cannot be interrupted from PowerShell, so the host kill (and the
@@ -13567,12 +14200,12 @@ const tools = [
   },
   {
     name: 'cad_preview',
-        description: '把模型空间渲染成 PNG 预览并返回路径；view=extents/display，window=[x0,y0,x1,y1] 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于像素换算图纸坐标。只读，仅模型空间。',
+        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display，window 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于像素换算图纸坐标。只读。',
     parameters: {
       view: {
         type: 'string',
         enum: ['extents', 'display', 'limits'],
-        description: '渲染范围：extents 图形范围（默认）、display 当前视图、limits 图形界限（仅模型空间）。',
+        description: '渲染范围：extents（默认）、display、limits（仅模型空间）。',
       },
       layout: {
         type: 'string',
@@ -13581,14 +14214,14 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'PNG 输出路径（可选）；不是 .png 结尾时会自动补 .png，window 裁切结果只会写回 .png 文件。',
+        description: 'PNG 输出路径（可选）；不以 .png 结尾自动补；window 裁切只写回 .png。',
       },
       window: {
         type: 'array',
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '只渲染模型空间的一个窗口 [x0,y0,x1,y1]（图纸单位 mm，x1>x0、y1>y0）；仅 rotation=0 可用。',
+        description: '只渲染模型空间窗口 [x0,y0,x1,y1]（mm，x1>x0、y1>y0）；仅 rotation=0。',
       },
       size: {
         type: 'string',
@@ -13597,7 +14230,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: '直接指定 AutoCAD 的 canonical media 名称（高级用法，优先用 size）。',
+        description: 'AutoCAD canonical media 名（高级用法，优先用 size）。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -13613,7 +14246,7 @@ const tools = [
       },
       refresh: {
         type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新渲染（默认 false；图纸未修改时相同参数约 0.2 秒返回缓存图）。',
+        description: '为 true 时跳过缓存，强制重新渲染（默认 false）。',
       },
     },
     output,
@@ -13668,7 +14301,9 @@ const tools = [
         if (cached) {
           if (cached.bytes) writeFileSync(pngTarget, cached.bytes)
           return {
-            ...cached.value,
+            // v0.45.1 B4.2: drop the cached call's routing facts (this call only
+            // re-used the pixels); the fingerprint probe above supplied fresh ones.
+            ...withoutRoutingFacts(cached.value),
             path: pngTarget,
             bytes: cached.bytes ? cached.bytes.length : cached.value.bytes,
             workspace,
@@ -13840,7 +14475,7 @@ const tools = [
     timeoutMs: 120000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_edit', args, exec)
       return callCad('edit', { ...args, ...(backupDir ? { backupDir } : {}) }, exec)
     },
   },
@@ -13919,7 +14554,7 @@ const tools = [
       if (action === 'move' && (typeof args.to !== 'string' || !args.to.trim())) {
         throw new Error('cad_layer move 需要 to（目标图层名）。')
       }
-      const backupDir = action === 'list' ? null : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_layer', { ...args, action }, exec)
       return callCad('layer', {
         action,
         layers: args.layers,
@@ -13989,7 +14624,7 @@ const tools = [
       if (action === 'scale' && (!Number.isFinite(Number(args.scale)) || Number(args.scale) <= 0)) {
         throw new Error('cad_dim scale 需要正数。')
       }
-      const backupDir = action === 'list' ? null : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_dim', { ...args, action }, exec)
       return callCad('dim', {
         action,
         handles: args.handles,
@@ -14006,7 +14641,7 @@ const tools = [
   },
   {
     name: 'cad_title',
-        description: '识别标题栏图名：优先块属性，其次对 TEXT/MTEXT 按专用标签、标题关键词、字高与位置打分；返回 title、titleSource、titleCandidates。cad_batch_plot/cad_package 的 titleFromTitleBlock 复用该逻辑。',
+        description: '识别标题栏图名：优先块属性，其次对 TEXT/MTEXT 按标签/关键词/字高/位置打分；返回 title、titleSource、titleCandidates；titleFromTitleBlock 复用该逻辑。',
     parameters: {
       drawing: {
         type: 'string',
@@ -14045,7 +14680,6 @@ const tools = [
         description: '撤销步数，默认 1，范围 1-20。',
       },      drawing: {
         type: 'string',
-        description: '可选：另一张已打开图纸的名字或路径；操作后自动切回原图纸。',
       },
     },
     output,
@@ -14079,7 +14713,7 @@ const tools = [
         if (activeTransaction) {
           throw new Error(`已有进行中的事务（${activeTransaction.id}，文档 ${activeTransaction.document}）；先 commit 或 rollback。`)
         }
-        const backupDir = await resolveBackupDir(exec)
+        const backupDir = await resolveBackupDirFor('cad_transaction', { action }, exec)
         const raw = await callCad('transaction', {
           action: 'begin',
           drawing: args.drawing,
@@ -14119,7 +14753,7 @@ const tools = [
   },
   {
     name: 'cad_inspect',
-        description: '一次调用看图纸概览：文件/布局、图元与图层统计、范围/图幅、启发式体检（重复/零长/文字压线/圆重叠等）与下一步建议；支持 minTextHeight/minSize/maxSamples/overlapChecks/verbose/refresh，缓存命中约 0.2 秒。',
+        description: '看图纸概览：文件/布局、图元与图层统计、范围/图幅、启发式体检（重复/零长/文字压线/圆重叠等）与下一步建议；支持 minTextHeight/minSize/maxSamples/overlapChecks/verbose/refresh。',
     parameters: {
       layout: {
         type: 'string',
@@ -14308,7 +14942,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: 'layouts 模式比例，默认 1:1；模型模式只支持 1:1，其它值报错（DSH_AUTO_CAD_BATCH_SCALE=warn 降级并返回 scaleApplied:false）。',
+        description: 'layouts 模式比例，默认 1:1；模型模式只支持 1:1，其它值报错（可用 DSH_AUTO_CAD_BATCH_SCALE=warn 降级）。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -14689,6 +15323,7 @@ const tools = [
       marginRight: { type: 'number', description: '右边距（mm），默认 5（A0/A1 为 10）。' },
       marginTop: { type: 'number', description: '上边距（mm），默认 5（A0/A1 为 10）。' },
       marginBottom: { type: 'number', description: '下边距（mm），默认 5（A0/A1 为 10）。' },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 120000,
@@ -14712,7 +15347,7 @@ const tools = [
         scaleText: args.fields?.scaleText ?? (args.scale ?? '1:1'),
         date: args.fields?.date ?? `${today.getFullYear()}.${pad(today.getMonth() + 1)}.${pad(today.getDate())}`,
       }
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_frame', args, exec)
       const paper = args.paper ?? 'A3'
       const landscape = args.landscape !== undefined ? args.landscape !== false : paper !== 'A4'
       return callCad('frame', {
@@ -14728,6 +15363,7 @@ const tools = [
         marginRight: args.marginRight,
         marginTop: args.marginTop,
         marginBottom: args.marginBottom,
+        drawing: args.drawing,
         ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
@@ -14759,7 +15395,7 @@ const tools = [
       },
       mark: {
         type: 'boolean',
-        description: '是否生成差异标记 DWG（红色圆标新增/修改、叉标删除，DIF_MARK 层）；目录模式每对一张，默认 false。',
+        description: '是否生成差异标记 DWG（红色圆标新增/修改、叉标删除，DIF_MARK 层）；目录模式每对一张。',
       },
       tolerance: {
         type: 'number',
@@ -15035,7 +15671,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: 'viewport 图纸范围 [x0,y0,x1,y1]（mm，左下角原点）；省略按 margin 铺满。',
+        description: 'viewport 图纸范围 [x0,y0,x1,y1]（mm）；省略按 margin 铺满。',
       },
       margin: {
         type: 'number',
@@ -15201,13 +15837,13 @@ const tools = [
       if (scope !== 'drawing') throw new Error('scope 必须是 drawing 或 files')
       if (!args.target) throw new Error('scope=drawing 需要 target（layers/blocks/textstyles/dimstyles/layouts）')
       const dryRun = args.dryRun !== false
-      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_rename', { ...args, dryRun }, exec)
       return callCad('rename', {
         target: args.target,
         mapping: args.mapping,
         rule: args.rule,
         dryRun,
-        backupDir,
+        ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
@@ -15227,6 +15863,7 @@ const tools = [
       save: {
         type: 'boolean',
       },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 240000,
@@ -15234,9 +15871,9 @@ const tools = [
     execute: async (args, exec) => {
       const dryRun = args.dryRun === true
       const save = args.save !== false
-      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_clean', { ...args, dryRun }, exec)
       const steps = Array.isArray(args.steps) ? args.steps : undefined
-      return callCad('clean', { steps, dryRun, save, backupDir }, exec)
+      return callCad('clean', { steps, dryRun, save, drawing: args.drawing, ...(backupDir ? { backupDir } : {}) }, exec)
     },
   },
   {
@@ -15276,6 +15913,7 @@ const tools = [
       color: {
         type: 'integer',
       },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 150000,
@@ -15287,7 +15925,7 @@ const tools = [
         throw new Error('请传 point（内部点）或 boundary（闭合实体句柄）之一。')
       }
       if (point && boundary) throw new Error('point 与 boundary 只能传一个。')
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_hatch', args, exec)
       return callCad('hatch', {
         point,
         boundary,
@@ -15297,13 +15935,14 @@ const tools = [
         angle: args.angle,
         layer: args.layer,
         color: args.color,
+        drawing: args.drawing,
         ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
   {
     name: 'cad_symbol',
-        description: '插入 GB 简化符号：roughness 表面粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记；position/rotation/height 可调，生成普通可编辑图元。',
+        description: '插入 GB 简化符号：roughness 表面粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记。',
     parameters: {
       type: {
         type: 'string',
@@ -15362,6 +16001,7 @@ const tools = [
         type: 'boolean',
         description: '基准三角形是否实心填充，默认 false（空白三角形）。',
       },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 300000,
@@ -15405,7 +16045,7 @@ const tools = [
         if (!symbolText.trim()) throw new Error('tolerance 需要 value（公差值，如 "0.02"）。')
       }
       const started = Date.now()
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_symbol', args, exec)
       const built = buildSymbolGeometry(type, {
         height,
         variant,
@@ -15418,7 +16058,7 @@ const tools = [
         leader,
       })
       const placed = placeSymbolGeometry(type, { position, rotation, layer: args.layer }, built)
-      const draw = await callCad('draw', { entities: placed.entities, layout: 'Model', ...(backupDir ? { backupDir } : {}) }, exec)
+      const draw = await callCad('draw', { entities: placed.entities, layout: 'Model', drawing: args.drawing, ...(backupDir ? { backupDir } : {}) }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
       const failed = Array.isArray(draw.failed) ? draw.failed : []
       const warnings = []
@@ -15430,7 +16070,7 @@ const tools = [
           const handle = created[index]?.handle
           if (!handle) continue
           try {
-            const hatched = await callCad('hatch', { boundary: [handle], solid: true, layer: placed.layer, ...(backupDir ? { backupDir } : {}) }, exec)
+            const hatched = await callCad('hatch', { boundary: [handle], solid: true, layer: placed.layer, drawing: args.drawing, ...(backupDir ? { backupDir } : {}) }, exec)
             if (Array.isArray(hatched.handles)) fillHandles.push(...hatched.handles)
           } catch (error) {
             warnings.push(`实心填充失败（${handle}）：${error.message}`)
@@ -15460,7 +16100,7 @@ const tools = [
   },
   {
     name: 'cad_part',
-        description: '参数化零件（GB 简化画法）：gear 直齿轮、shaft 阶梯轴、bolt/nut/washer/key/pin 标准件、bearing 深沟球轴承、spring 压缩弹簧；params 按类型，position/rotation/scale 定位；返回数量/句柄/meta。',
+        description: '参数化零件（GB 简化画法）：gear 直齿轮、shaft 阶梯轴、bolt/nut/washer/key/pin 标准件、bearing 深沟球轴承、spring 压缩弹簧；params 按类型，position/rotation/scale 定位。',
     parameters: {
       type: {
         type: 'string',
@@ -15488,6 +16128,7 @@ const tools = [
         maximum: 100,
         description: '整体缩放比例，默认 1，范围 0.01-100。',
       },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 300000,
@@ -15516,10 +16157,11 @@ const tools = [
       const round3 = value => Math.round(value * 1000) / 1000
       const localBox = bounds(built.entities)
       const placed = placeEntities(built.entities, { position, rotation, scale: scaleFactor })
-      const backupDir = await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_part', args, exec)
       const draw = await callCad('draw', {
         entities: placed,
         layout: 'Model',
+        drawing: args.drawing,
         ...(backupDir ? { backupDir } : {}),
       }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
@@ -15595,7 +16237,7 @@ const tools = [
         request.targetDir = path.isAbsolute(raw) ? raw : path.resolve(resolveWorkspaceDir(exec), raw)
       }
       if (typeof args.save === 'boolean') request.save = args.save
-      const backupDir = action === 'list' ? undefined : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_xref', { ...args, action }, exec)
       if (backupDir) request.backupDir = backupDir
       return callCad('xref', request, exec)
     },
@@ -15688,6 +16330,7 @@ const tools = [
         type: 'object',
         description: '替换表 {缺失字体: 替换字体}；键大小写不敏感。',
       },
+      drawing: { type: 'string' },
     },
     output,
     timeoutMs: 180000,
@@ -15695,13 +16338,13 @@ const tools = [
     execute: async (args, exec) => {
       const fix = args.fix === true
       const save = args.save !== false
-      const backupDir = fix ? await resolveBackupDir(exec) : undefined
-      return callCad('fonts', { fix, save, mapping: args.mapping, backupDir }, exec)
+      const backupDir = await resolveBackupDirFor('cad_fonts', { ...args, fix }, exec)
+      return callCad('fonts', { fix, save, mapping: args.mapping, drawing: args.drawing, ...(backupDir ? { backupDir } : {}) }, exec)
     },
   },
   {
     name: 'cad_batch_attr',
-        description: '批量修改多张 DWG 的标题栏/明细表块属性（模型空间）：paths/drawings、attributes={tag:值} 支持 {filename}/{stem}/{index}/{date}/{time}/{datetime}/{dir} 占位符；block 可限定；默认 dryRun=true。',
+        description: '批量修改多张 DWG 的标题栏/明细表块属性：paths/drawings、attributes={tag:值} 支持 {filename}/{stem}/{index}/{date}/{time}/{datetime}/{dir} 占位符；block 可限定；默认 dryRun=true。',
     parameters: {
       paths: {
         type: 'array',
@@ -15748,14 +16391,14 @@ const tools = [
       // Normalize before the worker sees them: PowerShell would happily stringify
       // an object or a boolean into the title block (audit low #25).
       const attributes = normalizeBatchAttrValues(args.attributes)
-      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_batch_attr', { ...args, dryRun }, exec)
       return callCad('batch_attr', {
         paths,
         drawings,
         block: args.block,
         attributes,
         dryRun,
-        backupDir,
+        ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
@@ -15831,7 +16474,7 @@ const tools = [
           return path.isAbsolute(trimmed) ? trimmed : path.resolve(workspaceDir, trimmed)
         })
       const drawings = Array.isArray(args.drawings) ? args.drawings : []
-      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      const backupDir = await resolveBackupDirFor('cad_text', { ...args, dryRun }, exec)
       return callCad('text', {
         paths,
         drawings,
@@ -15845,13 +16488,13 @@ const tools = [
         style,
         dryRun,
         save,
-        backupDir,
+        ...(backupDir ? { backupDir } : {}),
       }, exec)
     },
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS 的 PDF 工具：info（页框/内容框/线宽事实）/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面与目录；输入 path/paths，输出 name（相对路径落 交付/）。不依赖 AutoCAD。',
+        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面目录；输入 path/paths，输出 name（相对路径落 交付/）。',
     parameters: {
       action: {
         type: 'string',
@@ -15960,7 +16603,7 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒时 switchDevice 切到 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true；apply 前校验样式。',
+        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒时 switchDevice 切到 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true。',
     parameters: {
       action: {
         type: 'string',
@@ -15971,6 +16614,10 @@ const tools = [
       drawings: {
         type: 'array',
         items: { type: 'string' },
+      },
+      drawing: {
+        type: 'string',
+        description: '单张已打开图纸（与 paths/drawings 互斥）',
       },
       paths: {
         type: 'array',
@@ -16031,6 +16678,13 @@ const tools = [
     execute: async (args, exec) => {
       const action = String(args.action ?? '').toLowerCase()
       if (!['list', 'check', 'apply'].includes(action)) throw new Error('action 必须是 list、check 或 apply。')
+      // v0.45.1 B4.1: one already-open drawing can be named directly for
+      // check/apply. `list` only lists style tables, so a drawing target there is a
+      // caller mistake (and used to be silently ignored) — reject it before the
+      // early list return.
+      if (action === 'list' && typeof args.drawing === 'string' && args.drawing.trim()) {
+        throw new Error('cad_plot_style action="list" 只列样式表，不接受 drawing；单图请用 action="check"/"apply"。')
+      }
       if (action === 'list') return callCad('plot_style', { action }, exec)
       if (action === 'apply' && (typeof args.style !== 'string' || !args.style.trim())) {
         throw new Error('apply 需要 style（打印样式表名，如 "monochrome.ctb"；"none" 表示清空）。')
@@ -16044,13 +16698,26 @@ const tools = [
         })
       const drawings = (Array.isArray(args.drawings) ? args.drawings : [])
         .filter(item => typeof item === 'string' && item.trim())
+      // v0.45.1 B4.1: one already-open drawing can be named directly. It is
+      // routed through the worker (the common document-switch/restore path) with
+      // the SAME single-drawing semantics as the active drawing: memory-only
+      // unless save:true. Combining it with paths/drawings is ambiguous.
+      const singleDrawing = action === 'list' ? '' : (typeof args.drawing === 'string' ? args.drawing.trim() : '')
+      if (singleDrawing && (paths.length > 0 || drawings.length > 0)) {
+        throw new Error('cad_plot_style 的 drawing（单张已打开图纸）与 paths/drawings 不能同时传；请只用其中一个。')
+      }
       const dryRun = action === 'check' || args.dryRun === true
-      const backupDir = dryRun ? undefined : await resolveBackupDir(exec)
+      // v0.45.1 B3.4: a memory-only apply (save:false) gets no disk backup. The
+      // effective save default matches the worker: batch paths/drawings save by
+      // default, the active drawing only when save:true.
+      const effectiveSave = typeof args.save === 'boolean' ? args.save : (paths.length > 0 || drawings.length > 0)
+      const backupDir = await resolveBackupDirFor('cad_plot_style', { action, dryRun, save: effectiveSave }, exec)
       const layouts = (Array.isArray(args.layouts) ? args.layouts : [])
         .filter(item => typeof item === 'string' && item.trim())
       const request = { action, dryRun }
       if (paths.length > 0) request.paths = paths
       if (drawings.length > 0) request.drawings = drawings
+      if (singleDrawing) request.drawing = singleDrawing
       if (layouts.length > 0) request.layouts = layouts
       for (const key of ['style', 'paper', 'orientation']) {
         if (typeof args[key] === 'string' && args[key].trim()) request[key] = args[key].trim()
@@ -16098,7 +16765,7 @@ const tools = [
       template: {
         type: 'string',
         enum: ['gb', 'plain'],
-        description: 'extract 的 xlsx 排版：gb（默认，标题/表头/边框/打印设置）或 plain（旧版简单表）。',
+        description: 'extract 的 xlsx 排版：gb（默认，国标）或 plain（简单表）。',
       },
       title: {
         type: 'string',
@@ -16268,14 +16935,13 @@ const tools = [
         tableFiles,
         tables: raw.tableCount ?? tables.length,
         preview: rows.slice(0, 20),
-        routedTo: raw.routedTo,
         elapsedMs: raw.elapsedMs,
       })
     },
   },
   {
     name: 'cad_standard',
-        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME/OUTLINE/THIN/CENTER/HIDDEN/HATCH/DIM/TEXT 颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；apply 默认保存。',
+        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME 等 8 层颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；apply 默认保存。',
     parameters: {
       action: {
         type: 'string',
@@ -16302,13 +16968,14 @@ const tools = [
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
       const action = args.action === 'apply' ? 'apply' : 'check'
-      const backupDir = action === 'apply' ? await resolveBackupDir(exec) : undefined
+      // v0.45.1 B3.4: save:false only changes memory -> no disk restore point.
+      const backupDir = await resolveBackupDirFor('cad_standard', { action, save: args.save }, exec)
       const raw = await callCad('standard', {
         action,
         scale: args.scale,
         dimStyleName: args.dimStyleName,
         save: args.save !== false,
-        backupDir,
+        ...(backupDir ? { backupDir } : {}),
         drawing: args.drawing,
       }, exec)
       return raw
@@ -16356,7 +17023,7 @@ const tools = [
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从标题栏识别图名进目录，默认 true（先块属性，再文字启发式）；读不到回退 titles/titleMap/文件名。',
+        description: '是否从标题栏识别图名进目录，默认 true；读不到回退 titles/titleMap/文件名。',
       },
       titleTag: {
         type: 'string',
@@ -16416,7 +17083,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/居中/范围/设备/预览；1:1 越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 打大一号图幅再裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
+        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/预览；越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -16549,14 +17216,11 @@ const tools = [
         if (!templatePath) throw new Error(`找不到国标模板：${wanted}（可用 GB-A1…GB-A4，或传 .dwt 完整路径）`)
         request.path = templatePath
       }
-      if (String(args.action) === 'close' && args.discard === true) {
-        const backupDir = await resolveBackupDir(exec)
-        if (backupDir) request.backupDir = backupDir
-      }
-      if (String(args.action) === 'clear') {
-        const backupDir = await resolveBackupDir(exec)
-        if (backupDir) request.backupDir = backupDir
-      }
+      // v0.45.1 B3.3: `save` overwrites the last on-disk version, so it gets the
+      // same fail-closed pre-write backup as clear/close-discard; `save_as`
+      // writes a new file and stays backup-free.
+      const fileBackupDir = await resolveBackupDirFor('cad_file', args, exec)
+      if (fileBackupDir) request.backupDir = fileBackupDir
       const routable = ['open', 'save', 'save_as', 'export_pdf', 'export_dxf'].includes(String(args.action))
       let routed = null
       if (routable && typeof request.path === 'string' && request.path.trim()) {
@@ -16575,6 +17239,23 @@ const tools = [
       }
       const value = await callCad('file', request, exec)
       const result = routed ? { ...value, workspace: routed } : value
+      if (String(args.action) === 'save') {
+        // Tell the caller where the restore point is (and when there is none).
+        // The backup holds the version that was on disk BEFORE this save; the
+        // unsaved edits being saved now are not in it. A "dedup" skip still has a
+        // restore point (the existing snapshot), so the hint names it.
+        const backupPath = typeof value.backup === 'string' && value.backup ? value.backup : null
+        return {
+          ...result,
+          backup: backupPath,
+          ...(backupPath ? {} : {
+            ...(typeof value.backupSkipped === 'string' && value.backupSkipped ? { backupSkipped: value.backupSkipped } : {}),
+            ...(typeof value.backupExisting === 'string' && value.backupExisting ? { backupExisting: value.backupExisting } : {}),
+          }),
+          ...(typeof value.backupDirty === 'boolean' ? { backupDirty: value.backupDirty } : {}),
+          hint: cadFileSaveBackupHint(value),
+        }
+      }
       if (String(args.action) === 'new' && Number(value.openUnsaved) > 0) {
         return {
           ...result,
@@ -16695,6 +17376,14 @@ const tools = [
         type: 'string',
         description: 'capture 时写入元数据的标签（默认 manual）。',
       },
+      force: {
+        type: 'boolean',
+        description: 'capture 时即使图纸自上次快照以来没变化也再拍一份（默认 false，未变化时跳过）。',
+      },
+      includeManual: {
+        type: 'boolean',
+        description: 'prune 时是否连 manual 快照一起按 keep 淘汰；默认 false（manual 全部保留）。',
+      },
       dryRun: {
         type: 'boolean',
       },
@@ -16713,7 +17402,25 @@ const tools = [
         const captureDir = await resolveBackupDir(exec)
         if (!captureDir) throw new Error('快照目录不可用：DSH_AUTO_CAD_NO_BACKUP=1 已关闭备份/快照。')
         const label = typeof args.label === 'string' && args.label.trim() ? args.label.trim() : 'manual'
-        return callCad('snapshot_capture', { backupDir: captureDir, label }, exec)
+        const value = await callCad('snapshot_capture', {
+          backupDir: captureDir,
+          label,
+          ...(args.force === true ? { force: true } : {}),
+        }, exec)
+        if (value && value.skipped === true) {
+          // Only the "unchanged" skip can be overridden with force; a drawing
+          // that has never been saved is skipped for a different reason and
+          // retrying with force would not help.
+          const reason = String(value.reason ?? '')
+          const unchanged = /has not changed|force=false|force=true/i.test(reason)
+          return {
+            ...value,
+            ...(unchanged
+              ? { hint: '图纸自上次快照以来没有变化，已跳过；确实要再拍一份请传 force:true。' }
+              : {}),
+          }
+        }
+        return value
       }
       // list/prune/restore only need the EXISTING task folder: resolving it must
       // not create directories or rewrite the workspace state (audit low #27),
@@ -16807,6 +17514,7 @@ const tools = [
         }, exec)
       }
       const keep = Math.max(0, Math.min(200, Number.isFinite(Number(args.keep)) ? Math.trunc(Number(args.keep)) : 20))
+      const includeManual = args.includeManual === true
       const records = dir ? listSnapshotRecords(dir) : []
       const groups = new Map()
       for (const record of records) {
@@ -16815,9 +17523,17 @@ const tools = [
         groups.get(key).push(record)
       }
       const removed = []
+      let keptManual = 0
       for (const list of groups.values()) {
-        list.sort((a, b) => b.mtimeMs - a.mtimeMs)
-        list.forEach((record, index) => {
+        // v0.45.1 B3.5: hand-made snapshots (label "manual") are the user's
+        // explicit restore points — prune keeps every one of them unless
+        // includeManual:true is passed. Legacy records have no label and are
+        // treated like automatic ones (old behaviour).
+        const manual = includeManual ? [] : list.filter(record => record.label === 'manual')
+        keptManual += manual.length
+        const candidates = includeManual ? list.slice() : list.filter(record => record.label !== 'manual')
+        candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+        candidates.forEach((record, index) => {
           if (index >= keep) removed.push(record)
         })
       }
@@ -16828,10 +17544,12 @@ const tools = [
           dryRun: true,
           dir,
           keep,
+          includeManual,
           total: records.length,
           kept: records.length - removed.length,
-          wouldRemove: removed.map(record => ({ id: record.id, drawing: record.drawing, savedAt: record.savedAt, bytes: record.bytes })),
-          hint: '默认只预览；传 dryRun:false 才会删除超出 keep 的旧快照（同时删 .json 元数据）。',
+          keptManual,
+          wouldRemove: removed.map(record => ({ id: record.id, drawing: record.drawing, savedAt: record.savedAt, label: record.label, bytes: record.bytes })),
+          hint: '默认只预览；传 dryRun:false 才会删除超出 keep 的旧快照（同时删 .json 元数据）。manual 快照默认不删，要一起淘汰请传 includeManual:true。',
         }
       }
       const deleted = []
@@ -16850,8 +17568,10 @@ const tools = [
         dryRun: false,
         dir,
         keep,
+        includeManual,
         total: records.length,
         kept: records.length - deleted.length,
+        keptManual,
         removed: deleted,
         removedCount: deleted.length,
       }
@@ -17044,6 +17764,12 @@ export function apply(ctx) {
  */
 export const __test = {
   classifyCadError,
+  // v0.45.1 B4.2: routedTo/activeDrawing backfill (unit-level + fake-worker tests).
+  applyRoutingFacts,
+  rememberRoutingFacts,
+  withoutRoutingFacts,
+  runWithRoutingContext: (context, fn) => toolCallContext.run(context, fn),
+  routingContext: () => toolCallContext.getStore(),
   resolveHardTimeout,
   isRerunAllowed,
   findTool,
@@ -17087,6 +17813,7 @@ export const __test = {
   // P0 safety helpers (offline regression tests)
   commandsAreReadOnly,
   commandIsReadOnly,
+  assertCommandsSafe,
   normalizePreviewTarget,
   normalizePackageVersion,
   uniquePackageStems,
@@ -17363,6 +18090,7 @@ export const __test = {
   panelThumbStatus,
   sessionId: () => sessionId,
   sessionTag: () => sessionTag,
+  markRecoverNeeded,
   sessionStatePaths: () => ({ recoverMarker: RECOVER_MARKER_PATH, transaction: TRANSACTION_STATE_PATH }),
   toolSchemas: () => Object.fromEntries(tools.map(tool => [tool.name, toParameterSchema(tool.parameters ?? {})])),
   toolModifiesDrawing,
@@ -17407,6 +18135,10 @@ export const __test = {
   toolBudgetMs,
   remainingToolBudgetMs,
   busyRetryDecision,
+  // v0.45.1 B2: abort primitive budget/execution and the recover verdict text.
+  autoAbortDecision,
+  abortAfterKilledCall,
+  describeRecoveryVerdict,
   gbTemplateBudgetDecision,
   budgetWarningText,
   ensureGbTemplates,
@@ -17480,6 +18212,12 @@ export const __test = {
   buildFileRenamePlan,
   normalizeBatchAttrValues,
   resolveBackupDirReadOnly,
+  // v0.45.1 B3: the single backup decision table (unit-tested per class).
+  shouldBackup,
+  backupPolicyTools: () => [...BACKUP_POLICY.keys()],
+  resolveBackupDir,
+  resolveBackupDirFor,
+  cadFileSaveBackupHint,
   connectTimeoutSeconds,
   gbFramePaperSizes: () => ({ ...GB_FRAME_PAPER_MM }),
   toolList: () => tools.map(tool => ({

@@ -57,9 +57,16 @@ const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ??
 // cad_layout export): 32,599 → 33,157. A3 added `render` plus page/width/kind on
 // cad_pdf. A4 added `drawing` (batch alias) plus `switchDevice`/`strict`
 // (cad_plot_style): the schema part keeps growing, so the same change trimmed
-// ~500 chars of now-redundant parameter wording; the measured face is
-// **33,490** — the v0.45.0 ceiling of 33,500 still holds (10 chars of headroom,
-// no room for another parameter without trimming more prose). v0.52 (P5 描述瘦身,
+// ~500 chars of now-redundant parameter wording; the measured face was
+// **33,490** after v0.45.0 — the v0.45.0 ceiling of 33,500 still held (10 chars).
+// v0.45.1 B3 added `cad_lisp.noBackup` and `cad_snapshot.force` /
+// `includeManual`; the same change trimmed ~330 chars of redundant prose, so the
+// measured face was 33,447. v0.45.1 B4 added the seven `drawing` parameters
+// (`cad_frame/clean/hatch/symbol/part/fonts/plot_style`); the same change trimmed
+// ~250 chars of repeated prose (three duplicate `drawing` descriptions plus a few
+// redundant tool-description tails), so the measured face is **33,465** and the
+// original 33,500 ceiling still holds (35 chars of headroom — the plan's "trim
+// rather than raise the ceiling" option was kept). v0.52 (P5 描述瘦身,
 // measure-cost.mjs in CI) brings the face back down and this ceiling gets
 // tightened again. Descriptions alone keep their stricter 6,000 ceiling below.
 check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33500, true)
@@ -229,9 +236,11 @@ check('unknown tool is not rerunnable', __test.isRerunAllowed('cad_nope', {}), f
 checkTrue('dead xlsx reader is gone', !source.includes('readXlsxSheetRows'))
 checkTrue('dead xml helper is gone', !source.includes('decodeXmlText'))
 check('only the transaction guard awaits tool.execute', (source.match(/await tool\.execute\(/g) ?? []).length, 1)
-// A3 added a few lines (dry-run injection) before the execute call; the window is
-// wide enough for those and still far too narrow to reach any other execute site.
-checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,600}await tool\.execute\(/.test(source))
+// A3 added a few lines (dry-run injection) before the execute call; v0.45.1 B4.2
+// added the routing-context wrapper (AsyncLocalStorage.run) around the same body.
+// The window is wide enough for those and still far too narrow to reach any other
+// execute site.
+checkTrue('the single execute call is inside withTransactionGuard', /async function withTransactionGuard[\s\S]{0,1200}await tool\.execute\(/.test(source))
 checkTrue('no batchTool.execute bypass', !source.includes('batchTool.execute('))
 // C1: a panel rerun is replayed through runPanelCommand → runTool (the same guarded
 // entry an agent call uses), and that helper is the only path the rerun route has:
@@ -316,10 +325,44 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   vm.runInNewContext(clientSource, sandbox, { filename: 'client.js' })
   checkTrue('client bundle registers its factory on load', typeof factory === 'function')
   const fakeCreateElement = (type, props, ...children) => ({ type, props: props ?? {}, children })
+  // B5: minimal class-component support for the panel error boundary. React's
+  // contract for a boundary is an instance with props/state/setState plus the two
+  // static/lifecycle error hooks; the suite drives that contract directly instead
+  // of pulling a whole renderer into the offline tests.
+  class FakeComponent {
+    constructor(props) { this.props = props ?? {}; this.state = {} }
+    setState(patch) {
+      const next = typeof patch === 'function' ? patch(this.state) : patch
+      this.state = { ...this.state, ...(next ?? {}) }
+    }
+  }
+  // CadPanel derives its page-level state from usePanelData(); the harness swaps
+  // the hook's first two initial values (data = null, loading = true) so each test
+  // can render a specific state. `armed` is set only around a CadPanel render so
+  // the direct component tests below never see an injected value.
+  const panelRender = { armed: false, data: null, loading: true, dataTaken: false, loadingTaken: false }
+  const resetPanelRender = options => {
+    panelRender.armed = true
+    panelRender.data = options?.data ?? null
+    panelRender.loading = options?.loading ?? (panelRender.data === null)
+    panelRender.dataTaken = false
+    panelRender.loadingTaken = false
+  }
   const fakeReact = {
     createElement: fakeCreateElement,
     Fragment: 'fragment',
-    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    Component: FakeComponent,
+    useState(initial) {
+      if (panelRender.armed && initial === null && !panelRender.dataTaken) {
+        panelRender.dataTaken = true
+        return [panelRender.data, () => {}]
+      }
+      if (panelRender.armed && initial === true && !panelRender.loadingTaken) {
+        panelRender.loadingTaken = true
+        return [panelRender.loading, () => {}]
+      }
+      return [typeof initial === 'function' ? initial() : initial, () => {}]
+    },
     useRef: initial => ({ current: initial ?? null }),
     useEffect: () => {},
     useMemo: compute => compute(),
@@ -327,10 +370,31 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   }
   const module = factory(() => fakeReact)
   checkTrue('client exposes the test-only component surface', Boolean(module && module.__test && module.__test.CadPanel))
+  // The structural checks below assert the loaded page, so give the panel payload
+  // a current task and one record: the B5 page-level state machine only leaves the
+  // normal page for such a payload.
+  const structuralPayload = {
+    ok: true,
+    version: '0.45.1',
+    daemon: 'running',
+    currentTask: '任务',
+    tasks: ['任务'],
+    plots: [{ id: 'plot-1', name: '图.pdf', task: '任务', at: '2026-12-09T02:00:00.000Z' }],
+    operations: [],
+    stats: null,
+    health: null,
+    activeJob: null,
+    snapshots: null,
+    deliverables: null,
+  }
+  const renderCadPanel = options => {
+    resetPanelRender(options)
+    try { return module.__test.CadPanel() } finally { panelRender.armed = false }
+  }
   let panelTree = null
   let renderError = null
-  try { panelTree = module.__test.CadPanel() } catch (error) { renderError = error }
-  check('the client panel renders with an empty payload', renderError, null)
+  try { panelTree = renderCadPanel({ data: structuralPayload }) } catch (error) { renderError = error }
+  check('the client panel renders with a payload', renderError, null)
 
   const componentName = value => (typeof value === 'function' ? value.name : '')
   const collectByType = (node, predicate, ancestors = [], found = []) => {
@@ -679,6 +743,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     const wiringReact = {
       createElement: fakeCreateElement,
       Fragment: 'fragment',
+      Component: FakeComponent,
       useState(initial) {
         wiringStateCalls += 1
         if (wiringStateCalls === 1) return [wiringPayload, () => {}]
@@ -910,6 +975,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     const preflightReact = {
       createElement: fakeCreateElement,
       Fragment: 'fragment',
+      Component: FakeComponent,
       useState(initial) {
         preflightStateCalls += 1
         if (preflightStateCalls === 1) return [preflightPanelPayload, () => {}]
@@ -1091,6 +1157,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     const dryRunReact = {
       createElement: fakeCreateElement,
       Fragment: 'fragment',
+      Component: FakeComponent,
       useState: initial => {
         dryRunPanelCalls += 1
         if (dryRunPanelCalls === 1) return [dryRunPanelPayload, () => {}]
@@ -1275,6 +1342,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
       const cqReact = {
         createElement: fakeCreateElement,
         Fragment: 'fragment',
+        Component: FakeComponent,
         useState(initial) {
           cqStateCalls += 1
           if (cqStateCalls === 1) return [payload, () => {}]
@@ -1432,6 +1500,7 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
         const c3React = {
           createElement: fakeCreateElement,
           Fragment: 'fragment',
+          Component: FakeComponent,
           useState(initial) {
             c3StateCalls += 1
             if (c3StateCalls === 1) return [payload, () => {}]
@@ -1547,6 +1616,233 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
         && clientSource.includes('async function copyTextToClipboard'))
       checkTrue('C3: the architecture map names the prompt route', readFileSync(path.join(root, 'docs/architecture.html'), 'utf8').includes('operation-prompt'))
       checkTrue('C3: the copy button is styled as a row action', clientSource.includes('.cadp-row-copy{'))
+    }
+
+    // ------------------------------------------ v0.45.1 B5: panel boundary + states
+    // The panel is client-only: a render crash used to blank the whole main slot
+    // (React unmounts the subtree, nothing in the DOM, error only in DevTools), and
+    // a panel with no task and no record used to show three stacked "还没有…" boxes.
+    // These assertions drive the same class / state-machine contract React uses.
+    {
+      const test = module.__test
+      const byClass = (node, className) => collectByType(node, item => item.props && item.props.className === className)
+      const byClassStarts = (node, prefix) => collectByType(node, item => item.props && typeof item.props.className === 'string' && item.props.className.startsWith(prefix))
+      const hasClass = (node, className) => byClass(node, className).length > 0
+      const renderWith = (payload, loading) => renderCadPanel({ data: payload, loading })
+
+      // ---- page-level state machine (pure helper)
+      check('B5: a first read with no payload is the skeleton state', test.panelPageState(null, true, [], []), 'skeleton')
+      check('B5: no payload but not loading keeps the normal page', test.panelPageState(null, false, [], []), 'ready')
+      check('B5: no task and no record is the guide state', test.panelPageState({ currentTask: null }, false, [], []), 'guide')
+      check('B5: a current task keeps the normal page', test.panelPageState({ currentTask: '任务' }, false, [], []), 'ready')
+      check('B5: a blank current task does not count as a task', test.panelPageState({ currentTask: '   ' }, false, [], []), 'guide')
+      check('B5: a plot keeps the normal page', test.panelPageState({ currentTask: null }, false, [{ id: 'p' }], []), 'ready')
+      check('B5: an operation keeps the normal page', test.panelPageState({ currentTask: null }, false, [], [{ id: 'o' }]), 'ready')
+
+      // ---- skeleton: CadPanel returns the skeleton component for the first paint
+      const skeletonTree = renderWith(null, true)
+      check('B5: the first paint renders the skeleton component', skeletonTree?.type === test.PanelSkeleton, true)
+      const skeletonBody = test.PanelSkeleton()
+      check('B5: the skeleton says it is reading the panel', hasClass(skeletonBody, 'cadp-skeleton'), true)
+      check('B5: the skeleton text is 正在读取面板数据…', treeText(skeletonBody).includes('正在读取面板数据…'), true)
+      check('B5: the skeleton keeps the panel brand header', collectByType(skeletonBody, node => node.type === test.PanelReducedHead).length, 1)
+      const reducedHead = test.PanelReducedHead({ sub: '正在读取面板数据…' })
+      check('B5: the reduced header renders the shared brand block',
+        `${hasClass(reducedHead, 'cadp-head')}|${hasClass(reducedHead, 'cadp-brand')}|${treeText(reducedHead).includes('CAD 出图面板')}`, 'true|true|true')
+      check('B5: the skeleton ships the panel stylesheet', collectByType(skeletonBody, node => node.type === 'style').length, 1)
+      check('B5: the skeleton renders no section', byClassStarts(skeletonBody, 'cadp-section').length, 0)
+
+      // ---- onboarding guide: CadPanel returns PanelGuide with the copy handler
+      const emptyPanelPayload = { ok: true, version: '0.45.1', currentTask: null, tasks: [], plots: [], operations: [], stats: null }
+      const guideTree = renderWith(emptyPanelPayload, false)
+      check('B5: an empty panel renders the guide component', guideTree?.type === test.PanelGuide, true)
+      check('B5: the guide receives the copy + refresh handlers',
+        `${typeof guideTree?.props?.onCopy}|${typeof guideTree?.props?.onRefresh}`, 'function|function')
+      const guideBody = test.PanelGuide(guideTree?.props ?? {})
+      check('B5: the guide renders the onboarding card', hasClass(guideBody, 'cadp-guide'), true)
+      check('B5: the guide title is 还没有开始画图', treeText(guideBody).includes('还没有开始画图'), true)
+      check('B5: the guide has exactly three copy buttons', byClass(guideBody, 'cadp-guide-copy').length, 3)
+      check('B5: the guide shows the connect command', treeText(guideBody).includes('cad_connect {start:true}'), true)
+      check('B5: the guide shows the workspace command', treeText(guideBody).includes('cad_workspace begin'), true)
+      check('B5: the guide shows the drawing example', treeText(guideBody).includes('A3 图框 + 标题栏，画一个 m2 z20 齿轮'), true)
+      check('B5: the guide explains the first call', treeText(guideBody).includes('第一次调用 cad_* 后'), true)
+      check('B5: the guide renders no normal section', byClassStarts(guideBody, 'cadp-section').length, 0)
+      check('B5: the guide steps carry the three copy texts', test.PANEL_GUIDE_STEPS.map(step => test.panelGuideCopyText(step)).join('|'),
+        'cad_connect {start:true}|cad_workspace begin|A3 图框 + 标题栏，画一个 m2 z20 齿轮')
+      check('B5: an unknown guide step copies nothing', test.panelGuideCopyText(null), '')
+      // The buttons only copy text: the panel has no tool-call channel, so a click
+      // must hand the step to the copy handler and never touch fetch.
+      const guideStepClicks = []
+      const guideProbe = test.PanelGuide({ copiedKey: '', copyError: '', onCopy: step => { guideStepClicks.push(step.key) }, onRefresh: () => {}, refreshing: false })
+      byClass(guideProbe, 'cadp-guide-copy')[1].node.props.onClick()
+      check('B5: a guide button hands its step to the copy handler', guideStepClicks.join(','), 'workspace')
+      let guideRefreshCalls = 0
+      const refreshGuide = test.PanelGuide({ copiedKey: '', copyError: '', onCopy: () => {}, onRefresh: () => { guideRefreshCalls += 1 }, refreshing: false })
+      byClass(refreshGuide, 'cadp-btn')[0].node.props.onClick()
+      check('B5: the guide refresh button asks the panel to reload', guideRefreshCalls, 1)
+      const copiedGuide = test.PanelGuide({ copiedKey: 'connect', copyError: '', onCopy: () => {}, onRefresh: () => {}, refreshing: false })
+      check('B5: a copied guide step shows 已复制', treeText(byClass(copiedGuide, 'cadp-guide-copy')[0].node).includes('已复制'), true)
+      const guideErrorTree = test.PanelGuide({ copiedKey: '', copyError: '复制失败：浏览器不允许访问剪贴板', onCopy: () => {}, onRefresh: () => {}, refreshing: false })
+      check('B5: a failed copy is reported inside the guide', hasClass(guideErrorTree, 'cadp-guide-err'), true)
+      // The guide replaces the whole page, but a delete warning or a failed /panel
+      // poll must not disappear with it (review M1).
+      check('B5: the guide receives the notice/error state from CadPanel',
+        `${'notice' in (guideTree?.props ?? {})}|${'error' in (guideTree?.props ?? {})}`, 'true|true')
+      const guideNotice = test.PanelNoticeBanners({ notice: '⚠ 已删除任务「x」（输出文件未删除）', noticeIsWarning: true, error: '' })
+      check('B5: the shared banner renders a warning notice', byClassStarts(guideNotice, 'cadp-banner cadp-banner-warn').length, 1)
+      const guidePollError = test.PanelNoticeBanners({ notice: '', noticeIsWarning: false, error: 'HTTP 500' })
+      check('B5: the shared banner surfaces a failed poll', byClassStarts(guidePollError, 'cadp-banner cadp-banner-error').length, 1)
+      check('B5: the failed-poll banner keeps the retry hint', treeText(guidePollError).includes('面板数据读取失败'), true)
+      check('B5: the guide wires the shared banner', collectByType(guideBody, node => node.type === test.PanelNoticeBanners).length, 1)
+
+      // ---- the normal page still owns a panel with records
+      const readyTree = renderWith(structuralPayload, false)
+      check('B5: a panel with records keeps the normal page', byClassStarts(readyTree, 'cadp-section').length > 0, true)
+      check('B5: a panel with records has no guide', hasClass(readyTree, 'cadp-guide'), false)
+      check('B5: a panel with records has no skeleton', hasClass(readyTree, 'cadp-skeleton'), false)
+      // The injected `data` really reached the panel (otherwise the ready-page
+      // assertions above could pass on the default null payload).
+      check('B5: the injected payload reaches the panel (version printed)', treeText(readyTree).includes('dsh-auto-cad v0.45.1'), true)
+      const noDataReady = renderWith(null, false)
+      check('B5: no payload after loading finished keeps the normal page',
+        `${hasClass(noDataReady, 'cadp-skeleton')}|${hasClass(noDataReady, 'cadp-guide')}|${byClassStarts(noDataReady, 'cadp-section').length > 0}`,
+        'false|false|true')
+
+      // ---- error boundary: React contract (throw → getDerivedStateFromError → page)
+      const Boundary = test.PanelBoundary
+      check('B5: the boundary is a class component', typeof Boundary === 'function' && typeof Boundary.getDerivedStateFromError === 'function', true)
+      const isErrorLike = value => Object.prototype.toString.call(value) === '[object Error]'
+      const boom = new Error('渲染炸了')
+      const derived = Boundary.getDerivedStateFromError(boom)
+      check('B5: getDerivedStateFromError keeps the message', derived.error.message, '渲染炸了')
+      check('B5: getDerivedStateFromError keeps the stack', String(derived.error.stack).includes('渲染炸了'), true)
+      // A thrown value from another realm is not `instanceof` this realm's Error;
+      // the boundary must still show its message and stack.
+      const crossRealm = { message: '跨域错误', stack: 'cross-realm-stack' }
+      const derivedCross = Boundary.getDerivedStateFromError(crossRealm)
+      check('B5: a cross-realm thrown value is normalized', `${isErrorLike(derivedCross.error)}|${derivedCross.error.message}|${derivedCross.error.stack}`, 'true|跨域错误|cross-realm-stack')
+      const stringThrow = Boundary.getDerivedStateFromError('字符串错误').error
+      check('B5: a non-Error throw is wrapped in an Error', `${isErrorLike(stringThrow)}|${stringThrow.message}`, 'true|字符串错误')
+      const boundary = new Boundary({ children: { type: 'div', props: {}, children: [] } })
+      panelTree = null
+      check('B5: a healthy boundary renders its child', boundary.render()?.type, 'div')
+      const crashingChild = () => { throw new Error('子组件炸了') }
+      const boundaryWithCrash = new Boundary({ children: { type: crashingChild, props: {}, children: [] } })
+      let childThrew = null
+      try { boundaryWithCrash.props.children.type() } catch (error) { childThrew = error }
+      check('B5: the crashing child throws before the boundary reacts', childThrew?.message, '子组件炸了')
+      // React applies the static result, re-renders the boundary, then reports the
+      // component stack through componentDidCatch.
+      Object.assign(boundaryWithCrash.state, Boundary.getDerivedStateFromError(childThrew))
+      boundaryWithCrash.componentDidCatch(childThrew, { componentStack: '\n    at CadPanel\n    at CadPanelSlotEntry' })
+      const crashTree = boundaryWithCrash.render()
+      check('B5: the boundary renders a crash page instead of a blank slot', hasClass(crashTree, 'cadp-crash'), true)
+      check('B5: the crash page title is CAD 面板渲染失败', treeText(crashTree).includes('CAD 面板渲染失败'), true)
+      check('B5: the crash page shows the thrown message', treeText(crashTree).includes('子组件炸了'), true)
+      check('B5: the crash page carries its own stylesheet', collectByType(crashTree, node => node.type === 'style').length, 1)
+      check('B5: the crash page ships both actions', byClassStarts(crashTree, 'cadp-crash-btn').length, 2)
+      const crashButtons = byClassStarts(crashTree, 'cadp-crash-btn')
+      check('B5: the crash page offers copy + reload', `${treeText(crashButtons[0].node).includes('复制错误信息')}|${treeText(crashButtons[1].node).includes('刷新页面')}`, 'true|true')
+      const stackNode = collectByType(crashTree, node => node.type === 'pre' && node.props?.className === 'cadp-crash-stack')[0]
+      check('B5: the crash page exposes the stack as selectable text',
+        Boolean(stackNode) && String(stackNode.node.children?.[0] ?? '').includes('子组件炸了'), true)
+      check('B5: componentDidCatch records the component stack', boundaryWithCrash.state.componentStack.includes('at CadPanel'), true)
+      const report = test.panelErrorReport(childThrew, boundaryWithCrash.state.componentStack)
+      check('B5: the copied report names the failure and both stacks',
+        `${report.includes('CAD 面板渲染失败')}|${report.includes('子组件炸了')}|${report.includes('at CadPanel')}`, 'true|true|true')
+
+      // copy path: the clipboard receives the whole report; a refused clipboard
+      // selects the stack text instead of silently doing nothing.
+      const crashCopies = []
+      sandbox.navigator = { clipboard: { writeText: async value => { crashCopies.push(value) } } }
+      try {
+        const copyBoundary = new Boundary({ children: null })
+        Object.assign(copyBoundary.state, Boundary.getDerivedStateFromError(childThrew))
+        copyBoundary.componentDidCatch(childThrew, { componentStack: 'at CadPanel' })
+        await copyBoundary.copyReport()
+        check('B5: the crash copy button writes the report', crashCopies.length === 1 && crashCopies[0].includes('子组件炸了'), true)
+        check('B5: a successful copy flips the button to 已复制', copyBoundary.state.copied, true)
+      } finally {
+        delete sandbox.navigator
+      }
+      const failBoundary = new Boundary({ children: null })
+      Object.assign(failBoundary.state, Boundary.getDerivedStateFromError(childThrew))
+      await failBoundary.copyReport()
+      check('B5: a refused clipboard falls back to selecting the stack',
+        `${failBoundary.state.copied}|${failBoundary.state.copyFailed}|${failBoundary.state.copySelected}`, 'false|true|false')
+      const hintTree = failBoundary.render()
+      check('B5: the crash page tells the user to copy manually', treeText(hintTree).includes('请手动选中下方堆栈文本'), true)
+      // When a selection API is available the hint may say the stack is selected;
+      // a selection that did not happen must not be claimed (review L1).
+      const selectedBoundary = new Boundary({ children: null })
+      Object.assign(selectedBoundary.state, Boundary.getDerivedStateFromError(childThrew))
+      selectedBoundary.stackNode = { focus() {} }
+      const selectionStub = { removeAllRanges() {}, addRange() {} }
+      sandbox.document = { createRange: () => ({ selectNodeContents() {} }) }
+      const originalGetSelection = sandbox.window.getSelection
+      sandbox.window.getSelection = () => selectionStub
+      try {
+        await selectedBoundary.copyReport()
+      } finally {
+        delete sandbox.document
+        if (originalGetSelection === undefined) delete sandbox.window.getSelection
+        else sandbox.window.getSelection = originalGetSelection
+      }
+      check('B5: the refusal hint reports whether the stack was selected',
+        `${selectedBoundary.state.copyFailed}|${selectedBoundary.state.copySelected}`, 'true|true')
+      check('B5: a real selection makes the hint precise', treeText(selectedBoundary.render()).includes('已选中堆栈文本'), true)
+
+      // ---- registration wrapper: the main slot goes through the boundary
+      const entryTree = test.CadPanelSlotEntry()
+      check('B5: the slot entry wraps CadPanel in the boundary',
+        `${entryTree.type === Boundary}|${entryTree.children?.[0]?.type === test.CadPanel}`, 'true|true')
+      const registered = {}
+      const fakeCtx = {
+        slots: {
+          inject(_name, callback) { callback(); return () => {} },
+          register(options, component) { registered[options.name] = component; return () => {} },
+        },
+      }
+      module.apply(fakeCtx)
+      check('B5: the main slot registers the boundary wrapper', registered.main, test.CadPanelSlotEntry)
+      check('B5: the main slot no longer registers the raw panel', registered.main === test.CadPanel, false)
+
+      // ---- static gates for the pieces a render test cannot reach
+      const boundarySource = clientSource.slice(clientSource.indexOf('class PanelBoundary'), clientSource.indexOf('function CadPanelSlotEntry'))
+      checkTrue('B5: the boundary page never calls the panel API', !/fetch\(|panelFetch|usePanelData/.test(boundarySource))
+      checkTrue('B5: the boundary has both error hooks',
+        boundarySource.includes('static getDerivedStateFromError') && boundarySource.includes('componentDidCatch'))
+      checkTrue('B5: the crash page ships its own CSS constant', clientSource.includes('PANEL_BOUNDARY_CSS'))
+      checkTrue('B5: the boundary never depends on PANEL_CSS', !/PANEL_CSS/.test(boundarySource))
+      checkTrue('B5: the guide is styled', clientSource.includes('.cadp-guide{') && clientSource.includes('.cadp-guide-copy{') && clientSource.includes('.cadp-skeleton{') && clientSource.includes('.cadp-crash{'))
+      // B5 also fixed a real ReferenceError: the rollback effects called setNotice
+      // while usePanelData never returned it.
+      checkTrue('B5: usePanelData returns setNotice for the rollback effects',
+        /        setNotice,\r?\n/.test(clientSource) && /notice, setNotice, load,/.test(clientSource))
+      // ---- docs: the batch is only done when guide/limits/CHANGELOG/verification
+      // carry the same rules and the evidence numbers.
+      const limitsSource = readFileSync(path.join(root, 'docs/limits.md'), 'utf8')
+      const changelogSource = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
+      const verificationSource = readFileSync(path.join(root, 'docs/verification/v0451-safety-state.md'), 'utf8')
+      checkTrue('B5: guide documents the boundary + empty states',
+        guideSource.includes('面板错误边界与空状态（v0.45.1 B5）')
+        && guideSource.includes('还没有开始画图')
+        && guideSource.includes('复制示例')
+        && guideSource.includes('骨架屏'))
+      checkTrue('B5: limits document what the boundary cannot catch',
+        limitsSource.includes('v0.45.1 B5 面板错误边界与空状态')
+        && limitsSource.includes('只兜')
+        && limitsSource.includes('面板不调工具')
+        && limitsSource.includes('没有任务归属的旧记录'))
+      checkTrue('B5: CHANGELOG records the batch and drops the pending wording',
+        changelogSource.includes('v0.45.1 B5 面板错误边界与空状态')
+        && changelogSource.includes('PanelBoundary')
+        && !changelogSource.includes('B5 仍待后续批次'))
+      checkTrue('B5: verification records the baseline and browser evidence',
+        verificationSource.includes('七、B5 面板错误边界与空状态')
+        && verificationSource.includes('B5-CRASH')
+        && verificationSource.includes('浏览器断言（6 项')
+        && verificationSource.includes('B5-面板复验-浏览器.json'))
     }
 
   }
@@ -1919,6 +2215,324 @@ checkTrue('the A4 record states the switchDevice result',
 checkTrue('the A4 record states the batch field values',
   a4Verification.includes('finalPdf') && a4Verification.includes('devicePageSizeMm'))
 
+// ---------------------------------------------- v0.45.1 B3: backup policy
+// One decision table decides every pre-write backup; the two paths that used to
+// write with no restore point (cad_lisp, cad_file save) must stay covered, and
+// the three new switches must be documented. The matrices themselves live in
+// test-host (pure) and test-host-safety (fake worker request bodies).
+checkTrue('the host has the single backup policy table',
+  source.includes('const BACKUP_POLICY = new Map') && source.includes('function shouldBackup(') && source.includes('function resolveBackupDirFor('))
+checkTrue('no tool hand-rolls its backup decision', !/const backupDir = await resolveBackupDir\(exec\)/.test(source))
+checkTrue('cad_lisp sends the policy backup and advertises noBackup',
+  source.includes("callCad('lisp', request") && /noBackup: \{\s*type: 'boolean'/.test(source))
+checkTrue('the worker backs up before running LISP', (() => {
+  // Compare positions INSIDE the function block: a file-wide regex would also
+  // match a later Invoke-LispCode call and pass even with the backup moved after
+  // the code (review M2). Match the real call (`-Document`), not the doc comment.
+  const body = /function Op-Lisp \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+  const backupAt = body.indexOf('Backup-Document')
+  const invokeAt = body.indexOf('Invoke-LispCode -Document')
+  return body.length > 0 && backupAt >= 0 && invokeAt > backupAt
+})())
+checkTrue('the worker backs up cad_file save before Save()', (() => {
+  const body = /'save' \{[\s\S]*?\n        \}/.exec(workerText)?.[0] ?? ''
+  const backupAt = body.indexOf('New-BackupSnapshot')
+  const saveAt = body.indexOf('$doc.Save()')
+  return body.length > 0 && backupAt >= 0 && saveAt > backupAt
+})())
+checkTrue('the worker names snapshots with the op segment',
+  workerText.includes("$base + '-' + $stamp + '-' + $opSegment + '.dwg'"))
+checkTrue('the host forwards the snapshot force flag',
+  source.includes("...(args.force === true ? { force: true } : {})"))
+checkTrue('prune protects manual snapshots by default',
+  source.includes('const includeManual = args.includeManual === true') && source.includes('keptManual'))
+checkTrue('save reports the dedup restore point and its hint builder',
+  workerText.includes("$backupSkipped = 'dedup'") && workerText.includes('Find-SnapshotMatch')
+    && source.includes('function cadFileSaveBackupHint'))
+checkTrue('non-DWG drawings report a non-force snapshot skip',
+  workerText.includes('snapshots only support DWG') && source.includes("'not-dwg'"))
+checkTrue('guide documents the new backup switches',
+  guideText.includes('noBackup') && guideText.includes('includeManual') && guideText.includes('force'))
+checkTrue('limits document the backup policy',
+  limitsText.includes('备份策略') && limitsText.includes('BACKUP_POLICY'))
+checkTrue('CHANGELOG has the v0.45.1 B3 section and marks the default changes',
+  /## v0\.45\.1/.test(changelogText) && changelogText.includes('B3')
+    && /\*\*[^*]*cad_lisp[^*]*默认备份[^*]*\*\*/u.test(changelogText)
+    && /\*\*[^*]*cad_file save[^*]*覆写前备份[^*]*\*\*/u.test(changelogText))
+
+// ---------------------------------------------- v0.45.1 B4: drawing routing
+// Seven tools gained the optional `drawing` parameter; the worker routes the two
+// ops that were missing from $routableOps; routedTo/activeDrawing are backfilled
+// at the single tool boundary instead of each tool carrying the fields; and a
+// missing/ambiguous drawing is DRAWING_NOT_FOUND with the open-drawing list. The
+// request bodies and the fake-worker behaviour are covered in test-host-safety;
+// the real-machine acceptance is 中间/v0.45.1-b4-verify.mjs (evidence in
+// docs/verification/v0451-safety-state.md §B4).
+const sevenDrawingTools = ['cad_frame', 'cad_clean', 'cad_hatch', 'cad_symbol', 'cad_part', 'cad_fonts', 'cad_plot_style']
+const missingDrawingParams = sevenDrawingTools.filter(name => !__test.findTool(name)?.parameters?.drawing)
+check('B4.1: all seven tools declare the optional drawing parameter', missingDrawingParams.join(','), '')
+check('B4.1: drawing is optional everywhere',
+  sevenDrawingTools.filter(name => __test.findTool(name)?.parameters?.drawing?.required === true).length, 0)
+check('B4.1: the drawing parameter is a plain string everywhere',
+  sevenDrawingTools.filter(name => __test.findTool(name)?.parameters?.drawing?.type !== 'string').length, 0)
+// Every new forward reaches the worker request body: the six that use their own
+// op pass it at the callCad site; cad_symbol draws AND fills (hatch) on the target,
+// cad_part draws, cad_plot_style routes the single drawing through the worker.
+for (const [label, pattern] of [
+  ['cad_frame', /callCad\('frame', \{[\s\S]{0,1200}drawing: args\.drawing/],
+  ['cad_clean', /callCad\('clean', \{[^\n]*drawing: args\.drawing/],
+  ['cad_hatch', /callCad\('hatch', \{[\s\S]{0,600}drawing: args\.drawing/],
+  ['cad_fonts', /callCad\('fonts', \{[^\n]*drawing: args\.drawing/],
+  ['cad_symbol draw', /callCad\('draw', \{ entities: placed\.entities, layout: 'Model', drawing: args\.drawing/],
+  ['cad_symbol fill', /callCad\('hatch', \{ boundary: \[handle\], solid: true, layer: placed\.layer, drawing: args\.drawing/],
+  ['cad_part', /callCad\('draw', \{[\s\S]{0,300}drawing: args\.drawing/],
+]) {
+  checkTrue(`B4.1: ${label} forwards drawing to the worker`, pattern.test(source))
+}
+checkTrue('B4.1: cad_plot_style routes the single drawing and rejects mixing',
+  source.includes('if (singleDrawing) request.drawing = singleDrawing')
+    && source.includes('drawing（单张已打开图纸）与 paths/drawings 不能同时传'))
+const b4RoutableOpsLine = (/\$routableOps = @\([^)]*\)/.exec(workerText) ?? [''])[0]
+checkTrue('B4.1: the worker routable op list covers the seven tools',
+  ['frame', 'plot_style', 'clean', 'fonts', 'hatch', 'draw'].every(op => b4RoutableOpsLine.includes(`'${op}'`)))
+checkTrue('B4.1: plot_style routing never double-routes paths/drawings targets',
+  workerText.includes("if ($allowRoute -and $op -eq 'plot_style')") && workerText.includes('if ($a.paths -or $a.drawings) { $allowRoute = $false }'))
+// Worker: the end-of-call active drawing is reported after the route is restored,
+// read through a best-effort helper (a failed read omits the field).
+const workerRouteRestoreAt = workerText.indexOf('could not restore the active drawing')
+const workerActiveFieldAt = workerText.indexOf('$data.activeDrawing = $activeDrawingName')
+checkTrue('B4.2: the worker reports activeDrawing after the route restore',
+  workerRouteRestoreAt >= 0 && workerActiveFieldAt > workerRouteRestoreAt)
+checkTrue('B4.2: activeDrawing is read through the guarded helper',
+  workerText.includes('function Get-ActiveDrawingName') && workerText.includes('$activeDrawingName = Get-ActiveDrawingName -App $app'))
+// Host: the two routing fields are backfilled at the single tool boundary; a tool
+// that already reports them keeps its own value, and an old worker (no fields)
+// simply leaves them absent.
+checkTrue('B4.2: the host has one routing context for both tool dispatch paths',
+  source.includes('const toolCallContext = new AsyncLocalStorage()')
+    && source.includes('return await toolCallContext.run({ routedTo: \'\', activeDrawing: \'\' }, async () => {')
+    && source.includes('return applyRoutingFacts(annotated, toolCallContext.getStore())'))
+checkTrue('B4.2: routing facts are collected from worker replies, not fabricated',
+  source.includes('rememberRoutingFacts(value)')
+    && source.includes("if (!Object.hasOwn(value, 'routedTo') && context.routedTo) value.routedTo = context.routedTo")
+    && source.includes("if (!Object.hasOwn(value, 'activeDrawing') && context.activeDrawing) value.activeDrawing = context.activeDrawing"))
+check('B4.2: the manual routedTo carry is gone', (source.match(/routedTo: raw\.routedTo/g) ?? []).length, 0)
+check('B4.2: cached query/preview results never replay routing facts',
+  (source.match(/withoutRoutingFacts\(cached\.value\)/g) ?? []).length, 2)
+checkTrue('B4.2: the routing helpers are exported for the offline suites',
+  /\n  applyRoutingFacts,/.test(source) && /\n  rememberRoutingFacts,/.test(source))
+// B4.3: a missing/ambiguous drawing is its own error code, and every worker throw
+// point names the open drawings through the shared helper.
+checkTrue('B4.3: DRAWING_NOT_FOUND maps both "no open drawing matches" and "several match"',
+  /\['DRAWING_NOT_FOUND', \/no open drawing matches\|several open drawings match\/i\]/.test(source))
+const workerNoMatchThrows = [...workerText.matchAll(/[^\n]*no open drawing matches[^\n]*/g)]
+  .map(match => match[0])
+  .filter(line => !line.trim().startsWith('#'))
+checkTrue('B4.3: every worker no-match throw carries the open-drawing list',
+  workerNoMatchThrows.length > 0 && workerNoMatchThrows.every(line => /Format-OpenDrawingNames|open drawings:/.test(line)))
+checkTrue('B4.3: the open-drawing list is built in one helper',
+  workerText.includes('function Get-OpenDrawingNames') && workerText.includes('function Format-OpenDrawingNames'))
+// Review M1: "AutoCAD did not answer" must never be printed as a drawing-name
+// problem, and the list helper must distinguish "there is no drawing" from
+// "the list could not be read" (a swallowed COM failure used to print a fake
+// "Open drawings: (none)" while drawings were open).
+const workerOpenListBody = /function Get-OpenDrawingNames \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+const workerRouteStart = workerText.indexOf('    if ($allowRoute) {')
+const workerRouteEnd = workerText.indexOf('# v0.45.1 B2: record the counters', workerRouteStart)
+const workerRouteBody = workerRouteStart >= 0 && workerRouteEnd > workerRouteStart
+  ? workerText.slice(workerRouteStart, workerRouteEnd)
+  : ''
+checkTrue('B4.3: the open-drawing list separates "none" from "could not read"',
+  workerOpenListBody.includes('Ok = $false') && workerOpenListBody.includes('$info.Ok = $true')
+    && workerText.includes('(unknown: could not read the open-drawing list)'))
+checkTrue('B4.3: an unreadable attach is never reported as DRAWING_NOT_FOUND',
+  workerText.includes('the open-drawing list could not be read')
+    && workerText.includes('AutoCAD is not accepting automation calls right now')
+    && /if \(-not \$openInfo\.Ok\) \{[\s\S]*?throw \(\"AutoCAD is not accepting automation calls right now/.test(workerText))
+checkTrue('B4.3: a routed lookup retries with backoff before declaring the drawing missing',
+  workerRouteBody.includes('while ($attempt -lt 3') && workerRouteBody.includes('Start-Sleep -Milliseconds (300 * $attempt)')
+    && workerRouteBody.includes('Find-OpenDocument -App $app -Name $drawingArg'))
+checkTrue('B4.3: the host appends the cad_file action=list recovery hint',
+  source.includes("if (code === 'DRAWING_NOT_FOUND' && !result.message.includes('cad_file action=list'))"))
+checkTrue('B4: a non-string drawing is rejected before the worker',
+  source.includes("args.drawing !== undefined && typeof args.drawing !== 'string'"))
+checkTrue('B4.1: plot_style list rejects a drawing target',
+  source.includes('cad_plot_style action="list" 只列样式表，不接受 drawing'))
+checkTrue('B4: a drawing-route failure never rolls back the open transaction',
+  source.includes('const nothingWritten = previewOnly')
+    && source.includes("error.code === 'DRAWING_NOT_FOUND'")
+    && source.includes("error.code === 'NO_ACTIVE_DOC'"))
+checkTrue('guide documents the routing rule (drawing vs paths/drawings)',
+  guideText.includes('## 多文档路由（v0.45.1 B4）') && guideText.includes('routedTo') && guideText.includes('activeDrawing'))
+checkTrue('limits document the B4 routing limit',
+  limitsText.includes('## v0.45.1 B4 多文档路由') && limitsText.includes('DRAWING_NOT_FOUND'))
+checkTrue('CHANGELOG has the v0.45.1 B4 section',
+  /## v0\.45\.1/.test(changelogText) && changelogText.includes('B4')
+    && /\*\*[^*]*多文档路由[^*]*\*\*/u.test(changelogText))
+
+// ---------------------------------------------- v0.45.1 B1: command safety
+// The host refuses prompt/dialog commands before any backup exists; the worker
+// keeps the same lists as defense in depth. These gates compare the two copies so
+// a rename cannot leave one side permissive, and pin the ORDER that made the old
+// bug possible (the '-NAME' form must not walk past the never-via-command list).
+const hostNeverSource = /const NEVER_VIA_COMMAND = new Map\(\[([\s\S]*?)\r?\n\]\)/.exec(source)?.[1] ?? ''
+const hostNever = [...hostNeverSource.matchAll(/\['([A-Z]+)'/g)].map(match => match[1]).sort()
+const workerNeverSource = /\$neverViaCommand = @\{([\s\S]*?)\r?\n    \}/.exec(workerText)?.[1] ?? ''
+const workerNever = [...workerNeverSource.matchAll(/'([A-Z]+)'\s*=/g)].map(match => match[1]).sort()
+checkTrue('B1: both sides declare the never-via-command list', hostNever.length > 0 && workerNever.length > 0)
+check('B1: the host and worker never-via-command lists match', workerNever.join(','), hostNever.join(','))
+checkTrue('B1: the refusal list covers printing and hatching',
+  hostNever.includes('PLOT') && hostNever.includes('PUBLISH') && hostNever.includes('EXPORT')
+    && hostNever.includes('HATCH') && hostNever.includes('BHATCH') && hostNever.includes('OPEN'))
+const hostNeedsArgsSource = /const NEEDS_ARGS_COMMANDS = new Set\(\[([\s\S]*?)\r?\n\]\)/.exec(source)?.[1] ?? ''
+const hostNeedsArgs = [...hostNeedsArgsSource.matchAll(/'([A-Z]+)'/g)].map(match => match[1]).sort()
+const workerNeedsArgsSource = /\$needsArgs = @\(([\s\S]*?)\)\r?\n/.exec(workerText)?.[1] ?? ''
+const workerNeedsArgs = [...workerNeedsArgsSource.matchAll(/'([A-Z]+)'/g)].map(match => match[1]).sort()
+check('B1: the host and worker needs-args lists match', workerNeedsArgs.join(','), hostNeedsArgs.join(','))
+const workerAssertBody = /function Assert-CommandSafe \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+const workerNeverAt = workerAssertBody.indexOf('$neverViaCommand.ContainsKey($canonical)')
+const workerMinusAt = workerAssertBody.indexOf('if ($minusForm)')
+checkTrue('B1: the worker refuses before the -NAME form is allowed',
+  workerAssertBody.length > 0 && workerNeverAt >= 0 && workerMinusAt > workerNeverAt)
+checkTrue('B1.2: the worker has no whole-array allowPartial bypass',
+  !workerText.includes('$allowPartial') && !workerText.includes('-AllowPartial'))
+const hostPrecheckAt = source.indexOf('assertCommandsSafe(commands)')
+const hostBackupAt = source.indexOf("resolveBackupDirFor('cad_command'")
+checkTrue('B1: the host pre-check runs before the cad_command backup',
+  hostPrecheckAt >= 0 && hostBackupAt > hostPrecheckAt)
+checkTrue('B1: the command pre-check is exported to the offline suite', /\n  assertCommandsSafe,/.test(source))
+checkTrue('guide documents the command safety rules',
+  guideText.includes('## 命令安全（v0.45.1 B1）') && guideText.includes('多元素数组') && guideText.includes('cad_hatch'))
+checkTrue('limits document the B1 behavior change',
+  limitsText.includes('## v0.45.1 B1 交互命令硬拒绝') && limitsText.includes('带参数的 `-PLOT` 一律拒绝'))
+checkTrue('CHANGELOG has the v0.45.1 B1 section and marks the refusal',
+  /## v0\.45\.1 B1/.test(changelogText) && changelogText.includes('neverViaCommand')
+    && /\*\*[^*]*带参数的 `-PLOT` 也一律拒绝[^*]*\*\*/u.test(changelogText))
+
+// ---------------------------------------------- v0.45.1 B2: abort / recover
+// The internal abort op is the recovery primitive; recover is the three-step proof
+// around it. These gates pin the wiring a refactor is most likely to drop: the op
+// is dispatched and read-only on BOTH sides, recover never reports a bare
+// success, the before/after counters are really compared (live or pre-op), the
+// pre-op journal is written BEFORE AutoCAD gets the work, the host auto-aborts
+// after it kills a worker, and AUTOCAD_BUSY no longer swallows ordinary
+// "no response" failures.
+const workerAbortBody = /function Op-Abort \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+const workerRecoverBody = /function Op-Recover \{[\s\S]*?\n\}/.exec(workerText)?.[0] ?? ''
+checkTrue('B2: the worker has the abort primitive', workerAbortBody.length > 0)
+checkTrue('B2: abort is dispatched through the normal op table',
+  /'abort' \{ \$data = Op-Abort -App \$app \}/.test(workerText))
+const routableOpsLine = (/\$routableOps = @\([^)]*\)/.exec(workerText) ?? [''])[0]
+checkTrue('B2: abort is routed with the other ops', routableOpsLine.includes("'abort'"))
+checkTrue('B2: the routable op list is discoverable', routableOpsLine.length > 100)
+checkTrue('B2: abort polls CMDACTIVE and presses Esc',
+  workerAbortBody.includes('Get-CadCommandState') && workerAbortBody.includes('Invoke-AcadEsc'))
+checkTrue('B2: abort returns lastPrompt plus entity/named-object counts',
+  ['lastPrompt', 'entities', 'blocks', 'cmdactive'].every(field => workerAbortBody.includes(field)))
+checkTrue('B2: abort only presses Enter through the dialog-detecting helper',
+  workerAbortBody.includes('Invoke-AcadEsc -Presses 2 -Enter'))
+checkTrue('B2: abort closes a modal dialog that SendKeys cannot reach',
+  workerAbortBody.includes('CloseDialogs') && workerText.includes('public static int CloseDialogs'))
+checkTrue('B2: the dialog close never presses a default button (no WM_COMMAND/IDOK)',
+  !workerText.includes('0x0111') && !workerText.includes('WM_COMMAND')
+    && /PostMessage\(h, 0x0010, IntPtr\.Zero, IntPtr\.Zero\)/.test(workerText))
+checkTrue('B2: abort reports whether the dialog is still open', workerAbortBody.includes('dialogStillOpen'))
+checkTrue('B2: abort clears a stale recover marker when it finds AutoCAD idle',
+  /if \(-not \$dialogOpen -and \$null -ne \$stateBefore -and \$stateBefore -eq 0\) \{[\s\S]{0,400}Clear-RecoverMarker/.test(workerAbortBody))
+checkTrue('B2: abort is exempt from the automatic recovery pre-flight',
+  /\$op -notin @\('status', 'connect', 'recover', 'abort'\)/.test(workerText))
+checkTrue('B2: abort skips the variable/plot journals that a parked AutoCAD rejects',
+  workerText.includes("if ($op -ne 'abort') {") && workerText.includes("$op -ne 'abort') { Restore-SecureLoadJournal"))
+checkTrue('B2: abort falls back to Esc when COM cannot even attach',
+  workerText.includes("if ($op -eq 'abort') {") && workerText.includes('attachFailed   = $true'))
+checkTrue('B2: recover is the three-step loop with a real 1 s / 2 s backoff',
+  workerRecoverBody.includes('$backoffMs = @(0, 1000, 2000)')
+    && workerRecoverBody.includes('Start-Sleep -Milliseconds $backoffMs[$index]')
+    && workerRecoverBody.includes('for ($index = 0; $index -lt 3; $index++)'))
+checkTrue('B2: recover returns before/preOp/after/delta/attempts/documentDirty',
+  ['before                 = $liveBefore', 'preOp                  = $preOp', 'after                  = $after',
+    'delta                  = $delta', 'attempts               = $attempts.ToArray()',
+    'documentDirty          = $documentDirty', 'countsCompared         = $countsCompared',
+    'interruptedCallPending = $interruptedCallPending'].every(field => workerRecoverBody.includes(field)))
+checkTrue('B2: recover compares the counters instead of claiming success',
+  workerRecoverBody.includes('Get-CountDelta -Before $baseline -After $after')
+    && workerRecoverBody.includes('Get-CountDeltaChanged -Delta $delta'))
+// The classic stuck shape hides the drawing from COM, so the pre-op record is the
+// only comparable baseline. It is written by the DISPATCHER before every write op
+// and cleared only after the op reports back (a surviving record therefore means
+// "that call never reported back").
+checkTrue('B2: every write op records counters before handing work to AutoCAD',
+  workerText.includes('if ($script:ReadOnlyOps -notcontains $op) {\r\n        $preOpRecorded = Write-PreOpCountSnapshot -App $app -Op $op')
+    || /if \(\$script:ReadOnlyOps -notcontains \$op\) \{\s*\$preOpRecorded = Write-PreOpCountSnapshot -App \$app -Op \$op/.test(workerText))
+checkTrue('B2: the pre-op record is written before the op switch',
+  (() => {
+    const writeAt = workerText.indexOf('$preOpRecorded = Write-PreOpCountSnapshot -App $app -Op $op')
+    const switchAt = workerText.indexOf('switch ($op) {')
+    return writeAt >= 0 && switchAt > writeAt
+  })())
+checkTrue('B2: a completed op clears the pre-op record (dispatch level)',
+  workerText.includes('if ($preOpRecorded) { Clear-PreOpCountSnapshot }'))
+checkTrue('B2: recover falls back to the pre-op record and consumes it',
+  workerRecoverBody.includes('Read-PreOpCountSnapshot')
+    && workerRecoverBody.includes('if ($null -ne $preOp -and $countsCompared) { Clear-PreOpCountSnapshot }'))
+checkTrue('B2: an idle recover never compares the counters with themselves',
+  workerRecoverBody.includes('$baselineSource = \'none\'')
+    && workerRecoverBody.includes('if ($null -ne $preOp) {')
+    && /elseif \(\$interruptedCallPending\) \{[\s\S]{0,300}\$documentDirty = \$null/.test(workerRecoverBody))
+checkTrue('B2: an unreadable state after Esc is never reported as recovered',
+  workerRecoverBody.includes('$noDocumentObserved = $true')
+    && !/elseif \(\$null -eq \$cmdactiveAfter\) \{[\s\S]{0,600}\$recovered = \$true/.test(workerRecoverBody))
+checkTrue('B2: the attach-only path does not claim a clean drawing',
+  workerText.includes('$status.documentDirty = $null') && workerText.includes('$status.attachOnly = $true'))
+checkTrue('B2: recover uses the dialog check before claiming "already idle"',
+  workerRecoverBody.includes('Test-AcadDialogOpen'))
+checkTrue('B2: cad_connect no longer sets recovered=true unconditionally',
+  !workerText.includes('if ($recover) { $status.recovered = $true }')
+    && workerText.includes('$status.recovered = [bool]$recovery.recovered'))
+checkTrue('B2: a pending recover marker makes status say "stuck suspected"',
+  workerText.includes('$data.stuckSuspected = $true')
+    && /if \(Test-RecoverMarker\) \{\s*\$staleReason = Get-StaleRecoverMarkerReason/.test(workerText))
+checkTrue('B2: the host auto-aborts after a killed worker in both transports',
+  (source.match(/void abortAfterKilledCall\(op, startedAt, 'watchdog'\)/g) ?? []).length >= 2
+    && (source.match(/void abortAfterKilledCall\(op, startedAt, 'user-abort'\)/g) ?? []).length >= 2)
+checkTrue('B2: auto abort is bounded by the remaining Host timeout',
+  source.includes('function autoAbortDecision(')
+    && source.includes('const AUTO_ABORT_MIN_REMAINING_MS = 8000')
+    && source.includes('const timeoutMs = Number.isFinite(tool?.timeoutMs)'))
+checkTrue('B2: a failing auto abort cannot change the original error',
+  /catch \(error\) \{[\s\S]{0,400}reason: 'failed'/.test(source))
+checkTrue('B2: the one-shot transport settles a cancel explicitly',
+  source.includes("settle(reject, new Error('已取消'))"))
+checkTrue('B2: the AUTOCAD_BUSY retry releases the prompt with abort first',
+  source.includes("await callCadSilent('abort', {}, exec, recoverLimit)")
+    && source.includes('const confirmedIdle = typeof aborted.cmdactive === \'number\'')
+    && !source.includes('const stillBusy = typeof aborted.cmdactive'))
+checkTrue('B2: the AUTOCAD_BUSY retry keeps the original error when the abort fails',
+  source.includes('自动按 Esc 解卡失败'))
+checkTrue('B2: the host gives the recover verdict a Chinese explanation',
+  source.includes('function describeRecoveryVerdict(') && source.includes('recoveryVerdict')
+    && source.includes("value.noDocumentObserved === true") && source.includes('value.attachOnly === true')
+    && source.includes('countsCompared'))
+checkTrue('B2: abort has a watchdog ceiling and is read-only',
+  __test.hardTimeouts().abort > 0 && __test.readOnlyOps().includes('abort'))
+check('B2: abort is an internal op, not a new tool',
+  tools.filter(tool => tool.name === 'cad_abort').length, 0)
+// B2.4: the busy pattern must not classify a plain bridge "no response" failure.
+const busyRegexLine = /\[\s*'AUTOCAD_BUSY',\s*(\/.+\/[a-z]*)\]/.exec(source)?.[1] ?? ''
+checkTrue('B2: AUTOCAD_BUSY no longer matches 没有返回',
+  busyRegexLine.length > 0 && !busyRegexLine.includes('没有返回') && busyRegexLine.includes('RPC_E'))
+checkTrue('B2: the busy retry still has its budget guard', source.includes('busyRetryDecision(op, started)'))
+checkTrue('guide documents the recover/abort rules',
+  guideText.includes('## 挂起与恢复（v0.45.1 B2）') && guideText.includes('documentDirty') && guideText.includes('abort'))
+checkTrue('limits document the B2 scope',
+  limitsText.includes('## v0.45.1 B2') && limitsText.includes('documentDirty'))
+checkTrue('CHANGELOG has the v0.45.1 B2 section and marks the recover change',
+  /## v0\.45\.1 B2/.test(changelogText) && changelogText.includes('abort')
+    && /\*\*[^*]*recover[^*]*recovered:false[^*]*\*\*/u.test(changelogText))
+const b2Verification = readFileSync(path.join(root, 'docs/verification/v0451-safety-state.md'), 'utf8')
+checkTrue('the B2 acceptance record has real machine numbers',
+  b2Verification.includes('B2') && b2Verification.includes('documentDirty') && b2Verification.includes('abort'))
+
 // Host and worker must agree on which ops keep the dump/host caches warm; a
 // divergent list would silently serve stale rows after a write.
 const workerReadOnlyMatch = /\$script:ReadOnlyOps = @\(([\s\S]*?)\)/.exec(workerText)
@@ -2217,8 +2831,156 @@ check('attribute safearray conversions were found', conversionCounts.total >= 6,
 check('all attribute safearray conversions are guarded',
   `${conversionCounts.guarded}/${conversionCounts.total}`, `${conversionCounts.total}/${conversionCounts.total}`)
 
+// ------------------------------------- v0.45.1 B6 review.lsp + inspect overlap
+// `review.lsp` had no static guard until B6: its rows are mapped by POSITION in
+// Op-Review, so a broken column contract would only surface on a real drawing.
+// The text-vs-line check also gained layer/rotation/threshold rules that are easy
+// to regress silently (a missing layer filter re-opens N6 without failing any
+// runtime test). The acceptance record pins four task-list fixtures
+// (B6FRAME/B6HIT/B6ROT/B6LAYER) plus this batch's extra 0.3 mm boundary fixture
+// (B6GRAZE), so the cases the plan requires stay traceable.
+//
+// LISP tokenizer for the static checks. Review found the first version compared
+// an always-empty remainder (both quote characters were dropped in the per-line
+// pass, and `inString` was reset for every line), so "no unterminated string"
+// could never fail. This scanner keeps the string/comment state ACROSS lines and
+// is self-tested below with a deliberately broken source.
+function scanLispSource(text) {
+  let code = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i += 1) {
+    const character = text[i]
+    if (inString) {
+      // AutoLISP uses backslash escapes inside strings ("\\" is one backslash),
+      // so the closing quote is the first unescaped one.
+      if (escaped) { escaped = false; continue }
+      if (character === '\\') { escaped = true; continue }
+      if (character === '"') { inString = false; code += ' '; continue }
+      continue
+    }
+    if (character === '"') { inString = true; code += ' '; continue }
+    if (character === ';') {
+      while (i < text.length && text[i] !== '\n') i += 1
+      code += '\n'
+      continue
+    }
+    code += character
+  }
+  let depth = 0
+  let negative = false
+  for (const character of code) {
+    if (character === '(') depth += 1
+    else if (character === ')') { depth -= 1; if (depth < 0) negative = true }
+  }
+  return { code, depth, negative, unterminated: inString }
+}
+{
+  // Self-test the scanner so the gate below cannot silently degenerate again.
+  const brokenScan = scanLispSource('(defun broken () (write-line "unterminated ;\n)')
+  check('B6: the LISP scanner detects an unterminated string (self-test)', brokenScan.unterminated, true)
+  const commentedScan = scanLispSource('; a comment with ( and "quotes\n(defun ok () "a ; b" (princ))')
+  check('B6: the LISP scanner ignores comments and string contents (self-test)',
+    `${commentedScan.depth}/${commentedScan.negative}/${commentedScan.unterminated}`, '0/false/false')
+  const escapedScan = scanLispSource('(setq s "a \\" quote") (princ)')
+  check('B6: the LISP scanner honors backslash escapes (self-test)',
+    `${escapedScan.depth}/${escapedScan.unterminated}`, '0/false')
+
+  const reviewPath = path.join(root, 'review.lsp')
+  checkTrue('B6: review.lsp exists next to the worker', existsSync(reviewPath))
+  const reviewBytes = existsSync(reviewPath) ? readFileSync(reviewPath) : Buffer.alloc(0)
+  const reviewText = reviewBytes.toString('ascii')
+  check('B6: review.lsp is ASCII-only', reviewBytes.every(byte => byte < 128), true)
+  // Parens must balance outside comments and string literals (an unbalanced file
+  // makes AutoCAD stop loading it and the review op fails at runtime only).
+  const reviewScan = scanLispSource(reviewText)
+  check('B6: review.lsp parentheses balance to zero', reviewScan.depth === 0 && reviewScan.negative === false, true)
+  check('B6: review.lsp has no unterminated string', reviewScan.unterminated, false)
+  // 20 columns per row: 19 tab separators between the fields.
+  const reviewRowFields = anchor => {
+    const lines = reviewText.split('\n')
+    const start = lines.findIndex(line => line.includes(anchor))
+    if (start < 0) return 0
+    const end = lines.findIndex((line, index) => index > start && line.includes('*dsh-f*)'))
+    if (end < 0) return 0
+    const block = lines.slice(start, end + 1).join('\n')
+    return (block.match(/\(chr 9\)/g) ?? []).length + 1
+  }
+  check('B6: review.lsp primary entity rows keep 20 columns', reviewRowFields('(strcat *dsh-typ*'), 20)
+  check('B6: review.lsp ATTRIB rows keep the same 20 columns', reviewRowFields('(strcat "ATTRIB"'), 20)
+  checkTrue('B6: review.lsp documents the appended rotation column', /18 measurement 19 rotation/.test(reviewText))
+  checkTrue('B6: review.lsp marks the column append-only (old worker compatibility)',
+    reviewText.includes('APPEND-ONLY') && reviewText.includes('Append-only: never remove or reorder'))
+  checkTrue('B6: review.lsp converts DXF 50 radians to degrees like dump.lsp',
+    reviewText.includes('(defun dsh-deg (r)') && reviewText.includes('(* r (/ 180.0 pi))'))
+  check('B6: review.lsp exports rotation for TEXT and MTEXT',
+    (reviewText.match(/\(setq \*dsh-rot\* \(dsh-deg \(cdr \(assoc 50 \*dsh-ed\*\)\)\)\)/g) ?? []).length, 2)
+  checkTrue('B6: review.lsp appends the rotation column to every entity row',
+    /\*dsh-mes\* \(chr 9\)\s*\n\s*\*dsh-rot\*\)/.test(reviewText))
+  checkTrue('B6: worker reads the appended rotation column with a bounds guard',
+    workerText.includes('rotation    = $(if ($fields.Count -gt 19) { Convert-ToDoubleOrNull $fields[19] } else { $null })'))
+  // Host rules: layers, threshold, clipped length, rotation skip and issue fields.
+  checkTrue('B6: the host ignores FRAME/DEFPOINTS lines in the overlap check',
+    source.includes("const TEXT_OVERLAP_IGNORED_LAYERS = new Set(['frame', 'defpoints'])"))
+  checkTrue('B6: the host keeps the documented 0.3 mm penetration threshold',
+    source.includes('const TEXT_OVERLAP_MIN_PENETRATION_MM = 0.3'))
+  checkTrue('B6: the host keeps the documented 0.01° rotation tolerance',
+    source.includes('const TEXT_OVERLAP_ROTATION_TOLERANCE_DEG = 0.01'))
+  checkTrue('B6: the overlap check measures the clipped length inside the box',
+    source.includes('function segmentInsideRectLength')
+    && source.includes('const penetration = segmentInsideRectLength('))
+  checkTrue('B6: off/frozen layers are filtered and locked layers stay in',
+    /const off = Number\.isFinite\(color\) && color < 0/.test(source)
+    && source.includes('(flags & 1) === 1')
+    && /Locked layers stay|locked layers stay|锁定层不排除/.test(source))
+  const textOverlapBlock = source.slice(
+    source.indexOf('const layerByName = new Map()'),
+    source.indexOf('const circles = entities'),
+  )
+  checkTrue('B6: text-line-overlap carries confidence:low and skippedRotated',
+    textOverlapBlock.includes("confidence: 'low'")
+    && textOverlapBlock.includes('skippedRotated,')
+    && /疑似压线/.test(textOverlapBlock))
+  // Review L3: a plain "count appears before the box call" comparison also
+  // passed the v1 code (the count lived inside the box loop), so the gate is
+  // structural: the COUNT loop runs over texts BEFORE the box loop and neither
+  // estimates a box nor breaks early; the BOX loop owns textBoundingBox.
+  const countLoopStart = textOverlapBlock.indexOf('let skippedRotated = 0')
+  const boxLoopStart = textOverlapBlock.indexOf('const boxedTexts = []')
+  const countLoop = countLoopStart >= 0 && boxLoopStart > countLoopStart
+    ? textOverlapBlock.slice(countLoopStart, boxLoopStart)
+    : ''
+  const boxLoop = boxLoopStart >= 0 ? textOverlapBlock.slice(boxLoopStart) : ''
+  checkTrue('B6: the rotation count loop is separate from the 800-box loop',
+    countLoop.includes('skippedRotated += 1')
+    && !countLoop.includes('textBoundingBox')
+    && !countLoop.includes('break')
+    && boxLoop.includes('const box = textBoundingBox(entity)')
+    && !boxLoop.includes('skippedRotated +='))
+  // Docs + acceptance record: the four task-list fixtures, the B6GRAZE boundary
+  // fixture and the new fields are named.
+  const verificationPath = path.join(root, 'docs', 'verification', 'v0451-safety-state.md')
+  const verificationText = existsSync(verificationPath) ? readFileSync(verificationPath, 'utf8') : ''
+  checkTrue('B6: guide documents confidence/skippedRotated and the approximation',
+    guideText.includes('skippedRotated') && guideText.includes('confidence') && guideText.includes('0.3 mm'))
+  checkTrue('B6: limits documents the threshold, skipped rotation and layer filter',
+    limitsText.includes('v0.45.1 B6') && limitsText.includes('0.3 mm')
+    && limitsText.includes('FRAME') && limitsText.includes('DEFPOINTS')
+    && limitsText.includes('skippedRotated'))
+  checkTrue('B6: CHANGELOG has the B6 section with the review.lsp column change',
+    /^## v0\.45\.1 B6/m.test(changelogText) && changelogText.includes('rotation'))
+  checkTrue('B6: the acceptance record names the task-list fixtures and the B6GRAZE boundary case',
+    ['B6FRAME', 'B6HIT', 'B6GRAZE', 'B6ROT', 'B6LAYER'].every(name => verificationText.includes(name)))
+  checkTrue('B6: the acceptance record states the before/after counts',
+    verificationText.includes('4 → 0') || verificationText.includes('4→0'))
+  // No new tool/parameter/op for B6: the check is a rule change only.
+  check('B6: tool count is unchanged', tools.length, 37)
+  check('B6: cad_inspect still advertises overlapChecks', /overlapChecks: \{\s*type: 'boolean'/.test(source), true)
+}
+
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
   process.exit(1)
 }
 console.log('ALL TESTS PASSED')
+

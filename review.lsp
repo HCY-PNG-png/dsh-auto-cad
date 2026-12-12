@@ -8,8 +8,14 @@
 ;; Column order (0-based), a contract with cad-worker.ps1 (Op-Review):
 ;;   0 type 1 handle 2 layer 3 color 4 linetype 5 lineweight 6 x1 7 y1 8 x2
 ;;   9 y2 10 radius 11 text 12 height 13 closed 14 points 15 block
-;;   16 attrsEmpty 17 attrsTotal 18 measurement
-;; Do not add, remove or reorder columns: the worker maps them by position.
+;;   16 attrsEmpty 17 attrsTotal 18 measurement 19 rotation
+;; Column 19 (v0.45.1 B6) is APPEND-ONLY: the worker reads it when present and
+;; treats a missing/empty value as "rotation unknown" (host: horizontal), so an
+;; old worker paired with this file still parses everything before it. It carries
+;; the TEXT/MTEXT rotation (DXF 50, degrees) used by the text-vs-line check; other
+;; entity rows keep it empty (no such property to report).
+;; Append-only: never remove or reorder the columns above (the worker maps them by
+;; position); adding another column at the END is the only compatible change.
 ;; Legacy POLYLINE (2D/3D/mesh) coordinates are normalized to x,y pairs so the
 ;; host extents math stays 2D; ATTRIB rows are appended after every primary row
 ;; (type ATTRIB, value in column 11, tag in column 15) and are excluded from the
@@ -57,6 +63,17 @@
     )
     ""
   )
+)
+
+(defun dsh-deg (r)
+  ;; DXF group 50 is stored in RADIANS for TEXT/MTEXT (AutoLISP entget returns
+  ;; radians); the host-side checks work in degrees, so convert here the same way
+  ;; dump.lsp's dsh-deg does (radians -> degrees). The FORMAT differs on purpose:
+  ;; review's real-valued columns go through dsh-rnum (up to 9 decimals), dump
+  ;; uses 2 fixed decimals; do not compare raw strings across the two dumps.
+  ;; (dump.lsp defines its own dsh-deg; each dump/review runs as its own LISP
+  ;; program, so the two definitions never share a load.)
+  (if (numberp r) (dsh-rnum (* r (/ 180.0 pi))) "")
 )
 
 (defun dsh-text (s)
@@ -163,8 +180,9 @@
 )
 
 ;; Appends one row per attribute value owned by an INSERT. The row keeps the same
-;; 19 columns as a primary entity so the worker can map it by position; it is
-;; written after every primary row and the worker keeps it out of the entity
+;; 20 columns as a primary entity so the worker can map it by position (column 19
+;; rotation stays empty: attribute rows never take part in the overlap check); it
+;; is written after every primary row and the worker keeps it out of the entity
 ;; list/count (only text search and the attribute summary read it).
 (defun dsh-write-attr-rows (en / ed at ad p)
   (setq ed (entget en))
@@ -189,7 +207,7 @@
                       (dsh-rnum (cdr (assoc 40 ad))) (chr 9)
                       "" (chr 9) "" (chr 9)
                       (dsh-text (cdr (assoc 2 ad))) (chr 9)
-                      "" (chr 9) "" (chr 9) "")
+                      "" (chr 9) "" (chr 9) "" (chr 9) "")
               *dsh-f*)
           )
         )
@@ -224,6 +242,7 @@
         (setq *dsh-x1* "" *dsh-y1* "" *dsh-x2* "" *dsh-y2* "" *dsh-rad* "")
         (setq *dsh-txt* "" *dsh-hgt* "" *dsh-cls* "" *dsh-pts* "")
         (setq *dsh-blk* "" *dsh-aem* "" *dsh-att* "" *dsh-mes* "")
+        (setq *dsh-rot* "")
         (cond
           ((= *dsh-typ* "LINE")
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
@@ -281,11 +300,13 @@
           ((= *dsh-typ* "TEXT")
            (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
            (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
+           (setq *dsh-rot* (dsh-deg (cdr (assoc 50 *dsh-ed*))))
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
           ((= *dsh-typ* "MTEXT")
            (setq *dsh-txt* (dsh-mtext *dsh-ed*))
            (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
+           (setq *dsh-rot* (dsh-deg (cdr (assoc 50 *dsh-ed*))))
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
           ((= *dsh-typ* "INSERT")
@@ -306,7 +327,8 @@
                   *dsh-x1* (chr 9) *dsh-y1* (chr 9) *dsh-x2* (chr 9) *dsh-y2* (chr 9)
                   *dsh-rad* (chr 9) *dsh-txt* (chr 9) *dsh-hgt* (chr 9)
                   *dsh-cls* (chr 9) *dsh-pts* (chr 9) *dsh-blk* (chr 9)
-                  *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes*)
+                  *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes* (chr 9)
+                  *dsh-rot*)
           *dsh-f*)
       )
     )

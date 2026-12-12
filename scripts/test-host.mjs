@@ -67,6 +67,77 @@ check('maps DAEMON_UNAVAILABLE to BRIDGE_UNAVAILABLE', __test.classifyCadError(d
 check('falls back to CAD_ERROR', __test.classifyCadError(new Error('something odd')).code, 'CAD_ERROR')
 check('handles non-Error values', __test.classifyCadError('no active document').code, 'NO_ACTIVE_DOC')
 
+// ------------------------------------------------ B4 drawing routing (host)
+// B4.3: a missing/ambiguous `drawing` gets its own error code, keeps the worker's
+// open-drawing list, and points at the recovery tool.
+const drawingNotFound = __test.classifyCadError(new Error(
+  "no open drawing matches 'x.dwg'. Open drawings: a.dwg, b.dwg. Open the file first with cad_file action=open.",
+))
+check('B4.3: classifies "no open drawing matches"', drawingNotFound.code, 'DRAWING_NOT_FOUND')
+check('B4.3: keeps the open drawings in the message', /Open drawings: a\.dwg, b\.dwg/.test(drawingNotFound.message), true)
+const drawingSeveral = __test.classifyCadError(new Error(
+  "several open drawings match 'x.dwg': C:\\a\\x.dwg; C:\\b\\x.dwg. Pass the full path to choose one.",
+))
+check('B4.3: classifies "several open drawings match"', drawingSeveral.code, 'DRAWING_NOT_FOUND')
+checkTrue('B4.3: the ambiguous case mentions the full-path fix', /完整路径/.test(drawingSeveral.message))
+checkTrue('B4.3: the error points at cad_file action=list', /cad_file action=list/.test(drawingSeveral.message))
+// The order in CAD_ERROR_CODES matters: this message also triggers FILE_NOT_FOUND,
+// but the drawing-specific code must win.
+const drawingBeatsFile = __test.classifyCadError(new Error("file not found: C:\\x.dwg; no open drawing matches 'missing.dwg'."))
+check('B4.3: the not-found code wins over FILE_NOT_FOUND', drawingBeatsFile.code, 'DRAWING_NOT_FOUND')
+// A routed no-match names `cad_file action=open` in the worker text; the host hint
+// keys on `cad_file action=list`, so it is still appended there.
+const drawingRouteHint = __test.classifyCadError(new Error(
+  "no open drawing matches 'missing.dwg'. Open drawings: a.dwg. Open the file first with cad_file action=open.",
+))
+checkTrue('B4.3: the routed no-match still gets the host hint', /cad_file action=list/.test(drawingRouteHint.message))
+// The worker's routed "AutoCAD did not answer" wording crosses the process
+// boundary; pin the exact string → AUTOCAD_BUSY handshake (review follow-up #4).
+const workerRouteBusy = __test.classifyCadError(new Error(
+  "AutoCAD is not accepting automation calls right now (the open-drawing list could not be read), so drawing 'B.dwg' could not be resolved. Nothing was changed; retry when AutoCAD is idle, or call cad_connect {recover:true} if it looks stuck.",
+))
+check('B4.3: the worker route-busy wording maps to AUTOCAD_BUSY', workerRouteBusy.code, 'AUTOCAD_BUSY')
+checkTrue('B4.3: the route-busy wording never reads as a missing drawing',
+  !/no open drawing matches|DRAWING_NOT_FOUND/.test(workerRouteBusy.message))
+
+// B4.2: the tool boundary backfills the worker's routing facts without inventing any.
+const routingFilled = __test.applyRoutingFacts({ ok: true }, { routedTo: 'B.dwg', activeDrawing: 'A.dwg' })
+check('B4.2: fills routedTo from the worker reply', routingFilled.routedTo, 'B.dwg')
+check('B4.2: fills activeDrawing from the worker reply', routingFilled.activeDrawing, 'A.dwg')
+const routingOwn = __test.applyRoutingFacts({ ok: true, routedTo: 'own.dwg' }, { routedTo: 'ctx.dwg', activeDrawing: 'A.dwg' })
+check('B4.2: a tool-reported routedTo wins', routingOwn.routedTo, 'own.dwg')
+check('B4.2: activeDrawing is filled next to an own routedTo', routingOwn.activeDrawing, 'A.dwg')
+const routingEmpty = __test.applyRoutingFacts({ ok: true }, { routedTo: '', activeDrawing: '' })
+check('B4.2: missing facts are not fabricated',
+  Object.hasOwn(routingEmpty, 'routedTo') || Object.hasOwn(routingEmpty, 'activeDrawing'), false)
+check('B4.2: a string result is left alone', __test.applyRoutingFacts('plain', { routedTo: 'B.dwg' }), 'plain')
+check('B4.2: an array result is left alone', Array.isArray(__test.applyRoutingFacts([1], { routedTo: 'B.dwg' })), true)
+check('B4.2: a null result is left alone', __test.applyRoutingFacts(null, { routedTo: 'B.dwg' }), null)
+const routingContext = { routedTo: '', activeDrawing: '' }
+__test.runWithRoutingContext(routingContext, () => __test.rememberRoutingFacts({ routedTo: 'B.dwg', activeDrawing: '' }))
+check('B4.2: remember records routedTo inside the tool context', routingContext.routedTo, 'B.dwg')
+__test.runWithRoutingContext(routingContext, () => __test.rememberRoutingFacts({ routedTo: '', activeDrawing: 'A.dwg' }))
+check('B4.2: remember records activeDrawing and ignores empty values', `${routingContext.routedTo}|${routingContext.activeDrawing}`, 'B.dwg|A.dwg')
+check('B4.2: remember outside a tool context is a harmless no-op', (() => {
+  __test.rememberRoutingFacts({ routedTo: 'stray.dwg' })
+  return true
+})(), true)
+// B4: a wrong-typed drawing must be an argument error, not a silent fallback to
+// the active drawing (the op would otherwise run on the wrong sheet).
+let nonStringDrawing = ''
+try { await __test.runTool(__test.findTool('cad_clean'), { drawing: 123 }, {}) } catch (error) { nonStringDrawing = String(error?.message ?? error) }
+checkTrue('B4: a non-string drawing is rejected', /drawing 必须是已打开图纸名/.test(nonStringDrawing))
+checkTrue('B4: the rejection uses the argument error code', /\[INVALID_ARGUMENT\]/.test(nonStringDrawing))
+// B4.2: a cache hit re-uses rows/pixels but must not replay the routing facts of
+// the call that filled the cache (the active drawing may have changed since).
+const cachedPayload = { ok: true, total: 3, routedTo: 'old.dwg', activeDrawing: 'old-active.dwg' }
+const cacheHitPayload = __test.withoutRoutingFacts(cachedPayload)
+check('B4.2: cache hits do not replay routedTo', Object.hasOwn(cacheHitPayload, 'routedTo'), false)
+check('B4.2: cache hits do not replay activeDrawing', Object.hasOwn(cacheHitPayload, 'activeDrawing'), false)
+check('B4.2: cache hits keep the rest of the payload', cacheHitPayload.total, 3)
+check('B4.2: stripping does not mutate the cached value', `${cachedPayload.routedTo}|${cachedPayload.activeDrawing}`, 'old.dwg|old-active.dwg')
+check('B4.2: stripping leaves non-objects alone', __test.withoutRoutingFacts('plain'), 'plain')
+
 // --------------------------------------------------------------- runTool
 const okTool = { name: 'cad_fake_ok', execute: async (args, exec) => ({ ok: true, args, sameExec: exec }) }
 const exec = { agent: { session: 's1' } }
@@ -242,6 +313,113 @@ check('read-only: CRLF chain with ERASE', __test.commandsAreReadOnly(['_.REDRAW\
 check('read-only: LF chain with ERASE', __test.commandsAreReadOnly(['_.REDRAW\n_.ERASE']), false)
 check('read-only: two commands in one line', __test.commandsAreReadOnly(['_.REDRAW ERASE']), false)
 check('read-only: conservative on split args', __test.commandsAreReadOnly(['_.ZOOM\r_E']), false)
+
+// ---------------------------------------------- v0.45.1 B1: command safety
+// cad_command must refuse prompt/dialog commands on the HOST, before any DWG
+// backup exists (the worker keeps the same list as defense in depth). The matrix
+// mirrors the worker: spelling prefixes, '-NAME' forms, aliases, multi-element
+// arrays and embedded command words are all covered.
+const b1Denied = [
+  ['bare PLOT', ['PLOT'], /export_pdf/],
+  ['bare -PLOT', ['-PLOT'], /export_pdf/],
+  ['-PLOT with arguments', ['_.-PLOT _Y'], /export_pdf/],
+  ['-PLOT with a full argument list', ['_.-PLOT _Y _C 0 0'], /export_pdf/],
+  ['bare HATCH', ['HATCH'], /cad_hatch/],
+  ['-HATCH', ['-HATCH'], /cad_hatch/],
+  ['one-letter HATCH alias', ['H'], /cad_hatch/],
+  ['OPEN', ['_.OPEN'], /cad_file \{action:"open"\}/],
+  ['-SAVEAS', ['_.-SAVEAS x.dwg'], /save_as/],
+  ['RECOVER', ['_.RECOVER'], /cad_connect/],
+  ['XATTACH', ['-XATTACH x.dwg'], /cad_xref/],
+  ['REDRAW then ERASE', ['_.REDRAW', '_ERASE'], /cad_lisp \/ cad_draw/],
+  ['split ZOOM sequence', ['_.ZOOM', '_E'], /cad_lisp/],
+  ['second command word on one line', ['_.REDRAW ERASE'], /只能发一条完整命令/],
+  ['trailing PLOT after a valid first token', ['_.REDRAW PLOT'], /只能发一条完整命令/],
+  ['dialog command without the - form', ['_.LAYER'], /对话框/],
+]
+for (const [label, commands, pattern] of b1Denied) {
+  checkThrows(`B1 拒绝：${label}`, () => __test.assertCommandsSafe(commands), pattern)
+}
+const b1Allowed = [
+  ['complete ZOOM', ['_.ZOOM _E']],
+  ['REDRAW', ['_.REDRAW']],
+  ['-LAYER argument sequence', ['-LAYER _M 0 _C 1 0 ""']],
+  ['-DIMSTYLE argument sequence', ['-DIMSTYLE _S GB']],
+  ['CRLF chain of complete commands', ['_.REDRAW\r_ERASE _ALL']],
+  ['empty command array', []],
+]
+for (const [label, commands] of b1Allowed) {
+  check(`B1 放行：${label}`, (() => {
+    try { __test.assertCommandsSafe(commands); return 'allowed' } catch (error) { return `denied: ${error?.message}` }
+  })(), 'allowed')
+}
+{
+  let b1Code = ''
+  try { __test.assertCommandsSafe(['_.-PLOT _Y']) } catch (error) { b1Code = error?.code }
+  check('B1 拒绝的错误码是 INVALID_ARGUMENT', b1Code, 'INVALID_ARGUMENT')
+}
+
+// ---------------------------------------------- v0.45.1 B2: abort / recover
+// B2.4: AUTOCAD_BUSY must only match real busy/dialog/prompt evidence. The old
+// pattern also ate "the worker did not return a parseable result", so an ordinary
+// bridge failure was sent into the Esc/retry path (and could press Esc into a
+// perfectly healthy session).
+for (const [label, message] of [
+  ['RPC_E_CALL_REJECTED', 'AutoCAD kept rejecting the call for 5000 ms (0x80010001). It is probably showing a dialog or still busy.',
+  ],
+  ['CMDACTIVE busy', 'AutoCAD is busy with an active command (CMDACTIVE=1). Call cad_connect with recover=true, then retry.'],
+  ['prompt', "AutoCAD is not accepting automation calls right now (it is probably sitting at a command prompt or showing a dialog)."],
+  ['dialog', 'It is probably showing a dialog or still busy: close the dialog and retry.'],
+]) {
+  check(`B2.4：仍映射 AUTOCAD_BUSY（${label}）`, __test.classifyCadError(new Error(message)).code, 'AUTOCAD_BUSY')
+}
+check('B2.4：「没有返回」不再映射 AUTOCAD_BUSY',
+  __test.classifyCadError(new Error('AutoCAD did not return a result')).code, 'CAD_ERROR')
+check('B2.4：worker 没有返回可解析结果映射 CAD_ERROR',
+  __test.classifyCadError(new Error('AutoCAD 桥接脚本没有返回可解析的结果（foo）')).code, 'CAD_ERROR')
+check('B2.4：宿主看门狗超时仍是 TIMEOUT',
+  __test.classifyCadError(Object.assign(new Error(__test.daemonTimeoutMessage('query', {}, 5000)), { code: 'TIMEOUT' })).code, 'TIMEOUT')
+check('B2.4：解析失败不再带 Esc 重试建议',
+  /cad_connect/.test(String(__test.classifyCadError(new Error('AutoCAD did not return a result')).message)), false)
+
+// B2.3: one abort after a killed worker, bounded by what is left of the Host tool
+// timeout (not of the 10 s smaller worker budget: for fixed-timeout ops the
+// watchdog fires exactly when that budget is spent).
+const abortBudgetNow = Date.now()
+check('B2.3：剩余超时充足时允许自动 abort', __test.autoAbortDecision('query', abortBudgetNow).allowed, true)
+check('B2.3：自动 abort 的上限不超过 20 秒', __test.autoAbortDecision('query', abortBudgetNow).limitMs, 20000)
+check('B2.3：宿主超时耗尽时跳过（cad_status 超时 60 秒）',
+  __test.autoAbortDecision('status', abortBudgetNow - 55 * 1000, abortBudgetNow).allowed, false)
+check('B2.3：剩余时间不足阈值时跳过',
+  __test.autoAbortDecision('status', abortBudgetNow - 53 * 1000, abortBudgetNow).allowed, false)
+check('B2.3：看门狗刚触发时（固定超时 op）仍允许一次 abort（cad_draw 超时 180 秒、看门狗 170 秒）',
+  __test.autoAbortDecision('draw', abortBudgetNow - 170 * 1000, abortBudgetNow).allowed, true)
+check('B2.3：abort 自身触发的看门狗不再套 abort',
+  __test.autoAbortDecision('abort', abortBudgetNow).allowed, false)
+check('B2.3：跳过时给出剩余时间', Number.isFinite(__test.autoAbortDecision('status', abortBudgetNow - 55 * 1000, abortBudgetNow).remainingMs), true)
+check('B2.3：无对应工具的 op 不设预算上限',
+  __test.autoAbortDecision('no_such_op', abortBudgetNow - 3600 * 1000, abortBudgetNow).allowed, true)
+
+// B2.2: the Chinese verdict must distinguish every truth. The rule is "ok needs
+// positive evidence": no baseline (documentDirty null) is never reported as ok.
+const verdictCases = [
+  ['已解卡且计数一致', { recovered: true, documentDirty: false, countsCompared: true, baselineSource: 'pre-op', after: { model: 2, paper: 0, namedObjects: 14 }, attempts: [] }, 'ok', /已解卡/],
+  ['本来空闲且没有待恢复的写调用', { recovered: true, documentDirty: false, countsCompared: false, baselineSource: 'none', documentVisible: true, attempts: [] }, 'ok', /没有中断的写操作/],
+  ['只完成了连接（attach-only）', { recovered: true, documentDirty: null, countsCompared: false, attachOnly: true, attempts: [] }, 'ok', /只完成了连接/],
+  ['已解卡但无法证明', { recovered: true, documentDirty: null, documentVisible: true, baselineSource: 'none', countsCompared: false, attempts: [] }, 'warn', /无法证明/],
+  ['没看到图纸（可能仍挂起）', { recovered: false, documentDirty: null, documentVisible: false, noDocumentObserved: true, attempts: [] }, 'warn', /无法确认/],
+  ['计数变了', { recovered: false, documentDirty: true, baselineSource: 'pre-op', delta: { model: 1, paper: 0, namedObjects: 0 }, attempts: [] }, 'warn', /计数变了/],
+  ['仍忙', { recovered: false, cmdActive: 1, attempts: [{ cmdactive: 1, lastPrompt: '命令: ' }] }, 'warn', /仍未解卡/],
+  ['读不到状态', { recovered: false, cmdActive: null, attempts: [] }, 'warn', /无法确认/],
+  ['矛盾载荷（recovered+dirty）', { recovered: true, documentDirty: true, delta: { model: 1, paper: 0, namedObjects: 0 } }, 'warn', /有变化/],
+]
+for (const [label, payload, level, pattern] of verdictCases) {
+  const verdict = __test.describeRecoveryVerdict(payload)
+  check(`B2.2：recover 文案（${label}）level`, verdict?.level, level)
+  check(`B2.2：recover 文案（${label}）内容`, pattern.test(String(verdict?.text ?? '')), true)
+}
+check('B2.2：没有 recovered 字段时不给文案', __test.describeRecoveryVerdict({ connected: true }), null)
+
 
 // cad_preview may only write PNG data back to the caller path.
 check('preview target appends png', __test.normalizePreviewTarget('装配图.dwg'), '装配图.dwg.png')
@@ -5778,6 +5956,296 @@ try {
     restorePreviewEnv()
     try { rmSync(a3Dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* best effort */ }
   }
+}
+
+// ============================================== v0.45.1 B3 backup policy (host)
+// B3.1 turned the ad-hoc backup conditions into one table; these are pure host
+// assertions (no AutoCAD, no PowerShell worker).
+{
+  const policyTools = __test.backupPolicyTools()
+  const catalogTools = __test.toolList().map(tool => tool.name)
+  check('B3.1: the backup policy has one entry per tool', policyTools.length, catalogTools.length)
+  check('B3.1: the policy covers exactly the catalog tools',
+    [...policyTools].sort().join(','), [...catalogTools].sort().join(','))
+
+  // [tool, args, readOnly, expected, label]
+  const backupCases = [
+    ['cad_draw', {}, false, true, 'draw always backs up'],
+    ['cad_edit', {}, false, true, 'edit always backs up'],
+    ['cad_hatch', {}, false, true, 'hatch always backs up'],
+    ['cad_symbol', { type: 'datum' }, false, true, 'symbol always backs up'],
+    ['cad_part', { type: 'gear' }, false, true, 'part always backs up'],
+    ['cad_frame', { paper: 'A3' }, false, true, 'frame always backs up'],
+    ['cad_lisp', { code: '(princ 1)' }, false, true, 'B3.2: cad_lisp backs up by default'],
+    ['cad_lisp', { code: '(princ 1)', noBackup: true }, false, false, 'B3.2: cad_lisp noBackup opts out'],
+    ['cad_draw', { noBackup: true }, false, false, 'B3.1: explicit noBackup wins over the table'],
+    ['cad_command', {}, false, true, 'a write command backs up'],
+    ['cad_command', {}, true, false, 'a read-only command skips the backup'],
+    ['cad_command', { noBackup: true }, false, false, 'a noBackup command skips the backup'],
+    ['cad_layer', { action: 'list' }, false, false, 'layer list is read-only'],
+    ['cad_layer', { action: 'move', to: 'OUTLINE' }, false, true, 'layer move backs up'],
+    ['cad_layer', { action: 'move', to: 'OUTLINE', dryRun: true }, false, false, 'layer move dry run does not back up'],
+    ['cad_layer', { action: 'update' }, false, true, 'layer update backs up'],
+    ['cad_dim', { action: 'list' }, false, false, 'dim list is read-only'],
+    ['cad_dim', { action: 'text' }, false, true, 'dim text backs up'],
+    ['cad_xref', { action: 'list' }, false, false, 'xref list is read-only'],
+    ['cad_xref', { action: 'bind' }, false, true, 'xref bind backs up'],
+    ['cad_transaction', { action: 'begin' }, false, true, 'transaction begin backs up'],
+    ['cad_transaction', { action: 'commit' }, false, false, 'transaction commit does not'],
+    ['cad_fonts', { fix: false }, false, false, 'fonts check is read-only'],
+    ['cad_fonts', { fix: true }, false, true, 'fonts fix backs up'],
+    ['cad_clean', { dryRun: true }, false, false, 'clean dry run does not back up'],
+    ['cad_clean', {}, false, true, 'clean backs up'],
+    ['cad_rename', { target: 'layers', dryRun: true }, false, false, 'rename dry run does not back up'],
+    ['cad_rename', { target: 'layers', dryRun: false }, false, true, 'a real rename backs up'],
+    ['cad_rename', { scope: 'files', dryRun: false }, false, false, 'file rename never backs up'],
+    ['cad_text', { dryRun: true }, false, false, 'text dry run does not back up'],
+    ['cad_text', { dryRun: false }, false, true, 'a real text edit backs up'],
+    ['cad_batch_attr', { dryRun: true }, false, false, 'batch attr dry run does not back up'],
+    ['cad_batch_attr', { dryRun: false }, false, true, 'a real batch attr write backs up'],
+    ['cad_bom', { action: 'extract' }, false, false, 'bom extract only writes a CSV/XLSX'],
+    ['cad_bom', { action: 'writeback', dryRun: true }, false, false, 'bom writeback dry run does not back up'],
+    ['cad_bom', { action: 'writeback', dryRun: false }, false, true, 'bom writeback backs up'],
+    ['cad_bom', { action: 'write-table', dryRun: false }, false, true, 'bom write-table backs up'],
+    // B3.4: memory-only operations are exempt from the disk backup.
+    ['cad_plot_style', { action: 'list' }, false, false, 'plot_style list is read-only'],
+    ['cad_plot_style', { action: 'check' }, false, false, 'plot_style check does not back up'],
+    ['cad_plot_style', { action: 'apply', save: false }, false, false, 'B3.4: save:false apply skips the backup'],
+    ['cad_plot_style', { action: 'apply', save: true }, false, true, 'a saved plot_style apply backs up'],
+    ['cad_plot_style', { action: 'apply', save: true, dryRun: true }, false, false, 'a plot_style dry run does not back up'],
+    ['cad_standard', { action: 'check' }, false, false, 'standard check does not back up'],
+    ['cad_standard', { action: 'apply', save: false }, false, false, 'B3.4: standard save:false skips the backup'],
+    ['cad_standard', { action: 'apply' }, false, true, 'standard apply (save default) backs up'],
+    // B3.3: save overwrites the previous on-disk version.
+    ['cad_file', { action: 'save' }, false, true, 'B3.3: cad_file save backs up'],
+    ['cad_file', { action: 'save_as' }, false, false, 'save_as writes a new file and does not back up'],
+    ['cad_file', { action: 'export_pdf' }, false, false, 'export_pdf does not back up'],
+    ['cad_file', { action: 'clear' }, false, true, 'file clear backs up'],
+    ['cad_file', { action: 'close', discard: true }, false, true, 'close discard backs up'],
+    ['cad_file', { action: 'close' }, false, false, 'a plain close does not back up'],
+    ['cad_query', {}, false, false, 'query is read-only'],
+    ['cad_preview', {}, false, false, 'preview is read-only'],
+    ['cad_inspect', {}, false, false, 'inspect is read-only'],
+    ['cad_title', {}, false, false, 'title scan is read-only'],
+    ['cad_snapshot', { action: 'capture' }, false, false, 'snapshot capture is its own snapshot'],
+    ['cad_undo', {}, false, false, 'undo is a recovery action'],
+  ]
+  for (const [tool, args, readOnly, expected, label] of backupCases) {
+    check(`B3.1: ${label}`, __test.shouldBackup(tool, args, readOnly), expected)
+  }
+
+  const lispTool = __test.findTool('cad_lisp')
+  check('B3.2: cad_lisp exposes the noBackup parameter', lispTool.parameters.noBackup?.type, 'boolean')
+  check('B3.2: cad_lisp.noBackup is optional', Boolean(lispTool.parameters.noBackup?.required), false)
+  const snapshotToolB3 = __test.findTool('cad_snapshot')
+  check('B3.5: cad_snapshot exposes force', snapshotToolB3.parameters.force?.type, 'boolean')
+  check('B3.5: cad_snapshot exposes includeManual', snapshotToolB3.parameters.includeManual?.type, 'boolean')
+  check('B3.5: force/includeManual stay optional',
+    Boolean(snapshotToolB3.parameters.force?.required) || Boolean(snapshotToolB3.parameters.includeManual?.required), false)
+
+  // B3.3: the save result's restore-point wording must match the worker's reason.
+  const saveHints = [
+    ['backup', { backup: 'C:\\b\\图-1-file.dwg', backupDirty: false }, /保存前已备份磁盘上的上一版.*没有未保存修改/],
+    ['backup dirty', { backup: 'C:\\b\\图-1-file.dwg', backupDirty: true }, /回滚会丢掉这些修改/],
+    ['dedup', { backup: null, backupSkipped: 'dedup', backupExisting: 'C:\\b\\图-1-lisp.dwg' }, /已有快照.*图-1-lisp\.dwg.*回滚可用这份/],
+    ['dedup without path', { backup: null, backupSkipped: 'dedup' }, /已有快照.*cad_snapshot list/],
+    ['never saved', { backup: null, backupSkipped: 'never-saved' }, /从未保存过.*写入了新文件/],
+    ['disabled', { backup: null, backupSkipped: 'disabled' }, /DSH_AUTO_CAD_NO_BACKUP=1.*没有恢复点/],
+    ['not dwg', { backup: null, backupSkipped: 'not-dwg' }, /不是 \.dwg.*没有 DWG 恢复点/],
+    ['old worker', { backup: null }, /旧 worker 未报告原因/],
+  ]
+  for (const [label, value, pattern] of saveHints) {
+    check(`B3.3: save hint (${label})`, pattern.test(__test.cadFileSaveBackupHint(value)), true)
+  }
+  check('B3.3: a clean save never claims unsaved edits would be lost',
+    /未保存修改，回滚会丢掉这些修改/.test(__test.cadFileSaveBackupHint({ backup: 'x-file.dwg', backupDirty: false })), false)
+  check('B3.3: a null value falls back to the generic hint',
+    /旧 worker 未报告原因/.test(__test.cadFileSaveBackupHint(null)), true)
+
+  // B3.5: the new <dwg>-<stamp>-<op>.dwg names must still yield a drawing name
+  // when the sidecar is missing (legacy <dwg>-<stamp>.dwg names keep working).
+  const b3SnapshotDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-cad-b3-snapshot-'))
+  try {
+    const b3Files = {
+      legacy: '装配图-20261212-101010.dwg',
+      segmented: '装配图-20261212-101010-lisp.dwg',
+      deduped: '装配图-20261212-101010-lisp-2.dwg',
+      hyphenated: '装配图-20261212-101010-restore-before.dwg',
+      chinese: '装配图-20261212-101010-改装配图前.dwg',
+      labelled: '带元数据-20261212-101010-manual.dwg',
+    }
+    for (const name of Object.values(b3Files)) writeFileSync(path.join(b3SnapshotDir, name), 'x', 'ascii')
+    writeFileSync(path.join(b3SnapshotDir, '带元数据-20261212-101010-manual.json'), JSON.stringify({
+      drawing: '原名.dwg', source: 'C:\\图纸\\原名.dwg', label: 'manual', savedAt: '2026-12-12T10:10:10',
+    }), 'utf8')
+    check('B3.5: a legacy name still yields the drawing name',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.legacy)).drawing, '装配图')
+    check('B3.5: the op segment is stripped from the fallback name',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.segmented)).drawing, '装配图')
+    check('B3.5: the de-dupe suffix is stripped too',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.deduped)).drawing, '装配图')
+    check('B3.5: a hyphenated op label (restore-before) is stripped',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.hyphenated)).drawing, '装配图')
+    check('B3.5: a Chinese free-form label is stripped',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.chinese)).drawing, '装配图')
+    check('B3.5: the sidecar drawing name wins over the file name',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.labelled)).drawing, '原名.dwg')
+    check('B3.5: the manual label survives listing',
+      __test.readSnapshotRecord(path.join(b3SnapshotDir, b3Files.labelled)).label, 'manual')
+  } finally {
+    try { rmSync(b3SnapshotDir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // B3.5: prune protects hand-made snapshots by default; includeManual:true is
+  // the documented opt-in to淘汰 them as well.
+  const b3PruneWs = tempWorkspace('dsh-cad-b3-prune-')
+  try {
+    const b3PruneTask = __test.ensureTask(b3PruneWs, 'B3任务')
+    const b3BackupDir = path.join(b3PruneTask.testDir, '备份')
+    mkdirSync(b3BackupDir, { recursive: true })
+    const pruneSnapshots = [
+      ['图-20261212-090000-manual.dwg', { drawing: '图.dwg', source: 'C:\\图纸\\图.dwg', label: 'manual', savedAt: '2026-12-12T09:00:00', sourceSize: 1, sourceMtimeUtc: '1' }],
+      ['图-20261212-090100-manual.dwg', { drawing: '图.dwg', source: 'C:\\图纸\\图.dwg', label: 'manual', savedAt: '2026-12-12T09:01:00', sourceSize: 2, sourceMtimeUtc: '2' }],
+      ['图-20261212-090200-edit.dwg', { drawing: '图.dwg', source: 'C:\\图纸\\图.dwg', label: 'edit', savedAt: '2026-12-12T09:02:00', sourceSize: 3, sourceMtimeUtc: '3' }],
+    ]
+    for (const [name, meta] of pruneSnapshots) {
+      writeFileSync(path.join(b3BackupDir, name), 'dwg', 'ascii')
+      writeFileSync(path.join(b3BackupDir, name.replace(/\.dwg$/, '.json')), JSON.stringify(meta), 'utf8')
+    }
+    const pruneExec = { workspaceDir: b3PruneWs }
+    const defaultPrune = await snapshotToolB3.execute({ action: 'prune', keep: 0, dryRun: true }, pruneExec)
+    check('B3.5: prune reports the protected manual snapshots', defaultPrune.keptManual, 2)
+    check('B3.5: prune never removes manual snapshots by default', defaultPrune.wouldRemove.length, 1)
+    check('B3.5: the one removable snapshot is the automatic one', defaultPrune.wouldRemove[0]?.label, 'edit')
+    check('B3.5: includeManual defaults to false', defaultPrune.includeManual, false)
+    const optInPrune = await snapshotToolB3.execute({ action: 'prune', keep: 0, dryRun: true, includeManual: true }, pruneExec)
+    check('B3.5: includeManual:true lets prune remove every snapshot', optInPrune.wouldRemove.length, 3)
+    check('B3.5: includeManual does not change total', optInPrune.total, 3)
+  } finally {
+    try { rmSync(b3PruneWs, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ============================================== v0.45.1 B6 inspect overlap
+// Four acceptance fixtures from the task list (B6FRAME/B6HIT/B6ROT/B6LAYER) plus
+// the 0.3 mm boundary case this batch added (B6GRAZE), all host-side (no AutoCAD):
+//   B6FRAME  a clean GB frame / title block must stop reporting text-line-overlap
+//            (its table lines live on FRAME, its labels are estimated boxes that
+//            merely touch those lines);
+//   B6HIT    a line really crossing a text (penetration > 0.3 mm) keeps reporting;
+//   B6GRAZE  a leader ending 0.2 mm inside the estimated box must not report;
+//   B6ROT    rotated text is skipped and counted instead of guessed;
+//   B6LAYER  DEFPOINTS / off / frozen layers are ignored, locked layers are not.
+{
+  const b6Layers = [
+    { name: '0', color: 7, flags: 0 },
+    { name: 'TEXT', color: 7, flags: 0 },
+    { name: 'OUTLINE', color: 7, flags: 0 },
+    { name: 'FRAME', color: 7, flags: 0 },
+    { name: 'DEFPOINTS', color: 7, flags: 0 },
+    { name: 'B6OFF', color: 7, flags: 0 },
+    { name: 'B6FROZEN', color: 7, flags: 0 },
+  ]
+  const b6Text = (handle, x, y, height, text, extra = {}) => ({
+    handle, type: 'TEXT', layer: 'TEXT', x1: x, y1: y, height, text, ...extra,
+  })
+  const b6Line = (handle, x1, y1, x2, y2, layer = 'OUTLINE') => ({ handle, type: 'LINE', layer, x1, y1, x2, y2 })
+  // Return the text-line-overlap issue of a tiny review dump (null when absent).
+  const b6Issue = (raw = {}, args = {}) => {
+    const analysis = __test.analyzeDrawing({
+      layout: 'Model',
+      layers: raw.layers ?? b6Layers,
+      entities: raw.entities ?? [],
+    }, { ...args })
+    return analysis.issues.find(issue => issue.code === 'text-line-overlap') ?? null
+  }
+  const b6BoxText = () => b6Text('T1', 20, 20, 5, 'AB') // estimated box x 20..26, y 19..24
+  const b6Crossing = (handle = 'L1', layer = 'OUTLINE') => b6Line(handle, 10, 21.5, 30, 21.5, layer)
+
+  // --- B6HIT: a real crossing keeps its warning, with the low-confidence contract.
+  const b6Hit = b6Issue({ entities: [b6BoxText(), b6Crossing()] })
+  check('B6 HIT: a real crossing is still reported', b6Hit?.count, 1)
+  check('B6 HIT: the issue keeps warning level', b6Hit?.level, 'warning')
+  check('B6 HIT: the issue is marked low confidence', b6Hit?.confidence, 'low')
+  checkTrue('B6 HIT: the message now says 疑似压线', /疑似压线/.test(String(b6Hit?.message ?? '')))
+  check('B6 HIT: the hit names the text and the line', `${b6Hit?.samples?.[0]}|${b6Hit?.lines?.[0]}`, 'T1|L1')
+  check('B6 HIT: skippedRotated is 0 for unrotated text', b6Hit?.skippedRotated, 0)
+  checkTrue('B6 HIT: the note documents the 0.3 mm threshold and the layer exclusion',
+    /0\.3 mm/.test(String(b6Hit?.note ?? ''))
+    && /FRAME\/DEFPOINTS/.test(String(b6Hit?.note ?? ''))
+    && /关闭或冻结/.test(String(b6Hit?.note ?? '')))
+  // A segment that ENDS 2 mm inside the box runs a 2 mm chord: still a hit.
+  check('B6 HIT: a line ending deep inside the box is reported',
+    b6Issue({ entities: [b6BoxText(), b6Line('L1', 10, 21.5, 22, 21.5)] })?.count, 1)
+
+  // --- B6GRAZE: penetration <= 0.3 mm is "grazing", not 压线.
+  check('B6 GRAZE: a 0.2 mm graze is not reported',
+    b6Issue({ entities: [b6BoxText(), b6Line('L1', 10, 21.5, 20.2, 21.5)] }), null)
+  check('B6 GRAZE: exactly 0.3 mm still counts as grazing',
+    b6Issue({ entities: [b6BoxText(), b6Line('L1', 10, 21.5, 20.3, 21.5)] }), null)
+  check('B6 GRAZE: 0.31 mm penetration is reported',
+    b6Issue({ entities: [b6BoxText(), b6Line('L1', 10, 21.5, 20.31, 21.5)] })?.count, 1)
+
+  // --- B6FRAME: structural lines (frame/title block) never count.
+  check('B6 FRAME: FRAME-layer lines are ignored',
+    b6Issue({ entities: [b6BoxText(), b6Crossing('L1', 'FRAME')] }), null)
+  check('B6 FRAME: the layer filter is case-insensitive',
+    b6Issue({ entities: [b6BoxText(), b6Crossing('L1', 'frame')] }), null)
+
+  // --- B6LAYER: DEFPOINTS / off / frozen are invisible, locked stays visible.
+  check('B6 LAYER: DEFPOINTS-layer lines are ignored',
+    b6Issue({ entities: [b6BoxText(), b6Crossing('L1', 'DEFPOINTS')] }), null)
+  const b6OffLayers = b6Layers.map(layer => (layer.name === 'B6OFF' ? { ...layer, color: -7 } : layer))
+  check('B6 LAYER: lines on an off layer are ignored',
+    b6Issue({ layers: b6OffLayers, entities: [b6BoxText(), b6Crossing('L1', 'B6OFF')] }), null)
+  const b6FrozenLayers = b6Layers.map(layer => (layer.name === 'B6FROZEN' ? { ...layer, flags: 1 } : layer))
+  check('B6 LAYER: lines on a frozen layer are ignored',
+    b6Issue({ layers: b6FrozenLayers, entities: [b6BoxText(), b6Crossing('L1', 'B6FROZEN')] }), null)
+  const b6LockedLayers = b6Layers.map(layer => (layer.name === 'OUTLINE' ? { ...layer, flags: 4 } : layer))
+  check('B6 LAYER: locked layers still count (visible and printed)',
+    b6Issue({ layers: b6LockedLayers, entities: [b6BoxText(), b6Crossing()] })?.count, 1)
+  check('B6 LAYER: a layer missing from the layer table stays eligible',
+    b6Issue({ entities: [b6BoxText(), b6Crossing('L1', 'NOT-IN-TABLE')] })?.count, 1)
+
+  // --- B6ROT: rotation cannot be estimated, so it is skipped and counted.
+  const b6RotatedText = () => b6Text('R1', 20, 20, 5, 'AB', { rotation: 90 })
+  check('B6 ROT: rotated text alone is skipped, never guessed',
+    b6Issue({ entities: [b6RotatedText(), b6Crossing()] }), null)
+  const b6Mixed = b6Issue({
+    entities: [
+      b6RotatedText(),
+      b6Crossing('L1'),
+      b6Text('H1', 60, 20, 5, 'CD'),
+      b6Line('L2', 50, 21.5, 70, 21.5),
+    ],
+  })
+  check('B6 ROT: only the horizontal text is reported', b6Mixed?.count, 1)
+  check('B6 ROT: the rotated text is counted', b6Mixed?.skippedRotated, 1)
+  checkTrue('B6 ROT: the note names the skipped rotated text (rotation not supported)',
+    /跳过 1 个旋转文字（近似检测不支持旋转）/.test(String(b6Mixed?.note ?? '')))
+  check('B6 ROT: rotation inside the 0.01° tolerance is treated as horizontal',
+    b6Issue({ entities: [b6Text('T1', 20, 20, 5, 'AB', { rotation: 0.005 }), b6Crossing()] })?.count, 1)
+  // A dump from an older worker carries no rotation field: assume horizontal,
+  // exactly like the pre-B6 behaviour (the layer/penetration fixes still apply).
+  check('B6 ROT: a dump without a rotation field is treated as horizontal',
+    b6Issue({ entities: [b6Text('T1', 20, 20, 5, 'AB'), b6Crossing()] })?.count, 1)
+  // Review L3: the box scan stops after 800 estimated boxes, but the rotated-text
+  // COUNT must not stop there — 799 far texts fill the budget, then a rotated
+  // text (counted), a hitting text (box #800) and another rotated text AFTER the
+  // cap must all be reflected.
+  const b6CapEntities = []
+  for (let i = 0; i < 799; i += 1) b6CapEntities.push(b6Text(`FAR${i}`, 1000 + i * 20, 1000, 5, 'AB'))
+  b6CapEntities.push(b6Text('ROT-BEFORE', 20, 200, 5, 'AB', { rotation: 90 }))
+  b6CapEntities.push(b6Text('HIT-800', 20, 20, 5, 'AB'))
+  b6CapEntities.push(b6Text('ROT-AFTER', 500, 500, 5, 'AB', { rotation: 45 }))
+  b6CapEntities.push(b6Line('L1', 10, 21.5, 30, 21.5))
+  const b6Capped = b6Issue({ entities: b6CapEntities })
+  check('B6 ROT: the 800-box cap still reports the hit inside it', b6Capped?.count, 1)
+  check('B6 ROT: rotated text after the 800-box cap is still counted', b6Capped?.skippedRotated, 2)
+
+  // --- regression: the documented escape hatch still disables the check.
+  check('B6: overlapChecks:false still disables the whole overlap section',
+    b6Issue({ entities: [b6BoxText(), b6Crossing()] }, { overlapChecks: false }), null)
 }
 
 if (failures > 0) {

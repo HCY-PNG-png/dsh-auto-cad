@@ -131,6 +131,15 @@ The DSH plugin page includes a panel that turns frequent jobs into buttons:
 
 > Still recommended: **save first**, take a snapshot of important drawings, and review deliverables manually before shipping.
 
+## Recent release
+
+**v0.45.1 · Safety & state** (2026-12): the theme is "do not damage your drawings, and be honest when something may have changed".
+
+- **Dangerous commands are rejected up front, and recover no longer lies**: `cad_command` no longer sends interactive commands such as `-PLOT`, `-HATCH` or `-OPEN` (they used to hang AutoCAD at a prompt); it fails in milliseconds and points at the right tool (`cad_file export_pdf`, `cad_hatch`, ...). `cad_connect {recover:true}` only reports `recovered:true` when AutoCAD is really idle and the entity/named-object counts match before and after — otherwise it returns an honest `documentDirty`.
+- **Every write has a restore point, and multi-drawing routing is consistent**: `cad_lisp` and `cad_file save` back up first (`noBackup:true` / `DSH_AUTO_CAD_NO_BACKUP=1` to opt out); the seven single-drawing tools accept `drawing`, and `routedTo`/`activeDrawing` are filled uniformly; drawings with the same name are reported with full paths. Also: a panel render crash now shows an error page (plus skeleton/onboarding states) instead of a blank area, and `cad_inspect` text-overlap false positives are largely gone.
+
+See the v0.45.1 summary section of [CHANGELOG.md](CHANGELOG.md) for the full list, default-behaviour changes and migration notes.
+
 ## Requirements and known limits
 
 - **Windows 10 / 11 + AutoCAD 2026 only**; macOS, Linux, AutoCAD 2024 / 2025, GstarCAD, ZWCAD and other CADs are not supported.

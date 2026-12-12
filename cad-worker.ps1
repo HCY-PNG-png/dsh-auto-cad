@@ -35,7 +35,7 @@ $script:SecureLoadJournalPath = Join-Path $env:TEMP 'dsh-cad-secureload-default.
 # edits), so a second edit while the flag is already set would otherwise leave a
 # stale dump behind. Read-only ops keep the cache warm across consecutive reads.
 $script:ReadOnlyOps = @(
-    'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover',
+    'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover', 'abort',
     'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff'
 )
 
@@ -106,6 +106,7 @@ function Set-CadSessionState($Request) {
     $script:JournalPath = Get-SessionStatePath 'dsh-cad-pending-vars'
     $script:PlotVarJournalPath = Get-SessionStatePath 'dsh-cad-plot-vars'
     $script:RecoverMarkerPath = Get-SessionStatePath 'dsh-cad-recover-needed'
+    $script:PreOpCountsPath = Get-SessionStatePath 'dsh-cad-preop-counts'
 }
 
 function Read-CadLockRecord {
@@ -837,6 +838,27 @@ public class DshCadFocus {
     }, IntPtr.Zero);
     return found;
   }
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  // v0.45.1 B2: SendKeys cannot dismiss a modal dialog once the AutoCAD frame is
+  // disabled by it (the keys go to a disabled window and are dropped). Post
+  // WM_CLOSE straight to every #32770 dialog owned by this AutoCAD process; that
+  // is the same as clicking the dialog's close box (it never presses a "save"
+  // default button), and report how many windows were hit.
+  public static int CloseDialogs(uint pid) {
+    int closed = 0;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      if (p == pid) {
+        var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+        if (c.ToString() == "#32770") {
+          PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+          closed++;
+        }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return closed;
+  }
 }
 "@
     try { Add-Type -TypeDefinition $src -ErrorAction Stop } catch { return $false }
@@ -935,53 +957,505 @@ function Invoke-AcadEsc {
     }
 }
 
-function Op-Recover {
+# ------------------------------------------------------- abort / recover (B2)
+# v0.45.1 B2: while AutoCAD is parked at a command prompt it exposes NO document
+# to COM on this build (Documents.Count answers 0 and ActiveDocument is null), so
+# the counters can only be sampled on a side that is still readable. `recover`
+# therefore says exactly what it could prove instead of reporting a bare success:
+#   1. snapshot the entity / named-object counters (the same ones cad_query count
+#      reports);
+#   2. abort (Esc; Enter only for a real #32770 dialog) until CMDACTIVE is 0, at
+#      most three times with 1 s / 2 s backoff and a 5 s poll each;
+#   3. snapshot again and compare. CMDACTIVE=0 plus unchanged counters is the only
+#      "recovered and not dirty" answer; when the counters were hidden by the
+#      stuck prompt the result reports countsCompared=false instead of guessing.
+# `abort` is the primitive behind it (internal op, no tool): idempotent, no
+# backup, no snapshot, and it touches nothing but the Esc that cancels the
+# interrupted command.
+
+function Get-CadCommandState {
+    # CMDACTIVE, or $null when it cannot be read (stuck prompt that hides the
+    # document, modal dialog, no drawing open). $null is NOT "idle".
     param($App)
-    $before = $null
-    try { $before = [int](Com -TimeoutMs 1500 -Block { $App.ActiveDocument.GetVariable('CMDACTIVE') }).Value } catch { $before = $null }
-    if ($null -ne $before -and $before -eq 0) {
-        return [ordered]@{ recovered = $true; needed = $false; cmdActive = 0; note = 'AutoCAD was already idle; nothing was pressed.' }
+    try {
+        $doc = $App.ActiveDocument
+        if ($null -eq $doc) { return $null }
+        return [int](Com -TimeoutMs 1500 -Block { $doc.GetVariable('CMDACTIVE') }).Value
+    } catch { return $null }
+}
+
+function Get-CadLastPrompt {
+    # LASTPROMPT of the active document, '' when unreadable. The interrupted
+    # command's last prompt is the evidence a caller can show to a user.
+    param($App)
+    try {
+        $doc = $App.ActiveDocument
+        if ($null -eq $doc) { return '' }
+        $value = (Com -TimeoutMs 1500 -Block { $doc.GetVariable('LASTPROMPT') }).Value
+        if ($null -eq $value) { return '' }
+        return ([string]$value).Trim()
+    } catch { return '' }
+}
+
+function Get-DrawingCountSnapshot {
+    # Entity counts of model + paper space and the named-object total (layers,
+    # blocks, linetypes, text styles, dim styles, layouts): the same units that
+    # cad_query count and the A2 change summary use. $null when no document is
+    # exposed to COM, which is the normal shape of a stuck prompt.
+    #
+    # Every value must be read successfully AND the document must have a name: a
+    # parked AutoCAD can hand back a document object whose properties all fail or
+    # read as empty. Accepting that as a real snapshot made the before/after
+    # comparison report a fake change (all zeros -> real counts), which then looked
+    # like documentDirty=true on a drawing that was never touched.
+    param($App)
+    try { $doc = $App.ActiveDocument } catch { $doc = $null }
+    if ($null -eq $doc) { return $null }
+    $name = ''
+    try { $name = [string](Com -TimeoutMs 1200 -Block { $doc.Name }).Value } catch { return $null }
+    if (-not $name) { return $null }
+    $read = $null
+    try {
+        $read = (Com -TimeoutMs 6000 -Block {
+            $named = 0
+            $named += [int]$doc.Layers.Count
+            $named += [int]$doc.Blocks.Count
+            $named += [int]$doc.Linetypes.Count
+            $named += [int]$doc.TextStyles.Count
+            $named += [int]$doc.DimStyles.Count
+            $named += [int]$doc.Layouts.Count
+            [ordered]@{
+                fullName     = [string]$doc.FullName
+                model        = [int]$doc.ModelSpace.Count
+                paper        = [int]$doc.PaperSpace.Count
+                namedObjects = $named
+                saved        = [bool]$doc.Saved
+            }
+        }).Value
+    } catch { return $null }
+    if ($null -eq $read) { return $null }
+    return [ordered]@{
+        document     = $name
+        fullName     = [string]$read.fullName
+        model        = [int]$read.model
+        paper        = [int]$read.paper
+        namedObjects = [int]$read.namedObjects
+        saved        = [bool]$read.saved
+    }
+}
+
+function Get-CountDelta {
+    # Field-by-field difference of two snapshots; $null when one side is missing.
+    param($Before, $After)
+    if ($null -eq $Before -or $null -eq $After) { return $null }
+    return [ordered]@{
+        model        = [int]$After.model - [int]$Before.model
+        paper        = [int]$After.paper - [int]$Before.paper
+        namedObjects = [int]$After.namedObjects - [int]$Before.namedObjects
+    }
+}
+
+function Get-CountDeltaChanged {
+    # $null when there is nothing to compare, otherwise did anything change?
+    param($Delta)
+    if ($null -eq $Delta) { return $null }
+    return ([int]$Delta.model -ne 0 -or [int]$Delta.paper -ne 0 -or [int]$Delta.namedObjects -ne 0)
+}
+
+function Test-AcadDialogOpen {
+    # Is a modal #32770 dialog owned by the automation instance? Such a dialog is
+    # a "needed" state even when CMDACTIVE still reads 0.
+    param($App)
+    try {
+        $target = Get-AcadAutomationProcess -App $App
+        if ($null -eq $target.Proc) { return $false }
+        return [bool][DshCadFocus]::HasDialog([uint32]$target.Pid)
+    } catch { return $false }
+}
+
+# The pre-op counter record (v0.45.1 B2). A command/LISP can hang, or the host
+# watchdog can kill the worker, AFTER AutoCAD has already modified the drawing; a
+# parked AutoCAD then hides the document from COM, so recover cannot sample a
+# "before" state any more. cad_command / cad_lisp therefore write the counters down
+# before handing work to AutoCAD and clear them when the op completes normally. A
+# record that survives means "that op never reported back", and recover compares
+# the live counters against it.
+function Write-PreOpCountSnapshot {
+    param($App, [string]$Op)
+    $snapshot = Get-DrawingCountSnapshot -App $App
+    if ($null -eq $snapshot) { return $false }
+    $payload = [ordered]@{
+        op           = $Op
+        document     = [string]$snapshot.document
+        fullName     = [string]$snapshot.fullName
+        model        = [int]$snapshot.model
+        paper        = [int]$snapshot.paper
+        namedObjects = [int]$snapshot.namedObjects
+        saved        = $snapshot.saved
+        at           = (Get-Date).ToString('o')
+    }
+    try {
+        [System.IO.File]::WriteAllText($script:PreOpCountsPath, ($payload | ConvertTo-Json -Compress -Depth 5), $script:Utf8)
+        return $true
+    } catch { return $false }
+}
+
+function Clear-PreOpCountSnapshot {
+    # Delete the file actually read (another session tag / legacy name after a
+    # host restart) as well as this session's own path, so a consumed record does
+    # not keep reporting the same finding forever.
+    if ($script:PreOpCountsLoadedPath) { Remove-StateFile $script:PreOpCountsLoadedPath }
+    $script:PreOpCountsLoadedPath = ''
+    Remove-StateFile $script:PreOpCountsPath
+}
+
+function Read-PreOpCountSnapshot {
+    # The recorded pre-op counters for the active drawing, or $null when there is
+    # no record, it is older than ten minutes, it is damaged, or it describes a
+    # different drawing (full path first, file name as the fallback). A stale or
+    # foreign record is ignored instead of becoming a fake "the drawing changed".
+    #
+    # Freshness comes from the file's LastWriteTimeUtc: re-parsing the "at" string
+    # goes through JSON/culture coercion and can shift an ISO instant by the UTC
+    # offset (the same trap the recover marker had), while the file time is exact.
+    param([string]$Document, [string]$FullName)
+    $path = Resolve-StateReadPath -OwnPath $script:PreOpCountsPath -BaseName 'dsh-cad-preop-counts'
+    $script:PreOpCountsLoadedPath = ''
+    if (-not $path) { return $null }
+    $record = $null
+    try { $record = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    if ($null -eq $record) { return $null }
+    $writtenAt = $null
+    try { $writtenAt = (Get-Item -LiteralPath $path -ErrorAction Stop).LastWriteTimeUtc } catch { return $null }
+    if ($null -eq $writtenAt) { return $null }
+    $ageSeconds = ([DateTime]::UtcNow - $writtenAt).TotalSeconds
+    if ($ageSeconds -lt -5 -or $ageSeconds -gt 600) { return $null }
+    # A damaged record must not be read as "all counters are 0": every counter has
+    # to be a real non-negative number, otherwise recover would report a fake delta.
+    $model = -1
+    $paper = -1
+    $named = -1
+    try {
+        $model = [int]$record.model
+        $paper = [int]$record.paper
+        $named = [int]$record.namedObjects
+    } catch { return $null }
+    if ($model -lt 0 -or $paper -lt 0 -or $named -lt 0) { return $null }
+    $recordDocument = [string]$record.document
+    $recordFullName = ''
+    try { $recordFullName = [string]$record.fullName } catch { $recordFullName = '' }
+    if ($Document -or $FullName) {
+        $matched = $false
+        if ($recordFullName -and $FullName) {
+            $matched = $recordFullName.Equals($FullName, [System.StringComparison]::OrdinalIgnoreCase)
+        } else {
+            $matched = (-not $Document) -or (-not $recordDocument) -or $recordDocument.Equals($Document, [System.StringComparison]::OrdinalIgnoreCase)
+        }
+        if (-not $matched) { return $null }
+    }
+    $script:PreOpCountsLoadedPath = $path
+    return [ordered]@{
+        document     = $recordDocument
+        model        = $model
+        paper        = $paper
+        namedObjects = $named
+        saved        = $record.saved
+        op           = [string]$record.op
+        at           = [string]$record.at
+        ageSeconds   = [int][Math]::Round($ageSeconds)
+    }
+}
+
+function Op-Abort {
+    # Clear a command prompt / dialog and report what could be verified. Idempotent:
+    # an idle AutoCAD returns needed=false without pressing anything. Never writes
+    # a backup or a snapshot and never edits the drawing.
+    param($App, [int]$TimeoutMs = 5000)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $stateBefore = Get-CadCommandState -App $App
+    $promptBefore = Get-CadLastPrompt -App $App
+    # A modal #32770 dialog is a "needed" state even when CMDACTIVE reads 0 (a
+    # message box is not a command). Detect it up front so the idle fast path does
+    # not skip it.
+    $targetInfo = $null
+    $dialogOpen = $false
+    try {
+        $targetInfo = Get-AcadAutomationProcess -App $App
+        if ($null -ne $targetInfo.Proc) { $dialogOpen = [bool][DshCadFocus]::HasDialog([uint32]$targetInfo.Pid) }
+    } catch { $dialogOpen = $false }
+    if (-not $dialogOpen -and $null -ne $stateBefore -and $stateBefore -eq 0) {
+        # Idle and no dialog: a pending "a call was killed" marker is stale now.
+        Clear-RecoverMarker
+        $idle = [ordered]@{
+            cmdactive    = 0
+            needed       = $false
+            attempted    = $false
+            document     = ''
+            lastPrompt   = $promptBefore
+            entities     = $null
+            blocks       = $null
+            dialog       = $false
+            dialogClosed = 0
+            elapsedMs    = [int]$sw.ElapsedMilliseconds
+            note         = 'AutoCAD was already idle (CMDACTIVE=0); no keys were pressed.'
+        }
+        $idleCounts = Get-DrawingCountSnapshot -App $App
+        if ($null -ne $idleCounts) {
+            $idle['document'] = [string]$idleCounts.document
+            $idle['entities'] = [ordered]@{ model = [int]$idleCounts.model; paper = [int]$idleCounts.paper }
+            $idle['blocks'] = [int]$idleCounts.namedObjects
+        }
+        return $idle
     }
     # Esc clears a command prompt. Enter is only pressed for a real modal dialog
-    # (the helper checks the #32770 dialog class), because Enter on an idle
-    # command line repeats the last command and can re-enter the stuck prompt.
+    # (the helper checks the #32770 dialog class): Enter on an idle command line
+    # repeats the last command and can enter a new prompt instead of clearing it.
     $esc = Invoke-AcadEsc -Presses 2 -Enter -App $App
-    if (-not $esc.attempted) {
-        $activeNow = $null
-        try { $activeNow = [int](Com -TimeoutMs 1500 -Block { $App.ActiveDocument.GetVariable('CMDACTIVE') }).Value } catch { $activeNow = $null }
-        if ($null -ne $activeNow -and $activeNow -eq 0) {
-            return [ordered]@{ recovered = $true; needed = $false; cmdActive = 0; focus = $esc; note = 'AutoCAD was already idle; nothing was pressed.' }
+    $state = $null
+    if ($esc.attempted) {
+        $deadline = [int]$sw.ElapsedMilliseconds + $TimeoutMs
+        while ([int]$sw.ElapsedMilliseconds -lt $deadline) {
+            $active = Get-CadCommandState -App $App
+            if ($null -ne $active -and $active -eq 0) { $state = 0; break }
+            Start-Sleep -Milliseconds 150
         }
-        return [ordered]@{
-            recovered = $false
-            needed    = $true
-            focus     = $esc
-            hint      = ('could not send Esc to AutoCAD: ' + [string]$esc.reason + '. Press Esc in the AutoCAD window manually, then retry.')
-        }
+        if ($null -eq $state) { $state = Get-CadCommandState -App $App }
+    } else {
+        $state = Get-CadCommandState -App $App
     }
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sw.ElapsedMilliseconds -lt 15000) {
-        try {
-            $doc = $App.ActiveDocument
-            $active = [int]$doc.GetVariable('CMDACTIVE')
-            if ($active -eq 0) {
-                return [ordered]@{
-                    recovered = $true
-                    needed    = $true
-                    cmdActive = 0
-                    document  = [string]$doc.Name
-                    focus     = $esc
+    # SendKeys cannot reach a modal dialog whose owner window is disabled by it
+    # (verified on AutoCAD 2026: an AutoLISP (alert ...) message box stayed open
+    # through Esc+Enter). Close #32770 dialogs of this AutoCAD process with
+    # WM_CLOSE (the dialog's close box, never a "save" default button) and give
+    # AutoCAD a moment to come back.
+    $dialogClosed = 0
+    $dialogStillOpen = $false
+    if ($null -ne $targetInfo -and $null -ne $targetInfo.Proc) {
+        $dialogNow = $false
+        try { $dialogNow = [bool][DshCadFocus]::HasDialog([uint32]$targetInfo.Pid) } catch { $dialogNow = $false }
+        if ($dialogNow) {
+            try { $dialogClosed = [int][DshCadFocus]::CloseDialogs([uint32]$targetInfo.Pid) } catch { $dialogClosed = 0 }
+            if ($dialogClosed -gt 0) {
+                $reopenDeadline = [int]$sw.ElapsedMilliseconds + 3000
+                while ([int]$sw.ElapsedMilliseconds -lt $reopenDeadline) {
+                    Start-Sleep -Milliseconds 200
+                    $active = Get-CadCommandState -App $App
+                    if ($null -ne $active -and $active -eq 0) { $state = 0; break }
                 }
             }
-        } catch { }
-        Start-Sleep -Milliseconds 400
+            try { $dialogStillOpen = [bool][DshCadFocus]::HasDialog([uint32]$targetInfo.Pid) } catch { $dialogStillOpen = $false }
+        }
     }
-    return [ordered]@{
-        recovered = $false
-        needed    = $true
-        focus     = $esc
-        hint      = 'AutoCAD still rejects automation calls. A modal dialog may be open, or AutoCAD has to be restarted.'
+    $result = [ordered]@{
+        cmdactive       = $state
+        needed          = $true
+        attempted       = [bool]$esc.attempted
+        document        = ''
+        lastPrompt      = ''
+        entities        = $null
+        blocks          = $null
+        dialog          = ($dialogOpen -or $dialogClosed -gt 0)
+        dialogClosed    = $dialogClosed
+        dialogStillOpen = $dialogStillOpen
+        elapsedMs       = [int]$sw.ElapsedMilliseconds
+        focus           = $esc
     }
+    $counts = Get-DrawingCountSnapshot -App $App
+    if ($null -ne $counts) {
+        $result['document'] = [string]$counts.document
+        $result['entities'] = [ordered]@{ model = [int]$counts.model; paper = [int]$counts.paper }
+        $result['blocks'] = [int]$counts.namedObjects
+    }
+    $promptAfter = Get-CadLastPrompt -App $App
+    if ($promptBefore) { $result['lastPrompt'] = $promptBefore }
+    elseif ($promptAfter) { $result['lastPrompt'] = $promptAfter }
+    if ($null -ne $state -and $state -eq 0) {
+        $result['note'] = 'AutoCAD is idle again (CMDACTIVE=0).'
+        # The "a call was killed while AutoCAD was busy" marker is resolved now;
+        # leaving it would make the next drawing op press Esc a second time.
+        Clear-RecoverMarker
+    } elseif (-not $esc.attempted) {
+        $result['hint'] = 'could not send Esc to AutoCAD: ' + [string]$esc.reason + '. Press Esc in the AutoCAD window manually, then retry.'
+    } elseif ($dialogStillOpen) {
+        $result['hint'] = 'a modal dialog is still open after pressing Esc/Enter and sending WM_CLOSE. Close it in the AutoCAD window manually, then retry.'
+    } elseif ($null -eq $state) {
+        $result['note'] = 'no command state could be read after Esc: AutoCAD either has no drawing open or still hides it while busy.'
+    } else {
+        $result['hint'] = 'AutoCAD is still busy (CMDACTIVE=' + [int]$state + '). Close any dialog, or press Esc in the AutoCAD window manually, then retry.'
+    }
+    return $result
+}
+
+function Op-Recover {
+    # Three-step recovery with an honest verdict (see the block comment above).
+    # The baseline for "did the interrupted work change the drawing?" is the
+    # pre-op record every write op leaves behind (the live counters only exist when
+    # AutoCAD was already idle, because a parked prompt hides the drawing). The
+    # result says explicitly when there was nothing to compare.
+    param($App)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $interruptedCallPending = [bool](Test-RecoverMarker)
+    $liveBefore = Get-DrawingCountSnapshot -App $App
+    $stateBefore = Get-CadCommandState -App $App
+    $alreadyIdle = ($null -ne $stateBefore -and $stateBefore -eq 0)
+    if ($alreadyIdle) { $alreadyIdle = -not (Test-AcadDialogOpen -App $App) }
+    if ($alreadyIdle) {
+        Clear-RecoverMarker
+        # The host auto-abort already pressed Esc after a killed call, so AutoCAD
+        # can be idle while the drawing still differs from before that call: the
+        # pre-op record is the only baseline left, and it must still be reported.
+        # Without a record nothing comparable exists - the counters are NOT
+        # compared against themselves, that would be a fake "clean".
+        $preOp = $null
+        if ($null -ne $liveBefore) {
+            $preOp = Read-PreOpCountSnapshot -Document ([string]$liveBefore.document) -FullName ([string]$liveBefore.fullName)
+        }
+        $baseline = $null
+        $baselineSource = 'none'
+        $delta = $null
+        $countsCompared = $false
+        $documentDirty = $false
+        if ($null -ne $preOp) {
+            $baseline = $preOp
+            $baselineSource = 'pre-op'
+            $delta = Get-CountDelta -Before $preOp -After $liveBefore
+            $countsCompared = ($null -ne $delta)
+            $documentDirty = Get-CountDeltaChanged -Delta $delta
+            Clear-PreOpCountSnapshot
+        } elseif ($interruptedCallPending) {
+            # A call was killed and no write op left a record (read-only op, or the
+            # record was already consumed): the drawing cannot be proven unchanged.
+            $documentDirty = $null
+        }
+        $recovered = ($documentDirty -ne $true)
+        $result = [ordered]@{
+            recovered             = $recovered
+            needed                = $false
+            cmdActive             = 0
+            document              = $(if ($null -ne $liveBefore) { [string]$liveBefore.document } else { '' })
+            before                = $liveBefore
+            preOp                 = $preOp
+            baselineSource        = $baselineSource
+            after                 = $liveBefore
+            delta                 = $delta
+            attempts              = @()
+            documentDirty         = $documentDirty
+            countsCompared        = $countsCompared
+            documentVisible       = ($null -ne $liveBefore)
+            interruptedCallPending = $interruptedCallPending
+            elapsedMs             = [int]$sw.ElapsedMilliseconds
+            note                  = 'AutoCAD was already idle; nothing was pressed.'
+        }
+        if ($documentDirty -eq $true) {
+            $result['hint'] = 'AutoCAD was idle, but the drawing counters differ from the state before the interrupted write call (see delta): that call may have modified the drawing. Check it with cad_status / cad_query, or restore a snapshot / close without saving (cad_file action=close discard=true).'
+        } elseif ($documentDirty -eq $null) {
+            $result['note'] = 'AutoCAD was already idle, but a call had been killed and no pre-op counter record survived, so the drawing cannot be proven unchanged (documentDirty unknown).'
+        } elseif (-not $countsCompared) {
+            $result['note'] = 'AutoCAD was already idle and no interrupted write call was pending, so there was nothing to compare.'
+        }
+        return $result
+    }
+    # 1 s then 2 s backoff between attempts. The loop stops as soon as CMDACTIVE is
+    # readable and 0, and also stops when the state stays unreadable: that means
+    # Esc cannot be confirmed (no drawing open, or a dialog swallowed the keys),
+    # so pressing again would only steal focus over and over.
+    $backoffMs = @(0, 1000, 2000)
+    $attempts = New-Object System.Collections.Generic.List[object]
+    $lastAbort = $null
+    for ($index = 0; $index -lt 3; $index++) {
+        if ($index -gt 0) { Start-Sleep -Milliseconds $backoffMs[$index] }
+        $lastAbort = Op-Abort -App $App -TimeoutMs 5000
+        $attempts.Add([ordered]@{
+            attempt    = $index + 1
+            cmdactive  = $lastAbort.cmdactive
+            needed     = [bool]$lastAbort.needed
+            attempted  = [bool]$lastAbort.attempted
+            lastPrompt = [string]$lastAbort.lastPrompt
+            elapsedMs  = [int]$lastAbort.elapsedMs
+        })
+        if ($null -ne $lastAbort.cmdactive -and [int]$lastAbort.cmdactive -eq 0) { break }
+        if ($null -eq $lastAbort.cmdactive) { break }
+    }
+    $after = Get-DrawingCountSnapshot -App $App
+    $cmdactiveAfter = $null
+    if ($null -ne $lastAbort) { $cmdactiveAfter = $lastAbort.cmdactive }
+    $documentVisible = ($null -ne $after)
+    # Baseline: the pre-op record of the interrupted write call. A live "before"
+    # sample only exists when the drawing was readable before the abort, which the
+    # classic stuck shape prevents; it is used as the fallback, not the other way.
+    $documentName = ''
+    $documentFullName = ''
+    if ($null -ne $after) { $documentName = [string]$after.document; $documentFullName = [string]$after.fullName }
+    elseif ($null -ne $liveBefore) { $documentName = [string]$liveBefore.document; $documentFullName = [string]$liveBefore.fullName }
+    $preOp = Read-PreOpCountSnapshot -Document $documentName -FullName $documentFullName
+    $baseline = $preOp
+    $baselineSource = 'pre-op'
+    if ($null -eq $baseline) {
+        $baseline = $liveBefore
+        $baselineSource = 'live'
+    }
+    if ($null -eq $baseline) { $baselineSource = 'none' }
+    $delta = Get-CountDelta -Before $baseline -After $after
+    $countsCompared = ($null -ne $delta)
+    $documentDirty = Get-CountDeltaChanged -Delta $delta
+    # The record is consumed once it has been reported; otherwise a later recover
+    # would repeat the same finding forever. Kept when nothing could be compared,
+    # so the next attempt can still use it.
+    if ($null -ne $preOp -and $countsCompared) { Clear-PreOpCountSnapshot }
+    $recovered = $false
+    $noDocumentObserved = $false
+    $note = ''
+    $hint = ''
+    if ($null -ne $cmdactiveAfter -and [int]$cmdactiveAfter -eq 0) {
+        if ($documentDirty -eq $true) {
+            # AutoCAD is usable again, but the drawing changed while it was parked:
+            # that is exactly what X2 used to hide behind a bare "recovered".
+            $hint = 'AutoCAD is idle again, but the drawing counters changed while it was parked (see delta): the interrupted command may have modified the drawing. Check it with cad_status / cad_query, or restore a snapshot / close without saving (cad_file action=close discard=true).'
+        } else {
+            $recovered = $true
+            if ($countsCompared) {
+                $note = 'AutoCAD is idle again and the entity / named-object counters are unchanged.'
+            } else {
+                $note = 'AutoCAD is idle again, but no pre-op counter record existed, so the counters could not be compared.'
+            }
+        }
+    } elseif ($null -eq $cmdactiveAfter) {
+        if (-not $documentVisible) {
+            # Two shapes look identical from here: an AutoCAD that simply has no
+            # drawing open, and one that is still parked (a stuck prompt hides the
+            # document from COM). Claiming success for both is exactly the lie B2
+            # exists to remove, so this stays unverified.
+            $noDocumentObserved = $true
+            $hint = 'no command state could be read after Esc and no drawing is visible: either AutoCAD has no drawing open (nothing to recover), or it is still parked/hiding the drawing. Press Esc in the AutoCAD window, then check cad_status; retry cad_connect with recover=true.'
+        } else {
+            $hint = 'AutoCAD still rejects command-state reads after Esc. Press Esc in the AutoCAD window, or call cad_status to check the state.'
+        }
+    } else {
+        $hint = 'AutoCAD is still busy (CMDACTIVE=' + [int]$cmdactiveAfter + '). Close any dialog, press Esc in the AutoCAD window, or restart AutoCAD.'
+    }
+    $result = [ordered]@{
+        recovered              = $recovered
+        needed                 = $true
+        cmdActive              = $cmdactiveAfter
+        document               = $documentName
+        before                 = $liveBefore
+        preOp                  = $preOp
+        baselineSource         = $baselineSource
+        after                  = $after
+        delta                  = $delta
+        attempts               = $attempts.ToArray()
+        documentDirty          = $documentDirty
+        countsCompared         = $countsCompared
+        documentVisible        = $documentVisible
+        noDocumentObserved     = $noDocumentObserved
+        interruptedCallPending = $interruptedCallPending
+        elapsedMs              = [int]$sw.ElapsedMilliseconds
+        focus                  = $(if ($null -ne $lastAbort) { $lastAbort.focus } else { $null })
+        lastPrompt             = $(if ($null -ne $lastAbort) { [string]$lastAbort.lastPrompt } else { '' })
+    }
+    if ($note) { $result['note'] = $note }
+    if ($hint) { $result['hint'] = $hint }
+    return $result
 }
 
 # --------------------------------------------------- AutoLISP channel charset
@@ -1019,6 +1493,13 @@ function Get-CadAnsiEncoding {
 # variables set by cad_command are journaled first and restored by the next call.
 
 $script:JournalPath = Join-Path $env:TEMP 'dsh-cad-pending-vars-default.json'
+# Pre-op drawing counters (v0.45.1 B2): written before cad_command / cad_lisp hand
+# work to AutoCAD, consumed by recover when the drawing is hidden by a stuck
+# prompt. Re-derived per request in Set-CadSessionState.
+$script:PreOpCountsPath = Join-Path $env:TEMP 'dsh-cad-preop-counts-default.json'
+# The record actually read by Read-PreOpCountSnapshot; Clear-PreOpCountSnapshot
+# must remove exactly that file (it can be another session's or a legacy name).
+$script:PreOpCountsLoadedPath = ''
 # The file actually read by Read-Journal: it may be another session's leftover
 # after a host restart, and Clear-Journal must remove exactly that file.
 $script:JournalLoadedPath = ''
@@ -1255,18 +1736,46 @@ function Complete-PlotVarJournal {
 $script:RecoverMarkerPath = Join-Path $env:TEMP 'dsh-cad-recover-needed-default.json'
 
 function Get-RecoverMarkerFiles {
-    $files = @()
+    # Markers this request may act on. A marker written by another LIVE host process
+    # must not be consumed: two DSH sessions share one AutoCAD, and clearing (or
+    # pressing Esc for) the other session's evidence would hide it from the session
+    # that owns it. A marker whose host process is gone (plugin reload/crash) stays
+    # recoverable, which is what the old "any marker" rule was really for.
+    $candidates = @()
     try {
         # The pattern also matches the legacy untagged name of older host versions.
-        $files = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-recover-needed*.json' -File -ErrorAction SilentlyContinue)
-    } catch { $files = @() }
-    return $files
+        $candidates = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-recover-needed*.json' -File -ErrorAction SilentlyContinue)
+    } catch { $candidates = @() }
+    $ownPid = 0
+    try { $ownPid = [int](([string]$script:SessionId).Split('-')[0]) } catch { $ownPid = 0 }
+    $accepted = @()
+    foreach ($file in $candidates) {
+        $ownerPid = 0
+        try {
+            $record = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            $sid = ''
+            try { $sid = [string]$record.sessionId } catch { $sid = '' }
+            if ($sid) { $ownerPid = [int]($sid.Split('-')[0]) }
+        } catch { $ownerPid = 0 }
+        if ($ownerPid -le 0) {
+            # Legacy marker (no owner recorded) or an unreadable one: keep the old
+            # behaviour and treat it as ours.
+            $accepted += $file
+            continue
+        }
+        if ($ownerPid -eq $ownPid) { $accepted += $file; continue }
+        $alive = $false
+        try { $alive = ($null -ne (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue)) } catch { $alive = $false }
+        if (-not $alive) { $accepted += $file }
+    }
+    return $accepted
 }
 
 function Test-RecoverMarker {
-    # Any marker means an earlier call was aborted while AutoCAD was busy. After a
-    # host restart the marker carries the previous session's tag, so checking only
-    # this session's file would silently skip the recovery.
+    # A marker this session may act on means an earlier call was aborted while
+    # AutoCAD was busy. Markers owned by another live host are skipped (see
+    # Get-RecoverMarkerFiles), while one left by a dead host is recovered so a
+    # plugin reload/crash does not silently skip the Esc.
     if (@(Get-RecoverMarkerFiles).Count -gt 0) { return $true }
     return (Test-Path -LiteralPath $script:RecoverMarkerPath)
 }
@@ -1282,6 +1791,12 @@ function Get-StaleRecoverMarkerReason {
     # minutes) it no longer proves that today's prompt belongs to that call, and
     # blind Esc presses would land in a fresh session and could cancel the user's
     # own command. Returns '' when the marker is still trustworthy.
+    #
+    # Age and the restart check use the marker FILE's LastWriteTimeUtc, not the
+    # "at" string inside it: the file time is an unambiguous UTC instant, while
+    # re-parsing an ISO string goes through the host culture/JSON coercion (a "Z"
+    # timestamp written by another process can come back as local time, which
+    # made every fresh marker look 8 hours old on a UTC+8 machine).
     param($App)
     $files = @(Get-RecoverMarkerFiles)
     if ($files.Count -eq 0) { return '' }
@@ -1290,33 +1805,16 @@ function Get-StaleRecoverMarkerReason {
         if ($null -eq $newest -or $file.LastWriteTimeUtc -gt $newest.LastWriteTimeUtc) { $newest = $file }
     }
     if ($null -eq $newest) { return '' }
-    $recordedAt = $null
-    try {
-        $record = Get-Content -LiteralPath $newest.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
-        $atText = ''
-        try { $atText = [string]$record.at } catch { $atText = '' }
-        if ($atText) {
-            $parsed = [DateTimeOffset]::MinValue
-            if ([DateTimeOffset]::TryParse($atText, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
-                $recordedAt = $parsed.UtcDateTime
-            }
-        }
-    } catch { $recordedAt = $null }
-    if ($null -eq $recordedAt) {
-        if ($newest.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddMinutes(-10)) {
-            return 'the recover marker is older than 10 minutes and carries no readable timestamp'
-        }
-        return ''
-    }
-    $ageMinutes = ([DateTime]::UtcNow - $recordedAt).TotalMinutes
+    $writtenAt = $newest.LastWriteTimeUtc
+    $ageMinutes = ([DateTime]::UtcNow - $writtenAt).TotalMinutes
     if ($ageMinutes -gt 10) { return ('the recover marker is ' + [int]$ageMinutes + ' minutes old') }
     $processInfo = Get-AcadAutomationProcess -App $App
     $startedAt = $null
     if ($null -ne $processInfo.Proc) {
         try { $startedAt = $processInfo.Proc.StartTime.ToUniversalTime() } catch { $startedAt = $null }
     }
-    if ($null -ne $startedAt -and $startedAt -gt $recordedAt.AddSeconds(5)) {
-        return ('AutoCAD was restarted after the marker was written (process started ' + $startedAt.ToString('o') + ', marker written ' + $recordedAt.ToString('o') + ')')
+    if ($null -ne $startedAt -and $startedAt -gt $writtenAt.AddSeconds(5)) {
+        return ('AutoCAD was restarted after the marker was written (process started ' + $startedAt.ToString('o') + ', marker written ' + $writtenAt.ToString('o') + ')')
     }
     return ''
 }
@@ -1388,12 +1886,17 @@ function Invoke-AutoRecovery {
 # key for the frequent one-entity ops: the same saved file is never copied
 # twice, so draw/hatch sequences leave exactly one snapshot per saved state.
 
-function Test-SnapshotExists {
+function Find-SnapshotMatch {
+    # Returns the snapshot whose sidecar records the SAME source state as
+    # (Source, SourceSize, SourceMtimeUtc), or $null. This is the dedupe key: a
+    # write op whose pre-change disk state already has a snapshot must not copy it
+    # again, but the caller can still point the user at that existing copy
+    # (v0.45.1 B3.3: cad_file save reports it instead of "no backup").
     param([string]$BackupDir, [string]$Source, [long]$SourceSize, [string]$SourceMtimeUtc)
-    if (-not $BackupDir) { return $false }
-    if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) { return $false }
+    if (-not $BackupDir) { return $null }
+    if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) { return $null }
     $sidecars = @()
-    try { $sidecars = @(Get-ChildItem -LiteralPath $BackupDir -Filter '*.json' -File -ErrorAction SilentlyContinue) } catch { return $false }
+    try { $sidecars = @(Get-ChildItem -LiteralPath $BackupDir -Filter '*.json' -File -ErrorAction SilentlyContinue) } catch { return $null }
     foreach ($sidecar in $sidecars) {
         $meta = $null
         try { $meta = [System.IO.File]::ReadAllText($sidecar.FullName, $script:Utf8) | ConvertFrom-Json } catch { continue }
@@ -1408,9 +1911,16 @@ function Test-SnapshotExists {
         # A sidecar whose DWG is gone is not a usable snapshot.
         $dwgPath = [System.IO.Path]::ChangeExtension($sidecar.FullName, '.dwg')
         if (-not (Test-Path -LiteralPath $dwgPath -PathType Leaf)) { continue }
-        return $true
+        $dirty = $null
+        try { if ($null -ne $meta.dirty) { $dirty = [bool]$meta.dirty } } catch { $dirty = $null }
+        return [pscustomobject]@{
+            Path    = $dwgPath
+            Sidecar = $sidecar.FullName
+            Dirty   = $dirty
+            Label   = [string]$meta.label
+        }
     }
-    return $false
+    return $null
 }
 
 function New-FileSnapshot {
@@ -1422,6 +1932,14 @@ function New-FileSnapshot {
     $full = ''
     try { $full = [System.IO.Path]::GetFullPath($Source) } catch { throw ('backup failed: invalid source path: ' + $_.Exception.Message) }
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
+    # v0.45.1 B3: snapshots are .dwg copies and restore only accepts .dwg
+    # targets, so a document saved as .dxf/.dwt must not be copied into a .dwg
+    # name (that file could never be restored). Skip it with a warning instead of
+    # producing a fake restore point.
+    if ([System.IO.Path]::GetExtension($full).ToLowerInvariant() -ne '.dwg') {
+        Warn ('skipping the backup because the drawing file is not a DWG: ' + $full)
+        return $null
+    }
     $item = Get-Item -LiteralPath $full -ErrorAction SilentlyContinue
     if ($null -eq $item) { return $null }
     $size = [long]$item.Length
@@ -1431,7 +1949,8 @@ function New-FileSnapshot {
     if (-not $labelValue) { $labelValue = 'backup' }
 
     if (-not $Force) {
-        if (Test-SnapshotExists -BackupDir $BackupDir -Source $full -SourceSize $size -SourceMtimeUtc $ticks) { return $null }
+        $existing = Find-SnapshotMatch -BackupDir $BackupDir -Source $full -SourceSize $size -SourceMtimeUtc $ticks
+        if ($null -ne $existing) { return $null }
     }
     if (Test-Path -LiteralPath $BackupDir) {
         if (-not (Test-Path -LiteralPath $BackupDir -PathType Container)) {
@@ -1443,11 +1962,22 @@ function New-FileSnapshot {
     }
     $base = [System.IO.Path]::GetFileNameWithoutExtension($full)
     if (-not $base) { $base = 'drawing' }
+    # v0.45.1 B3.5: name snapshots <dwg>-<stamp>-<op>.dwg so a restore point says
+    # WHICH tool produced it. Older names without the op segment still list and
+    # restore (the sidecar is the source of truth; the host name fallback tolerates
+    # both shapes). A free-form label is sanitized into a legal file name.
+    $opSegment = [string]$labelValue
+    foreach ($badChar in [System.IO.Path]::GetInvalidFileNameChars()) {
+        $opSegment = $opSegment.Replace([string]$badChar, '-')
+    }
+    $opSegment = $opSegment.Trim().TrimEnd('.')
+    if (-not $opSegment) { $opSegment = 'backup' }
+    if ($opSegment.Length -gt 40) { $opSegment = $opSegment.Substring(0, 40) }
     $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
-    $target = Join-Path $BackupDir ($base + '-' + $stamp + '.dwg')
+    $target = Join-Path $BackupDir ($base + '-' + $stamp + '-' + $opSegment + '.dwg')
     $index = 2
     while (Test-Path -LiteralPath $target) {
-        $target = Join-Path $BackupDir ($base + '-' + $stamp + '-' + $index + '.dwg')
+        $target = Join-Path $BackupDir ($base + '-' + $stamp + '-' + $opSegment + '-' + $index + '.dwg')
         $index += 1
     }
     Copy-Item -LiteralPath $full -Destination $target -Force -ErrorAction Stop
@@ -1536,15 +2066,37 @@ function Backup-Document {
 }
 
 function Assert-CommandSafe {
-    param([string]$Command, [bool]$AllowPartial = $false)
+    param([string]$Command)
     if (-not $Command) { return }
     # One command element can hide extra commands behind CR/LF (SendCommand turns
     # every CR/LF into Enter), for example "_.REDRAW`r_ERASE`r_ALL". Every line is
     # therefore checked on its own.
     $lines = @($Command -split "`r`n|`r|`n")
-    # Names that stop at a prompt, open a dialog, or immediately modify the drawing.
-    $always = @('HATCH')
-    $dialog = @('EXPORT', 'IMPORT', 'PLOT', 'PUBLISH', 'STYLE', 'DIMSTYLE', 'LAYER', 'LINETYPE', 'XREF', 'IMAGE', 'WBLOCK', 'BLOCK', 'INSERT', 'ATTEDIT', 'DDEDIT', 'QSELECT', 'FILTER', 'BOUNDARY')
+    # v0.45.1 B1.1: commands that must never be sent through the command line,
+    # even with a complete argument list. Each one stops at a localized prompt or
+    # opens a modal dialog, and several can change the in-memory drawing. The value
+    # names the supported tool so the refusal is actionable.
+    $neverViaCommand = @{
+        'PLOT'        = 'cad_file export_pdf / cad_batch_plot / cad_layout'
+        'PUBLISH'     = 'cad_file export_pdf / cad_batch_plot / cad_layout'
+        'EXPORT'      = 'cad_file export_pdf / cad_batch_plot / cad_layout'
+        'PAGESETUP'   = 'cad_file export_pdf / cad_batch_plot / cad_layout'
+        'OPTIONS'     = 'cad_command with variables / cad_status'
+        'UNITS'       = 'cad_command with variables'
+        'OSNAP'       = 'cad_command with variables'
+        'QNEW'        = 'cad_file new'
+        'NEW'         = 'cad_file new'
+        'OPEN'        = 'cad_file open'
+        'SAVEAS'      = 'cad_file save_as'
+        'RECOVER'     = 'cad_connect recover / cad_file open'
+        'XATTACH'     = 'cad_xref'
+        'IMAGEATTACH' = 'cad_xref'
+        'BHATCH'      = 'cad_hatch'
+        'HATCH'       = 'cad_hatch'
+    }
+    # Names that open a dialog; their '-NAME' form with a complete argument list is
+    # still allowed for the scriptable ones (-LAYER, -DIMSTYLE, -STYLE, ...).
+    $dialog = @('IMPORT', 'STYLE', 'DIMSTYLE', 'LAYER', 'LINETYPE', 'XREF', 'IMAGE', 'WBLOCK', 'BLOCK', 'INSERT', 'ATTEDIT', 'DDEDIT', 'QSELECT', 'FILTER', 'BOUNDARY')
     $needsArgs = @('ZOOM', 'PAN', 'PLINE', 'SPLINE', 'TRIM', 'EXTEND', 'FILLET', 'CHAMFER', 'OFFSET', 'ARRAY', 'MIRROR', 'MOVE', 'COPY', 'ROTATE', 'SCALE', 'STRETCH', 'DIVIDE', 'MEASURE', 'TEXT', 'MTEXT', 'POLYGON', 'RECTANG', 'ELLIPSE', 'CIRCLE', 'ARC', 'DONUT', 'BREAK', 'LENGTHEN', 'ERASE', 'XLINE', 'XPLODE')
     # One-letter command aliases: "E" alone still prompts for objects, so the
     # alias must resolve to its command before the no-argument checks run.
@@ -1570,8 +2122,11 @@ function Assert-CommandSafe {
         $canonical = $name
         if ($alias.ContainsKey($name)) { $canonical = $alias[$name] }
         $argCount = $tokens.Count - 1
-        if ($always -contains $canonical) {
-            throw ("command '$raw' is interactive and repeatedly hangs AutoCAD at a prompt; use cad_draw / cad_lisp instead, or the command-line '-$name' form with fully specified arguments")
+        # v0.45.1 B1.1: this check must come BEFORE the '-NAME' form below. The old
+        # order let a complete argument list ("_.-PLOT _Y") walk past the dialog
+        # check and hang AutoCAD at a localized prompt with the backup already made.
+        if ($neverViaCommand.ContainsKey($canonical)) {
+            throw ("command '$raw' is never sent through the command line: it stops at a localized prompt, opens a dialog, or changes the drawing; use " + $neverViaCommand[$canonical] + " instead, or cad_lisp for a scripted equivalent")
         }
         if ($minusForm) {
             if ($argCount -eq 0) {
@@ -1582,15 +2137,15 @@ function Assert-CommandSafe {
         if ($dialog -contains $canonical) {
             throw ("command '$raw' opens a dialog (or a palette) and blocks COM automation; use the command-line form '-$name' with arguments, or cad_lisp/cad_edit")
         }
-        if (-not $AllowPartial -and $needsArgs -contains $canonical -and $argCount -eq 0) {
-            throw ("command '$raw' needs user input; provide its options/coordinates (e.g. '_.ZOOM _E'), split it across several command lines, or use cad_lisp/cad_command with a complete sequence")
+        if ($needsArgs -contains $canonical -and $argCount -eq 0) {
+            throw ("command '$raw' needs user input; provide its options/coordinates (e.g. '_.ZOOM _E'), send one complete command per element, or use cad_lisp/cad_command with a complete sequence")
         }
         # A command word after the first token ("_.REDRAW ERASE") can start a
         # second command on the same command line; refuse known interactive names.
         if ($argCount -gt 0) {
             for ($i = 1; $i -lt $tokens.Count; $i++) {
                 $other = $tokens[$i].TrimStart('.', '_', '-').ToUpperInvariant()
-                if (($always -contains $other) -or ($dialog -contains $other) -or ($needsArgs -contains $other)) {
+                if (($neverViaCommand.ContainsKey($other)) -or ($dialog -contains $other) -or ($needsArgs -contains $other)) {
                     throw ("command '$raw' contains another command name ('" + $tokens[$i] + "') after its first token; send one complete command per element, or use cad_lisp")
                 }
             }
@@ -1842,6 +2397,8 @@ function Op-Lisp {
     if ($null -ne $a.timeoutMs) { $timeout = ConvertTo-IntStrict -Value $a.timeoutMs -Label 'timeoutMs' }
     $filePath = ''
     if ($null -ne $a.file -and ([string]$a.file).Trim()) { $filePath = ([string]$a.file).Trim() }
+    $code = ''
+    $loadedFile = ''
     if ($filePath) {
         $inline = [string]$a.code
         if ($inline -and $inline.Trim()) { Warn 'both code and file were passed; the file is used' }
@@ -1855,13 +2412,36 @@ function Op-Lisp {
         # Invoke-LispCode lowers SECURELOAD for exactly this load, so the same
         # sandbox escape hatch used for inline code also allows (load ...).
         $code = '(load ' + (Format-LispString $full) + ')'
-        $result = Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
-        $result['file'] = $full
-        return $result
+        $loadedFile = $full
+    } else {
+        $code = [string]$a.code
+        if (-not $code -or -not $code.Trim()) { throw 'code must contain at least one LISP form (or pass file)' }
     }
-    $code = [string]$a.code
-    if (-not $code -or -not $code.Trim()) { throw 'code must contain at least one LISP form (or pass file)' }
-    return Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
+    # v0.45.1 B3.2: LISP can write arbitrary drawing content and the host can
+    # never predict it, so the backup happens BEFORE the code runs (a broken
+    # LISP must still leave a restore point). Fail-closed like every other write
+    # op: no backup -> do not run. A never-saved drawing has no file to copy and
+    # keeps relying on the AutoCAD undo stack (New-BackupSnapshot warns).
+    $backupPath = $null
+    if ($a.backupDir) {
+        try { $backupPath = Backup-Document -Document $doc -BackupDir ([string]$a.backupDir) }
+        catch { throw ('backup failed, write aborted: ' + $_.Exception.Message) }
+    }
+    # B2: the pre-op counter record is written centrally by the dispatcher (it
+    # covers every write op); nothing extra is needed here.
+    try {
+        $result = Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
+    } catch {
+        # The backup already exists: keep the restore point visible in the error,
+        # otherwise a failed LISP looks like "nothing was recorded" (B3.2).
+        if ($backupPath) {
+            throw ($_.Exception.Message + ' (restore point: ' + $backupPath + ')')
+        }
+        throw
+    }
+    if ($loadedFile) { $result['file'] = $loadedFile }
+    if ($backupPath) { $result['backup'] = $backupPath }
+    return $result
 }
 
 # ------------------------------------------------------------ geometry helpers
@@ -2953,6 +3533,19 @@ function Op-Status($app) {
         $data.plot = [ordered]@{ config = ''; media = @() }
         $data.note = 'AutoCAD is connected but no drawing is open'
         Warn 'AutoCAD is running but has no drawing open: status reports connected=true with document=null. Run cad_file action=new (or open a drawing) before using the drawing tools.'
+        # v0.45.1 B2: a command parked at a prompt hides the document from COM, so
+        # "no drawing open" can also be the stuck state. A pending recover marker
+        # proves an earlier call was killed, so say that instead of letting the
+        # caller believe AutoCAD is simply empty. A stale marker (older than ten
+        # minutes, or written before an AutoCAD restart) proves nothing and is
+        # ignored here - the next drawing op clears it.
+        if (Test-RecoverMarker) {
+            $staleReason = Get-StaleRecoverMarkerReason -App $app
+            if (-not $staleReason) {
+                $data.stuckSuspected = $true
+                Warn ('a recover marker is pending, so AutoCAD may be parked at a command prompt (a stuck prompt hides the document from automation, which is why no drawing is listed). Call cad_connect with recover=true to press Esc and compare the counters.')
+            }
+        }
         return $data
     }
     $doc = Get-AcadDocument -App $app
@@ -3739,11 +4332,13 @@ function Op-Command($app, $a) {
         $commands = @([string]$a.command)
     }
     if ($commands.Count -eq 0) { throw 'commands must contain at least one command line' }
-    # Refuse commands that are known to stop at a prompt before they can wedge
-    # AutoCAD for the whole timeout. Multi-line sequences may pass partial
-    # arguments on purpose, so only the single-line form gets the strict check.
-    $allowPartial = $commands.Count -gt 1
-    foreach ($line in $commands) { Assert-CommandSafe -Command ([string]$line) -AllowPartial $allowPartial }
+    # v0.45.1 B1.2: refuse commands that are known to wedge AutoCAD before they can
+    # hang it for the whole timeout. Every element is checked on its own: a
+    # multi-element array is NOT a licence to send partial commands. The old
+    # `allowPartial` shortcut let ["_.ZOOM","_E"] (and ["_.-PLOT","_Y"]) through,
+    # then stopped at two prompts; a complete one-line command per element is the
+    # supported shape, and scripted multi-step work belongs in cad_lisp.
+    foreach ($line in $commands) { Assert-CommandSafe -Command ([string]$line) }
     $timeout = 20000
     if ($null -ne $a.timeoutMs) { $timeout = ConvertTo-IntStrict -Value $a.timeoutMs -Label 'timeoutMs' }
 
@@ -3815,6 +4410,9 @@ function Op-Command($app, $a) {
                 Start-Sleep -Milliseconds 120
             }
         }
+        # Every command finished on its own: leave the pre-op record in place for
+        # the dispatch-level cleanup (a per-command clear here would also delete
+        # the record of a later failed command).
     } catch {
         # Keep the journal when the restore below could not run cleanly.
         if ($lastCommandText) { throw ("command '{0}' failed: {1}" -f $lastCommandText, $_.Exception.Message) }
@@ -4179,13 +4777,63 @@ function Op-File($app, $a) {
         'save' {
             $doc = Get-AcadDocument -App $app
             $full = [string](Com { $doc.FullName }).Value
+            # v0.45.1 B3.3: Save() overwrites the last on-disk version, so it gets
+            # the same fail-closed backup as every other write op. The backup is
+            # the version BEFORE this save; the unsaved edits being saved now are
+            # not in it. A dedup skip still has a restore point: report the
+            # existing snapshot instead of "no backup".
+            $backupInfo = $null
+            $backupSkipped = ''
+            $backupExisting = ''
+            if ($full -and $a.backupDir) {
+                try { $backupInfo = New-BackupSnapshot -Document $doc -BackupDir ([string]$a.backupDir) }
+                catch { throw ('backup failed, write aborted: ' + $_.Exception.Message) }
+                if ($null -eq $backupInfo) {
+                    if ([System.IO.Path]::GetExtension($full).ToLowerInvariant() -ne '.dwg') {
+                        $backupSkipped = 'not-dwg'
+                    } else {
+                        # Same saved state already has a snapshot -> dedupe; name it.
+                        $backupSkipped = 'dedup'
+                        try {
+                            $item = Get-Item -LiteralPath $full -ErrorAction SilentlyContinue
+                            if ($null -ne $item) {
+                                $existing = Find-SnapshotMatch -BackupDir ([string]$a.backupDir) -Source $full -SourceSize ([long]$item.Length) -SourceMtimeUtc ([string]$item.LastWriteTimeUtc.Ticks)
+                                if ($null -ne $existing) { $backupExisting = [string]$existing.Path }
+                            }
+                        } catch { $backupExisting = '' }
+                    }
+                }
+            } elseif ($full) {
+                $backupSkipped = 'disabled'
+            }
             if (-not $full) {
                 if (-not $a.path) { throw 'this drawing has never been saved; pass path' }
+                if ($a.backupDir) { Warn 'the drawing has never been saved, so there is no file to back up before this save' }
                 $null = $doc.SaveAs([string]$a.path)
-                return [ordered]@{ action = 'save'; path = [string](Com { $doc.FullName }).Value }
+                return [ordered]@{
+                    action = 'save'
+                    path = [string](Com { $doc.FullName }).Value
+                    backup = $null
+                    backupDirty = $null
+                    backupSkipped = 'never-saved'
+                    backupExisting = ''
+                }
             }
             $null = $doc.Save()
-            return [ordered]@{ action = 'save'; path = $full }
+            $backupPath = $null
+            $backupDirty = $null
+            if ($null -ne $backupInfo) {
+                $backupPath = [string]$backupInfo.Path
+                $backupDirty = [bool]$backupInfo.Dirty
+            }
+            return [ordered]@{
+                action = 'save'
+                path = $full
+                backup = $backupPath
+                backupDirty = $backupDirty
+                backupSkipped = $backupSkipped
+                backupExisting = $backupExisting
+            }
         }
         'save_as' {
             $doc = Get-AcadDocument -App $app
@@ -6308,6 +6956,11 @@ function Op-Review {
                             attrsEmpty  = (Convert-ToIntOrNull $fields[16])
                             attrsTotal  = (Convert-ToIntOrNull $fields[17])
                             measurement = (Convert-ToDoubleOrNull $fields[18])
+                            # v0.45.1 B6: TEXT/MTEXT rotation (DXF 50, degrees) used by the
+                            # text-vs-line approximation. The column is append-only: an older
+                            # review.lsp stops at column 18, so a missing value stays $null
+                            # (host: treat as horizontal).
+                            rotation    = $(if ($fields.Count -gt 19) { Convert-ToDoubleOrNull $fields[19] } else { $null })
                         })
                 }
             }
@@ -6406,6 +7059,65 @@ function Find-OpenDocument {
         throw ("several open drawings match '" + $wanted + "': " + ($paths -join '; ') + '. Pass the full path to choose one.')
     }
     return $null
+}
+
+# v0.45.1 B4.3: one place that renders the open-drawing names, so EVERY
+# "drawing not found" error can tell the caller what is actually open (a typo in
+# a drawing name must not leave the caller guessing). Kept ASCII like the rest of
+# this file. `Ok` separates "there really is no drawing list" from "AutoCAD did
+# not answer the read": a swallowed COM failure must never be printed as
+# "Open drawings: (none)" while drawings are open (B4 review M1).
+function Get-OpenDrawingNames {
+    param($App)
+    $info = [pscustomobject]@{ Ok = $false; Names = @() }
+    if ($null -eq $App) { return $info }
+    try {
+        $count = [int](Com { $App.Documents.Count }).Value
+        $names = @()
+        for ($i = 0; $i -lt $count; $i++) {
+            $candidate = [string](Com { $App.Documents.Item($i).Name }).Value
+            if ($candidate) { $names += $candidate }
+        }
+        $info.Ok = $true
+        $info.Names = $names
+    } catch {
+        # Leave Ok=false: the caller says "could not read the list", not "(none)".
+    }
+    return $info
+}
+
+function Format-OpenDrawingNames {
+    param($App, $Info)
+    # A caller that already read the list can pass it in: reading it twice made the
+    # error self-contradictory if COM went bad between the two reads (the "-Info"
+    # path is used by the routed no-match branch).
+    $info = $Info
+    if ($null -eq $info) { $info = Get-OpenDrawingNames -App $App }
+    if (-not $info.Ok) { return 'Open drawings: (unknown: could not read the open-drawing list).' }
+    $names = @($info.Names)
+    if ($names.Count -eq 0) { return 'Open drawings: (none).' }
+    return ('Open drawings: ' + ($names -join ', ') + '.')
+}
+
+# v0.45.1 B4.2: the drawing that is active after a call (the route is restored
+# before this runs). A failed read is omitted, never guessed: an odd COM state
+# must not fabricate a drawing name. The read goes through the Com helper: right
+# after a document switch/restore AutoCAD transiently rejects calls
+# (RPC_E_CALL_REJECTED), and a plain property read would then silently drop the
+# field on an otherwise successful operation.
+function Get-ActiveDrawingName {
+    param($App, [int]$TimeoutMs = 3000)
+    if ($null -eq $App) { return '' }
+    try {
+        $result = Com -TimeoutMs $TimeoutMs -Block {
+            $doc = $App.ActiveDocument
+            if ($null -eq $doc) { return '' }
+            return [string]$doc.Name
+        }
+        return [string]$result.Value
+    } catch {
+        return ''
+    }
 }
 
 function Open-DocumentByPath {
@@ -7250,7 +7962,7 @@ function Op-BatchPlot {
             if ($request.Kind -eq 'drawing') {
                 $openDoc = Find-OpenDocument -App $App -Name $request.Name
                 if ($null -eq $openDoc) {
-                    throw ("no open drawing matches '" + $request.Name + "'; open it first or pass it in paths")
+                    throw ("no open drawing matches '" + $request.Name + "'. " + (Format-OpenDrawingNames -App $App) + ' Open it first or pass it in paths.')
                 }
                 $displayName = [string](Com { $openDoc.Name }).Value
                 $sourcePath = [string](Com { $openDoc.FullName }).Value
@@ -7961,10 +8673,7 @@ function Op-PlotStyle {
             } elseif ($request.kind -eq 'drawing') {
                 $doc = Find-OpenDocument -App $App -Name $request.name
                 if ($null -eq $doc) {
-                    $openNames = @()
-                    $docCount = [int](Com { $App.Documents.Count }).Value
-                    for ($di = 0; $di -lt $docCount; $di++) { $openNames += [string](Com { $App.Documents.Item($di).Name }).Value }
-                    throw ("no open drawing matches '" + $request.name + "'. Open drawings: " + ($openNames -join ', ') + '. Open the file first or pass it in paths.')
+                    throw ("no open drawing matches '" + $request.name + "'. " + (Format-OpenDrawingNames -App $App) + ' Open the file first or pass it in paths.')
                 }
             } else {
                 $fullPath = $request.name
@@ -8391,6 +9100,24 @@ function Op-SnapshotCapture {
             backup = $null
             sidecar = $null
             source = $null
+            drawing = $drawingName
+            savedAt = $null
+            sourceSize = $null
+            sourceMtimeUtc = $null
+            dirty = $null
+            label = $label
+        }
+    }
+    # v0.45.1 B3: a snapshot is a .dwg copy and restore only accepts .dwg, so a
+    # drawing saved as .dxf/.dwt has no snapshot (force would not help either).
+    if ([System.IO.Path]::GetExtension($fullName).ToLowerInvariant() -ne '.dwg') {
+        return [ordered]@{
+            action = 'snapshot_capture'
+            skipped = $true
+            reason = 'the drawing file is not a DWG; snapshots only support DWG'
+            backup = $null
+            sidecar = $null
+            source = $fullName
             drawing = $drawingName
             savedAt = $null
             sourceSize = $null
@@ -11285,7 +12012,7 @@ function Op-BatchAttr {
             $openedByTool = $false
             if ($request.kind -eq 'drawing') {
                 $doc = Find-OpenDocument -App $App -Name $request.name
-                if ($null -eq $doc) { throw ("no open drawing matches '" + $request.name + "'; open it first or pass paths") }
+                if ($null -eq $doc) { throw ("no open drawing matches '" + $request.name + "'. " + (Format-OpenDrawingNames -App $App) + ' Open it first or pass it in paths.') }
             } else {
                 $fullPath = [System.IO.Path]::GetFullPath($request.name)
                 if (-not (Test-Path -LiteralPath $fullPath)) { throw ('file not found: ' + $fullPath) }
@@ -12102,7 +12829,7 @@ function Op-Text {
                 $doc = Get-AcadDocument -App $App
             } elseif ($request.kind -eq 'drawing') {
                 $doc = Find-OpenDocument -App $App -Name $request.name
-                if ($null -eq $doc) { throw ("no open drawing matches '" + $request.name + "'; open it first or pass paths") }
+                if ($null -eq $doc) { throw ("no open drawing matches '" + $request.name + "'. " + (Format-OpenDrawingNames -App $App) + ' Open it first or pass it in paths.') }
             } else {
                 $fullPath = [System.IO.Path]::GetFullPath($request.name)
                 if (-not (Test-Path -LiteralPath $fullPath)) { throw ('file not found: ' + $fullPath) }
@@ -14224,7 +14951,10 @@ function Invoke-CadRequest {
     $progId = [string]$a.progId
     $progIds = @(Get-ProgIdCandidates $progId)
     $app = Get-AcadApp -ProgIds $progIds -TimeoutMs 2500
-    if ($null -ne $app) { Restore-SecureLoadJournal -App $app }
+    # 'abort' is the emergency recovery path: every pre-flight COM write below
+    # (SECURELOAD restore, variable/plot journals) would be rejected by a parked
+    # AutoCAD and only delay the Esc that is the point of that op.
+    if ($null -ne $app -and $op -ne 'abort') { Restore-SecureLoadJournal -App $app }
     if ($op -eq 'recover') {
         if ($null -eq $app) {
             # The attach failed; when an AutoCAD process exists, pressing Esc is
@@ -14276,7 +15006,11 @@ function Invoke-CadRequest {
         if ($null -ne $a.recover) { $recover = ConvertTo-BoolStrict -Value $a.recover -Label 'recover' }
         $startValue = $false
         if ($null -ne $a.start) { $startValue = ConvertTo-BoolStrict -Value $a.start -Label 'start' }
-        if ($recover -and $null -ne $app) { $null = Op-Recover -App $app }
+        # v0.45.1 B2: the recovery verdict is data, not a flag. Capture it before
+        # connecting (Connect-Acad also creates a drawing when none is open, which
+        # would erase the evidence of what recover found).
+        $recovery = $null
+        if ($recover -and $null -ne $app) { $recovery = Op-Recover -App $app }
         # Starting by ProgID is pointless when nothing is installed: say so instead
         # of waiting out the start timeout.
         if ($null -eq $app -and $startValue -and -not [string]$a.acadPath) {
@@ -14299,7 +15033,31 @@ function Invoke-CadRequest {
         }
         $status = Op-Status $connected.App
         $status.started = $connected.Started
-        if ($recover) { $status.recovered = $true }
+        if ($recover) {
+            if ($null -ne $recovery) {
+                # Flat fields on the status object: the caller (cad_connect) reads
+                # them without reaching into a nested recovery block.
+                $status.recovered = [bool]$recovery.recovered
+                foreach ($key in @('needed', 'cmdActive', 'before', 'preOp', 'baselineSource', 'after', 'delta', 'attempts', 'documentDirty', 'countsCompared', 'documentVisible', 'noDocumentObserved', 'interruptedCallPending', 'elapsedMs', 'note', 'hint')) {
+                    if ($recovery.Contains($key)) { $status[$key] = $recovery[$key] }
+                }
+            } else {
+                # recover was asked for while AutoCAD was not attachable: nothing
+                # was parked, so this call's job is the attach/start itself. No
+                # counter comparison happened - say that instead of claiming the
+                # drawing is clean.
+                $status.recovered = $true
+                $status.needed = $false
+                $status.attempts = @()
+                $status.documentDirty = $null
+                $status.countsCompared = $false
+                $status.attachOnly = $true
+                $status.note = 'AutoCAD was not accepting automation before this call, so there was no prompt to clear; the attach/start is the recovery result and no counter comparison was possible.'
+            }
+        }
+        # v0.45.1 B4.2: the same end-of-call active drawing the other ops report.
+        $connectedActive = Get-ActiveDrawingName -App $connected.App
+        if ($connectedActive) { $status.activeDrawing = $connectedActive }
         return [ordered]@{ ok = $true; data = $status; warnings = $script:Warnings.ToArray() }
     }
     if ($op -eq 'status') {
@@ -14332,9 +15090,40 @@ function Invoke-CadRequest {
         $status = Op-Status $app
         $status.timings = [ordered]@{ environmentMs = $environmentMs; statusMs = $clock.ElapsedMilliseconds }
         $status.environment = $environment
+        # v0.45.1 B4.2: report the drawing that is active now (absent when none).
+        $statusActive = Get-ActiveDrawingName -App $app
+        if ($statusActive) { $status.activeDrawing = $statusActive }
         return [ordered]@{ ok = $true; data = $status; warnings = $script:Warnings.ToArray() }
     }
     if ($null -eq $app) {
+        # v0.45.1 B2: 'abort' is the emergency path. When COM cannot even attach
+        # (AutoCAD running but rejecting automation), pressing Esc in its window is
+        # the only thing left - the same fallback the recover op already had.
+        if ($op -eq 'abort') {
+            $escFallback = Invoke-AcadEsc -Presses 2 -Enter
+            $failure = Get-AcadAttachFailure
+            if (-not [bool]$failure.running) { throw 'AutoCAD is not running, so there is nothing to abort.' }
+            return [ordered]@{
+                ok    = $true
+                data  = [ordered]@{
+                    cmdactive      = $null
+                    needed         = $true
+                    attempted      = [bool]$escFallback.attempted
+                    attachFailed   = $true
+                    document       = ''
+                    lastPrompt     = ''
+                    entities       = $null
+                    blocks         = $null
+                    dialog         = $false
+                    dialogClosed   = 0
+                    dialogStillOpen = $false
+                    elapsedMs      = 0
+                    focus          = $escFallback
+                    hint           = 'AutoCAD is running but refuses automation calls (attach failed); pressed Esc through its window instead. Close any dialog or press Esc manually, then retry with cad_connect {recover:true}. ' + (Get-AcadAttachFailureMessage -Failure $failure)
+                }
+                warnings = $script:Warnings.ToArray()
+            }
+        }
         $probe = $null
         try { $probe = Op-Environment } catch { }
         if ($null -ne $probe -and -not $probe.autocad.installed) {
@@ -14351,7 +15140,9 @@ function Invoke-CadRequest {
     }
     # A host watchdog writes a marker when it has to kill a call; the drawing is
     # probably parked at a prompt. Press Esc once before doing anything else.
-    if ($op -notin @('status', 'connect', 'recover') -and (Test-RecoverMarker)) {
+    # 'abort' is exempt: it is the recovery primitive itself and must run even
+    # when the automatic path would give up.
+    if ($op -notin @('status', 'connect', 'recover', 'abort') -and (Test-RecoverMarker)) {
         $recovery = Invoke-AutoRecovery -App $app
         if ($null -ne $recovery) {
             if (-not $recovery.recovered) {
@@ -14366,36 +15157,65 @@ function Invoke-CadRequest {
             # A stale marker was already reported (with its reason) by Invoke-AutoRecovery.
         }
     }
-    # A previous aborted call may have left system variables changed.
-    $journalResult = Restore-Journal -App $app
-    if ($null -ne $journalResult) {
-        if ($journalResult.skipped) { Warn ('pending system variables were not restored: ' + $journalResult.reason) }
-        elseif ($journalResult.restored.Count -gt 0) { Warn ('restored system variables from an aborted call: ' + ($journalResult.restored -join ', ')) }
-    }
-    # An aborted plot may have left FILEDIA/BACKGROUNDPLOT at 0 (plot prompts
-    # would then no longer open dialogs, printing would stay synchronous).
-    $plotJournalResult = Restore-PlotVarJournal -App $app
-    if ($null -ne $plotJournalResult) {
-        if ($plotJournalResult.failed.Count -gt 0) { Warn ('pending plot settings were not restored: ' + ($plotJournalResult.failed -join ', ')) }
-        elseif ($plotJournalResult.restored.Count -gt 0) { Warn ('restored plot settings from an aborted call: ' + ($plotJournalResult.restored -join ', ')) }
+    # 'abort' jumps the usual pre-flight (variable/plot journals): those are COM
+    # writes that a parked AutoCAD rejects, and they would delay the Esc that is
+    # the whole point of this op.
+    if ($op -ne 'abort') {
+        # A previous aborted call may have left system variables changed.
+        $journalResult = Restore-Journal -App $app
+        if ($null -ne $journalResult) {
+            if ($journalResult.skipped) { Warn ('pending system variables were not restored: ' + $journalResult.reason) }
+            elseif ($journalResult.restored.Count -gt 0) { Warn ('restored system variables from an aborted call: ' + ($journalResult.restored -join ', ')) }
+        }
+        # An aborted plot may have left FILEDIA/BACKGROUNDPLOT at 0 (plot prompts
+        # would then no longer open dialogs, printing would stay synchronous).
+        $plotJournalResult = Restore-PlotVarJournal -App $app
+        if ($null -ne $plotJournalResult) {
+            if ($plotJournalResult.failed.Count -gt 0) { Warn ('pending plot settings were not restored: ' + ($plotJournalResult.failed -join ', ')) }
+            elseif ($plotJournalResult.restored.Count -gt 0) { Warn ('restored plot settings from an aborted call: ' + ($plotJournalResult.restored -join ', ')) }
+        }
     }
     # Optional per-call drawing routing: activate the requested open drawing,
     # run the operation against it, then restore the previously active drawing.
     $route = $null
     $drawingArg = [string]$a.drawing
-    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'layer', 'dim', 'title_scan', 'transaction', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'bom_table', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb')
+    # v0.45.1 B4.1: 'frame' and 'plot_style' join the existing routable ops. The
+    # six 2D tools went through 'draw'/'clean'/'hatch'/'fonts' already; their own
+    # ops were the two gaps. Adding an op here is not a new worker op (the
+    # dispatch table stays at 41): it only enables the shared switch/restore path.
+    $routableOps = @('fingerprint', 'query', 'draw', 'command', 'file', 'lisp', 'preview', 'edit', 'layer', 'dim', 'title_scan', 'transaction', 'undo', 'review', 'clean', 'fonts', 'hatch', 'text', 'bom', 'bom_table', 'standard', 'layouts', 'bom_apply', 'xref', 'bench', 'thumb', 'abort', 'frame', 'plot_style')
     $allowRoute = [bool]($drawingArg -and ($routableOps -contains $op))
     if ($allowRoute -and $op -eq 'file') {
         $fileAction = ([string]$a.action).ToLowerInvariant()
         if (@('new', 'open', 'close', 'list') -contains $fileAction) { $allowRoute = $false }
     }
+    # v0.45.1 B4.1: plot_style resolves its own targets (paths/drawings) and a
+    # single active drawing. Routed, the named drawing IS the active drawing, so
+    # Op-PlotStyle's current-drawing branch runs (memory-only unless save:true).
+    if ($allowRoute -and $op -eq 'plot_style') {
+        if ($a.paths -or $a.drawings) { $allowRoute = $false }
+    }
     if ($allowRoute) {
-        $target = Find-OpenDocument -App $app -Name $drawingArg
+        # A routed call must not read as "that drawing is not open" when the real
+        # problem is that AutoCAD did not answer. A transient COM read can hide the
+        # document collection for a moment (seen right after a heavy operation), so
+        # retry with backoff before declaring the drawing missing; if the list read
+        # itself keeps failing, say "AutoCAD did not answer", never DRAWING_NOT_FOUND
+        # (B4 review M1: the old single 300 ms retry still misreported >300 ms jitter,
+        # and a swallowed read failure printed a fake "Open drawings: (none)").
+        $target = $null
+        $attempt = 0
+        while ($attempt -lt 3 -and $null -eq $target) {
+            if ($attempt -gt 0) { Start-Sleep -Milliseconds (300 * $attempt) }
+            $target = Find-OpenDocument -App $app -Name $drawingArg
+            $attempt += 1
+        }
         if ($null -eq $target) {
-            $openNames = @()
-            $docCount = [int](Com { $app.Documents.Count }).Value
-            for ($di = 0; $di -lt $docCount; $di++) { $openNames += [string](Com { $app.Documents.Item($di).Name }).Value }
-            throw ("no open drawing matches '" + $drawingArg + "'. Open drawings: " + ($openNames -join ', ') + '. Open the file first with cad_file action=open.')
+            $openInfo = Get-OpenDrawingNames -App $app
+            if (-not $openInfo.Ok) {
+                throw ("AutoCAD is not accepting automation calls right now (the open-drawing list could not be read), so drawing '" + $drawingArg + "' could not be resolved. Nothing was changed; retry when AutoCAD is idle, or call cad_connect {recover:true} if it looks stuck.")
+            }
+            throw ("no open drawing matches '" + $drawingArg + "'. " + (Format-OpenDrawingNames -App $app -Info $openInfo) + ' Open the file first with cad_file action=open.')
         }
         $previous = $null
         try { $previous = $app.ActiveDocument } catch { }
@@ -14409,10 +15229,22 @@ function Invoke-CadRequest {
         }
         $route = [pscustomobject]@{ Previous = $previous; Switched = $switched; Name = $targetName }
     }
+    # v0.45.1 B2: record the counters every write op runs against, right before
+    # it hands work to AutoCAD. A killed worker never runs its cleanup, so the
+    # record surviving means "that op never reported back" - and recover compares
+    # the live counters against it (a stuck prompt hides the drawing from COM, so
+    # a later live "before" sample is impossible). Read-only ops change nothing
+    # and skip the record. Recording centrally means every write op is covered,
+    # not just cad_command/cad_lisp.
+    $preOpRecorded = $false
+    if ($script:ReadOnlyOps -notcontains $op) {
+        $preOpRecorded = Write-PreOpCountSnapshot -App $app -Op $op
+    }
     try {
         switch ($op) {
             'ping' { $data = Op-Ping $app }
             'status' { $data = Op-Status $app }
+            'abort' { $data = Op-Abort -App $app }
             'fingerprint' { $data = Op-Fingerprint $app $a }
             'template_dir' { $data = Op-TemplateDir $app }
             'query' { $data = Op-Query $app $a }
@@ -14453,6 +15285,8 @@ function Invoke-CadRequest {
             'bom_apply' { $data = Op-BomApply $app $a }
             default { throw "unknown op: $op" }
         }
+        # The op reported back: the pre-op record has done its job.
+        if ($preOpRecorded) { Clear-PreOpCountSnapshot }
     } finally {
         if ($null -ne $route -and $route.Switched -and $null -ne $route.Previous) {
             try { $null = Com { $app.ActiveDocument = $route.Previous } } catch { Warn ('could not restore the active drawing: ' + $_.Exception.Message) }
@@ -14466,6 +15300,14 @@ function Invoke-CadRequest {
         if ($clearDumpAfter) { Clear-EntityDumpCache }
     }
     if ($null -ne $route) { $data.routedTo = $route.Name }
+    # v0.45.1 B4.2: report the drawing that is active when the call ends. The route
+    # above already restored the calling drawing, so this is the caller's context
+    # again. The read is best-effort: an op that closed every drawing, a COM hiccup
+    # or an old environment simply omits the field (never a guessed name).
+    if ($data -is [System.Collections.IDictionary]) {
+        $activeDrawingName = Get-ActiveDrawingName -App $app
+        if ($activeDrawingName) { $data.activeDrawing = $activeDrawingName }
+    }
     $payload = [ordered]@{ ok = $true; data = $data; warnings = $script:Warnings.ToArray() }
     if ($script:AutoRecovered) { $payload.autoRecovered = $true }
     return $payload

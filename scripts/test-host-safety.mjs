@@ -89,7 +89,93 @@ function Handle-Request($req) {
   $a = $req.args
   if ($null -eq $a) { $a = [pscustomobject]@{} }
   $data = [ordered]@{ op = $op }
-  if ($op -eq 'file') {
+  # v0.45.1 B4 review M1: simulate "AutoCAD does not answer while routing" (the
+  # real worker's attach window can time out). A routed call must surface
+  # AUTOCAD_BUSY, never DRAWING_NOT_FOUND. Marker file so the test can toggle it.
+  $routeBusyFile = [string]$env:DSH_FAKE_ROUTE_BUSY_FILE
+  if ($a.drawing -and $routeBusyFile -and [System.IO.File]::Exists($routeBusyFile)) {
+    return [ordered]@{ ok = $false; error = 'AutoCAD is not accepting automation calls right now (simulated attach timeout), so drawing routing could not start.' }
+  }
+  # v0.45.1 B2 ops. The fixtures are files (not env vars) because the warm daemon
+  # keeps the environment it was spawned with while a file can be toggled per case.
+  if ($op -eq 'abort') {
+    $data.needed = $true
+    $data.attempted = $true
+    $data.cmdactive = 0
+    $data.lastPrompt = 'command: *cancel*'
+    $data.entities = [ordered]@{ model = 2; paper = 0 }
+    $data.blocks = 14
+    $data.elapsedMs = 9
+    $abortFixture = [string]$env:DSH_FAKE_ABORT_FILE
+    if ($abortFixture -and [System.IO.File]::Exists($abortFixture)) {
+      try {
+        $fixture = ([System.IO.File]::ReadAllText($abortFixture, $utf8)) | ConvertFrom-Json
+        if ($fixture.fail -eq $true) { return [ordered]@{ ok = $false; error = 'simulated abort failure' } }
+        if ($null -ne $fixture.cmdactive) {
+          if ($fixture.cmdactive -is [string] -and $fixture.cmdactive -eq 'null') { $data.cmdactive = $null }
+          else { $data.cmdactive = [int]$fixture.cmdactive }
+        }
+        if ($null -ne $fixture.needed) { $data.needed = [bool]$fixture.needed }
+      } catch { }
+    }
+  } elseif ($op -eq 'connect') {
+    $data.connected = $true
+    $data.document = [ordered]@{ name = 'test.dwg'; saved = $true; path = '' }
+    $data.documents = @([ordered]@{ name = 'test.dwg'; saved = $true; path = '' })
+    $data.variables = [ordered]@{ CMDACTIVE = 0 }
+    if ($a.recover -eq $true) {
+      $data.recovered = $true
+      $data.needed = $false
+      $data.cmdActive = 0
+      $data.before = $null
+      $data.preOp = $null
+      $data.after = [ordered]@{ document = 'test.dwg'; model = 2; paper = 0; namedObjects = 14; saved = $true }
+      $data.delta = [ordered]@{ model = 0; paper = 0; namedObjects = 0 }
+      $data.documentDirty = $false
+      $data.countsCompared = $true
+      $data.documentVisible = $true
+      $data.baselineSource = 'live'
+      $data.attempts = @()
+      $recoverFixture = [string]$env:DSH_FAKE_RECOVER_FILE
+      if ($recoverFixture -and [System.IO.File]::Exists($recoverFixture)) {
+        try { $fixture = ([System.IO.File]::ReadAllText($recoverFixture, $utf8)) | ConvertFrom-Json } catch { $fixture = $null }
+        if ($null -ne $fixture) {
+          foreach ($key in @('recovered', 'cmdActive', 'needed', 'documentDirty', 'countsCompared', 'documentVisible')) {
+            if ($null -ne $fixture.$key) { $data[$key] = [bool]$fixture.$key }
+          }
+          foreach ($key in @('baselineSource')) {
+            if ($null -ne $fixture.$key) { $data[$key] = [string]$fixture.$key }
+          }
+          foreach ($key in @('before', 'preOp', 'after', 'delta', 'attempts')) {
+            if ($null -ne $fixture.$key) { $data[$key] = $fixture.$key }
+          }
+        }
+      }
+    }
+  } elseif ($op -eq 'query') {
+    $busyFixture = [string]$env:DSH_FAKE_BUSY_FILE
+    if ($busyFixture -and [System.IO.File]::Exists($busyFixture)) {
+      $remaining = 0
+      try {
+        $fixture = ([System.IO.File]::ReadAllText($busyFixture, $utf8)) | ConvertFrom-Json
+        $remaining = [int]$fixture.remaining
+        if ($remaining -gt 0) {
+          $fixture.remaining = $remaining - 1
+          [System.IO.File]::WriteAllText($busyFixture, ($fixture | ConvertTo-Json -Compress), $utf8)
+          return [ordered]@{ ok = $false; error = 'AutoCAD is busy with an active command (CMDACTIVE=1). Call cad_connect with recover=true, then retry.' }
+        }
+      } catch { }
+    }
+    $hangFixture = [string]$env:DSH_FAKE_HANG_FILE
+    if ($hangFixture -and [System.IO.File]::Exists($hangFixture)) { Start-Sleep -Milliseconds 4000 }
+    $data.what = 'query'
+    $data.total = 0
+    $data.byType = [ordered]@{}
+  } elseif ($op -eq 'template_dir') {
+    $data.source = 'none'
+    $data.paths = @()
+    $data.primary = ''
+  } elseif ($op -eq 'file') {
     $action = ([string]$a.action).ToLowerInvariant()
     $target = [string]$a.path
     if ($action -eq 'open') {
@@ -383,6 +469,15 @@ function Handle-Request($req) {
     # and the dry-run assertions read this).
     $data.dryRun = ($a.dryRun -eq $true)
   }
+  # v0.45.1 B4: mimic the real worker's drawing-routing facts. A request that names
+  # an open drawing reports which drawing was activated (routedTo) and which one is
+  # active again when the call ends (activeDrawing). The legacy marker file turns
+  # this off, simulating an older worker that sends neither field.
+  $legacyRouting = [string]$env:DSH_FAKE_LEGACY_ROUTING_FILE
+  if ($a.drawing -and -not ($legacyRouting -and [System.IO.File]::Exists($legacyRouting))) {
+    $data.routedTo = [string]$a.drawing
+    $data.activeDrawing = 'test.dwg'
+  }
   return [ordered]@{ ok = $true; data = $data }
 }
 
@@ -419,6 +514,24 @@ process.env.DSH_FAKE_COUNTS = countFixturePath
 // the environment it was spawned with).
 const plotRejectMarker = path.join(tempDir, 'plot-media-rejected.flag')
 process.env.DSH_FAKE_PLOT_REJECT_FILE = plotRejectMarker
+// v0.45.1 B2: fixtures for the abort / recover / busy-retry cases. The paths are
+// fixed here (the daemon inherits them); the files are written per case.
+const abortFixturePath = path.join(tempDir, 'abort-fixture.json')
+const recoverFixturePath = path.join(tempDir, 'recover-fixture.json')
+const busyFixturePath = path.join(tempDir, 'busy-fixture.json')
+const hangMarkerPath = path.join(tempDir, 'hang.flag')
+process.env.DSH_FAKE_ABORT_FILE = abortFixturePath
+process.env.DSH_FAKE_RECOVER_FILE = recoverFixturePath
+process.env.DSH_FAKE_BUSY_FILE = busyFixturePath
+process.env.DSH_FAKE_HANG_FILE = hangMarkerPath
+// v0.45.1 B4: while this file exists the fake worker behaves like an OLD worker
+// that does not send routedTo/activeDrawing (compatibility case).
+const legacyRoutingMarker = path.join(tempDir, 'legacy-routing.flag')
+process.env.DSH_FAKE_LEGACY_ROUTING_FILE = legacyRoutingMarker
+// v0.45.1 B4 review M1: while this file exists, any routed request fails like an
+// AutoCAD that does not answer automation (host must report AUTOCAD_BUSY).
+const routeBusyMarker = path.join(tempDir, 'route-busy.flag')
+process.env.DSH_FAKE_ROUTE_BUSY_FILE = routeBusyMarker
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 process.env.DSH_AUTO_CAD_NO_DIAGNOSTICS = '1'
 process.env.LOCALAPPDATA = path.join(tempDir, 'localappdata')
@@ -490,6 +603,29 @@ const exec = { signal: undefined }
 const liveProbes = []
 async function runTool(name, args) {
   return internals.runTool(internals.findTool(name), args, exec)
+}
+/**
+ * v0.45.1 B4 test hygiene: the host writes %TEMP%/dsh-cad-recover-needed-<tag>.json
+ * when it kills a worker or a call times out. The watchdog / user-cancel cases in
+ * this suite simulate exactly that, and a leftover marker whose host process has
+ * exited is treated as "recoverable" by the NEXT real-machine session (it will
+ * press Esc and may report a phantom stuck AutoCAD). Remove only OUR markers.
+ */
+function clearOwnRecoverMarkers() {
+  let own = ''
+  try { own = internals.sessionId() } catch { own = '' }
+  if (!own) return
+  try {
+    for (const name of readdirSync(os.tmpdir())) {
+      if (!/^dsh-cad-recover-needed.*\.json$/.test(name)) continue
+      const file = path.join(os.tmpdir(), name)
+      try {
+        const record = JSON.parse(readFileSync(file, 'utf8'))
+        if (String(record.sessionId ?? '') !== own) continue
+        rmSync(file, { force: true })
+      } catch { /* unreadable/legacy marker: leave it alone */ }
+    }
+  } catch { /* best effort */ }
 }
 function makeDwg(relative, content = 'FAKEDWG') {
   const full = path.join(tempDir, relative)
@@ -605,8 +741,12 @@ try {
   checkTrue('window preview wrote a .png file', existsSync(`${sentinel2}.png`))
 
   // ----------------------------------------- H15: command backup decision
+  // v0.45.1 B1 tightened the host pre-check: every element must be a complete
+  // command, so the old "_.REDRAW\r_ERASE\r_ALL" fixture is now refused (its
+  // bare _ERASE line still needs input). The backup decision must still see the
+  // mutating ERASE hidden behind a complete line and skip the read-only path.
   clearLog()
-  await runTool('cad_command', { commands: ['_.REDRAW\r_ERASE\r_ALL'] })
+  await runTool('cad_command', { commands: ['_.REDRAW\r_ERASE _ALL'] })
   const hiddenCommand = requestsOf(readLog(), 'command').pop()
   checkTrue('hidden ERASE command is not classified read-only', hiddenCommand?.args?.readOnly === false)
   checkTrue('hidden ERASE command gets a backup dir', typeof hiddenCommand?.args?.backupDir === 'string' && hiddenCommand.args.backupDir.length > 0)
@@ -616,6 +756,88 @@ try {
   const readOnlyCommand = requestsOf(readLog(), 'command').pop()
   checkTrue('ZOOM is classified read-only', readOnlyCommand?.args?.readOnly === true)
   check(('ZOOM skips the backup dir'), readOnlyCommand?.args?.backupDir === undefined, true)
+
+  // --------------------------------------- B3: backup matrix (fake worker)
+  // v0.45.1 B3.1: the host must send backupDir for exactly the calls the policy
+  // marks as writes, and never for dry runs / memory-only saves. The fake worker
+  // logs every request, so these assertions read the host-side decision directly.
+  clearLog()
+  await runTool('cad_lisp', { code: '(princ 1)' })
+  const defaultLisp = requestsOf(readLog(), 'lisp').pop()
+  checkTrue('B3.2: cad_lisp sends a backup dir by default',
+    typeof defaultLisp?.args?.backupDir === 'string' && defaultLisp.args.backupDir.length > 0)
+  clearLog()
+  await runTool('cad_lisp', { code: '(princ 1)', noBackup: true })
+  check('B3.2: cad_lisp noBackup sends no backup dir', requestsOf(readLog(), 'lisp').pop()?.args?.backupDir, undefined)
+
+  clearLog()
+  const saveResult = await runTool('cad_file', { action: 'save' })
+  const saveRequest = requestsOf(readLog(), 'file', 'save').pop()
+  checkTrue('B3.3: cad_file save sends a backup dir', typeof saveRequest?.args?.backupDir === 'string')
+  check('B3.3: cad_file save always reports a backup slot', saveResult.backup, null)
+  checkTrue('B3.3: cad_file save explains there was no backup', /备份/.test(String(saveResult.hint ?? '')))
+  clearLog()
+  await runTool('cad_file', { action: 'save_as', path: path.join(tempDir, 'b3-new.dwg') })
+  check('B3.3: save_as sends no backup dir', requestsOf(readLog(), 'file', 'save_as').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_file', { action: 'clear' })
+  checkTrue('B3.1: file clear keeps its backup dir', typeof requestsOf(readLog(), 'file', 'clear').pop()?.args?.backupDir === 'string')
+
+  // B3.4: memory-only applies must not copy a DWG.
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none', save: false })
+  check('B3.4: plot_style save:false sends no backup dir', requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none', save: true })
+  checkTrue('B3.4: plot_style save:true sends a backup dir', typeof requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir === 'string')
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none' })
+  check('B3.4: the active drawing defaults to memory-only (no backup)', requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none', paths: [makeDwg('b3-plot-a.dwg')] })
+  checkTrue('B3.4: batch paths default to save -> backup dir', typeof requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir === 'string')
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none', paths: [makeDwg('b3-plot-b.dwg')], save: false })
+  check('B3.4: batch with explicit save:false sends no backup dir', requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_plot_style', { action: 'apply', style: 'none', dryRun: true })
+  check('B3.4: a plot_style dry run sends no backup dir', requestsOf(readLog(), 'plot_style').pop()?.args?.backupDir, undefined)
+
+  clearLog()
+  await runTool('cad_standard', { action: 'apply', save: false })
+  check('B3.4: standard save:false sends no backup dir', requestsOf(readLog(), 'standard').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_standard', { action: 'apply' })
+  checkTrue('B3.4: standard apply (save default) sends a backup dir', typeof requestsOf(readLog(), 'standard').pop()?.args?.backupDir === 'string')
+
+  // Dry runs stay backup-free; a real write still gets one.
+  clearLog()
+  await runTool('cad_clean', { dryRun: true })
+  check('B3.1: clean dry run sends no backup dir', requestsOf(readLog(), 'clean').pop()?.args?.backupDir, undefined)
+  clearLog()
+  await runTool('cad_clean', {})
+  checkTrue('B3.1: clean sends a backup dir', typeof requestsOf(readLog(), 'clean').pop()?.args?.backupDir === 'string')
+
+  // B3.5: the new capture force flag reaches the worker; default stays omitted.
+  clearLog()
+  await runTool('cad_snapshot', { action: 'capture', force: true })
+  check('B3.5: capture force reaches the worker', requestsOf(readLog(), 'snapshot_capture').pop()?.args?.force, true)
+  clearLog()
+  await runTool('cad_snapshot', { action: 'capture' })
+  check('B3.5: capture without force omits it', requestsOf(readLog(), 'snapshot_capture').pop()?.args?.force, undefined)
+
+  // Global off switch beats every policy row.
+  process.env.DSH_AUTO_CAD_NO_BACKUP = '1'
+  try {
+    clearLog()
+    await runTool('cad_lisp', { code: '(princ 1)' })
+    check('B3 global NO_BACKUP: cad_lisp sends no backup dir', requestsOf(readLog(), 'lisp').pop()?.args?.backupDir, undefined)
+    clearLog()
+    await runTool('cad_file', { action: 'save' })
+    check('B3 global NO_BACKUP: cad_file save sends no backup dir', requestsOf(readLog(), 'file', 'save').pop()?.args?.backupDir, undefined)
+  } finally {
+    delete process.env.DSH_AUTO_CAD_NO_BACKUP
+  }
 
   // =====================================================================
   // P2 audit regressions (host, fake worker): A1-2/#94 defaults, A1-3
@@ -628,6 +850,224 @@ try {
     && loggedRequests.every(item => item.sessionTag === internals.sessionTag()))
   checkTrue('K1: every worker request carries a sessionId', loggedRequests.every(item => item.sessionId === internals.sessionId()))
   check('K1: the session tag is 12 hex chars', /^[0-9a-f]{12}$/.test(internals.sessionTag()), true)
+
+  // ------------------------- B1: prompt commands are refused on the host (fake)
+  // v0.45.1 B1: a command that would wedge AutoCAD must never reach the worker and
+  // must never cost a backup copy. The fake worker logs everything, so both facts
+  // are read directly: zero `command` requests and zero new files under 备份.
+  const backupFilesUnder = () => {
+    try {
+      return readdirSync(tempDir, { recursive: true }).filter(name => String(name).split(path.sep).includes('备份'))
+    } catch { return [] }
+  }
+  const b1BackupsBefore = backupFilesUnder().length
+  clearLog()
+  let b1PlotError = ''
+  let b1PlotCode = ''
+  try {
+    await runTool('cad_command', { commands: ['_.-PLOT _Y'], timeoutSeconds: 5 })
+  } catch (error) {
+    b1PlotError = String(error?.message ?? error)
+    b1PlotCode = String(error?.code ?? '')
+  }
+  checkTrue('B1: -PLOT is refused on the host', /拒绝发送/.test(b1PlotError))
+  checkTrue('B1: the refusal names cad_file export_pdf', /export_pdf/.test(b1PlotError))
+  check('B1: the refusal carries INVALID_ARGUMENT', b1PlotCode, 'INVALID_ARGUMENT')
+  check('B1: the refused command never reaches the worker', requestsOf(readLog(), 'command').length, 0)
+  check('B1: the refusal creates no DWG backup', backupFilesUnder().length, b1BackupsBefore)
+
+  clearLog()
+  let b1SplitError = ''
+  try {
+    await runTool('cad_command', { commands: ['_.ZOOM', '_E'] })
+  } catch (error) {
+    b1SplitError = String(error?.message ?? error)
+  }
+  checkTrue('B1.2: a split multi-element sequence is refused', /拒绝发送/.test(b1SplitError))
+  check('B1.2: the split sequence never reaches the worker', requestsOf(readLog(), 'command').length, 0)
+
+  // ---------------------------------------------- v0.45.1 B2: abort / recover
+  // (a) cad_connect {recover:true} must surface the worker's evidence and add the
+  // Chinese verdict instead of the old unconditional recovered:true.
+  const clearB2Fixtures = () => {
+    for (const file of [abortFixturePath, recoverFixturePath, busyFixturePath, hangMarkerPath]) {
+      try { rmSync(file, { force: true }) } catch { /* first run */ }
+    }
+  }
+  clearB2Fixtures()
+  clearLog()
+  const recoverClean = await runTool('cad_connect', { recover: true })
+  check('B2.2: a clean recovery reports recovered=true', recoverClean.recovered, true)
+  check('B2.2: the live before snapshot is passed through', recoverClean.before, null)
+  check('B2.2: the after snapshot is passed through', recoverClean.after?.model, 2)
+  check('B2.2: the delta is passed through', JSON.stringify(recoverClean.delta), JSON.stringify({ model: 0, paper: 0, namedObjects: 0 }))
+  check('B2.2: documentDirty=false is passed through', recoverClean.documentDirty, false)
+  check('B2.2: countsCompared is passed through', recoverClean.countsCompared, true)
+  check('B2.2: the verdict is exposed on the result', recoverClean.recoveryLevel, 'ok')
+  checkTrue('B2.2: the verdict says the counters matched', /已解卡/.test(String(recoverClean.recoveryVerdict ?? '')))
+  check('B2.2: a clean recovery adds no warning',
+    (recoverClean.warnings ?? []).filter(text => /未判定|无法证明|仍未解卡/.test(String(text))).length, 0)
+  const recoverRequest = requestsOf(readLog(), 'connect').pop()
+  check('B2.2: recover=true reaches the worker', recoverRequest?.args?.recover, true)
+
+  // (b) A recovery that cannot prove the drawing is unchanged must warn and set
+  // documentDirty; it is still a successful tool call (the connection worked).
+  writeFileSync(recoverFixturePath, JSON.stringify({
+    recovered: false,
+    documentDirty: true,
+    countsCompared: true,
+    baselineSource: 'pre-op',
+    before: null,
+    preOp: { document: 'test.dwg', model: 1, paper: 0, namedObjects: 14, saved: true, op: 'lisp', at: '2026-12-12T06:00:00Z', ageSeconds: 8 },
+    after: { document: 'test.dwg', model: 2, paper: 0, namedObjects: 14, saved: false },
+    delta: { model: 1, paper: 0, namedObjects: 0 },
+    attempts: [{ attempt: 1, cmdactive: 0, needed: true, attempted: true, lastPrompt: 'command: *cancel*', elapsedMs: 30 }],
+  }), 'utf8')
+  clearLog()
+  const recoverDirty = await runTool('cad_connect', { recover: true })
+  check('B2.2: a dirty recovery keeps ok=true', recoverDirty.ok, true)
+  check('B2.2: a dirty recovery reports recovered=false', recoverDirty.recovered, false)
+  check('B2.2: a dirty recovery reports documentDirty=true', recoverDirty.documentDirty, true)
+  check('B2.2: a dirty recovery reports the pre-op baseline', recoverDirty.preOp?.op, 'lisp')
+  check('B2.2: a dirty recovery reports the pre-op delta', recoverDirty.delta?.model, 1)
+  check('B2.2: a dirty recovery warning is added', recoverDirty.recoveryLevel, 'warn')
+  checkTrue('B2.2: the dirty warning names the changed counters',
+    (recoverDirty.warnings ?? []).some(text => /计数变了|documentDirty|图元/.test(String(text))))
+  clearB2Fixtures()
+
+  // (c) AUTOCAD_BUSY on a read-only call: the host presses Esc through the abort
+  // op, checks CMDACTIVE and only then retries (one abort, exactly one retry).
+  writeFileSync(busyFixturePath, JSON.stringify({ remaining: 1 }), 'utf8')
+  clearLog()
+  const busyRecovered = await runTool('cad_query', { what: 'count', refresh: true })
+  const busyLog = readLog()
+  const busyOps = busyLog.filter(item => ['query', 'abort'].includes(item.op)).map(item => item.op)
+  check('B2.3: a busy read-only call recovers and retries', busyRecovered.ok, true)
+  check('B2.3: the abort op runs before the retry', busyOps.join(','), 'query,abort,query')
+  checkTrue('B2.3: the caller is told the retry happened',
+    (busyRecovered.warnings ?? []).some(text => /按 Esc\/Enter 解卡并重试成功/.test(String(text))))
+  clearB2Fixtures()
+
+  // (d) Still busy after the Esc: report the original busy error with the abort
+  // evidence and do NOT fire the retry (it would fail the same way).
+  writeFileSync(busyFixturePath, JSON.stringify({ remaining: 5 }), 'utf8')
+  writeFileSync(abortFixturePath, JSON.stringify({ cmdactive: 1 }), 'utf8')
+  clearLog()
+  let stillBusyError = null
+  try {
+    await runTool('cad_query', { what: 'count', refresh: true })
+  } catch (error) {
+    stillBusyError = error
+  }
+  const stillBusyLog = readLog()
+  check('B2.3: a still-busy AutoCAD keeps the AUTOCAD_BUSY code', stillBusyError?.code, 'AUTOCAD_BUSY')
+  checkTrue('B2.3: the error reports the abort attempt',
+    /已按 Esc 尝试解卡/.test(String(stillBusyError?.message ?? '')))
+  check('B2.3: a still-busy AutoCAD is not retried', stillBusyLog.filter(item => item.op === 'query').length, 1)
+  check('B2.3: exactly one abort was attempted', stillBusyLog.filter(item => item.op === 'abort').length, 1)
+  clearB2Fixtures()
+
+  // (d2) Unreadable CMDACTIVE after the Esc counts as "not confirmed": the classic
+  // stuck shape hides the document, so a null reading must not trigger a retry.
+  writeFileSync(busyFixturePath, JSON.stringify({ remaining: 5 }), 'utf8')
+  writeFileSync(abortFixturePath, JSON.stringify({ cmdactive: 'null' }), 'utf8')
+  clearLog()
+  let unconfirmedError = null
+  try {
+    await runTool('cad_query', { what: 'count', refresh: true })
+  } catch (error) {
+    unconfirmedError = error
+  }
+  const unconfirmedLog = readLog()
+  check('B2.3: an unreadable CMDACTIVE keeps the AUTOCAD_BUSY code', unconfirmedError?.code, 'AUTOCAD_BUSY')
+  checkTrue('B2.3: the error says the idle state could not be confirmed',
+    /仍未确认空闲/.test(String(unconfirmedError?.message ?? '')))
+  check('B2.3: an unconfirmed idle state is not retried', unconfirmedLog.filter(item => item.op === 'query').length, 1)
+  clearB2Fixtures()
+
+  // (d3) A failing abort must keep the original busy verdict and must not claim a
+  // retry happened.
+  writeFileSync(busyFixturePath, JSON.stringify({ remaining: 5 }), 'utf8')
+  writeFileSync(abortFixturePath, JSON.stringify({ fail: true }), 'utf8')
+  clearLog()
+  let abortFailedError = null
+  try {
+    await runTool('cad_query', { what: 'count', refresh: true })
+  } catch (error) {
+    abortFailedError = error
+  }
+  const abortFailedLog = readLog()
+  check('B2.3: an abort failure keeps the AUTOCAD_BUSY code', abortFailedError?.code, 'AUTOCAD_BUSY')
+  checkTrue('B2.3: an abort failure is named in the error',
+    /自动按 Esc 解卡失败/.test(String(abortFailedError?.message ?? '')))
+  check('B2.3: an abort failure does not retry', abortFailedLog.filter(item => item.op === 'query').length, 1)
+  check('B2.3: an abort failure does not claim a retry',
+    /已尝试自动恢复并重试一次/.test(String(abortFailedError?.message ?? '')), false)
+  clearB2Fixtures()
+
+  // (e) The host watchdog kills a wedged worker and then aborts once, so the next
+  // call does not have to. The fake query sleeps 4 s; the real limit is 600 ms.
+  writeFileSync(hangMarkerPath, 'hang', 'utf8')
+  clearLog()
+  let watchDogError = null
+  try {
+    await internals.runWorker('query', {}, undefined, 600, true, Date.now())
+  } catch (error) {
+    watchDogError = error
+  }
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  const watchDogLog = readLog()
+  check('B2.3: the killed call reports TIMEOUT', watchDogError?.code, 'TIMEOUT')
+  check('B2.3: the watchdog kill is followed by one abort',
+    watchDogLog.filter(item => item.op === 'abort').length, 1)
+  checkTrue('B2.3: the abort is requested after the killed query',
+    watchDogLog.findIndex(item => item.op === 'abort') > watchDogLog.findIndex(item => item.op === 'query'))
+  clearB2Fixtures()
+
+  // (e2) A user cancel also releases AutoCAD (not only the watchdog).
+  writeFileSync(hangMarkerPath, 'hang', 'utf8')
+  clearLog()
+  const cancelController = new AbortController()
+  const cancelledCall = internals.runWorker('query', {}, cancelController.signal, 15000)
+  setTimeout(() => cancelController.abort(), 150)
+  let cancelledError = null
+  try { await cancelledCall } catch (error) { cancelledError = error }
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  const cancelledLog = readLog()
+  checkTrue(`B2.3: a cancelled call rejects with 已取消（got ${JSON.stringify(cancelledError?.message ?? '')}）`,
+    /已取消/.test(String(cancelledError?.message ?? '')))
+  check('B2.3: a user cancel releases AutoCAD with one abort',
+    cancelledLog.filter(item => item.op === 'abort').length, 1)
+  clearB2Fixtures()
+
+  // (e3) The one-shot transport must release AutoCAD too (no warm daemon there).
+  process.env.DSH_AUTO_CAD_NO_DAEMON = '1'
+  try {
+    writeFileSync(hangMarkerPath, 'hang', 'utf8')
+    clearLog()
+    let oneShotError = null
+    try {
+      await internals.runWorker('query', {}, undefined, 600, true, Date.now())
+    } catch (error) {
+      oneShotError = error
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    const oneShotLog = readLog()
+    check('B2.3: the one-shot watchdog reports TIMEOUT', oneShotError?.code, 'TIMEOUT')
+    check('B2.3: the one-shot watchdog also releases AutoCAD once',
+      oneShotLog.filter(item => item.op === 'abort').length, 1)
+  } finally {
+    delete process.env.DSH_AUTO_CAD_NO_DAEMON
+    clearB2Fixtures()
+  }
+
+  // (f) No remaining Host timeout: skip the abort with a warning instead of
+  // pushing the next call past its limit. Called directly so it is deterministic.
+  clearLog()
+  const noBudgetAbort = await internals.abortAfterKilledCall('status', Date.now() - 56 * 1000, 'test')
+  check('B2.3: an exhausted Host timeout skips the abort', noBudgetAbort.attempted, false)
+  check('B2.3: the skip reason is the budget', noBudgetAbort.reason, 'budget')
+  check('B2.3: a skipped abort sends no request', requestsOf(readLog(), 'abort').length, 0)
 
   // cad_layer createMissing must reach the worker (B's update semantics).
   clearLog()
@@ -1924,12 +2364,94 @@ try {
   } finally {
     rmSync(plotRejectMarker, { force: true })
   }
+
+  // ------------------------------------------------- v0.45.1 B4: drawing routing
+  // Each of the seven tools forwards `drawing` to its worker request, and the host
+  // backfills the worker-reported routedTo/activeDrawing at the tool boundary —
+  // including tools that build their own result object (cad_symbol/cad_part/
+  // cad_bom). The legacy marker simulates an old worker: the fields stay absent.
+  const routedCases = [
+    ['cad_frame', 'frame', { paper: 'A3', drawing: 'B.dwg' }],
+    ['cad_clean', 'clean', { dryRun: true, drawing: 'B.dwg' }],
+    ['cad_hatch', 'hatch', { point: [0, 0], drawing: 'B.dwg' }],
+    ['cad_symbol', 'draw', { type: 'roughness', drawing: 'B.dwg' }],
+    ['cad_part', 'draw', { type: 'gear', params: { m: 2, z: 20 }, drawing: 'B.dwg' }],
+    ['cad_fonts', 'fonts', { drawing: 'B.dwg' }],
+    ['cad_plot_style', 'plot_style', { action: 'check', drawing: 'B.dwg' }],
+  ]
+  for (const [toolName, workerOp, args] of routedCases) {
+    clearLog()
+    const value = await runTool(toolName, args)
+    const request = requestsOf(readLog(), workerOp)[0]
+    check(`B4.1 ${toolName}: drawing reaches the worker as ${workerOp}`, request?.args?.drawing, 'B.dwg')
+    check(`B4.2 ${toolName}: result reports routedTo`, value.routedTo, 'B.dwg')
+    check(`B4.2 ${toolName}: result reports activeDrawing`, value.activeDrawing, 'test.dwg')
+  }
+  // cad_plot_style single-drawing mode must not also send the batch lists (the
+  // worker would route twice / take the batch branch).
+  clearLog()
+  await runTool('cad_plot_style', { action: 'check', drawing: 'B.dwg' })
+  const singleStyleRequest = requestsOf(readLog(), 'plot_style')[0]
+  check('B4.1 plot_style: drawing is the only target', `${singleStyleRequest?.args?.drawings}|${singleStyleRequest?.args?.paths}`, 'undefined|undefined')
+  // A custom result object still gets the routing facts (the worker result is not
+  // the value the caller receives, so the tool-boundary backfill is the only path).
+  clearLog()
+  const bomRouted = await runTool('cad_bom', { action: 'extract', format: 'csv', drawing: 'B.dwg' })
+  check('B4.2 cad_bom: the hand-built result reports routedTo', bomRouted.routedTo, 'B.dwg')
+  check('B4.2 cad_bom: the hand-built result reports activeDrawing', bomRouted.activeDrawing, 'test.dwg')
+  // mixing a single drawing with paths/drawings is rejected before the worker.
+  clearLog()
+  let mixedError = ''
+  try { await runTool('cad_plot_style', { action: 'check', drawing: 'A.dwg', drawings: ['B.dwg'] }) } catch (error) { mixedError = String(error?.message ?? error) }
+  checkTrue('B4.1 plot_style: drawing + drawings is rejected', /不能同时传/.test(mixedError))
+  check('B4.1 plot_style: the rejected mix never reaches the worker', requestsOf(readLog(), 'plot_style').length, 0)
+  // Legacy worker: the request still carries `drawing`, but the host must not
+  // invent routedTo/activeDrawing when the reply has no such fields.
+  writeFileSync(legacyRoutingMarker, 'legacy', 'ascii')
+  try {
+    clearLog()
+    const legacy = await runTool('cad_frame', { paper: 'A4', drawing: 'B.dwg' })
+    check('B4.2 legacy worker: drawing still reaches the worker', requestsOf(readLog(), 'frame')[0]?.args?.drawing, 'B.dwg')
+    check('B4.2 legacy worker: routedTo is not fabricated', Object.hasOwn(legacy, 'routedTo'), false)
+    check('B4.2 legacy worker: activeDrawing is not fabricated', Object.hasOwn(legacy, 'activeDrawing'), false)
+  } finally {
+    rmSync(legacyRoutingMarker, { force: true })
+  }
+  // A wrong-typed drawing is rejected before any worker request (silently falling
+  // back to the active drawing would run the op on the wrong sheet).
+  clearLog()
+  let nonStringDrawing = ''
+  try { await runTool('cad_frame', { paper: 'A4', drawing: { name: 'B.dwg' } }) } catch (error) { nonStringDrawing = String(error?.message ?? error) }
+  checkTrue('B4: a non-string drawing is rejected', /\[INVALID_ARGUMENT\].*drawing 必须是已打开图纸名/.test(nonStringDrawing))
+  check('B4: the rejected drawing never reaches the worker', requestsOf(readLog(), 'frame').length, 0)
+  // plot_style list only lists style tables; a drawing target is a caller mistake.
+  clearLog()
+  let listDrawingError = ''
+  try { await runTool('cad_plot_style', { action: 'list', drawing: 'B.dwg' }) } catch (error) { listDrawingError = String(error?.message ?? error) }
+  checkTrue('B4.1 plot_style list rejects a drawing target', /不接受 drawing/.test(listDrawingError))
+  check('B4.1 plot_style list+drawing never reaches the worker', requestsOf(readLog(), 'plot_style').length, 0)
+  // Review M1: an AutoCAD that does not answer must surface AUTOCAD_BUSY with an
+  // honest message — never DRAWING_NOT_FOUND (which would send the caller to
+  // re-open/rename a drawing that is actually open).
+  writeFileSync(routeBusyMarker, 'busy', 'ascii')
+  try {
+    clearLog()
+    let busyError = null
+    try { await runTool('cad_frame', { paper: 'A3', drawing: 'B.dwg' }) } catch (error) { busyError = error }
+    check('B4.3: a routing call with no AutoCAD answer is AUTOCAD_BUSY', busyError?.code, 'AUTOCAD_BUSY')
+    check('B4.3: it is not reported as DRAWING_NOT_FOUND', /DRAWING_NOT_FOUND|no open drawing matches/.test(String(busyError?.message ?? '')), false)
+    checkTrue('B4.3: the message says AutoCAD did not answer', /not accepting automation/.test(String(busyError?.message ?? '')))
+    check('B4.3: the routed request still carried drawing', requestsOf(readLog(), 'frame')[0]?.args?.drawing, 'B.dwg')
+  } finally {
+    rmSync(routeBusyMarker, { force: true })
+  }
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)
 } finally {
   process.chdir(originalCwd)
   for (const child of liveProbes) { try { child.kill() } catch { /* best effort */ } }
+  try { clearOwnRecoverMarkers() } catch { /* best effort */ }
   try { internals?.stopDaemon() } catch { /* best effort */ }
   // Never leave a transaction marker behind for the next test run / session.
   try { internals?.setActiveTransactionForTest(null) } catch { /* best effort */ }
@@ -1942,6 +2464,8 @@ try {
   delete process.env.DSH_FAKE_FAIL_TX
   delete process.env.DSH_FAKE_FAIL_TX_FILE
   delete process.env.DSH_FAKE_PLOT_REJECT_FILE
+  delete process.env.DSH_FAKE_LEGACY_ROUTING_FILE
+  delete process.env.DSH_FAKE_ROUTE_BUSY_FILE
   delete process.env.DSH_AUTO_CAD_NO_DAEMON
   delete process.env.DSH_AUTO_CAD_NO_BACKUP
   delete process.env.LOCALAPPDATA
