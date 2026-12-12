@@ -2,6 +2,15 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.45.2 发布流程切换（npm Trusted Publishing / OIDC，无产品行为变化）
+
+v0.45.2 是**发布基建补丁**：产品代码、工具、面板、worker 与 v0.45.1 完全一致（37 工具 / 16 面板路由 / 41 worker op / 工具面 33,465），仅把 npm 发布从「本地手工 token/2FA」切换为 **npm Trusted Publishing（OIDC）**。
+
+- **npm 由 GitHub Actions 发布**：新增 `.github/workflows/publish.yml`（tag `v*` 触发，`permissions: id-token: write` + `contents: read`；先校验 tag 与 `package.json` 版本一致、`repository.url` 指向本仓库，再 `npm publish --access public`）。不再需要 npm token、OTP 或本地 `npm login`；npm 侧一次性配置 Trusted Publisher（GitHub Actions / `HCY-PNG-png` / `dsh-auto-cad` / `publish.yml`），首次成功发布后绑定永久生效。
+- **本地发版流程**：`node scripts/release.mjs patch --yes --no-npm --verify-download` 完成升版/离线测试/提交/tag/推 GitHub+CNB/双端 Release 与附件；npm 由 tag 触发的 workflow 自动发布，发布后校验 `npm view …@x.y.z` 与 Actions 结论。
+- **验证**：`publish` workflow 的手动 dry-run（`npm pack --dry-run`，不发布）已通过；本版为 Trusted Publisher 的**首次真实发布**，成功后该绑定永久有效。
+- **无产品行为变化**：工具/参数/错误码/面板路由/worker op/工具面全部不变；无需迁移，升级说明仅涉及 CI 与发布相关文件、`CHANGELOG`/`README` 版本标记。私有仓库下 npm 不生成 provenance（Trusted Publishing 本身不受影响）。
+
 ## v0.45.1 安全与状态（B1–B6，2026-12-12）
 
 v0.45.1 的主题是「不要改坏图纸、改坏了能说明白、参数不静默」。六个批次全部落地：**B1** 交互命令硬拒绝、**B2** `abort` + `recover` 真校验、**B3** 备份策略收敛、**B4** 多文档路由统一、**B5** 面板错误边界与空状态、**B6** `cad_inspect` 压线误报源。工具数 **37 不变**、面板路由 **16 不变**、worker op **40 → 41**（仅内部 `abort`）、工具面 **33,465** ≤ 33,500。
