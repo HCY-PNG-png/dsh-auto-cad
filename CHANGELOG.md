@@ -16,6 +16,7 @@ v0.45.4 修「删除任务」在多工作区记录下的死结：面板历史是
 - **测试**：`test-host` 补 H12 场景矩阵（2 个 live 拒绝；1 live + 2 gone 成功且只删 live；全 gone 只清记录；live + unknown 仍拒绝；真实探测 live/gone 两种结果），全量离线 **4,165** 断言全绿、0 失败。
 - **兼容与回退**：不新增参数/错误码/路由；「仅移除记录」（`deleteFiles:false`）行为完全未变，仍是清理同名任务全部记录的安全路径。`unknown` 保守拒绝意味着「先插回移动盘再删」是预期操作。
 - **限制**：同一任务名确实存在于两个**在线**工作区时仍然无法自动判断，需要用户用「仅移除记录」或清空历史；面板「显示最近 50 条 / 内部保留 100 条」的窗口差异本次未改动（拒绝文案已说明）。
+- **发布**：2026-12-13 已发布——tag `v0.45.4`（commit `75412be`）；GitHub / CNB 两个 Release 的附件 `hcykksk-dsh-auto-cad-0.45.4.tgz`（1,378,060 字节，SHA256 `421081D4127C8ED6795579A191D264EF0057C0E2BF5F333D6172CA593A4E9A61`）上传并回读校验通过；npm 由 GitHub Actions Trusted Publishing 发布（[run 49102760676](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49102760676)），[`@hcykksk/dsh-auto-cad@0.45.4`](https://www.npmjs.com/package/@hcykksk/dsh-auto-cad) 已是 `latest`（registry 记录 2026-12-13T11:19:16Z，`npm publish` 返回后约 5 分钟可见；npm 侧 tarball 1,373,098 字节、sha256 `68DF73A8…`，解包后 `index.js` 含 `panelWorkspaceProbe` 与「只清理了历史记录」分支）。
 
 ## v0.45.3 客户端模块 id 与包名对齐（左侧 CAD 入口与面板恢复）
 
