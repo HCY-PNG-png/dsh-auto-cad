@@ -68,7 +68,7 @@ node scripts/release.mjs patch --yes --no-npm --verify-download   # 0.45.x 补�
 3. tag 推送后 GitHub Actions 的 `publish` workflow（`.github/workflows/publish.yml`）用 OIDC 发布 npm：校验 tag 与 `package.json` 版本一致、`repository.url` 指向本仓库，然后 `npm publish --access public`。到 Actions 页面确认运行成功，再 `npm view @hcykksk/dsh-auto-cad version` 核对（registry 生效可能有几分钟延迟）。
 4. 失败兜底：本地部分失败按脚本提示重跑（`--resume`）；npm 步骤失败直接在 Actions 里 **Re-run jobs**（tag 与版本已固定）。不要手工 `npm publish` 补发，否则绕开 Trusted Publishing 审计。
 
-其它：脚本还支持 `--no-release` / `--no-push` / `--current` / `--remote` / `--verify-download` 等，见 `scripts/release.mjs` 头部注释；GitHub/CNB 需要 `GITHUB_TOKEN` / `CNB_TOKEN` 或本机 git credential。私有仓库下 npm 不生成 provenance（不影响 Trusted Publishing）。``
+其它：脚本还支持 `--no-release` / `--no-push` / `--current` / `--remote` / `--verify-download` 等，见 `scripts/release.mjs` 头部注释；GitHub/CNB 需要 `GITHUB_TOKEN` / `CNB_TOKEN` 或本机 git credential。仓库已转为公开，由 tag 触发的 npm 发布会自动附带 provenance 签名（无需额外配置）。
 
 ## 提交 PR
 

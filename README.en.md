@@ -11,6 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/github/v/release/HCY-PNG-png/dsh-auto-cad?label=release" alt="release">
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HCY-PNG-png/dsh-auto-cad/ci.yml?label=CI" alt="CI"></a>
   <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
