@@ -5047,7 +5047,27 @@ async function panelRerunResponse(operationId) {
   return { status: 500, payload: { ok: false, error: outcome?.error ?? '重跑失败' } }
 }
 
-async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState) {
+/**
+ * Classify a workspace recorded in the panel history before deleting files under
+ * it. `live` means the directory is there; `gone` means the path is really gone
+ * (its drive or share root is reachable, so the folder was deleted or moved);
+ * `unknown` means the root itself is unreachable (unplugged disk, offline share),
+ * where a missing folder proves nothing and the delete must still refuse.
+ * @returns {'live'|'gone'|'unknown'}
+ */
+function panelWorkspaceProbe(dir) {
+  try {
+    if (existsSync(dir)) return 'live'
+  } catch { return 'unknown' }
+  try {
+    const root = path.parse(dir).root
+    // A relative path or a bare root has no parent to check: stay conservative.
+    if (!root || root === dir) return 'unknown'
+    return existsSync(root) ? 'gone' : 'unknown'
+  } catch { return 'unknown' }
+}
+
+async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState, options = {}) {
   const task = String(taskName ?? '').trim()
   if (!task) return { status: 400, payload: { ok: false, error: 'task is required' } }
   if (!panelTaskList(state).includes(task)) {
@@ -5088,23 +5108,52 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   // Resolve the task's recorded workspace BEFORE the history is changed: the
   // delete/report routes run without a session and must never guess.
   const recorded = panelTaskWorkspace(task, state)
-  if (deleteFiles) {
-    // Only a recorded absolute workspace can identify the folder: the panel
-    // history is shared by every session, so a task name alone is not enough.
-    if (!recorded.dir) {
+  // A workspace that no longer exists cannot be the delete target (temp
+  // verification dirs, deleted projects), so it is not a real ambiguity: when the
+  // remaining candidates are provably gone and exactly one is still there, that
+  // one is the folder the user means. An unreachable drive/share stays `unknown`:
+  // a missing folder there may only mean the disk is unplugged, so still refuse.
+  const probeWorkspace = typeof options?.probeWorkspace === 'function' ? options.probeWorkspace : panelWorkspaceProbe
+  let workspace = recorded.dir
+  if (deleteFiles && !workspace && recorded.ambiguous) {
+    const probes = recorded.candidates.map(candidate => ({ dir: candidate, state: probeWorkspace(candidate) }))
+    const live = probes.filter(item => item.state === 'live')
+    const unknown = probes.filter(item => item.state === 'unknown')
+    const gone = probes.filter(item => item.state === 'gone')
+    const listed = candidates => candidates.map(item => item.dir).join('、')
+    if (live.length === 1 && unknown.length === 0) {
+      workspace = live[0].dir
+      warnings.push(`面板历史里另有 ${gone.length} 个已不存在的工作区记录（${listed(gone)}），已忽略。`)
+    } else if (live.length === 0 && unknown.length === 0) {
+      warnings.push(`面板历史里的工作区都已不存在（${listed(gone)}），只清理了历史记录，没有删除任何文件。`)
+    } else {
       return {
-        status: recorded.ambiguous ? 409 : 400,
+        status: 409,
         payload: {
           ok: false,
-          error: recorded.ambiguous
-            ? `任务「${task}」在多个工作区里都有记录（${recorded.candidates.join('、')}），无法确定要删除哪一个，已拒绝。只想清掉面板历史、不动输出文件时，请改用「仅移除记录」；确认这些目录都不再需要，再清空面板历史后重试。（面板最多显示最近 50 条记录，列出的工作区可能来自更早的历史）`
-            : `无法确定任务「${task}」的工作区：面板历史里没有记录它的绝对路径。为避免误删其它项目，已拒绝删除文件；可只在面板里删除记录（deleteFiles=false）。`,
+          error: `任务「${task}」在多个工作区里都有记录（${recorded.candidates.join('、')}），无法确定要删除哪一个，已拒绝。只想清掉面板历史、不动输出文件时，请改用「仅移除记录」；确认这些目录都不再需要，再清空面板历史后重试。（面板最多显示最近 50 条记录，列出的工作区可能来自更早的历史）`,
           code: 'PANEL_WORKSPACE_UNKNOWN',
           candidates: recorded.candidates,
+          workspaces: probes,
         },
       }
     }
-    const root = path.resolve(path.join(recorded.dir, outputRootName()))
+  }
+  if (deleteFiles && !workspace && !recorded.ambiguous) {
+    // Only a recorded absolute workspace can identify the folder: the panel
+    // history is shared by every session, so a task name alone is not enough.
+    return {
+      status: 400,
+      payload: {
+        ok: false,
+        error: `无法确定任务「${task}」的工作区：面板历史里没有记录它的绝对路径。为避免误删其它项目，已拒绝删除文件；可只在面板里删除记录（deleteFiles=false）。`,
+        code: 'PANEL_WORKSPACE_UNKNOWN',
+        candidates: recorded.candidates,
+      },
+    }
+  }
+  if (deleteFiles && workspace) {
+    const root = path.resolve(path.join(workspace, outputRootName()))
     const target = path.resolve(path.join(root, taskSlug(task)))
     folder = target
     if (target === root || !target.startsWith(root + path.sep)) {
@@ -5147,7 +5196,6 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   const queueCleared = panelClearQueuedCommandsForTask(task)
 
   // Clear the persisted "current task" marker only when its workspace is known.
-  const workspace = recorded.dir
   if (workspace) {
     try {
       const root = path.join(workspace, outputRootName())
@@ -17852,6 +17900,7 @@ export const __test = {
   resolvePdfPreviewPage,
   recordedWorkspaceDir,
   panelTaskWorkspace,
+  panelWorkspaceProbe,
   panelTaskList,
   panelReportTask,
   panelReportDirectory,

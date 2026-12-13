@@ -130,7 +130,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 ## 近期版本
 
-**v0.45.1 · 安全与状态**（2026-12）：主题是「不要改坏你的图，改坏了要说清楚」——**危险操作提前拒绝、恢复不再谎报**：`cad_command` 不再放行 `-PLOT` / `-HATCH` / `-OPEN` 等会挂在提示符上的交互命令（毫秒级拒绝并指向替代工具，如 `cad_file export_pdf`、`cad_hatch`），`cad_connect {recover:true}` 只有在确认 AutoCAD 已空闲、且前后图元/命名对象计数一致时才报 `recovered:true`，否则如实返回 `documentDirty`；**改图必有恢复点、多文档不再切错图**：`cad_lisp` 与 `cad_file save` 默认先备份（`noBackup:true` 或 `DSH_AUTO_CAD_NO_BACKUP=1` 可关），7 个单图工具补齐 `drawing`、`routedTo`/`activeDrawing` 统一回填，面板渲染崩溃显示崩溃页而非空白，`cad_inspect` 文字压线误报大幅收敛。完整清单与迁移说明见 [CHANGELOG.md](CHANGELOG.md) v0.45.1 汇总段。 v0.45.2 仅把 npm 发布切到 Trusted Publishing（GitHub Actions / OIDC），产品行为无变化。 v0.45.3 修复包名改成 scoped 后左侧 CAD 入口与面板不显示的问题（浏览器模块 id 与包名对齐）；升级后刷新页面即可。
+**v0.45.1 · 安全与状态**（2026-12）：主题是「不要改坏你的图，改坏了要说清楚」——**危险操作提前拒绝、恢复不再谎报**：`cad_command` 不再放行 `-PLOT` / `-HATCH` / `-OPEN` 等会挂在提示符上的交互命令（毫秒级拒绝并指向替代工具，如 `cad_file export_pdf`、`cad_hatch`），`cad_connect {recover:true}` 只有在确认 AutoCAD 已空闲、且前后图元/命名对象计数一致时才报 `recovered:true`，否则如实返回 `documentDirty`；**改图必有恢复点、多文档不再切错图**：`cad_lisp` 与 `cad_file save` 默认先备份（`noBackup:true` 或 `DSH_AUTO_CAD_NO_BACKUP=1` 可关），7 个单图工具补齐 `drawing`、`routedTo`/`activeDrawing` 统一回填，面板渲染崩溃显示崩溃页而非空白，`cad_inspect` 文字压线误报大幅收敛。完整清单与迁移说明见 [CHANGELOG.md](CHANGELOG.md) v0.45.1 汇总段。 v0.45.2 仅把 npm 发布切到 Trusted Publishing（GitHub Actions / OIDC），产品行为无变化。 v0.45.3 修复包名改成 scoped 后左侧 CAD 入口与面板不显示的问题（浏览器模块 id 与包名对齐）；升级后刷新页面即可。 v0.45.4 让「删除任务」在旧工作区已不存在时不再被多工作区记录卡住（只清理历史、不猜目录）；两个工作区都在时仍会拒绝并指路「仅移除记录」。
 
 ## 环境要求与已知限制
 

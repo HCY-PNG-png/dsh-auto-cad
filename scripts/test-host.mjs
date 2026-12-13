@@ -603,11 +603,65 @@ try {
   const legacyDelete = await __test.panelTaskDeleteResponse('旧任务', true, legacyState)
   check('H12: deleting files without a recorded workspace is refused', legacyDelete.status, 400)
   check('H12: refused delete keeps the history', legacyState.operations.length, 1)
-  const ambiguousDelete = await __test.panelTaskDeleteResponse('任务', true, ambiguousState)
+  const ambiguousDelete = await __test.panelTaskDeleteResponse('任务', true, ambiguousState, { probeWorkspace: () => 'live' })
   check('H12: deleting an ambiguous task is refused', ambiguousDelete.status, 409)
   check('H12: ambiguous delete points at the record-only path', /仅移除记录/.test(ambiguousDelete.payload.error), true)
   check('H12: ambiguous delete admits older records are hidden', /最近 50 条/.test(ambiguousDelete.payload.error), true)
   check('H12: ambiguous delete keeps the history', ambiguousState.operations.length, 2)
+  check('H12: ambiguous delete reports each candidate state', ambiguousDelete.payload.workspaces?.map(item => item.state).join(','), 'live,live')
+
+  // A recorded workspace that is really gone (temp verification dir, deleted
+  // project) cannot be the delete target: one surviving workspace is not a real
+  // ambiguity, so the delete resolves it and reports the skipped records.
+  const mixedWs = tempWorkspace('dsh-cad-mixed-delete-')
+  const mixedTaskDir = path.join(mixedWs, 'CAD输出', '任务')
+  mkdirSync(path.join(mixedTaskDir, '交付'), { recursive: true })
+  writeFileSync(path.join(mixedTaskDir, '交付', '件.pdf'), 'x', 'ascii')
+  const mixedState = {
+    currentTask: null,
+    currentWorkspace: null,
+    operations: [
+      { task: '任务', workspaceDir: mixedWs },
+      { task: '任务', workspaceDir: 'C:\\dsh-cad-gone-ws' },
+      { task: '任务', workspaceDir: 'C:\\dsh-cad-gone-ws2' },
+    ],
+    plots: [],
+  }
+  const mixedDelete = await __test.panelTaskDeleteResponse('任务', true, mixedState, { probeWorkspace: dir => (dir === mixedWs ? 'live' : 'gone') })
+  check('H12: one live workspace resolves the delete', mixedDelete.status, 200)
+  check('H12: the live workspace folder is deleted', existsSync(mixedTaskDir), false)
+  check('H12: the surviving workspace is reported', mixedDelete.payload.folderDeleted, true)
+  check('H12: skipped workspaces are listed as a warning', /已不存在/.test((mixedDelete.payload.warnings ?? []).join(' ')), true)
+  check('H12: mixed delete clears every workspace record', mixedState.operations.length, 0)
+
+  // Every recorded workspace is gone: nothing to delete, but the history is cleaned.
+  const goneState = {
+    currentTask: null,
+    currentWorkspace: null,
+    operations: [{ task: '任务', workspaceDir: 'C:\\dsh-cad-gone-a' }, { task: '任务', workspaceDir: 'C:\\dsh-cad-gone-b' }],
+    plots: [],
+  }
+  const goneDelete = await __test.panelTaskDeleteResponse('任务', true, goneState, { probeWorkspace: () => 'gone' })
+  check('H12: an all-gone task deletes records only', goneDelete.status, 200)
+  check('H12: an all-gone task reports no folder', goneDelete.payload.folderDeleted, false)
+  check('H12: an all-gone task explains why no files were deleted', /只清理了历史记录/.test((goneDelete.payload.warnings ?? []).join(' ')), true)
+  check('H12: an all-gone task removes its records', goneState.operations.length, 0)
+
+  // An unreachable drive/share proves nothing (unplugged disk, offline share):
+  // the delete still refuses instead of picking the reachable workspace.
+  const unknownState = {
+    currentTask: null,
+    currentWorkspace: null,
+    operations: [{ task: '任务', workspaceDir: mixedWs }, { task: '任务', workspaceDir: 'Z:\\offline-ws' }],
+    plots: [],
+  }
+  const unknownDelete = await __test.panelTaskDeleteResponse('任务', true, unknownState, { probeWorkspace: dir => (dir === mixedWs ? 'live' : 'unknown') })
+  check('H12: an unreachable workspace still blocks the delete', unknownDelete.status, 409)
+  check('H12: an unreachable workspace keeps the history', unknownState.operations.length, 2)
+
+  // The real probe: an existing temp workspace is live, a deleted child is gone.
+  check('H12: the probe sees an existing workspace', __test.panelWorkspaceProbe(mixedWs), 'live')
+  check('H12: the probe sees a deleted path as gone', __test.panelWorkspaceProbe(path.join(mixedWs, 'no-such-dir', 'ws')), 'gone')
 
   const deleteWs = tempWorkspace('dsh-cad-p1-delete-')
   const deleteTaskDir = path.join(deleteWs, 'CAD输出', '任务')
