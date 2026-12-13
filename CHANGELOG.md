@@ -11,7 +11,7 @@ v0.46.0 把兼容目标从 DSH 0.2.2 换到 **0.3.0**（含各 rc）：`engines.
 - **面板路由准入（已知行为差异，本版未改）**：0.3.0 给 HTTP 路由新增 `auth`，缺省 `required`。DSH 桌面端把页面请求经 `dsh-app://app` 协议转发并附私有凭据，Web GUI 同源自动带 Token Cookie，因此**面板本身不受影响**；但外部脚本 / curl 直连 `/dsh-auto-cad/*` 会从 200 变成 503。需要保留外部直连时，可给 16 条路由补 `auth: 'anonymous'`（0.2.2 会忽略该字段，可直接前向兼容）。
 - **测试**：`test-dsh-version` 的常量与语义用例改为 0.3.x（0.3.0-rc.1 / rc.2 / 正式版 / 0.3.0-0 → ok；0.3.1、0.2.2-rc.5、0.2.9、0.1.9、1.0.0 → mismatch），`test-host` 的健康项 fixture 同步到新版本与新区间。
 - **升级**：在 DSH 0.3.0（任意 rc）里装 v0.46.0 后刷新页面或重载插件即可；在 0.2.2 上安装会被 `incompatible-version` 拒绝（预期行为，继续用 0.2.2 请留在 v0.45.4）。profile 用 `link:` 指向本仓库时改完重启即生效，不必重新打包。
-- **未验证**：0.3.0 的 execution host 语义（工具未声明 `host`，按契约默认只在本机执行）与面板路由的实际准入结果，需在装上新版后各实测一次（`cad_status`、`/dsh-auto-cad/panel`）。
+- **实测（2026-12-13，DSH 0.3.0-rc.1）**：插件正常加载，`cad_status` 报 `runtimeVersion=0.3.0-rc.1` / `status=ok`；`sidebar.panellist`（id `dsh-auto-cad`, order 30）与 `main`（key `dsh-auto-cad`）两处客户端注册均为 `active`；`cad_connect(start=true)` → `cad_draw` → `cad_query`/`cad_inspect` → `cad_preview`（1280×1080 PNG）→ `cad_batch_plot`（A4 裁白边 1 页，74 KB）全链路通过；`DSH_AUTO_CAD_IT=1 npm run test:integration` 全量通过（约 40 项，覆盖 DXF/布局/事务/预览/PDF/属性）。未出现 `HOST_UNSUPPORTED`，工具未声明 `host` 的默认本地语义在本次运行中成立；外部直连面板路由返回 401，为新准入层生效的预期行为。
 
 ## v0.45.4 删除任务：已不存在的工作区不再阻断（判定收敛 + 文案指路）
 
