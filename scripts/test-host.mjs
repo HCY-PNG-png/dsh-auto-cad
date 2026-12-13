@@ -662,6 +662,28 @@ try {
   // The real probe: an existing temp workspace is live, a deleted child is gone.
   check('H12: the probe sees an existing workspace', __test.panelWorkspaceProbe(mixedWs), 'live')
   check('H12: the probe sees a deleted path as gone', __test.panelWorkspaceProbe(path.join(mixedWs, 'no-such-dir', 'ws')), 'gone')
+  // A file another program holds open (AutoCAD drawing, PDF viewer) makes Windows
+  // refuse the folder delete; the route must refuse before touching anything and
+  // name the blocking file instead of half-deleting the task.
+  const lockWs = tempWorkspace('dsh-cad-lock-delete-')
+  const lockTaskDir = path.join(lockWs, 'CAD输出', '任务')
+  mkdirSync(path.join(lockTaskDir, '交付'), { recursive: true })
+  writeFileSync(path.join(lockTaskDir, '交付', '底图.dwg'), 'x', 'ascii')
+  const lockState = {
+    currentTask: '任务',
+    currentWorkspace: lockWs,
+    operations: [{ task: '任务', tool: 'cad_preview', workspaceDir: lockWs }],
+    plots: [],
+  }
+  const lockFile = path.join(lockTaskDir, '交付', '底图.dwg')
+  const lockedDelete = await __test.panelTaskDeleteResponse('任务', true, lockState, { findLockedFiles: () => [lockFile] })
+  check('H12: a locked task file refuses the delete', lockedDelete.status, 409)
+  check('H12: a locked task file reports its code', lockedDelete.payload.code, 'PANEL_TASK_FILES_LOCKED')
+  check('H12: the refusal names the blocking file', /底图\.dwg/.test(lockedDelete.payload.error), true)
+  check('H12: the refusal points at AutoCAD and records-only', /AutoCAD/.test(lockedDelete.payload.error) && /仅移除记录/.test(lockedDelete.payload.error), true)
+  check('H12: a locked refusal keeps the folder', existsSync(lockTaskDir), true)
+  check('H12: a locked refusal keeps the records', lockState.operations.length, 1)
+  check('H12: the lock probe reads an ordinary folder as unlocked', __test.panelLockedTaskFiles(lockTaskDir).length, 0)
 
   const deleteWs = tempWorkspace('dsh-cad-p1-delete-')
   const deleteTaskDir = path.join(deleteWs, 'CAD输出', '任务')

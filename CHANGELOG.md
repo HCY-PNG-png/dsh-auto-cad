@@ -2,6 +2,16 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.46.1 删除任务：先探测被占用文件（不半删 + 点名受阻文件）
+
+v0.46.1 修「删除任务目录」在文件被其它程序打开时的失败体验：Windows 不允许删除含打开文件的目录，`rmSync` 在遇到占用前**已经删掉了未占用的文件**（任务目录被删一半），错误也只说「可能被 AutoCAD/资源管理器占用」，不说是哪个文件。工具/路由/payload 不变，只改删除任务时的预检与错误信息。
+
+- **新增 `panelLockedTaskFiles(dir)`**：删除前把任务目录里的文件逐个以读写方式短暂打开探测（不写入、扫描上限 5 个命中 / 800 个文件）；`EBUSY` / `EPERM` 视为「被其它程序打开」——AutoCAD 打开 DWG 时会同时锁 `.dwg` / `.dwl` / `.dwl2`，PDF 阅读器（WPS 等）会锁 PDF。
+- **命中即拒绝、零删除**：返回 409 `PANEL_TASK_FILES_LOCKED`，`folderDeleted:false`、记录保留，错误里点名被占用的文件，并给出两条出路——先在 AutoCAD / PDF 阅读器里关闭这些文件，或改用「仅移除记录」保留文件。
+- **失败也带路径**：其余 `rmSync` 失败（例如被以允许写共享的方式打开）在错误里附上 `error.path`，并同样提示关闭占用程序或改用「仅移除记录」。
+- **测试**：`test-host` +6（锁定文件即拒绝、错误码、点名文件、提示 AutoCAD 与「仅移除记录」、目录与记录都保留、普通目录探测为空），全量离线 **4,171** 断言全绿。
+- **限制**：探测只能识别 `EBUSY`/`EPERM` 型占用；探测本身以读写打开文件（不写入），只在「连同输出文件删除」路径执行。被占用的文件不会被强制关闭——关不关由用户决定。
+- **兼容与回退**：不新增参数/错误码以外的契约；「仅移除记录」（`deleteFiles:false`）完全未变，任何占用情况下都可用。
 ## v0.46.0 迁移到 DSH 0.3.x（清单与版本自检；工具与面板零改动）
 
 v0.46.0 把兼容目标从 DSH 0.2.2 换到 **0.3.0**（含各 rc）：`engines.dsh` 改为 `>=0.3.0-0 <0.3.1-0`，`dsh-version.js` 的验证版本 / 兼容版本 / 区间同步更新，README、插件详情与架构附录的文案一并修改。**37 个 `cad_*` 工具、16 条面板路由、worker 与面板交互全部不变**，本版只动版本门禁与文案。
@@ -12,6 +22,7 @@ v0.46.0 把兼容目标从 DSH 0.2.2 换到 **0.3.0**（含各 rc）：`engines.
 - **测试**：`test-dsh-version` 的常量与语义用例改为 0.3.x（0.3.0-rc.1 / rc.2 / 正式版 / 0.3.0-0 → ok；0.3.1、0.2.2-rc.5、0.2.9、0.1.9、1.0.0 → mismatch），`test-host` 的健康项 fixture 同步到新版本与新区间。
 - **升级**：在 DSH 0.3.0（任意 rc）里装 v0.46.0 后刷新页面或重载插件即可；在 0.2.2 上安装会被 `incompatible-version` 拒绝（预期行为，继续用 0.2.2 请留在 v0.45.4）。profile 用 `link:` 指向本仓库时改完重启即生效，不必重新打包。
 - **实测（2026-12-13，DSH 0.3.0-rc.1）**：插件正常加载，`cad_status` 报 `runtimeVersion=0.3.0-rc.1` / `status=ok`；`sidebar.panellist`（id `dsh-auto-cad`, order 30）与 `main`（key `dsh-auto-cad`）两处客户端注册均为 `active`；`cad_connect(start=true)` → `cad_draw` → `cad_query`/`cad_inspect` → `cad_preview`（1280×1080 PNG）→ `cad_batch_plot`（A4 裁白边 1 页，74 KB）全链路通过；`DSH_AUTO_CAD_IT=1 npm run test:integration` 全量通过（约 40 项，覆盖 DXF/布局/事务/预览/PDF/属性）。未出现 `HOST_UNSUPPORTED`，工具未声明 `host` 的默认本地语义在本次运行中成立；外部直连面板路由返回 401，为新准入层生效的预期行为。
+
 
 ## v0.45.4 删除任务：已不存在的工作区不再阻断（判定收敛 + 文案指路）
 
@@ -761,5 +772,3 @@ cad_diff {before:"交付/旧版", after:"交付/新版", layout:"all"}          
 - 面板「取消」按钮：模型模式由 worker 在每张图开始前检查取消标记，当前这张出完就停、不会开下一张；已完成的 PDF 仍会裁切并合并，工具返回 `cancelled:true` 和 warning（完成 n/m）。布局模式在 host 侧逐张出图，同样可取消。
 - 面板 API：`GET /dsh-auto-cad/panel` 新增 `activeJob` 字段（`null` 表示空闲）；`POST /dsh-auto-cad/cancel` 取消当前长任务（没有进行中的任务时返回 409）。
 - 限制：取消不是强杀当前打印任务，正在打印的那一张会完成（通常 4–6 秒）；取消标记是临时文件，调用结束自动清理；一次性 worker 模式（`DSH_AUTO_CAD_NO_DAEMON=1`）没有进度帧，但取消仍生效（模型模式由 worker 检查标记、布局模式由 host 检查）。
-
-

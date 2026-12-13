@@ -5048,6 +5048,45 @@ async function panelRerunResponse(operationId) {
 }
 
 /**
+ * Files below a task folder that another process currently holds open. Windows
+ * refuses to delete a directory while any file under it is open, and `rmSync`
+ * would already have removed the unlocked files before hitting the lock, so the
+ * delete route probes first: opening a file read-write fails with EBUSY/EPERM
+ * while AutoCAD (DWG), a PDF viewer or an Explorer preview holds it.
+ * @param {string} dir - task folder to scan.
+ * @param {number} [limit] - stop after this many locked files.
+ * @returns {string[]} absolute paths of locked files (possibly empty).
+ */
+function panelLockedTaskFiles(dir, limit = 5) {
+  const locked = []
+  let visited = 0
+  const walk = (current) => {
+    if (locked.length >= limit || visited > 800) return
+    let entries = []
+    try { entries = readdirSync(current, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (locked.length >= limit || visited > 800) return
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) { walk(full); continue }
+      if (!entry.isFile()) continue
+      visited += 1
+      let handle = null
+      try {
+        handle = openSync(full, 'r+')
+      } catch (error) {
+        if (error?.code === 'EBUSY' || error?.code === 'EPERM') locked.push(full)
+      } finally {
+        if (handle !== null) {
+          try { closeSync(handle) } catch { /* the probe never writes */ }
+        }
+      }
+    }
+  }
+  walk(dir)
+  return locked
+}
+
+/**
  * Classify a workspace recorded in the panel history before deleting files under
  * it. `live` means the directory is there; `gone` means the path is really gone
  * (its drive or share root is reachable, so the folder was deleted or moved);
@@ -5159,6 +5198,27 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
     if (target === root || !target.startsWith(root + path.sep)) {
       return { status: 400, payload: { ok: false, error: '解析出的任务目录不在输出根目录内，已拒绝删除', folder: target } }
     }
+    // Windows refuses to delete a directory while a file under it is open, and
+    // `rmSync` would already have removed the unlocked files before hitting the
+    // lock (leaving a half-deleted task). Probe first, so a locked task is refused
+    // without touching anything and the message can name the blocking file.
+    const findLocked = typeof options?.findLockedFiles === 'function' ? options.findLockedFiles : panelLockedTaskFiles
+    const lockedFiles = existsSync(target) ? findLocked(target) : []
+    if (lockedFiles.length > 0) {
+      return {
+        status: 409,
+        payload: {
+          ok: false,
+          code: 'PANEL_TASK_FILES_LOCKED',
+          error: `任务「${task}」里有文件正被其它程序打开（${lockedFiles.map(item => path.basename(item)).join('、')}），Windows 无法删除该目录，已拒绝（本次没有删除任何文件）。请先在 AutoCAD / PDF 阅读器里关闭这些文件，或改用「仅移除记录」保留文件。`,
+          task,
+          folder: target,
+          folderDeleted: false,
+          lockedFiles,
+          warnings: ['操作记录与文件都保留着；关闭占用后可直接重试删除。'],
+        },
+      }
+    }
     try {
       if (existsSync(target)) {
         rmSync(target, { recursive: true, force: true })
@@ -5166,11 +5226,12 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
       }
     } catch (error) {
       // Keep the history so the user can retry once the lock is gone.
+      const blocked = typeof error?.path === 'string' && error.path ? `；失败路径：${error.path}` : ''
       return {
         status: 500,
         payload: {
           ok: false,
-          error: `删除任务目录失败（文件可能正被 AutoCAD/资源管理器占用）：${error.message}`,
+          error: `删除任务目录失败（文件可能正被其它程序占用）：${error.message}${blocked}。请关闭 AutoCAD / PDF 阅读器 / 资源管理器预览后重试「${task}」，或改用「仅移除记录」保留文件。`,
           task,
           folder: target,
           folderDeleted: false,
@@ -17901,6 +17962,7 @@ export const __test = {
   recordedWorkspaceDir,
   panelTaskWorkspace,
   panelWorkspaceProbe,
+  panelLockedTaskFiles,
   panelTaskList,
   panelReportTask,
   panelReportDirectory,
