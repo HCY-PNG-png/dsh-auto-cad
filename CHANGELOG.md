@@ -12,6 +12,7 @@ v0.46.1 修「删除任务目录」在文件被其它程序打开时的失败体
 - **测试**：`test-host` +6（锁定文件即拒绝、错误码、点名文件、提示 AutoCAD 与「仅移除记录」、目录与记录都保留、普通目录探测为空），全量离线 **4,171** 断言全绿。
 - **限制**：探测只能识别 `EBUSY`/`EPERM` 型占用；探测本身以读写打开文件（不写入），只在「连同输出文件删除」路径执行。被占用的文件不会被强制关闭——关不关由用户决定。
 - **兼容与回退**：不新增参数/错误码以外的契约；「仅移除记录」（`deleteFiles:false`）完全未变，任何占用情况下都可用。
+- **发布**：2026-12-13 已发布——tag `v0.46.1`（commit `dea4ca2`）；GitHub / CNB 两个 Release 的附件 `hcykksk-dsh-auto-cad-0.46.1.tgz`（1,382,521 字节，SHA256 `158D7602CA42A28F29ECD3EC4D83FB961BEE31782AFF0031A240E4057B8F5F71`）上传并回读校验通过；npm 由 GitHub Actions Trusted Publishing 发布（[run 49109135678](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49109135678)），[`@hcykksk/dsh-auto-cad@0.46.1`](https://www.npmjs.com/package/@hcykksk/dsh-auto-cad) 已是 `latest`（registry 记录 2026-12-13T12:28:32Z；npm 侧 tarball 1,378,296 字节、sha256 `C117C65A…`，解包后 `index.js` 含 `panelLockedTaskFiles` 与 `PANEL_TASK_FILES_LOCKED`）。
 ## v0.46.0 迁移到 DSH 0.3.x（清单与版本自检；工具与面板零改动）
 
 v0.46.0 把兼容目标从 DSH 0.2.2 换到 **0.3.0**（含各 rc）：`engines.dsh` 改为 `>=0.3.0-0 <0.3.1-0`，`dsh-version.js` 的验证版本 / 兼容版本 / 区间同步更新，README、插件详情与架构附录的文案一并修改。**37 个 `cad_*` 工具、16 条面板路由、worker 与面板交互全部不变**，本版只动版本门禁与文案。
