@@ -2674,11 +2674,13 @@ check('the queue internals are exported to the offline suite',
 const limitsSourceQueue = readFileSync(path.join(root, 'docs/limits.md'), 'utf8')
 const readmeSourceQueue = readFileSync(path.join(root, 'README.md'), 'utf8')
 const changelogSourceQueue = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
-// The planning document is a LOCALLY IGNORED working file (`.git/info/exclude`),
-// not part of the repository or the published package. A clean checkout / CI must
-// not fail on its absence: guard the read and skip the content gate when missing
+// The upgrade plan is a LOCALLY IGNORED working file (`.git/info/exclude`), not
+// part of the repository or the published package. A clean checkout / CI must not
+// fail on its absence: guard the read and skip the content gate when missing
 // (review H1 — the unguarded readFileSync crashed `npm test` with ENOENT).
-const planPathQueue = path.join(root, '侧边栏功能规划与工时预估.md')
+// The retired sidebar plan (侧边栏功能规划与工时预估.md) folded its durable rules
+// into 升级方案.md §20「面板既定口径（不得回退）」, so the gate now points there.
+const planPathQueue = path.join(root, '升级方案.md')
 const planSourceQueue = existsSync(planPathQueue) ? readFileSync(planPathQueue, 'utf8') : ''
 checkTrue('guide documents the command queue rules',
   guideSource.includes('面板命令队列') && guideSource.includes('只有队首（第 1 位）能取消') && guideSource.includes('DSH_AUTO_CAD_NO_PANEL_QUEUE'))
@@ -2690,11 +2692,13 @@ checkTrue('README advertises the command queue', readmeSourceQueue.includes('命
 checkTrue('CHANGELOG has the v0.43.0 C1 section',
   /## v0\.43\.0 面板命令队列（C1）/.test(changelogSourceQueue) && changelogSourceQueue.includes('queue-cancel'))
 if (planSourceQueue) {
-  checkTrue('the planning document records the implemented C1 rules',
-    planSourceQueue.includes('### C1 命令队列（P2）') && planSourceQueue.includes('**实际实现（与规划差异）**')
-    && /C1 命令队列已(开发完成|发布)/.test(planSourceQueue))
+  checkTrue('the upgrade plan carries the C1 queue rules',
+    planSourceQueue.includes('## 20. 面板既定口径（不得回退）')
+    && planSourceQueue.includes('**C1 命令队列**')
+    && planSourceQueue.includes('只有队首可取消')
+    && planSourceQueue.includes('DSH_AUTO_CAD_NO_PANEL_QUEUE=1'))
 } else {
-  console.log('skip - 规划文档不在仓库里（本地忽略的工作文件），跳过其内容门禁')
+  console.log('skip - 升级方案.md 不在仓库里（本地忽略的工作文件），跳过其内容门禁')
 }
 checkTrue('the architecture appendix names the queue route and panel block',
   architecture.includes('命令队列') && architecture.includes('queue-cancel'))
@@ -2989,4 +2993,3 @@ if (failures > 0) {
   process.exit(1)
 }
 console.log('ALL TESTS PASSED')
-
