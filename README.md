@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.2-4B6BFB.svg" alt="DeepSeek Harness 0.2.2">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0-4B6BFB.svg" alt="DeepSeek Harness 0.3.0">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
@@ -55,12 +55,12 @@
 
 ```text
 帮我安装 dsh-auto-cad（npm 包 @hcykksk/dsh-auto-cad）：https://github.com/HCY-PNG-png/dsh-auto-cad
-先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026 + DSH 0.2.2。
+先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026 + DSH 0.3.0。
 优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 hcykksk-dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
 装完用 cad_status 验证版本和 AutoCAD 连接；已有旧版先记录版本再升级。不要改我其它 profile 配置；需要退出或重启 DSH 时先告诉我，重启我自己来。
 ```
 
-**前置条件**：Windows 10 / 11；AutoCAD 2026（安装并至少启动过一次）；DeepSeek Harness **0.2.2**（含 0.2.2 的 rc；0.2.1、0.2.3 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
+**前置条件**：Windows 10 / 11；AutoCAD 2026（安装并至少启动过一次）；DeepSeek Harness **0.3.0**（含 0.3.0 的 rc；0.2.x 与 0.3.1 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
 
 ### 方式一：DSH 界面（推荐）
 
@@ -81,7 +81,7 @@ dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```
 
-- 只支持 DSH 0.2.2；npm 包名是 `@hcykksk/dsh-auto-cad`（注意 scope），也可以装 tgz / 目录 / Git 地址；版本不符会安装失败或无法启用。
+- 只支持 DSH 0.3.0；npm 包名是 `@hcykksk/dsh-auto-cad`（注意 scope），也可以装 tgz / 目录 / Git 地址；版本不符会安装失败或无法启用。
 - 装完重新打开 DSH，用 `dsh plugin --profile desktop list @hcykksk/dsh-auto-cad` 确认版本；如果插件在「已安装」里但没启用，打开开关。
 
 ### 安装会改什么，怎么确认

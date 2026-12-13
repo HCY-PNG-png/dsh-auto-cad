@@ -1,7 +1,7 @@
 {
   "name": "@hcykksk/dsh-auto-cad",
   "version": "0.45.4",
-  "description": "让 DeepSeek Harness 通过 COM 驱动 AutoCAD 2026：37 个 cad_* 工具覆盖读图体检、批量绘图、出图交付、BOM 与 GB 国标图框；仅 Windows，兼容 DSH 0.2.2。",
+  "description": "让 DeepSeek Harness 通过 COM 驱动 AutoCAD 2026：37 个 cad_* 工具覆盖读图体检、批量绘图、出图交付、BOM 与 GB 国标图框；仅 Windows，兼容 DSH 0.3.0。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HCY-PNG-png/dsh-auto-cad.git"
@@ -12,7 +12,7 @@
   },
   "author": "hcykksk",
   "engines": {
-    "dsh": ">=0.2.2-0 <0.2.3-0",
+    "dsh": ">=0.3.0-0 <0.3.1-0",
     "node": ">=20.11"
   },
   "type": "module",

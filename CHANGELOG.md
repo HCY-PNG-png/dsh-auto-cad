@@ -2,6 +2,17 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.46.0 迁移到 DSH 0.3.x（清单与版本自检；工具与面板零改动）
+
+v0.46.0 把兼容目标从 DSH 0.2.2 换到 **0.3.0**（含各 rc）：`engines.dsh` 改为 `>=0.3.0-0 <0.3.1-0`，`dsh-version.js` 的验证版本 / 兼容版本 / 区间同步更新，README、插件详情与架构附录的文案一并修改。**37 个 `cad_*` 工具、16 条面板路由、worker 与面板交互全部不变**，本版只动版本门禁与文案。
+
+- **为什么必须改**：DSH 0.3.0 在 profile 启动时用 `semver.satisfies(..., {includePrerelease: true})` 校验 `engines.dsh`（`@deepseek-ai/dsh-app-boot`），旧区间不满足就把整个 bundle 收进 `skippedBundles`——patch 层不应用、插件一行都不加载，而 GUI 里仍显示「已启用」，很容易被误判成插件坏掉。
+- **代码零改动**：逐项比对 0.2.2-rc.5 与 0.3.0-rc.1 的 `dsh-tools` / `dsh-host-webserver` / `dsh-client-ui-slots` / `dsh-client-ui-renderer` / `dsh-client-modules` 后确认，插件用到的面在两端同形——工具注册契约（`output {schema, render}` 两端都必填，本插件已满足）、参数 schema 受支持子集（`json-schema.ts` 两版逐字相同）、`webServer.register({kind, path, resource|handler})`、`ctx.slots.inject/register`、`main` + `sidebar.panellist` 插槽、`window.__ModuleLoader__.load({id, factory})` 全部未变；`client.js` 与 `index.js` 一行未改。
+- **面板路由准入（已知行为差异，本版未改）**：0.3.0 给 HTTP 路由新增 `auth`，缺省 `required`。DSH 桌面端把页面请求经 `dsh-app://app` 协议转发并附私有凭据，Web GUI 同源自动带 Token Cookie，因此**面板本身不受影响**；但外部脚本 / curl 直连 `/dsh-auto-cad/*` 会从 200 变成 503。需要保留外部直连时，可给 16 条路由补 `auth: 'anonymous'`（0.2.2 会忽略该字段，可直接前向兼容）。
+- **测试**：`test-dsh-version` 的常量与语义用例改为 0.3.x（0.3.0-rc.1 / rc.2 / 正式版 / 0.3.0-0 → ok；0.3.1、0.2.2-rc.5、0.2.9、0.1.9、1.0.0 → mismatch），`test-host` 的健康项 fixture 同步到新版本与新区间。
+- **升级**：在 DSH 0.3.0（任意 rc）里装 v0.46.0 后刷新页面或重载插件即可；在 0.2.2 上安装会被 `incompatible-version` 拒绝（预期行为，继续用 0.2.2 请留在 v0.45.4）。profile 用 `link:` 指向本仓库时改完重启即生效，不必重新打包。
+- **未验证**：0.3.0 的 execution host 语义（工具未声明 `host`，按契约默认只在本机执行）与面板路由的实际准入结果，需在装上新版后各实测一次（`cad_status`、`/dsh-auto-cad/panel`）。
+
 ## v0.45.4 删除任务：已不存在的工作区不再阻断（判定收敛 + 文案指路）
 
 v0.45.4 修「删除任务」在多工作区记录下的死结：面板历史是**跨会话共享**的，同名任务在多个工作区跑过就会有多条绝对路径；此前只要候选多于一个，勾「连同输出文件删除」一律拒绝，只提示「清空面板历史」——而面板只显示最近 50 条，被列出的旧工作区往往在面板上根本看不到，临时验证目录更是永远删不掉。**工具、面板路由、worker op、`/panel` payload 全部不变**，只改删除任务时的判定与文案。

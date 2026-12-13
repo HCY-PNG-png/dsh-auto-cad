@@ -10,12 +10,14 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
-export const VERIFIED_DSH_VERSION = '0.2.2-rc.5'
-// The compatibility unit is the core version (0.2.2): any release candidate of
-// it is accepted; 0.2.1/0.2.3/0.2.9 are not. `engines.dsh` expresses this same
-// rule as a semver range so the plugin manager can enforce it.
-export const COMPATIBLE_DSH_VERSION = '0.2.2'
-export const COMPATIBLE_DSH_RANGE = '>=0.2.2-0 <0.2.3-0'
+export const VERIFIED_DSH_VERSION = '0.3.0-rc.1'
+// The compatibility unit is the core version (0.3.0): any release candidate of
+// it is accepted; 0.2.x/0.3.1 are not. `engines.dsh` expresses this same rule
+// as a semver range so the plugin manager can enforce it. DSH ships breaking
+// changes inside one release line (0.2.2 -> 0.2.3 did), so a newer 0.3.x patch
+// stays out of the range until it is tested.
+export const COMPATIBLE_DSH_VERSION = '0.3.0'
+export const COMPATIBLE_DSH_RANGE = '>=0.3.0-0 <0.3.1-0'
 
 function parseVersion(value) {
   const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value ?? '').trim())

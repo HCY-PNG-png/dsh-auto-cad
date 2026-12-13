@@ -2186,7 +2186,7 @@ try {
     host: {
       platform: 'win32 x64',
       node: '24.21.0',
-      dsh: { status: 'ok', message: 'DSH 0.2.2-rc.5 与本插件验证版本一致。', runtimeVersion: '0.2.2-rc.5' },
+      dsh: { status: 'ok', message: 'DSH 0.3.0-rc.1 与本插件验证版本一致。', runtimeVersion: '0.3.0-rc.1' },
       powershell: { label: 'PowerShell 7' },
     },
   }
@@ -2260,7 +2260,7 @@ try {
   const mismatchEnvironment = {
     ...okEnvironment,
     issues: [{ level: 'warning', code: 'dsh-version', message: 'DSH 版本不匹配' }],
-    host: { ...okEnvironment.host, dsh: { status: 'mismatch', message: 'DSH 0.3.0 与本插件验证版本不匹配', compatibleRange: '>=0.2.2-0 <0.2.3-0' } },
+    host: { ...okEnvironment.host, dsh: { status: 'mismatch', message: 'DSH 0.4.0 与本插件验证版本不匹配', compatibleRange: '>=0.3.0-0 <0.3.1-0' } },
   }
   const mismatch = __test.buildPanelHealth({
     environment: mismatchEnvironment,
@@ -2271,7 +2271,7 @@ try {
   })
   const dshItem = mismatch.find(item => item.id === 'dsh')
   check('C2: a DSH version mismatch is an error', dshItem.status, 'error')
-  check('C2: the DSH mismatch hint names the compatible range', />=0\.2\.2-0 <0\.2\.3-0/.test(dshItem.hints.join(' ')), true)
+  check('C2: the DSH mismatch hint names the compatible range', />=0\.3\.0-0 <0\.3\.1-0/.test(dshItem.hints.join(' ')), true)
   check('C2: a DSH version mismatch turns the bar red', __test.panelHealthOverall(mismatch), 'error')
   // The environment issues list also carries the dsh-version warning: it must not
   // be counted twice in the host item.
