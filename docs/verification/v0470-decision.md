@@ -153,7 +153,7 @@ C4 负能力摘要（`real-negative.json`）：A 干净对照 `pass`；B 空交�
 | `cad-worker.ps1` / `review.lsp` ASCII-only | **通过**（6 个 worker/LISP 文件无 ≥128 字节；`gb-uninstall-prompt.ps1` 保留 UTF-8 BOM） | `中间/v0.47.0-c5/ascii.log` |
 | 计数 / 工具面 / 文档 / README 行数 | **通过**：工具 38 / 路由 16 / op 41 / 工具面 33,202；README **189 行**；`test-catalog` 1,018 ok、`test-host` 2,372 ok | `中间/v0.47.0-c5/offline-final.log` |
 | C5 复审 ACL 实测（H2） | **通过**：真实 `icacls` 拒绝子目录读取后 `listDeliverableFiles.unreadable=1`、`files.fingerprint:unknown`、manifest `unknown`、体检交付/明细表 unknown；清理后目录已删除 | `中间/v0.47.0-c5/acl-scan-probe.json/log` |
-| 独立复审 | 待回填 | 见 §9 |
+| 独立复审 | **通过**：三轮只读复审，首轮 0 Blocker / 2 High / 2 Medium / 4 Low，修复后第三轮 **0 Blocker / 0 High / 0 Medium，可发布** | 见 §9 |
 
 > 真机说明：复用长时间运行的 AutoCAD 实例连续跑集成时，本轮曾两次在绘图后出现瞬态断言（`export_pdf left the open drawing unsaved`、`could not open the Model space`）；关闭仅余的未修改空白图并冷启动 AutoCAD 后，同一测试完整通过（上表最终日志）。没有关闭用户已修改图纸；第一次通过的日志中 no-document 分支已实际执行。C5 未修改出图/保存逻辑（H1/H2 只读扫描与体检），该现象按既有真机环境瞬态记录。
 
@@ -185,7 +185,19 @@ C4 负能力摘要（`real-negative.json`）：A 干净对照 `pass`；B 空交�
 
 ## 10. 发布记录
 
-> 待 v0.47.0 发布后回填（tag / commit / Release URL / 附件 SHA256 / GitHub Actions publish run / npm latest 与传播校验）。
+**2026-12-14 已发布 v0.47.0**（`node scripts/release.mjs minor --yes --no-npm --verify-download`，退出码 0；日志 `中间/v0.47.0-c5/release.log`）。
+
+| 项 | 结果 |
+|---|---|
+| 版本 / 提交 | tag **`v0.47.0`** → commit **`17c19583ed813b6dfe49de7e744f9441e4e08a12`**（`chore: v0.47.0`）；功能与文档提交 `debd14a`（`feat: v0.47.0 判决定稿…`）。本地与 `origin`、`cnb` 的 `master`/tag 已同步 |
+| 双端 Release | [GitHub Release v0.47.0](https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.47.0)、CNB Release `2132440106648248320`（<https://cnb.cool/edge-avoidance/dsh-auto-cad/-/releases>）；两边说明均含 npm 链接与 Trusted Publishing 说明 |
+| Release 附件 | `hcykksk-dsh-auto-cad-0.47.0.tgz`，**1,451,626 字节**，SHA256 **`70DB1CDF3A3ABCA0E4F4F35D7FD06DF7D0DD6C5EBFAC97D791B4D73179B42209`**；GitHub/CNB 上传后均下载回读并校验通过 |
+| GitHub Actions `publish` | [run 49277558556](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49277558556)，**success**；`Publish to npm (OIDC)` 步骤 success，输出 `+ @hcykksk/dsh-auto-cad@0.47.0`、`Signed provenance statement…`（tag 触发，无 npm token） |
+| GitHub Actions `ci` | [run 49277549848](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49277549848)，**success**（Node 20/22 offline tests + PowerShell syntax；托管 CI 的 AutoCAD job 按配置 skipped） |
+| npm registry | **`@hcykksk/dsh-auto-cad@0.47.0` 已是 `latest`**；registry 记录 `time["0.47.0"]` = 2026-12-14T11:46:58Z（11:38:50Z 发布成功后约 8 分钟可见；本轮以轮询可见为准）。npm tarball 1,447,584 字节，SHA256 `b0c70226088d33e8297f8628150c0002e5670072886ab7ff81c439b52673fb84`，shasum `7130460c6d92b59740e02f99efd1e669db34ca52` |
+| npm 包内容校验 | 从 registry `npm pack @hcykksk/dsh-auto-cad@0.47.0`：70 个文件，`package.json` 版本 **0.47.0**、描述含 38；`cad-worker.ps1` 含 `incomplete = [bool]$catalog.incomplete`，`index.js` 含 `runFinalize`，`docs/verification/v0470-decision.md` 随包（npm/Release 两侧字节因打包环境不同而不同，文件集相同） |
+
+> 发布后回填说明：本文件 §10 的 Release 结果在 tag 之后的文档提交中补齐（npm tarball 内保留的是发版前版本；权威仓库见 `master`）。证据：`release.log`、`release-dryrun.log`、`publish-run-logs.zip`、`release-verification.json`（均在 `中间/v0.47.0-c5/`）。
 
 ## 11. 复跑入口
 
