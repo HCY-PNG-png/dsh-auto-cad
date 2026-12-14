@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Tell DeepSeek Harness what you need — the AI reads, edits and plots AutoCAD for you</b><br/>
-  A DeepSeek Harness plugin for Windows · lets AI operate AutoCAD 2026 · 37 <code>cad_*</code> capabilities · GB frames
+  A DeepSeek Harness plugin for Windows · lets AI operate AutoCAD 2026 · 38 <code>cad_*</code> capabilities · GB frames
 </p>
 
 <p align="center">
@@ -49,7 +49,7 @@ Say these directly; the tool names only show what happens behind the scenes:
 | Plot and deliver | "Plot these 20 sheets as one bookmarked PDF at 1:1, then zip the package" | `cad_batch_plot` `cad_package` |
 | Export a BOM | "Export the assembly BOM to Excel" | `cad_bom` |
 | Compare revisions | "Compare these two revisions and show what changed" | `cad_diff` |
-| Check before delivery | "Are any fonts missing? Do the layers and title block follow the GB standard?" | `cad_fonts` `cad_standard` `cad_title` |
+| Check before delivery | "Are any fonts missing? Do the layers and title block follow the GB standard?" | `cad_fonts` `cad_standard` `cad_title` `cad_finalize` |
 
 ## Install
 
@@ -115,8 +115,8 @@ Everything lands under `CAD输出/` in your current DSH session's working folder
 
 The DSH plugin page includes a panel that turns frequent jobs into buttons:
 
-- **Delivery preflight** — one click runs nine read-only checks (active drawing, fonts, GB layers/dimensions/text styles, title block, sheet size & plot style, external references, plus deliverables, snapshots and BOM) and returns "ready / suggestions / blocked", with a copyable fix prompt on every actionable row.
-- **Deliverables tree** — preview the PDFs and images under the current task's `交付/`, and download DWGs and other files; `中间/` is folded by default.
+- **Delivery preflight** — one click runs nine read-only checks (active drawing, fonts, GB layers/dimensions/text styles, title block, sheet size & plot style, external references, plus deliverables, snapshots and BOM) and returns four states — "ready / suggestions / not finished / blocked", with a copyable fix prompt on every actionable row.
+- **Deliverables tree** — preview the PDFs and images under the current task's `交付/`, and download DWGs and other files; `中间/` is folded by default. `delivery.json` is marked as a manifest, excluded from deliverable counts and offered for download only.
 - **One-click packaging** — bundle the DWGs in `交付/` with a PDF, manifest and ZIP.
 - **Command queue** — rerunning while AutoCAD is busy no longer fails; commands queue up with visible positions, and only the head can be cancelled.
 - **Snapshot rollback** — preview first, then restore a previous version in one click.
@@ -134,7 +134,7 @@ The DSH plugin page includes a panel that turns frequent jobs into buttons:
 
 ## Recent release
 
-**v0.46.1 · task-delete file locks** (2026-12): before deleting a task folder the panel now checks for files held open by AutoCAD or a PDF viewer, names the blocking file and deletes nothing (previously it removed the unlocked files before failing); use "records only" to drop just the history. **v0.46.0 · DSH 0.3.x migration**: the compatibility target is DSH 0.3.0 (including RCs), `engines.dsh` is `>=0.3.0-0 <0.3.1-0`, with no tool or panel changes. **v0.45.1 · Safety & state** (2026-12): the theme is "do not damage your drawings, and be honest when something may have changed".
+**v0.47.0 · decision gate** (2026-12): the delivery preflight gains a fourth **unknown / not finished** state (a check that could not run is never a pass), plus the 38th tool **`cad_finalize`** as a hard delivery gate (failure always throws `[DELIVERY_BLOCKED]`, with no soft-warning state), and `cad_package` / `cad_file export_pdf` now write `交付/delivery.json` with streaming SHA-256 fingerprints (embedded in the ZIP; `unknown` outranks `blocked`/`pass`). Default behaviour changes, the two one-version rollback switches and the negative-capability evidence are in [CHANGELOG.md](CHANGELOG.md). **v0.46.1 · task-delete file locks** (2026-12): before deleting a task folder the panel now checks for files held open by AutoCAD or a PDF viewer, names the blocking file and deletes nothing (previously it removed the unlocked files before failing); use "records only" to drop just the history. **v0.46.0 · DSH 0.3.x migration**: the compatibility target is DSH 0.3.0 (including RCs), `engines.dsh` is `>=0.3.0-0 <0.3.1-0`, with no tool or panel changes. **v0.45.1 · Safety & state** (2026-12): the theme is "do not damage your drawings, and be honest when something may have changed".
 
 - **Dangerous commands are rejected up front, and recover no longer lies**: `cad_command` no longer sends interactive commands such as `-PLOT`, `-HATCH` or `-OPEN` (they used to hang AutoCAD at a prompt); it fails in milliseconds and points at the right tool (`cad_file export_pdf`, `cad_hatch`, ...). `cad_connect {recover:true}` only reports `recovered:true` when AutoCAD is really idle and the entity/named-object counts match before and after — otherwise it returns an honest `documentDirty`.
 - **Every write has a restore point, and multi-drawing routing is consistent**: `cad_lisp` and `cad_file save` back up first (`noBackup:true` / `DSH_AUTO_CAD_NO_BACKUP=1` to opt out); the seven single-drawing tools accept `drawing`, and `routedTo`/`activeDrawing` are filled uniformly; drawings with the same name are reported with full paths. Also: a panel render crash now shows an error page (plus skeleton/onboarding states) instead of a blank area, and `cad_inspect` text-overlap false positives are largely gone.
@@ -167,10 +167,10 @@ See the v0.45.1 summary section of [CHANGELOG.md](CHANGELOG.md) for the full lis
 
 **Is it free? Can I use it at work?** Yes — MIT licensed, free for commercial use; keep the copyright and license notice.
 
-## Need exact control? All 37 tools
+## Need exact control? All 38 tools
 
 <details>
-<summary>Show all 37 tools</summary>
+<summary>Show all 38 tools</summary>
 
 | Category | Tools | Purpose |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ See the v0.45.1 summary section of [CHANGELOG.md](CHANGELOG.md) for the full lis
 | Read & inspect | `cad_query` `cad_inspect` `cad_title` `cad_bench` `cad_preview` | Query entities/text/layers/blocks/styles, drawing audit, title-block detection, benchmark, PNG preview |
 | Draw & edit | `cad_draw` `cad_edit` `cad_layer` `cad_dim` `cad_text` `cad_hatch` `cad_symbol` `cad_part` `cad_frame` `cad_lisp` `cad_command` `cad_undo` `cad_transaction` | Batch drawing, edit by handle/filter, layer and dimension maintenance, find & replace, hatching, GB symbols, parametric parts, frames, LISP, command line, undo, transactions |
 | Files & plotting | `cad_file` `cad_batch_plot` `cad_layout` `cad_package` `cad_plot_style` `cad_pdf` `cad_snapshot` | New/open/save/save-as/export, PDF plotting, layouts and viewports, delivery packages, plot styles, PDF merge/split/watermark, snapshots |
-| Delivery & docs | `cad_bom` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM export/write-back, GB styles, missing-font check and repair, batch rename, duplicate/zero-length cleanup |
+| Delivery & docs | `cad_bom` `cad_finalize` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM export/write-back, delivery hard-gate evidence and verdict, GB styles, missing-font check and repair, batch rename, duplicate/zero-length cleanup |
 | Compare & maintain | `cad_diff` `cad_xref` `cad_batch_attr` `cad_selftest` `cad_workspace` | Revision diff (HTML report / marked DWG), external references, batch block-attribute edits, self-test, per-task output folders |
 
 </details>

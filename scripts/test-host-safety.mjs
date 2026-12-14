@@ -15,6 +15,7 @@
  * The fake worker logs every request it receives; assertions inspect that log.
  */
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -1277,6 +1278,78 @@ try {
   checkTrue('A2: package zip contains the manifest', packageZip.has('清单.txt'))
   checkTrue('A2: package zip contains both DWGs', [...packageZip.keys()].filter(name => /^DWG-2013\/.*\.dwg$/i.test(name)).length === 2)
   checkTrue('A2: package zip entry inflates back to the manifest text', packageZip.get('清单.txt').toString('utf8').includes('交付包'))
+  // C3: delivery.json is written before the archive, embedded in it, and never
+  // lists either itself or the zip that contains it (self-hash is impossible).
+  const c3PkgManifestPath = path.join(path.dirname(zipped.folder), 'delivery.json')
+  checkTrue('C3: cad_package writes 交付/delivery.json', existsSync(c3PkgManifestPath))
+  checkTrue('C3: package zip contains delivery.json', packageZip.has('delivery.json'))
+  const c3PkgManifestRaw = readFileSync(c3PkgManifestPath, 'utf8')
+  const c3PkgManifest = JSON.parse(c3PkgManifestRaw)
+  const c3Digest = value => createHash('sha256').update(value).digest('hex')
+  check('C3: the zip embeds the exact on-disk manifest bytes', packageZip.get('delivery.json').toString('utf8'), c3PkgManifestRaw)
+  check('C3: package manifest schema/verdict', `${c3PkgManifest.schema}|${c3PkgManifest.verdict}`, '1|pass')
+  check('C3: package manifest excludes itself and its target zip from files[]',
+    c3PkgManifest.files.some(file => file.path === '交付/delivery.json' || file.path === '交付/p2-zip-package.zip'), false)
+  const c3PackageDwgEntry = c3PkgManifest.files.find(file => file.path === '交付/p2-zip-package/DWG-2013/zip-a-2013.dwg')
+  check('C3: package manifest fingerprints a produced DWG', c3PackageDwgEntry?.sha256, c3Digest(readFileSync(path.join(path.dirname(zipped.folder), 'p2-zip-package', 'DWG-2013', 'zip-a-2013.dwg'))))
+  check('C3: package receipt.sha256 matches the manifest file', zipped.deliveryManifest?.sha256, c3Digest(Buffer.from(c3PkgManifestRaw, 'utf8')))
+  checkTrue('C3: cad_package reports the manifest receipt', zipped.deliveryManifest?.ok === true && zipped.deliveryManifest?.path === '交付/delivery.json')
+
+  // C3: cad_file export_pdf writes the same task manifest, while exports to
+  // 中间/ or an absolute path outside the current task do not touch it. The
+  // rollback switch skips the write instead of failing the export.
+  const c3TaskNow = await internals.currentTask(tempDir, {})
+  const c3TaskDeliver = c3TaskNow.deliverableDir
+  const c3TaskRoot = c3TaskNow.taskDir
+  const c3ManifestPath = path.join(c3TaskDeliver, 'delivery.json')
+  const c3Export = await runTool('cad_file', { action: 'export_pdf', path: 'c3-export.pdf' })
+  const c3ExportRaw = readFileSync(c3ManifestPath, 'utf8')
+  const c3ExportManifest = JSON.parse(c3ExportRaw)
+  check('C3: export_pdf writes and reports the manifest',
+    `${c3Export.deliveryManifest?.ok}|${c3Export.deliveryManifest?.verdict}|${c3ExportManifest.schema}`, 'true|pass|1')
+  const c3ExportedFile = c3ExportManifest.files.find(file => file.path === '交付/c3-export.pdf')
+  check('C3: export manifest fingerprints the real exported PDF',
+    `${c3ExportedFile?.bytes}|${c3ExportedFile?.sha256}`, `${readFileSync(path.join(c3TaskRoot, '交付', 'c3-export.pdf')).length}|${c3Digest(readFileSync(path.join(c3TaskRoot, '交付', 'c3-export.pdf')))}`)
+  check('C3: export_pdf check is ok', c3ExportManifest.checks.find(row => row.id === 'export.pdf')?.status, 'ok')
+  check('C3: export manifest excludes itself', c3ExportManifest.files.some(file => file.path === '交付/delivery.json'), false)
+  check('C3: export receipt.sha256 matches the manifest file', c3Export.deliveryManifest?.sha256, c3Digest(Buffer.from(c3ExportRaw, 'utf8')))
+  const c3ManifestBeforeStray = readFileSync(c3ManifestPath, 'utf8')
+  const c3TestExport = await runTool('cad_file', { action: 'export_pdf', path: 'c3-test-export.pdf', kind: 'test' })
+  check('C3: a 中间/ test export leaves delivery.json untouched', readFileSync(c3ManifestPath, 'utf8'), c3ManifestBeforeStray)
+  check('C3: a 中间/ test export gets no manifest receipt', Object.hasOwn(c3TestExport, 'deliveryManifest'), false)
+  const c3OutsidePdf = path.join(tempDir, 'c3-outside.pdf')
+  const c3OutsideExport = await runTool('cad_file', { action: 'export_pdf', path: c3OutsidePdf })
+  check('C3: an absolute export outside 交付 leaves delivery.json untouched', readFileSync(c3ManifestPath, 'utf8'), c3ManifestBeforeStray)
+  check('C3: an export outside 交付 gets no manifest receipt', Object.hasOwn(c3OutsideExport, 'deliveryManifest'), false)
+  process.env.DSH_AUTO_CAD_DELIVERY_JSON = '0'
+  let c3RollbackExport = null
+  try {
+    c3RollbackExport = await runTool('cad_file', { action: 'export_pdf', path: 'c3-rollback.pdf' })
+  } finally {
+    delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+  }
+  check('C3: DSH_AUTO_CAD_DELIVERY_JSON=0 skips the write and still exports',
+    `${c3RollbackExport?.deliveryManifest?.skipped}|${readFileSync(c3ManifestPath, 'utf8') === c3ManifestBeforeStray}`, 'true|true')
+  checkTrue('C3: the rollback export file exists', existsSync(path.join(c3TaskRoot, '交付', 'c3-rollback.pdf')))
+  // Re-running a package with the same name overwrites its old zip; the new
+  // manifest must exclude that zip (its hash would become stale immediately)
+  // and the rewritten zip must carry the newest manifest.
+  const c3Repackage = await runTool('cad_package', {
+    name: 'p2-zip-package',
+    paths: [zipDwgA, zipDwgB],
+    pdf: false,
+    dxf: false,
+    fontsCheck: false,
+  })
+  const c3RepackageRaw = readFileSync(c3ManifestPath, 'utf8')
+  const c3RepackageManifest = JSON.parse(c3RepackageRaw)
+  const c3RepackageZip = readLocalZip(readFileSync(c3Repackage.zip.path))
+  check('C3: a same-name package excludes its own zip from files[]',
+    c3RepackageManifest.files.some(file => file.path === '交付/p2-zip-package.zip'), false)
+  check('C3: the rewritten zip contains the exact latest manifest bytes',
+    c3RepackageZip.get('delivery.json')?.toString('utf8'), c3RepackageRaw)
+  check('C3: repackage receipt matches the rewritten manifest',
+    c3Repackage.deliveryManifest?.sha256, c3Digest(Buffer.from(c3RepackageRaw, 'utf8')))
   const packageTempsAfter = readdirSync(os.tmpdir()).filter(name => name.startsWith('dsh-cad-package-') && !packageTempsBefore.has(name))
   check('A2: cad_package removes its tempRoot in finally', packageTempsAfter.join(','), '')
 
@@ -2444,6 +2517,222 @@ try {
     check('B4.3: the routed request still carried drawing', requestsOf(readLog(), 'frame')[0]?.args?.drawing, 'B.dwg')
   } finally {
     rmSync(routeBusyMarker, { force: true })
+  }
+
+  // ============================================ v0.47.0 C4 负能力测试矩阵
+  // "判不了" must never become "pass". This block exercises the eight matrix
+  // rows from the task list at the seams the product really uses:
+  //   - 9 checklist rows with two unknown -> verdict unknown (never ready)
+  //   - panel preflight without AutoCAD -> AUTOCAD_UNAVAILABLE + verdict unknown
+  //   - cad_finalize: no AutoCAD / empty dir / PNG-only / missing fonts /
+  //     require drawing with only a PDF / unannotated wireframe
+  //   - delivery.json: an exclusively locked DXF is unreadable -> verdict unknown
+  // The drawing tools are stubbed; the delivery directory, file locks and the
+  // manifest writer are real filesystem operations.
+  const __test = internals
+  {
+    const c4Summary = __test.preflightVerdict([
+      { status: 'ok' }, { status: 'ok' }, { status: 'ok' }, { status: 'ok' }, { status: 'ok' },
+      { status: 'warn' }, { status: 'warn' },
+      { status: 'unknown' }, { status: 'unknown' },
+    ])
+    check('C4 panel: 9 rows with 2 unknown -> verdict unknown', c4Summary.verdict, 'unknown')
+    check('C4 panel: the two unknown rows are counted', c4Summary.unknown, 2)
+    check('C4 panel: unknown is not folded into warn', c4Summary.warn, 2)
+    check('C4 panel: an unknown verdict never claims ready', c4Summary.verdict !== 'ready', true)
+  }
+
+  const c4Ws = mkdtempSync(path.join(tempDir, 'c4-workspace-'))
+  const c4Live = __test.panelStateForTest()
+  const c4SavedPanel = {
+    currentTask: c4Live.currentTask,
+    currentWorkspace: c4Live.currentWorkspace,
+    operations: c4Live.operations,
+    plots: c4Live.plots,
+  }
+  try {
+    const c4PanelTask = __test.ensureTask(c4Ws, 'C4体检')
+    Object.assign(c4Live, {
+      currentTask: c4PanelTask.task,
+      currentWorkspace: c4Ws,
+      operations: [{ id: 'c4-panel-op', task: c4PanelTask.task, tool: 'cad_package', workspaceDir: c4Ws }],
+      plots: [],
+    })
+    __test.setPanelPreflightStatusProbeForTest(async () => {
+      throw new Error('AutoCAD is not running (C4 simulated disconnect)')
+    })
+    const c4PanelNoAcad = await __test.panelPreflightResponse({ task: c4PanelTask.task })
+    check('C4 panel no AutoCAD: HTTP 409', c4PanelNoAcad.status, 409)
+    check('C4 panel no AutoCAD: code AUTOCAD_UNAVAILABLE', c4PanelNoAcad.payload?.code, 'AUTOCAD_UNAVAILABLE')
+    check('C4 panel no AutoCAD: refusal carries verdict unknown', c4PanelNoAcad.payload?.verdict, 'unknown')
+    check('C4 panel no AutoCAD: refusal is never ready', c4PanelNoAcad.payload?.verdict !== 'ready', true)
+    __test.setPanelPreflightStatusProbeForTest(null)
+
+    const c4Nested = ['cad_inspect', 'cad_title', 'cad_fonts', 'cad_standard', 'cad_layer', 'cad_xref', 'cad_query', 'cad_file']
+    const c4Original = new Map(c4Nested.map(name => [name, __test.findTool(name).execute]))
+    const c4Exec = { signal: undefined, workspaceDir: c4Ws }
+    const c4Task = __test.ensureTask(c4Ws, 'C4闸门')
+    const c4Deliver = c4Task.deliverableDir
+    const c4Dwg = path.join(c4Deliver, 'C4图纸.dwg')
+    const c4Pdf = path.join(c4Deliver, 'C4图纸.pdf')
+    const c4Dxf = path.join(c4Deliver, '坏图.dxf')
+    const c4DwgBytes = Buffer.concat([Buffer.from('AC1032'), Buffer.alloc(32)])
+    const c4PdfBytes = pdfFixtures['a3-page.pdf']
+    const c4Clean = {
+      cad_inspect: args => ({ ok: true, layout: args.layout, summary: { dimensions: 2, entities: 20 }, byLayer: { OUTLINE: 18, DIM: 2 } }),
+      cad_title: () => ({ ok: true, title: 'C4 验收图', titleSource: 'block-attr', titleCandidates: [] }),
+      cad_fonts: () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: false }], missingCount: 0 }),
+      cad_standard: () => ({ ok: true, action: 'check', scale: '1:1', overallOk: true, layers: [{ name: 'OUTLINE', ok: true }], dimStyle: { name: 'GB', ok: true, mismatches: [] }, textStyles: [{ name: 'GB', ok: true }] }),
+      cad_layer: () => ({ ok: true, action: 'list', count: 2, layers: [{ name: 'OUTLINE', lineweight: 50 }, { name: 'DIM', lineweight: 25 }] }),
+      cad_xref: () => ({ ok: true, action: 'list', count: 0, xrefs: [] }),
+      cad_query: () => ({ ok: true, matches: [{ text: '比例 1:1' }], count: 1, truncated: false }),
+      cad_file: args => ({ ok: true, action: args.action, backup: null }),
+    }
+    const c4Overrides = {}
+    for (const name of c4Nested) {
+      __test.findTool(name).execute = async args => (c4Overrides[name] ?? c4Clean[name])(args)
+    }
+    const c4Probe = async op => {
+      if (op === 'status') return { connected: true, document: { name: 'C4图纸.dwg', path: c4Dwg, saved: true, activeLayout: 'Model', modelSpaceCount: 20, paperSpaceCount: 0 }, variables: { INSUNITS: 4, MEASUREMENT: 1 } }
+      if (op === 'layouts') return { layouts: [{ name: 'Model', media: 'ISO_A3_(420.00_x_297.00_MM)', isModel: true }], count: 1, active: 'Model' }
+      if (op === 'query') return { variables: { INSUNITS: 4, MEASUREMENT: 1 } }
+      if (op === 'fingerprint') return { name: 'C4图纸.dwg', path: c4Dwg, saved: true, activeLayout: 'Model', modelSpaceCount: 20, paperSpaceCount: 0 }
+      throw new Error(`unexpected C4 probe op ${op}`)
+    }
+    const c4Reset = files => {
+      rmSync(c4Deliver, { recursive: true, force: true })
+      mkdirSync(c4Deliver, { recursive: true })
+      for (const [name, content] of Object.entries(files)) writeFileSync(path.join(c4Deliver, name), content)
+    }
+    const c4Attempt = async args => {
+      try { return { ok: true, value: await __test.runFinalize(args, c4Exec) } }
+      catch (error) { return { ok: false, error } }
+    }
+    const c4Row = (outcome, id) => outcome.ok
+      ? outcome.value?.checks?.find(row => row.id === id)
+      : outcome.error?.details?.checks?.find(row => row.id === id)
+
+    const c4LockScript = path.join(tempDir, 'c4-hold-dxf-lock.ps1')
+    const c4Ready = path.join(tempDir, 'c4-dxf-lock.ready')
+    const c4Release = path.join(tempDir, 'c4-dxf-lock.release')
+    writeFileSync(c4LockScript, [
+      'param([string]$Path,[string]$Ready,[string]$Release)',
+      '$fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)',
+      'try {',
+      '  [System.IO.File]::WriteAllText($Ready, "locked")',
+      '  while (-not [System.IO.File]::Exists($Release)) { Start-Sleep -Milliseconds 50 }',
+      '} finally { $fs.Close() }',
+    ].join('\n'), 'utf8')
+
+    try {
+      __test.setFinalizeProbeForTest(c4Probe)
+      c4Reset({ 'C4图纸.dwg': c4DwgBytes, 'C4图纸.pdf': c4PdfBytes })
+      const c4CleanRun = await c4Attempt({ require: ['drawing', 'pdf'] })
+      check('C4 control: the clean fixture passes cad_finalize', c4CleanRun.ok && c4CleanRun.value?.verdict === 'pass', true)
+
+      // 1. AutoCAD unavailable: the gate must report unknown, never pass.
+      __test.setFinalizeProbeForTest(async () => { throw new Error('[AUTOCAD_UNAVAILABLE] AutoCAD is not running (C4)') })
+      const c4NoAcad = await c4Attempt({ require: ['drawing', 'pdf'] })
+      check('C4 finalize no AutoCAD: throws DELIVERY_BLOCKED', c4NoAcad.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 finalize no AutoCAD: verdict is unknown', c4NoAcad.error?.details?.verdict, 'unknown')
+      check('C4 finalize no AutoCAD: every drawing row is unknown',
+        (c4NoAcad.error?.details?.checks ?? []).filter(row => row.id.startsWith('drawing.') && row.status === 'unknown').length >= 9, true)
+      check('C4 finalize no AutoCAD: never returns ok:true', c4NoAcad.ok, false)
+      __test.setFinalizeProbeForTest(c4Probe)
+
+      // 2. Empty 交付/: fail, with the "nothing produced" reason.
+      c4Reset({})
+      const c4Empty = await c4Attempt({})
+      check('C4 empty dir: throws DELIVERY_BLOCKED', c4Empty.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 empty dir: verdict is blocked', c4Empty.error?.details?.verdict, 'blocked')
+      check('C4 empty dir: deliverables row is fail', c4Row(c4Empty, 'deliverables')?.status, 'fail')
+      checkTrue('C4 empty dir: detail says nothing was produced', /还没有产物/.test(c4Row(c4Empty, 'deliverables')?.detail ?? ''))
+
+      // 3. PNG-only 交付/: fail, never treated as a real deliverable.
+      c4Reset({ '预览.png': pngSource ? readFileSync(pngSource) : Buffer.from([0x89, 0x50, 0x4e, 0x47]) })
+      const c4Png = await c4Attempt({})
+      check('C4 only PNG: throws DELIVERY_BLOCKED', c4Png.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 only PNG: verdict is blocked', c4Png.error?.details?.verdict, 'blocked')
+      check('C4 only PNG: deliverables row is fail', c4Row(c4Png, 'deliverables')?.status, 'fail')
+      checkTrue('C4 only PNG: detail says there is no DWG/PDF', /没有 DWG 或 PDF/.test(c4Row(c4Png, 'deliverables')?.detail ?? ''))
+
+      // 4. A title-block font is missing: readable facts, genuine fail.
+      c4Reset({ 'C4图纸.dwg': c4DwgBytes, 'C4图纸.pdf': c4PdfBytes })
+      c4Overrides.cad_fonts = () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: true, missingFiles: ['hztxt.shx'] }], missingCount: 1 })
+      const c4Fonts = await c4Attempt({ require: ['drawing', 'pdf'] })
+      delete c4Overrides.cad_fonts
+      check('C4 missing font: throws DELIVERY_BLOCKED', c4Fonts.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 missing font: verdict is blocked, not unknown', c4Fonts.error?.details?.verdict, 'blocked')
+      check('C4 missing font: drawing.fonts row is fail', c4Row(c4Fonts, 'drawing.fonts')?.status, 'fail')
+      checkTrue('C4 missing font: detail names the missing file', /hztxt\.shx/.test(c4Row(c4Fonts, 'drawing.fonts')?.detail ?? ''))
+
+      // 5. --require drawing but only a PDF exists: fail + missing:["drawing"].
+      c4Reset({ 'C4图纸.pdf': c4PdfBytes })
+      const c4Missing = await c4Attempt({ require: ['drawing'] })
+      check('C4 require drawing: throws DELIVERY_BLOCKED', c4Missing.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 require drawing: details.missing is ["drawing"]', JSON.stringify(c4Missing.error?.details?.missing), '["drawing"]')
+      check('C4 require drawing: verdict is blocked', c4Missing.error?.details?.verdict, 'blocked')
+      checkTrue('C4 require drawing: the error text carries missing:["drawing"]', /missing:\["drawing"\]/.test(String(c4Missing.error?.message ?? '')))
+
+      // 6. Unannotated wireframe: the content is readable, so fail (not unknown).
+      c4Reset({ 'C4图纸.dwg': c4DwgBytes, 'C4图纸.pdf': c4PdfBytes })
+      c4Overrides.cad_inspect = args => ({ ok: true, layout: args.layout, summary: { dimensions: 0, entities: 20 }, byLayer: { OUTLINE: 20 } })
+      const c4Wire = await c4Attempt({ require: ['drawing', 'pdf'] })
+      delete c4Overrides.cad_inspect
+      check('C4 wireframe: throws DELIVERY_BLOCKED', c4Wire.error?.code, 'DELIVERY_BLOCKED')
+      check('C4 wireframe: verdict is blocked', c4Wire.error?.details?.verdict, 'blocked')
+      check('C4 wireframe: drawing.dimensions row is fail', c4Row(c4Wire, 'drawing.dimensions')?.status, 'fail')
+      checkTrue('C4 wireframe: the error text names the missing dimension check', /标注/.test(String(c4Wire.error?.message ?? '')))
+
+      // 7. DXF exists but cannot be read: manifest fingerprint is unknown, not pass.
+      c4Reset({
+        'C4图纸.dwg': c4DwgBytes,
+        'C4图纸.pdf': c4PdfBytes,
+        '坏图.dxf': '0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n',
+      })
+      const c4TaskPaths = { taskDir: c4Task.taskDir, deliverableDir: c4Deliver, task: c4Task.task }
+      const c4Holder = spawn('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', c4LockScript,
+        '-Path', c4Dxf, '-Ready', c4Ready, '-Release', c4Release,
+      ], { stdio: 'ignore' })
+      try {
+        let c4Locked = false
+        for (let i = 0; i < 100 && !c4Locked; i += 1) {
+          if (existsSync(c4Ready)) c4Locked = true
+          else await new Promise(resolve => setTimeout(resolve, 50))
+        }
+        check('C4 unreadable DXF: the exclusive lock helper is ready', c4Locked, true)
+        const c4LockedManifest = await __test.writeDeliveryManifest({
+          taskPaths: c4TaskPaths,
+          checks: [__test.deliveryCheck('package.outputs', 'ok', 'C4 locked-DXF control')],
+        })
+        check('C4 unreadable DXF: manifest verdict is unknown', c4LockedManifest.verdict, 'unknown')
+        check('C4 unreadable DXF: files.fingerprint row is unknown',
+          c4LockedManifest.manifest.checks.find(row => row.id === 'files.fingerprint')?.status, 'unknown')
+        checkTrue('C4 unreadable DXF: DXF is absent from files[]',
+          !c4LockedManifest.manifest.files.some(file => file.path === '交付/坏图.dxf'))
+        checkTrue('C4 unreadable DXF: not_checked records the unreadable file',
+          c4LockedManifest.manifest.not_checked.some(item => item.id === 'files.sha256' && /坏图\.dxf/.test(item.reason)))
+        check('C4 unreadable DXF: the on-disk manifest is unknown',
+          JSON.parse(readFileSync(path.join(c4Deliver, 'delivery.json'), 'utf8')).verdict, 'unknown')
+      } finally {
+        writeFileSync(c4Release, 'release', 'ascii')
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { try { c4Holder.kill() } catch { /* best effort */ } resolve() }, 3000)
+          c4Holder.once('exit', () => { clearTimeout(timer); resolve() })
+        })
+      }
+      const c4Unlocked = await __test.collectDeliveryManifestFiles(c4TaskPaths)
+      check('C4 unreadable DXF: once unlocked the DXF is fingerprinted again',
+        c4Unlocked.unreadable === 0 && c4Unlocked.files.some(file => file.path === '交付/坏图.dxf' && file.kind === 'dxf'), true)
+    } finally {
+      __test.setFinalizeProbeForTest(null)
+      for (const name of c4Nested) __test.findTool(name).execute = c4Original.get(name)
+    }
+  } finally {
+    __test.setPanelPreflightStatusProbeForTest(null)
+    Object.assign(c4Live, c4SavedPanel)
+    try { rmSync(c4Ws, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 } catch (error) {
   failures += 1

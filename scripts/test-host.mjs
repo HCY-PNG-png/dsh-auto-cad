@@ -7,6 +7,7 @@
  * any CAD/PowerShell work stay untouched.
  */
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import os from 'node:os'
@@ -2748,8 +2749,9 @@ try {
   // ------------------------------------------------- schema tightening (A1-1)
   const toolSchemas = __test.toolSchemas()
   const schemaNames = Object.keys(toolSchemas)
-  check('A1: every tool exposes a schema', schemaNames.length, 37)
-  check('A1: root additionalProperties:false on all 37 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 37)
+  // v0.47.0 C2 adds the 38th tool (cad_finalize).
+  check('A1: every tool exposes a schema', schemaNames.length, 38)
+  check('A1: root additionalProperties:false on all 38 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 38)
   check('A1: cad_status keeps an empty properties map', JSON.stringify(toolSchemas.cad_status.properties), '{}')
   check('A1: schema properties stay under a root object', schemaNames.every(name => toolSchemas[name].type === 'object' && toolSchemas[name].properties), true)
   // required: semantic must-haves are declared, not just enforced in execute.
@@ -3878,7 +3880,7 @@ try {
   check('A2: xlsx written through createZip reads back', JSON.stringify(xlsxRead.rows), JSON.stringify([['序号', '名称'], ['1', '螺栓']]))
   checkTrue('A2: createZip no longer accumulates Buffer.concat(chunks)', !indexSource.includes('Buffer.concat(chunks)'))
   checkTrue('A2: createZip writes entries through the fd (no Buffer.concat)', indexSource.includes('writeAllSync(fd, local)') && indexSource.includes('writeAllSync(fd, compressed)'))
-  checkTrue('A2: runPackage passes file paths (not buffers) to createZip', /createZip\(files\.map\(file => \(\{\s*\n\s*name: path\.relative\(packageDir, file\)/.test(indexSource))
+  checkTrue('A2: runPackage passes file paths (not buffers) to createZip', /const entries = files\.map\(file => \(\{\s*\n\s*name: path\.relative\(packageDir, file\)/.test(indexSource) && indexSource.includes('createZip(entries, zipPath)'))
   // Explicit limits: entry count, single file size, archive size. The over-size
   // files are sparse (ftruncate) so the test never allocates/writes gigabytes.
   const zipLimits = __test.zipLimits()
@@ -4839,7 +4841,7 @@ try {
     check('B2 交付体检: an item keeps id/label/status', `${pfItem.id}|${pfItem.label}|${pfItem.status}`, 'fonts|字体|ok')
     check('B2 交付体检: an item keeps the elapsed ms', pfItem.ms, 12)
     check('B2 交付体检: an item names the tool', pfItem.tool, 'cad_fonts')
-    check('B2 交付体检: an unknown status degrades to warn', __test.preflightItem('x', 'y', 'weird', '').status, 'warn')
+    check('C1 四态: an illegal status becomes unknown', __test.preflightItem('x', 'y', 'weird', '').status, 'unknown')
     check('B2 交付体检: a null detail becomes an empty string', __test.preflightItem('x', 'y', 'ok', null).detail, '')
     check('B2 交付体检: a null ms stays null', __test.preflightItem('x', 'y', 'ok', 'd').ms, null)
     const pfFixItem = __test.preflightItem('x', 'y', 'warn', 'd', { fix: { prompt: '  修一下  ' } })
@@ -4855,12 +4857,29 @@ try {
     check('B2 交付体检: all green is ready', __test.preflightVerdict([{ status: 'ok' }, { status: 'ok' }]).verdict, 'ready')
     check('B2 交付体检: a suggestion is review', __test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }]).verdict, 'review')
     check('B2 交付体检: a blocker is blocked', __test.preflightVerdict([{ status: 'warn' }, { status: 'fail' }]).verdict, 'blocked')
-    check('B2 交付体检: the verdict counts every row', JSON.stringify(__test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }, { status: 'fail' }])), JSON.stringify({ total: 3, ok: 1, warn: 1, fail: 1, verdict: 'blocked' }))
+    check('B2 交付体检: the verdict counts every row', JSON.stringify(__test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }, { status: 'fail' }])), JSON.stringify({ total: 3, ok: 1, warn: 1, fail: 1, unknown: 0, verdict: 'blocked' }))
+    // v0.47.0 C1: "could not check" is not a suggestion and outranks every other
+    // state — a checklist with one unanswered row is not delivery evidence.
+    check('C1 四态: an unanswered check outranks a blocker', __test.preflightVerdict([{ status: 'unknown' }, { status: 'fail' }]).verdict, 'unknown')
+    check('C1 四态: an unanswered check outranks a suggestion', __test.preflightVerdict([{ status: 'unknown' }, { status: 'warn' }]).verdict, 'unknown')
+    check('C1 四态: the counts carry unknown', JSON.stringify(__test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }, { status: 'fail' }, { status: 'unknown' }])), JSON.stringify({ total: 4, ok: 1, warn: 1, fail: 1, unknown: 1, verdict: 'unknown' }))
+    check('C1 四态: an illegal row counts as unknown', JSON.stringify(__test.preflightVerdict([{ status: 'weird' }])), JSON.stringify({ total: 1, ok: 0, warn: 0, fail: 0, unknown: 1, verdict: 'unknown' }))
+    // One-version rollback switch: unknown folds back to warn, verdict back to three states.
+    process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN = 'legacy'
+    try {
+      check('C1 回退: legacy folds an unknown row to warn', __test.preflightItem('x', 'y', 'unknown', '').status, 'warn')
+      check('C1 回退: legacy keeps the three-state verdict', __test.preflightVerdict([{ status: 'unknown' }, { status: 'fail' }]).verdict, 'blocked')
+      check('C1 回退: legacy folds a skipped row to warn', __test.preflightSkippedItem('fonts', '字体').status, 'warn')
+    } finally {
+      delete process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN
+    }
+    check('C1 回退: removing the switch restores the four states', __test.preflightItem('x', 'y', 'unknown', '').status, 'unknown')
     check('B2 交付体检: the rules version is advertised', __test.panelPreflightRulesVersion(), 1)
     check('B2 交付体检: nine checks are advertised', __test.panelPreflightSteps().length, 9)
     check('B2 交付体检: the run has an overall budget', __test.panelPreflightBudgetMs(), 180000)
     check('B2 交付体检: a skipped check explains the budget', __test.preflightSkippedItem('fonts', '字体').detail.includes('已跳过'), true)
     check('B2 交付体检: a skipped check claims no tool', __test.preflightSkippedItem('fonts', '字体').tool, null)
+    check('C1 四态: a skipped check is unknown', __test.preflightSkippedItem('fonts', '字体').status, 'unknown')
     // H1: a read-only probe must never auto-rollback an open transaction.
     check('B2 交付体检: a write tool that reached the worker normally rolls back', __test.shouldRollbackTransaction('cad_standard', true), true)
     check('B2 交付体检: a read-only probe never rolls back an open transaction', __test.shouldRollbackTransaction('cad_standard', true, true), false)
@@ -4870,6 +4889,7 @@ try {
     check('B2 交付体检: UNC paths are scrubbed from a failed check', __test.preflightScrubPaths('丢失 \\\\srv\\share\\a.dwg').includes('srv'), false)
     const pfScrubbed = __test.preflightUnknownItem('fonts', '字体', 'cad_fonts', new Error('[FILE_LOCKED] C:\\项目甲\\图.dwg is locked'), 10)
     check('B2 交付体检: an unknown row keeps the reason but not the path', `${pfScrubbed.detail.includes('locked')}|${/[A-Za-z]:\\/.test(pfScrubbed.detail)}`, 'true|false')
+    check('C1 四态: a failed check is unknown, not advisory', pfScrubbed.status, 'unknown')
 
     // ---- Per-check parsers: what each worker result shape must turn into.
     const pfFontsOk = __test.preflightFontsItem({ ok: true, styles: [{ name: 'GB', missing: false }], missingCount: 0, fontAlt: 'simplex.shx' }, 8)
@@ -4969,6 +4989,17 @@ try {
     check('B2 交付体检: an unassigned plot style is advisory', pfPlotNoStyle.status, 'warn')
     check('B2 交付体检: an unassigned plot style explains the consequence', pfPlotNoStyle.detail.includes('打印可能不是统一线宽/黑白'), true)
     check('B2 交付体检: an A4 page setup is not reported as non-A-series', pfPlotNoStyle.detail.includes('不是 A0–A4'), false)
+    // The style inventory is a second, independent read. If it failed, whether the
+    // named style file exists was NOT verified — that is unknown (C1), not a pass.
+    const pfPlotCatalogUnread = __test.preflightPlotItem(
+      { files: [{ layouts: [{ name: 'Model', style: 'monochrome.ctb', canonicalMediaName: 'ISO_A3_(420.00_x_297.00_MM)' }] }] },
+      null,
+      'Model',
+      5,
+    )
+    check('C1 四态: an unread plot style catalog is unknown', pfPlotCatalogUnread.status, 'unknown')
+    check('C1 四态: the unread catalog says what was not verified', pfPlotCatalogUnread.detail.includes('未核对样式文件'), true)
+    check('C1 四态: the unread catalog offers the re-run hint', pfPlotCatalogUnread.hints.some(hint => hint.includes('action:"list"')), true)
     check('B2 交付体检: the media parser accepts a bare A4', __test.panelPreflightPaperName('A4'), 'A4')
     check('B2 交付体检: the media parser rejects ANSI_A', __test.panelPreflightPaperName('ANSI_A_(8.50_x_11.00_INCH)'), '')
     check('B2 交付体检: the media parser reads ISO_A3', __test.panelPreflightPaperName('ISO_A3_(420.00_x_297.00_MM)'), 'A3')
@@ -4982,7 +5013,9 @@ try {
         { name: 'B', path: '\\\\srv\\share\\b.dwg', resolved: false, remote: true, unverified: true, pathKind: 'unc' },
       ],
     }, 2)
-    check('B2 交付体检: a missing xref is advisory', pfXrefWarn.status, 'warn')
+    // v0.47.0 C1: an unresolved xref means the referenced content could not be
+    // confirmed — unknown, never an advisory pass.
+    check('C1 四态: a missing xref is unknown', pfXrefWarn.status, 'unknown')
     check('B2 交付体检: only the non-remote missing xref is counted', pfXrefWarn.detail.startsWith('1 个外部参照找不到文件'), true)
     // The stored path is usually absolute; only the base name may reach the panel.
     check('B2 交付体检: a missing xref hides the absolute path', pfXrefWarn.detail.includes('项目甲'), false)
@@ -4991,15 +5024,17 @@ try {
     check('B2 交付体检: a missing xref fix prompt hides the path', pfXrefWarn.fix.prompt.includes('项目甲'), false)
     check('B2 交付体检: the network reference is reported separately', pfXrefWarn.detail.includes('1 个网络/UNC 路径参照未检查存在性'), true)
     const pfXrefRemote = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'B', path: '\\\\srv\\b.dwg', resolved: false, remote: true, unverified: true, pathKind: 'unc' }] }, 2)
-    check('B2 交付体检: a network-only xref is advisory, not missing', `${pfXrefRemote.status}|${pfXrefRemote.detail.includes('网络/UNC 路径')}`, 'warn|true')
+    check('C1 四态: a network-only xref is unknown, not missing', `${pfXrefRemote.status}|${pfXrefRemote.detail.includes('网络/UNC 路径')}`, 'unknown|true')
     check('B2 交付体检: an unchecked network xref offers no fix prompt', pfXrefRemote.fix, null)
     // `unverified` alone is NOT "network": the worker also sets it for a relative
     // path on an unsaved drawing and for an empty path (review M3).
     const pfXrefRelative = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'C', path: 'refs\\c.dwg', resolved: false, remote: false, unverified: true, pathKind: 'relative' }] }, 2)
     check('B2 交付体检: an unresolved relative xref is reported as missing', pfXrefRelative.detail.includes('外部参照找不到文件'), true)
     check('B2 交付体检: an unresolved relative xref explains why', pfXrefRelative.detail.includes('相对路径，图纸未保存时无法解析'), true)
+    check('C1 四态: an unresolved relative xref is unknown', pfXrefRelative.status, 'unknown')
     const pfXrefEmpty = __test.preflightXrefItem({ count: 1, xrefs: [{ name: 'D', path: '', resolved: false, remote: false, unverified: true, pathKind: 'empty' }] }, 2)
     check('B2 交付体检: an empty xref path is its own problem', pfXrefEmpty.detail.includes('1 个参照路径为空：D'), true)
+    check('C1 四态: an empty xref path is unknown', pfXrefEmpty.status, 'unknown')
 
     check('B2 交付体检: an empty 交付/ blocks delivery', __test.preflightDeliverablesItem({ files: [] }, 1).status, 'fail')
     // Real scan entries only carry name/rel/size/mtimeMs — the kind must be derived
@@ -5188,10 +5223,12 @@ try {
       __test.setPanelPreflightStatusProbeForTest(async () => ({ ok: true, connected: true, document: null }))
       const pfNoDrawing = await __test.panelPreflightResponse({ task: '任务' })
       check('B2 交付体检: refuses without an open drawing', `${pfNoDrawing.status}|${pfNoDrawing.payload.code}`, '409|NO_ACTIVE_DOC')
+      check('C1 四态: a run-level refusal carries verdict unknown', pfNoDrawing.payload.verdict, 'unknown')
       __test.setPanelPreflightStatusProbeForTest(async () => { throw new Error('AutoCAD is installed but not running') })
       const pfNoAcad = await __test.panelPreflightResponse({ task: '任务' })
       check('B2 交付体检: refuses when AutoCAD is unavailable', `${pfNoAcad.status}|${pfNoAcad.payload.code}`, '409|AUTOCAD_UNAVAILABLE')
       check('B2 交付体检: the AutoCAD refusal is not double-prefixed', pfNoAcad.payload.error.startsWith('交付体检失败'), false)
+      check('C1 四态: the AutoCAD refusal is not a ready verdict', pfNoAcad.payload.verdict, 'unknown')
       check('B2 交付体检: a refusal releases the busy flag', __test.panelPreflightBusyForTest(), false)
       check('B2 交付体检: a refusal leaves no live progress', __test.panelPreflightStateForTest(), null)
 
@@ -5243,7 +5280,8 @@ try {
       check('B2 交付体检: every check produced a row', pfRun.payload.items?.length, 9)
       check('B2 交付体检: the rows keep the documented order', (pfRun.payload.items ?? []).map(item => item.id).join(','), 'drawing,fonts,standard,title,plot,xref,deliverables,snapshot,bom')
       check('B2 交付体检: a clean delivery is ready', pfRun.payload.summary?.verdict, 'ready')
-      check('B2 交付体检: the whole checklist passed', `${pfRun.payload.summary?.ok}|${pfRun.payload.summary?.warn}|${pfRun.payload.summary?.fail}`, '9|0|0')
+      check('B2 交付体检: the whole checklist passed', `${pfRun.payload.summary?.ok}|${pfRun.payload.summary?.warn}|${pfRun.payload.summary?.fail}|${pfRun.payload.summary?.unknown}`, '9|0|0|0')
+      check('C1 四态: the summary always carries the unknown count', Number.isFinite(pfRun.payload.summary?.unknown), true)
       check('B2 交付体检: the run is attributed to the recorded task', pfRun.payload.task, '任务')
       check('B2 交付体检: the drawing name is a basename', pfRun.payload.drawing, '图纸.dwg')
       check('B2 交付体检: the active layout is reported', pfRun.payload.layout, 'Layout1')
@@ -5283,23 +5321,39 @@ try {
       check('B2 交付体检: a suppressed internal call adds no timeline row', pfLive.operations.length, pfOpsBefore)
       check('B2 交付体检: a suppressed call does not change the recorded task', __test.panelSnapshotTask(), '任务')
 
-      // A failing check becomes an advisory row instead of aborting the run.
+      // A failing check becomes an unknown row instead of aborting the run.
       pfToolObjects.get('cad_fonts').execute = async () => { throw new Error('[NO_ACTIVE_DOC] no active document') }
       const pfPartial = await __test.panelPreflightResponse({ task: '任务' })
       check('B2 交付体检: a failing check still returns a checklist', pfPartial.status, 200)
       const pfFontsRow = (pfPartial.payload.items ?? []).find(item => item.id === 'fonts')
-      check('B2 交付体检: an unknown result is advisory', pfFontsRow?.status, 'warn')
+      check('C1 四态: a failed check is unknown', pfFontsRow?.status, 'unknown')
       check('B2 交付体检: the unknown result explains itself', /无法检查/.test(pfFontsRow?.detail ?? ''), true)
       check('B2 交付体检: the unknown result names the tool to re-run', pfFontsRow?.tool, 'cad_fonts')
       check('B2 交付体检: the unknown result strips the error code', (pfFontsRow?.detail ?? '').includes('[NO_ACTIVE_DOC]'), false)
       check('B2 交付体检: the unknown result has no fix prompt', pfFontsRow?.fix, null)
+      check('C1 四态: one unanswered check makes the verdict unknown', pfPartial.payload.summary?.verdict, 'unknown')
+      check('C1 四态: the unanswered check is counted', pfPartial.payload.summary?.unknown, 1)
+      check('C1 四态: the unanswered check is not a blocker', pfPartial.payload.summary?.fail, 0)
+      check('C1 四态: the stored checklist keeps the unknown count', __test.panelPreflightLastForTest()?.summary?.unknown, 1)
+      check('C1 四态: /panel publishes the unknown count', __test.panelPreflightPayload(pfState).last?.summary?.unknown, 1)
+
+      // Acceptance case: two unknown rows must still be unknown, never ready.
+      pfToolObjects.get('cad_title').execute = async () => { throw new Error('[AUTOCAD_BUSY] busy') }
+      const pfTwoUnknown = await __test.panelPreflightResponse({ task: '任务' })
+      check('C1 验收: two unknown rows keep the verdict unknown', pfTwoUnknown.payload.summary?.verdict, 'unknown')
+      check('C1 验收: the two unknown rows are counted', pfTwoUnknown.payload.summary?.unknown, 2)
+      check('C1 验收: an unknown verdict is never ready', pfTwoUnknown.payload.summary?.verdict !== 'ready', true)
+      pfToolObjects.get('cad_title').execute = async args => pfOutputs.cad_title(args)
 
       // Empty 交付/ is the one blocking finding.
       rmSync(pfDeliver, { recursive: true, force: true })
       mkdirSync(pfDeliver, { recursive: true })
-      pfToolObjects.get('cad_fonts').execute = pfRealExecute.get('cad_fonts')
+      // Keep every check stubbed green so the blocker is the only finding: unknown
+      // now outranks fail (C1), so a real worker failure here would mask the block.
+      pfToolObjects.get('cad_fonts').execute = async args => pfOutputs.cad_fonts(args)
       const pfBlocked = await __test.panelPreflightResponse({ task: '任务' })
       check('B2 交付体检: an empty 交付/ blocks the delivery', pfBlocked.payload.summary?.verdict, 'blocked')
+      check('C1 四态: the blocked checklist has no unknown rows', pfBlocked.payload.summary?.unknown, 0)
       const pfDeliverRow = (pfBlocked.payload.items ?? []).find(item => item.id === 'deliverables')
       check('B2 交付体检: the deliverables row is the blocker', pfDeliverRow?.status, 'fail')
       check('B2 交付体检: the blocker offers a fix prompt', pfDeliverRow?.fix?.prompt.includes('cad_package'), true)
@@ -5989,7 +6043,8 @@ try {
     check('A3: cad_pdf advertises kind', JSON.stringify(pdfTool.parameters.kind.enum), JSON.stringify(['deliverable', 'test']))
     checkTrue('A3: the cad_pdf description names render and info facts',
       pdfTool.description.includes('render') && pdfTool.description.includes('info'))
-    check('A3: the tool count is unchanged', __test.selectedTools().length, 37)
+    // C2 (v0.47.0) raised the catalog to 38 tools (cad_finalize); A3 adds none.
+    check('A3: the tool count is unchanged', __test.selectedTools().length, 38)
 
     const renderExec = { workspaceDir: a3Dir }
     __test.ensureTask(a3Dir, 'A3任务')
@@ -6324,6 +6379,638 @@ try {
   // --- regression: the documented escape hatch still disables the check.
   check('B6: overlapChecks:false still disables the whole overlap section',
     b6Issue({ entities: [b6BoxText(), b6Crossing()] }, { overlapChecks: false }), null)
+}
+
+// -------------------------------------------------- v0.47.0 C2 cad_finalize
+// 硬闸门：参数契约、13 项判决、[DELIVERY_BLOCKED] 结构、evidence 指纹、save
+// 语义与 unknown/fail 分界。取数/绘图工具全部用替身，不启动 worker、不需要
+// AutoCAD；文件指纹用真实临时文件（sha256 与 node:crypto 复算对照）。
+{
+  const finWs = mkdtempSync(path.join(os.tmpdir(), 'dsh-finalize-host-'))
+  const finNested = ['cad_inspect', 'cad_title', 'cad_fonts', 'cad_standard', 'cad_layer', 'cad_xref', 'cad_query', 'cad_file']
+  const finOriginal = new Map(finNested.map(name => [name, __test.findTool(name).execute]))
+  const finCalls = []
+  let finProbeCalls = []
+  let finOutputs = {}
+  const finThrows = (fn) => {
+    try { fn(); return 'no-throw' } catch (error) { return String(error?.code ?? error?.message ?? error) }
+  }
+  try {
+    const finTask = __test.ensureTask(finWs, '任务')
+    const finDwg = path.join(finTask.deliverableDir, 'C2图纸.dwg')
+    const finPdf = path.join(finTask.deliverableDir, 'C2图纸.pdf')
+    const finPdfBytes = '%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n'
+    writeFileSync(finDwg, Buffer.concat([Buffer.from('AC1032'), Buffer.alloc(96)]))
+    writeFileSync(finPdf, finPdfBytes)
+
+    // ----- tool registry contract
+    const finTool = __test.findTool('cad_finalize')
+    checkTrue('C2: cad_finalize is registered', Boolean(finTool))
+    check('C2: cad_finalize timeout', finTool?.timeoutMs, 420000)
+    check('C2: cad_finalize parameters', Object.keys(finTool?.parameters ?? {}).join(','), 'drawing,require,profile,save')
+    check('C2: every cad_finalize parameter is optional', Object.values(finTool?.parameters ?? {}).every(item => item.required !== true), true)
+    const finEntry = __test.toolList().find(tool => tool.name === 'cad_finalize')
+    check('C2: cad_finalize face stays inside the 900-char reserve', finEntry.description.length + finEntry.schemaChars <= 900, true)
+    check('C2: the 38-tool face stays under 33,500',
+      __test.toolList().reduce((sum, tool) => sum + tool.description.length + tool.schemaChars, 0) <= 33500, true)
+    check('C2: the description names both outcomes',
+      finEntry.description.includes('[DELIVERY_BLOCKED]') && finEntry.description.includes('ok:true'), true)
+    check('C2: the check ids are the frozen 13', __test.finalizeChecks().checkOrder.join(','),
+      'drawing.file,drawing.sheets,drawing.units,drawing.dimensions,drawing.titleblock,drawing.fonts,drawing.layers,drawing.lineweights,drawing.xref,drawing.scale,deliverables,deliverables.drawing,deliverables.pdf')
+    check('C2: require accepts only drawing/pdf', __test.finalizeChecks().requireValues.join(','), 'drawing,pdf')
+    check('C2: profile accepts only delivery', __test.finalizeChecks().profiles.join(','), 'delivery')
+
+    // ----- argument contract (before any worker/file work)
+    check('C2 args: profile defaults to delivery', __test.parseFinalizeArgs({}).profile, 'delivery')
+    check('C2 args: profile is case-insensitive', __test.parseFinalizeArgs({ profile: 'Delivery' }).profile, 'delivery')
+    check('C2 args: require is normalized', __test.parseFinalizeArgs({ require: ['PDF'] }).require.join(','), 'pdf')
+    check('C2 args: save defaults false', __test.parseFinalizeArgs({}).save, false)
+    check('C2 args: other profile rejected', finThrows(() => __test.parseFinalizeArgs({ profile: 'gear' })), 'INVALID_ARGUMENT')
+    check('C2 args: unknown require rejected', finThrows(() => __test.parseFinalizeArgs({ require: ['dxf'] })), 'INVALID_ARGUMENT')
+    check('C2 args: duplicate require rejected', finThrows(() => __test.parseFinalizeArgs({ require: ['drawing', 'Drawing'] })), 'INVALID_ARGUMENT')
+    check('C2 args: empty require rejected', finThrows(() => __test.parseFinalizeArgs({ require: [] })), 'INVALID_ARGUMENT')
+    check('C2 args: non-boolean save rejected', finThrows(() => __test.parseFinalizeArgs({ save: 'yes' })), 'INVALID_ARGUMENT')
+    check('C2 args: non-array require rejected', finThrows(() => __test.parseFinalizeArgs({ require: 'pdf' })), 'INVALID_ARGUMENT')
+    check('C2 args: validateToolArgs rejects a bad profile before any worker call',
+      finThrows(() => __test.validateToolArgs('cad_finalize', { profile: 'x' })), 'INVALID_ARGUMENT')
+
+    // ----- stubs: silent probes + the read-only public tools
+    const finDocument = { name: 'C2图纸.dwg', path: finDwg, saved: true, activeLayout: 'Model', modelSpaceCount: 50, paperSpaceCount: 0 }
+    const finLayouts = { layouts: [{ name: 'Model', media: 'ISO_A3_(420.00_x_297.00_MM)', isModel: true }], count: 1, active: 'Model' }
+    const finProbe = ({ saved = true, activeLayout = 'Model' } = {}) => async (op, payload) => {
+      finProbeCalls.push({ op, payload: { ...payload } })
+      const document = { ...finDocument, saved, activeLayout }
+      const layouts = activeLayout === 'Model'
+        ? finLayouts
+        : {
+          layouts: [
+            { name: 'Model', media: '', isModel: true },
+            { name: activeLayout, media: 'ISO_A3_(420.00_x_297.00_MM)', isModel: false },
+          ],
+          count: 2,
+          active: activeLayout,
+        }
+      if (op === 'status') return { connected: true, document, variables: { INSUNITS: 4, MEASUREMENT: 1 } }
+      if (op === 'fingerprint') return document
+      if (op === 'layouts') return layouts
+      if (op === 'query') return { variables: { INSUNITS: 4, MEASUREMENT: 1 } }
+      throw new Error(`unexpected probe op ${op}`)
+    }
+    __test.setFinalizeProbeForTest(finProbe())
+    finOutputs = {
+      cad_inspect: args => ({ ok: true, layout: args.layout, summary: { dimensions: args.layout === 'Model' ? 6 : 0, entities: 50 }, byLayer: { OUTLINE: 44, DIM: 6 } }),
+      cad_title: () => ({ ok: true, title: 'C2 验收图', titleSource: 'block-attr', titleCandidates: [] }),
+      cad_fonts: () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: false }], missingCount: 0 }),
+      cad_standard: () => ({ ok: true, action: 'check', scale: '1:1', overallOk: true, layers: [{ name: 'OUTLINE', ok: true }], dimStyle: { name: 'GB', ok: true, mismatches: [] }, textStyles: [{ name: 'GB', ok: true }] }),
+      cad_layer: () => ({ ok: true, action: 'list', count: 2, layers: [{ name: 'OUTLINE', lineweight: 50 }, { name: 'DIM', lineweight: 25 }] }),
+      cad_xref: () => ({ ok: true, action: 'list', count: 0, xrefs: [] }),
+      cad_query: () => ({ ok: true, matches: [{ text: '比例 1:1' }], count: 1, truncated: false }),
+      cad_file: args => ({ ok: true, action: args.action, backup: path.join(finTask.testDir, '备份', 'C2图纸-2026.dwg') }),
+    }
+    for (const name of finNested) {
+      __test.findTool(name).execute = async (args, exec) => {
+        finCalls.push({ name, args: { ...args }, exec })
+        return finOutputs[name](args)
+      }
+    }
+
+    // ----- pass: the only success shape
+    finCalls.length = 0
+    finProbeCalls = []
+    const finPass = await __test.runFinalize({ require: ['drawing', 'pdf'] }, { workspaceDir: finWs })
+    check('C2 pass: verdict', finPass.verdict, 'pass')
+    check('C2 pass: ok', finPass.ok, true)
+    check('C2 pass: profile', finPass.profile, 'delivery')
+    check('C2 pass: task', finPass.task, '任务')
+    check('C2 pass: 13 judgement rows', finPass.checks.length, 13)
+    check('C2 pass: no blocking rows', `${finPass.summary.fail}|${finPass.summary.unknown}`, '0|0')
+    check('C2 pass: summary totals add up', finPass.summary.ok + finPass.summary.warn, 13)
+    check('C2 pass: media comes from the active layout', finPass.media, 'ISO_A3_(420.00_x_297.00_MM)')
+    check('C2 pass: required kinds are echoed', finPass.required.join(','), 'drawing,pdf')
+    check('C2 pass: evidence covers both artifacts', finPass.evidence.length, 2)
+    check('C2 pass: evidence paths are task-relative', finPass.evidence.every(item => item.path.startsWith('交付/') && !item.path.includes(finWs)), true)
+    const finDwgDigest = createHash('sha256').update(readFileSync(finDwg)).digest('hex')
+    check('C2 pass: evidence sha256 is the real file digest', finPass.evidence.find(item => item.path === '交付/C2图纸.dwg')?.sha256, finDwgDigest)
+    check('C2 pass: evidence carries bytes', finPass.evidence.find(item => item.path === '交付/C2图纸.dwg')?.bytes, statSync(finDwg).size)
+    check('C2 pass: evidence carries kind', finPass.evidence.find(item => item.path === '交付/C2图纸.pdf')?.kind, 'pdf')
+    check('C2 pass: save:false never calls cad_file', finCalls.some(call => call.name === 'cad_file'), false)
+    check('C2 pass: the active drawing is read through the silent status probe', finProbeCalls.some(call => call.op === 'status'), true)
+    check('C2 pass: inspect scans the model space', finCalls.filter(call => call.name === 'cad_inspect').map(call => call.args.layout).join(','), 'Model')
+    check('C2 pass: the scale field is read from the model space', finCalls.filter(call => call.name === 'cad_query').map(call => call.args.layout).join(','), 'Model')
+    check('C2 pass: nested tools run read-only and leave the panel timeline alone',
+      finCalls.every(call => call.exec?.readOnlyProbe === true && call.exec?.suppressPanelRecord === true), true)
+
+    // ----- save semantics
+    finCalls.length = 0
+    const finSaved = await __test.runFinalize({ require: ['drawing'], save: true }, { workspaceDir: finWs })
+    check('C2 save:true still passes', finSaved.verdict, 'pass')
+    check('C2 save:true runs cad_file save first', finCalls[0]?.name, 'cad_file')
+    check('C2 save:true save action', finCalls[0]?.args?.action, 'save')
+    check('C2 save:true reports the restore point in the drawing row',
+      /备份已留/.test(finSaved.checks.find(row => row.id === 'drawing.file')?.detail ?? ''), true)
+    finOutputs.cad_file = () => { throw new Error('[DRAWING_LOCKED] read-only') }
+    let finSaveFailed = null
+    try { await __test.runFinalize({ save: true }, { workspaceDir: finWs }) } catch (error) { finSaveFailed = error }
+    check('C2 save failure blocks', finSaveFailed?.code, 'DELIVERY_BLOCKED')
+    check('C2 save failure is unknown, not fail', finSaveFailed?.details?.verdict, 'unknown')
+    check('C2 save failure row', finSaveFailed?.details?.checks?.find(row => row.id === 'drawing.file')?.status, 'unknown')
+    finOutputs.cad_file = args => ({ ok: true, action: args.action, backup: null })
+
+    // ----- named drawing routing
+    finProbeCalls = []
+    finCalls.length = 0
+    await __test.runFinalize({ drawing: 'C2图纸.dwg', require: ['drawing'] }, { workspaceDir: finWs })
+    check('C2 drawing: fingerprint is used for a named drawing', finProbeCalls.some(call => call.op === 'fingerprint'), true)
+    check('C2 drawing: variables come from the query op', finProbeCalls.some(call => call.op === 'query'), true)
+    check('C2 drawing: the name is forwarded to every nested tool', finCalls.every(call => call.args.drawing === 'C2图纸.dwg'), true)
+
+    // ----- multi-layout: Model + the active paper layout are both read
+    finProbeCalls = []
+    finCalls.length = 0
+    __test.setFinalizeProbeForTest(finProbe({ activeLayout: 'Layout1' }))
+    const finPaper = await __test.runFinalize({}, { workspaceDir: finWs })
+    check('C2 paper layout: verdict still passes', finPaper.verdict, 'pass')
+    check('C2 paper layout: inspect reads Model and the active layout',
+      finCalls.filter(call => call.name === 'cad_inspect').map(call => call.args.layout).join(','), 'Model,Layout1')
+    check('C2 paper layout: the scale field is read from both spaces',
+      finCalls.filter(call => call.name === 'cad_query').map(call => call.args.layout).join(','), 'Model,Layout1')
+    check('C2 paper layout: media comes from the paper page setup', finPaper.media, 'ISO_A3_(420.00_x_297.00_MM)')
+    check('C2 paper layout: no warn row for the paper sheet', finPaper.checks.find(row => row.id === 'drawing.sheets')?.status, 'ok')
+    __test.setFinalizeProbeForTest(finProbe())
+
+    // ----- blocked: wireframe (no dimensions)
+    finOutputs.cad_inspect = args => ({ ok: true, layout: args.layout, summary: { dimensions: 0, entities: 20 }, byLayer: { OUTLINE: 20 } })
+    let finWire = null
+    try { await __test.runFinalize({}, { workspaceDir: finWs }) } catch (error) { finWire = error }
+    check('C2 wireframe: blocked', finWire?.code, 'DELIVERY_BLOCKED')
+    check('C2 wireframe: verdict is blocked', finWire?.details?.verdict, 'blocked')
+    check('C2 wireframe: the dimensions row fails', finWire?.details?.checks?.find(row => row.id === 'drawing.dimensions')?.status, 'fail')
+    check('C2 wireframe: the message carries the readable reason', /标注/.test(String(finWire?.message)), true)
+    finOutputs.cad_inspect = args => ({ ok: true, layout: args.layout, summary: { dimensions: args.layout === 'Model' ? 6 : 0, entities: 50 }, byLayer: { OUTLINE: 44, DIM: 6 } })
+
+    // ----- blocked: a missing required artifact carries missing:[...]
+    rmSync(finPdf, { force: true })
+    let finMissing = null
+    try { await __test.runFinalize({ require: ['pdf'] }, { workspaceDir: finWs }) } catch (error) { finMissing = error }
+    check('C2 missing: blocked', finMissing?.code, 'DELIVERY_BLOCKED')
+    check('C2 missing: details.missing', JSON.stringify(finMissing?.details?.missing), '["pdf"]')
+    check('C2 missing: the message quotes missing', /missing:\["pdf"\]/.test(String(finMissing?.message)), true)
+    check('C2 missing: there is no ok:false third state', finMissing && Object.prototype.hasOwnProperty.call(finMissing, 'ok'), false)
+    check('C2 missing: the blocked call threw an Error', finMissing instanceof Error, true)
+
+    // ----- blocked: only images / empty folder
+    const finPng = path.join(finTask.deliverableDir, '预览.png')
+    writeFileSync(finPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    rmSync(finDwg, { force: true })
+    let finPngBlocked = null
+    try { await __test.runFinalize({}, { workspaceDir: finWs }) } catch (error) { finPngBlocked = error }
+    check('C2 only-PNG: the deliverables row fails', finPngBlocked?.details?.checks?.find(row => row.id === 'deliverables')?.status, 'fail')
+    check('C2 only-PNG: the detail names the missing artifact kinds',
+      /没有 DWG 或 PDF/.test(finPngBlocked?.details?.checks?.find(row => row.id === 'deliverables')?.detail ?? ''), true)
+    rmSync(finPng, { force: true })
+    let finEmpty = null
+    try { await __test.runFinalize({}, { workspaceDir: finWs }) } catch (error) { finEmpty = error }
+    check('C2 empty delivery: the deliverables row fails', finEmpty?.details?.checks?.find(row => row.id === 'deliverables')?.status, 'fail')
+    check('C2 empty delivery: the detail says the folder is empty',
+      /还没有产物/.test(finEmpty?.details?.checks?.find(row => row.id === 'deliverables')?.detail ?? ''), true)
+
+    // ----- fail vs unknown: a failed read is unknown; a readable-but-wrong row is fail
+    writeFileSync(finDwg, Buffer.concat([Buffer.from('AC1032'), Buffer.alloc(32)]))
+    writeFileSync(finPdf, finPdfBytes)
+    finOutputs.cad_fonts = () => { throw new Error('[AUTOCAD_BUSY] busy') }
+    let finUnknown = null
+    try { await __test.runFinalize({ require: ['drawing', 'pdf'] }, { workspaceDir: finWs }) } catch (error) { finUnknown = error }
+    check('C2 unknown: one unanswered row outranks clean rows', finUnknown?.details?.verdict, 'unknown')
+    check('C2 unknown: the fonts row is unknown', finUnknown?.details?.checks?.find(row => row.id === 'drawing.fonts')?.status, 'unknown')
+    check('C2 unknown: the message says it did not finish', /没查完/.test(String(finUnknown?.message)), true)
+    check('C2 unknown: the failed row is not counted as a content failure', finUnknown?.details?.checks?.find(row => row.id === 'drawing.fonts')?.detail.includes('[AUTOCAD_BUSY]'), true)
+    finOutputs.cad_fonts = () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: true, missingFiles: ['hztxt.shx'] }], missingCount: 1 })
+    let finFontsFail = null
+    try { await __test.runFinalize({ require: ['drawing', 'pdf'] }, { workspaceDir: finWs }) } catch (error) { finFontsFail = error }
+    check('C2 fonts: a missing font file is fail (not unknown)', finFontsFail?.details?.checks?.find(row => row.id === 'drawing.fonts')?.status, 'fail')
+    check('C2 fonts: verdict is blocked', finFontsFail?.details?.verdict, 'blocked')
+    finOutputs.cad_fonts = () => ({ ok: true, fix: false, styles: [{ name: 'GB', missing: false }], missingCount: 0 })
+
+    // ----- corrupt DWG content: readable file with a wrong header is fail
+    writeFileSync(finDwg, 'this is not a dwg')
+    let finCorrupt = null
+    try { await __test.runFinalize({ require: ['drawing'] }, { workspaceDir: finWs }) } catch (error) { finCorrupt = error }
+    check('C2 corrupt DWG: the required row fails', finCorrupt?.details?.checks?.find(row => row.id === 'deliverables.drawing')?.status, 'fail')
+    check('C2 corrupt DWG: the detail names the file header',
+      /文件头/.test(finCorrupt?.details?.checks?.find(row => row.id === 'deliverables.drawing')?.detail ?? ''), true)
+    writeFileSync(finDwg, Buffer.concat([Buffer.from('AC1032'), Buffer.alloc(32)]))
+    rmSync(finPdf, { force: true })
+
+    // ----- unsaved drawing blocks; save:true is the documented fix
+    __test.setFinalizeProbeForTest(finProbe({ saved: false }))
+    let finUnsaved = null
+    try { await __test.runFinalize({ require: ['drawing'] }, { workspaceDir: finWs }) } catch (error) { finUnsaved = error }
+    check('C2 unsaved: the drawing row fails', finUnsaved?.details?.checks?.find(row => row.id === 'drawing.file')?.status, 'fail')
+    check('C2 unsaved: the detail points at save:true',
+      /save:true/.test(finUnsaved?.details?.checks?.find(row => row.id === 'drawing.file')?.detail ?? ''), true)
+    finCalls.length = 0
+    __test.setFinalizeProbeForTest(finProbe())
+    const finSaveFix = await __test.runFinalize({ require: ['drawing'], save: true }, { workspaceDir: finWs })
+    check('C2 unsaved: save:true passes', finSaveFix.verdict, 'pass')
+    check('C2 unsaved: save:true still saved first', finCalls[0]?.name, 'cad_file')
+    // C5 review L3: a successful save followed by a blocked gate must not later
+    // be described as "nothing was modified" by the open-transaction wrapper.
+    const finSavedClean = finOutputs.cad_inspect
+    finOutputs.cad_inspect = args => ({ ok: true, layout: args.layout, summary: { dimensions: 0, entities: 20 }, byLayer: { OUTLINE: 20 } })
+    let finSavedBlocked = null
+    try { await __test.runFinalize({ save: true }, { workspaceDir: finWs }) } catch (error) { finSavedBlocked = error }
+    finOutputs.cad_inspect = finSavedClean
+    check('C5 review L3: save:true + blocked records that the save already succeeded',
+      finSavedBlocked?.savedBeforeBlocked === true && finSavedBlocked?.code === 'DELIVERY_BLOCKED', true)
+
+    // ----- AutoCAD unavailable: every drawing row is unknown, the gate never passes
+    writeFileSync(finPdf, finPdfBytes)
+    __test.setFinalizeProbeForTest(async () => { throw new Error('[BRIDGE_UNAVAILABLE] worker is unavailable') })
+    finCalls.length = 0
+    let finOffline = null
+    try { await __test.runFinalize({ require: ['drawing', 'pdf'] }, { workspaceDir: finWs }) } catch (error) { finOffline = error }
+    check('C2 offline: blocked', finOffline?.code, 'DELIVERY_BLOCKED')
+    check('C2 offline: verdict is unknown, never ready', finOffline?.details?.verdict, 'unknown')
+    check('C2 offline: every drawing row is unknown',
+      finOffline?.details?.checks?.filter(row => row.id.startsWith('drawing.')).every(row => row.status === 'unknown'), true)
+    check('C2 offline: host-side rows still ran', finOffline?.details?.checks?.find(row => row.id === 'deliverables')?.status, 'ok')
+    check('C2 offline: no drawing tool is attempted without a document', finCalls.length, 0)
+    check('C2 offline: the reason explains why it could not check',
+      /BRIDGE_UNAVAILABLE/.test(finOffline?.details?.checks?.find(row => row.id === 'drawing.fonts')?.detail ?? ''), true)
+
+    // ----- connected but no open drawing (live-found): every drawing row is
+    // unknown. A missing drawing must never read as "the title block is empty"
+    // (fail) or "no fonts/xrefs" (ok) — those are answers we do not have.
+    __test.setFinalizeProbeForTest(async (op) => {
+      if (op === 'status') return { connected: true, document: null, variables: {} }
+      throw new Error('[NO_ACTIVE_DOC] no drawing is open')
+    })
+    finCalls.length = 0
+    let finNoDoc = null
+    try { await __test.runFinalize({ require: ['drawing'] }, { workspaceDir: finWs }) } catch (error) { finNoDoc = error }
+    check('C2 no drawing: blocked', finNoDoc?.code, 'DELIVERY_BLOCKED')
+    check('C2 no drawing: verdict is unknown', finNoDoc?.details?.verdict, 'unknown')
+    check('C2 no drawing: every drawing row is unknown',
+      (finNoDoc?.details?.checks ?? []).filter(row => row.id.startsWith('drawing.')).every(row => row.status === 'unknown'), true)
+    check('C2 no drawing: the title block is unknown, not a missing-field fail',
+      finNoDoc?.details?.checks?.find(row => row.id === 'drawing.titleblock')?.status, 'unknown')
+    check('C2 no drawing: fonts are unknown, not a clean pass',
+      finNoDoc?.details?.checks?.find(row => row.id === 'drawing.fonts')?.status, 'unknown')
+    check('C2 no drawing: xref is unknown, not "no xrefs"',
+      finNoDoc?.details?.checks?.find(row => row.id === 'drawing.xref')?.status, 'unknown')
+    check('C2 no drawing: no drawing tool is called', finCalls.length, 0)
+  } finally {
+    __test.setFinalizeProbeForTest(null)
+    for (const name of finNested) __test.findTool(name).execute = finOriginal.get(name)
+    rmSync(finWs, { recursive: true, force: true })
+  }
+}
+
+// ------------------------------------------------ v0.47.0 C3 delivery.json
+// delivery.json schema 1 + streaming fingerprints: pure verdicts, real temp-file
+// fingerprints, atomic replace/failure, not_checked/truncation, overwrite,
+// env rollback and the panel/preflight/finalize count exclusions. The live
+// cad_package/export_pdf wiring is exercised with the fake worker in
+// scripts/test-host-safety.mjs.
+{
+  const c3Ws = mkdtempSync(path.join(os.tmpdir(), 'dsh-delivery-json-host-'))
+  const c3OldEnv = process.env.DSH_AUTO_CAD_DELIVERY_JSON
+  try {
+    const c3Task = __test.ensureTask(c3Ws, 'C3任务')
+    const c3Pdf = path.join(c3Task.deliverableDir, '图纸.pdf')
+    const c3PdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n', 'ascii')
+    writeFileSync(c3Pdf, c3PdfBytes)
+    const c3PkgDir = path.join(c3Task.deliverableDir, '交付包')
+    const c3DwgDir = path.join(c3PkgDir, 'DWG-2013')
+    mkdirSync(c3DwgDir, { recursive: true })
+    const c3Dwg = path.join(c3DwgDir, '图纸.dwg')
+    writeFileSync(c3Dwg, Buffer.concat([Buffer.from('AC1032'), Buffer.alloc(16)]))
+    const c3Txt = path.join(c3PkgDir, '清单.txt')
+    writeFileSync(c3Txt, '交付包清单\r\n', 'utf8')
+    const c3Zip = path.join(c3Task.deliverableDir, '交付包.zip')
+    writeFileSync(c3Zip, 'previous zip placeholder', 'ascii')
+    // A nested delivery.json is an ordinary package file; only the root one is
+    // the canonical manifest and must be excluded from its own files[].
+    const c3NestedManifest = path.join(c3PkgDir, 'delivery.json')
+    writeFileSync(c3NestedManifest, '{"nested":true}\n', 'utf8')
+    const c3Manifest = path.join(c3Task.deliverableDir, 'delivery.json')
+    writeFileSync(c3Manifest, '{"old":true}\n', 'utf8')
+    const c3TaskPaths = { taskDir: c3Task.taskDir, deliverableDir: c3Task.deliverableDir, task: c3Task.task }
+
+    // ----- real fingerprints, relative paths, canonical-manifest exclusion
+    const c3Fp = await __test.collectDeliveryManifestFiles(c3TaskPaths, { excludeAbsPaths: [c3Zip] })
+    const c3Paths = c3Fp.files.map(file => file.path)
+    check('C3: the scan skips the canonical delivery.json and caller-excluded zip', c3Paths.includes('交付/delivery.json') || c3Paths.includes('交付/交付包.zip'), false)
+    check('C3: a nested delivery.json is still a deliverable file', c3Fp.files.some(file => file.path === '交付/交付包/delivery.json' && file.kind === 'json'), true)
+    check('C3: fingerprints cover the current delivery tree', c3Fp.files.length, 4)
+    check('C3: every manifest path is task-relative with forward slashes',
+      c3Fp.files.every(file => file.path.startsWith('交付/') && !file.path.includes('\\') && !/^[A-Za-z]:/.test(file.path)), true)
+    const c3PdfEntry = c3Fp.files.find(file => file.path === '交付/图纸.pdf')
+    check('C3: pdf bytes equal the real file size', c3PdfEntry?.bytes, statSync(c3Pdf).size)
+    check('C3: pdf sha256 equals an independent crypto digest',
+      c3PdfEntry?.sha256, createHash('sha256').update(c3PdfBytes).digest('hex'))
+    check('C3: kinds are the lowercase extension', c3Fp.files.map(file => `${file.path}:${file.kind}`).sort().join('|'),
+      '交付/交付包/DWG-2013/图纸.dwg:dwg|交付/交付包/delivery.json:json|交付/交付包/清单.txt:txt|交付/图纸.pdf:pdf')
+    check('C3: fingerprint result starts clean', `${c3Fp.unreadable}|${c3Fp.truncated}|${c3Fp.notChecked.length}`, '0|false|0')
+    // A different exclusion (the target zip) drops exactly that path.
+    const c3NoZip = await __test.collectDeliveryManifestFiles(c3TaskPaths, { excludeAbsPaths: [c3Dwg] })
+    check('C3: an explicit exclusion removes that file from files[]', c3NoZip.files.some(file => file.path === '交付/图纸.pdf') && !c3NoZip.files.some(file => file.path.endsWith('图纸.dwg')), true)
+
+    // ----- pure schema/verdict helpers
+    check('C3: unknown outranks fail and warn', __test.deliveryVerdictFromChecks([
+      { status: 'ok' }, { status: 'warn' }, { status: 'fail' }, { status: 'unknown' },
+    ]), 'unknown')
+    check('C3: fail blocks when no unknown exists', __test.deliveryVerdictFromChecks([
+      { status: 'ok' }, { status: 'warn' }, { status: 'fail' },
+    ]), 'blocked')
+    check('C3: warn alone stays pass', __test.deliveryVerdictFromChecks([{ status: 'ok' }, { status: 'warn' }]), 'pass')
+    check('C3: an illegal check status becomes unknown', __test.deliveryCheck('x', 'maybe', 'not a status').status, 'unknown')
+    check('C3: fingerprint read failure is unknown', __test.deliveryFingerprintCheck({ files: [], unreadable: 1 }).status, 'unknown')
+    const c3PkgOk = __test.deliveryPackageCheck({ pdf: 1, dwg: 2, dxf: 1 }, [])
+    check('C3: a clean package outcome is ok', c3PkgOk.status, 'ok')
+    check('C3: a package plot warning stays advisory', __test.deliveryPackageCheck({ pdf: 1, dwg: 1 }, [{ stage: 'pdf-warning', error: 'w' }]).status, 'warn')
+    check('C3: a hard package failure blocks', __test.deliveryPackageCheck({ pdf: 1, dwg: 0 }, [{ stage: 'dwg', target: 'C:\\secret\\图纸.dwg', error: 'failed' }]).status, 'fail')
+    check('C3: package details do not leak an absolute source path',
+      __test.deliveryPackageCheck({ pdf: 1, dwg: 0 }, [{ stage: 'dwg', target: 'C:\\secret\\图纸.dwg', error: 'failed' }]).detail.includes('C:\\secret'), false)
+    check('C3: a package with no PDF/DWG is fail', __test.deliveryPackageCheck({ pdf: 0, dwg: 0, dxf: 1 }, []).status, 'fail')
+    check('C3: a clean export_pdf file check is ok', __test.deliveryExportPdfCheck(c3Pdf, '交付/图纸.pdf', { pages: 1 }).status, 'ok')
+    const c3EmptyPdf = path.join(c3Ws, 'empty.pdf')
+    writeFileSync(c3EmptyPdf, '')
+    check('C3: an empty exported PDF is fail', __test.deliveryExportPdfCheck(c3EmptyPdf, '交付/empty.pdf', {}).status, 'fail')
+    const c3FakePdf = path.join(c3Ws, 'fake.pdf')
+    writeFileSync(c3FakePdf, 'not a pdf')
+    check('C3: a non-PDF export is fail', __test.deliveryExportPdfCheck(c3FakePdf, '交付/fake.pdf', {}).status, 'fail')
+    check('C3: a missing export is fail', __test.deliveryExportPdfCheck(path.join(c3Ws, 'missing.pdf'), '交付/missing.pdf', {}).status, 'fail')
+    check('C3: a directory is not an exported PDF', __test.deliveryExportPdfCheck(c3PkgDir, '交付/pkg', {}).status, 'fail')
+
+    const c3Generated = new Date('2026-12-14T01:02:03.000Z')
+    const c3Built = __test.buildDeliveryManifest({
+      files: c3Fp.files,
+      checks: [__test.deliveryCheck('package.outputs', 'ok', '落盘'), __test.deliveryFingerprintCheck(c3Fp)],
+      notChecked: c3Fp.notChecked,
+      generated: c3Generated,
+    })
+    check('C3: schema is 1', c3Built.schema, 1)
+    check('C3: generated is an ISO timestamp', c3Built.generated, '2026-12-14T01:02:03.000Z')
+    check('C3: pass when every check answered', c3Built.verdict, 'pass')
+    check('C3: top-level keys follow the frozen schema', Object.keys(c3Built).join(','), 'schema,generated,verdict,files,checks,not_checked')
+    check('C3: file rows have path/bytes/sha256/kind only', Object.keys(c3Built.files[0]).join(','), 'path,bytes,sha256,kind')
+    check('C3: check rows have id/status/detail only', Object.keys(c3Built.checks[0]).join(','), 'id,status,detail')
+    const c3BuiltWithProcess = __test.buildDeliveryManifest({
+      files: c3Fp.files,
+      checks: [__test.deliveryCheck('files.fingerprint', 'ok', 'x')],
+      generated: c3Generated,
+      process: { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet' },
+    })
+    check('C3: process is accepted when a real process record is supplied', c3BuiltWithProcess.process?.value, 'cutting')
+
+    // ----- full writer: schema, real digests, not_checked, overwrite semantics
+    const c3First = await __test.writeDeliveryManifest({
+      taskPaths: c3TaskPaths,
+      checks: [__test.deliveryPackageCheck({ pdf: 1, dwg: 1, dxf: 0 }, [])],
+      notChecked: [{ id: 'package.zip', reason: 'zip 内含本清单，无法自指指纹' }],
+      excludeAbsPaths: [c3Zip],
+      now: c3Generated,
+    })
+    check('C3: writer reports success', `${c3First.ok}|${c3First.verdict}|${c3First.path}`, 'true|pass|交付/delivery.json')
+    checkTrue('C3: delivery.json exists on disk', existsSync(c3Manifest))
+    const c3Raw = readFileSync(c3Manifest, 'utf8')
+    const c3Parsed = JSON.parse(c3Raw)
+    check('C3: written manifest parses with schema 1', c3Parsed.schema, 1)
+    check('C3: written manifest verdict is pass', c3Parsed.verdict, 'pass')
+    check('C3: written manifest has no fabricated process field', Object.hasOwn(c3Parsed, 'process'), false)
+    check('C3: files[] excludes the manifest and excluded zip',
+      c3Parsed.files.some(file => file.path === '交付/delivery.json' || file.path === '交付/交付包.zip'), false)
+    check('C3: files[] keeps real sizes and digests end-to-end',
+      c3Parsed.files.every(file => file.bytes === statSync(path.join(c3Task.taskDir, ...file.path.split('/'))).size
+        && file.sha256 === createHash('sha256').update(readFileSync(path.join(c3Task.taskDir, ...file.path.split('/')))).digest('hex')), true)
+    check('C3: files.fingerprint check is present and ok', c3Parsed.checks.find(row => row.id === 'files.fingerprint')?.status, 'ok')
+    check('C3: package.outputs check is present and ok', c3Parsed.checks.find(row => row.id === 'package.outputs')?.status, 'ok')
+    check('C3: not_checked names both the caller note and the content boundary',
+      c3Parsed.not_checked.some(item => item.id === 'package.zip') && c3Parsed.not_checked.some(item => item.id === 'content.verdict'), true)
+    check('C3: written JSON has no absolute workspace path', c3Raw.includes(c3Ws) || c3Raw.includes(c3Ws.replace(/\\/g, '\\\\')), false)
+    check('C3: writer sha256 matches the manifest file', c3First.sha256, createHash('sha256').update(c3Raw).digest('hex'))
+    check('C3: writer bytes match the manifest file', c3First.bytes, Buffer.byteLength(c3Raw, 'utf8'))
+    // Re-run replaces the same file (single JSON object), not append.
+    writeFileSync(path.join(c3Task.deliverableDir, '补充.txt'), 'second run\n', 'utf8')
+    const c3Second = await __test.writeDeliveryManifest({
+      taskPaths: c3TaskPaths,
+      checks: [__test.deliveryCheck('package.outputs', 'ok', 'second run')],
+      excludeAbsPaths: [c3Zip],
+      now: new Date('2026-12-14T01:02:04.000Z'),
+    })
+    const c3SecondParsed = JSON.parse(readFileSync(c3Manifest, 'utf8'))
+    check('C3: re-running overwrites (not appends) the manifest',
+      `${(readFileSync(c3Manifest, 'utf8').match(/"schema": 1/g) ?? []).length}|${c3SecondParsed.generated}`,
+      '1|2026-12-14T01:02:04.000Z')
+    check('C3: second run has the new file and still excludes delivery.json', `${c3SecondParsed.files.length}|${c3SecondParsed.files.some(file => file.path === '交付/补充.txt')}`, '5|true')
+
+    // ----- atomic failure never damages the previous manifest or other files
+    const c3Before = readFileSync(c3Manifest, 'utf8')
+    const c3OtherBefore = readFileSync(c3Pdf)
+    let c3RenameError = ''
+    try {
+      __test.writeDeliveryJsonAtomic(c3Manifest, { schema: 999 }, {
+        renameSync: () => { const error = new Error('simulated rename failure'); error.code = 'EPERM'; throw error },
+      })
+    } catch (error) { c3RenameError = String(error?.message ?? error) }
+    checkTrue('C3: a failed rename is reported', /simulated rename failure/.test(c3RenameError))
+    check('C3: a failed rename keeps the existing manifest intact', readFileSync(c3Manifest, 'utf8'), c3Before)
+    check('C3: a failed rename leaves no temp file behind',
+      readdirSync(c3Task.deliverableDir).some(name => name.startsWith('.delivery.json.') && name.endsWith('.tmp')), false)
+    let c3WriteError = ''
+    try {
+      __test.writeDeliveryJsonAtomic(c3Manifest, { schema: 999 }, {
+        writeFileSync: () => { throw new Error('simulated disk full') },
+      })
+    } catch (error) { c3WriteError = String(error?.message ?? error) }
+    checkTrue('C3: a failed temp write is reported', /simulated disk full/.test(c3WriteError))
+    check('C3: a failed temp write keeps the existing manifest intact', readFileSync(c3Manifest, 'utf8'), c3Before)
+    check('C3: other deliverables survive manifest write failures', readFileSync(c3Pdf).equals(c3OtherBefore), true)
+
+    // ----- truncation / not_checked and unknown priority
+    const c3BigTask = __test.ensureTask(c3Ws, '超限任务')
+    for (let index = 0; index < 201; index += 1) {
+      writeFileSync(path.join(c3BigTask.deliverableDir, `f${String(index).padStart(3, '0')}.txt`), 'x', 'utf8')
+    }
+    const c3BigFp = await __test.collectDeliveryManifestFiles({ taskDir: c3BigTask.taskDir, deliverableDir: c3BigTask.deliverableDir })
+    check('C3: the fingerprint scan is capped at 200 files', c3BigFp.files.length, 200)
+    check('C3: a capped scan is flagged truncated', c3BigFp.truncated, true)
+    check('C3: a capped scan explains itself in not_checked', c3BigFp.notChecked.some(item => item.id === 'files.scan'), true)
+    check('C3: a capped scan is unknown, not pass', __test.deliveryFingerprintCheck(c3BigFp).status, 'unknown')
+    const c3BigOutcome = await __test.writeDeliveryManifest({ taskPaths: { taskDir: c3BigTask.taskDir, deliverableDir: c3BigTask.deliverableDir }, checks: [__test.deliveryCheck('package.outputs', 'ok', 'x')], now: c3Generated })
+    check('C3: an incomplete fingerprint scan makes the manifest verdict unknown', c3BigOutcome.verdict, 'unknown')
+    check('C3: the unknown manifest still records why it is unknown',
+      JSON.parse(readFileSync(path.join(c3BigTask.deliverableDir, 'delivery.json'), 'utf8')).not_checked.some(item => item.id === 'files.scan'), true)
+
+    // ----- an empty delivery (or only its manifest) can never be pass
+    const c3EmptyTask = __test.ensureTask(c3Ws, '空任务')
+    const c3EmptyOutcome = await __test.writeDeliveryManifest({
+      taskPaths: { taskDir: c3EmptyTask.taskDir, deliverableDir: c3EmptyTask.deliverableDir },
+      checks: [__test.deliveryCheck('package.outputs', 'ok', 'x')],
+      now: c3Generated,
+    })
+    check('C3: no deliverables => blocked, not pass', c3EmptyOutcome.verdict, 'blocked')
+    const c3EmptyParsed = JSON.parse(readFileSync(path.join(c3EmptyTask.deliverableDir, 'delivery.json'), 'utf8'))
+    check('C3: an empty manifest has no file rows and a fail fingerprint row', `${c3EmptyParsed.files.length}|${c3EmptyParsed.checks.find(row => row.id === 'files.fingerprint')?.status}`, '0|fail')
+    // Even when only delivery.json is present, preflight/finalize must say "no deliverables".
+    const c3EmptyScan = __test.listDeliverableFiles(c3EmptyTask.deliverableDir, { limit: 200, maxDepth: 4 })
+    const c3EmptyPreflight = __test.preflightDeliverablesItem(c3EmptyScan, 1)
+    check('C3: preflight does not count a lone manifest as a deliverable', c3EmptyPreflight.status, 'fail')
+    check('C3: preflight explains the lone manifest case', /只有交付清单/.test(c3EmptyPreflight.detail), true)
+
+    // ----- panel payload: manifest visible but not counted/previewed
+    const c3State = {
+      currentTask: c3Task.task,
+      currentWorkspace: c3Ws,
+      operations: [{ id: 'c3-op', task: c3Task.task, tool: 'cad_package', workspaceDir: c3Ws }],
+      plots: [],
+    }
+    const c3Payload = __test.panelDeliverablesPayload(c3State)
+    const c3ManifestFile = c3Payload.files.find(file => file.id === 'd:delivery.json')
+    check('C3: panel still lists delivery.json', Boolean(c3ManifestFile), true)
+    check('C3: panel marks it as manifest', `${c3ManifestFile?.manifest}|${c3ManifestFile?.kind}|${c3ManifestFile?.preview}`, 'true|manifest|null')
+    check('C3: panel counts manifests separately from deliverables', `${c3Payload.manifestCount}|${c3Payload.deliverableCount}|${c3Payload.count}`, `1|${c3Payload.count - 1}|${c3Payload.count}`)
+    check('C3: manifest bytes are excluded from deliverableBytes', c3Payload.deliverableBytes, c3Payload.totalBytes - c3ManifestFile.size)
+    check('C3: real PDF entries keep their preview and manifest=false', `${c3Payload.files.find(file => file.id === 'd:图纸.pdf')?.manifest}|${c3Payload.files.find(file => file.id === 'd:图纸.pdf')?.preview}`, 'false|pdf')
+    check('C3: a nested delivery.json in a package is not marked as the task manifest', c3Payload.files.find(file => file.id === 'd:交付包/delivery.json')?.manifest, false)
+    const c3Scan = __test.listDeliverableFiles(c3Task.deliverableDir, { limit: 200, maxDepth: 4 })
+    const c3RealCount = c3Scan.files.filter(file => file.rel !== 'delivery.json').length
+    const c3PreflightOk = __test.preflightDeliverablesItem(c3Scan, 1)
+    check('C3: preflight excludes the manifest from its file count and bytes', c3PreflightOk.detail.startsWith(`${c3RealCount} 个文件 · `), true)
+    check('C3: preflight mentions the excluded manifest', c3PreflightOk.detail.includes('另有 1 个交付清单未计入'), true)
+    const c3FinalizeRow = __test.finalizeDecide({
+      taskPaths: c3TaskPaths,
+      options: { require: [] },
+      deliverableScan: c3Scan,
+      evidence: [],
+      notChecked: [],
+    }).checks.find(row => row.id === 'deliverables')
+    check('C3: cad_finalize deliverables row excludes the manifest', `${c3FinalizeRow?.status}|${c3FinalizeRow?.detail.includes('另有 1 个交付清单未计入')}`, 'ok|true')
+    const c3EmptyFinalizeRow = __test.finalizeDecide({
+      taskPaths: { taskDir: c3EmptyTask.taskDir, deliverableDir: c3EmptyTask.deliverableDir },
+      options: { require: [] },
+      deliverableScan: c3EmptyScan,
+      evidence: [],
+      notChecked: [],
+    }).checks.find(row => row.id === 'deliverables')
+    check('C3: cad_finalize still blocks a folder holding only delivery.json', c3EmptyFinalizeRow?.status, 'fail')
+    // Old task without a manifest: counts degrade to the legacy row total.
+    writeFileSync(path.join(c3EmptyTask.deliverableDir, '旧图.pdf'), '%PDF-1.4\n%%EOF\n', 'ascii')
+    rmSync(path.join(c3EmptyTask.deliverableDir, 'delivery.json'), { force: true })
+    const c3OldPayload = __test.panelDeliverablesPayload({
+      currentTask: c3EmptyTask.task,
+      currentWorkspace: c3Ws,
+      operations: [{ id: 'c3-old', task: c3EmptyTask.task, tool: 'cad_package', workspaceDir: c3Ws }],
+      plots: [],
+    })
+    check('C3: a legacy task without a manifest behaves as before', `${c3OldPayload.manifestCount}|${c3OldPayload.deliverableCount}|${c3OldPayload.count}`, '0|1|1')
+
+    // ----- one-version rollback switch
+    delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+    check('C3: manifest writing is enabled by default', __test.deliveryJsonEnabled(), true)
+    process.env.DSH_AUTO_CAD_DELIVERY_JSON = '0'
+    check('C3: DSH_AUTO_CAD_DELIVERY_JSON=0 disables writes', __test.deliveryJsonEnabled(), false)
+    process.env.DSH_AUTO_CAD_DELIVERY_JSON = '1'
+    check('C3: any value other than 0 keeps manifest writes on', __test.deliveryJsonEnabled(), true)
+  } finally {
+    if (c3OldEnv === undefined) delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+    else process.env.DSH_AUTO_CAD_DELIVERY_JSON = c3OldEnv
+    try { rmSync(c3Ws, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------ v0.47.0 C5 复审回归
+// Independent C5 review found two "could not check" paths that still looked
+// clean: an empty/incomplete plot-style catalog and a directory scan that
+// silently skipped unreadable entries. Keep those fail-closed and covered.
+{
+  const c5Ws = mkdtempSync(path.join(os.tmpdir(), 'dsh-c5-review-'))
+  try {
+    // H1: a non-empty style name with no usable CTB/STB inventory is unknown.
+    const c5PlotValue = {
+      files: [{ layouts: [{ name: 'Model', style: 'monochrome.ctb', canonicalMediaName: 'ISO_A3_(420.00_x_297.00_MM)' }] }],
+    }
+    const c5PlotEmptyCatalog = __test.preflightPlotItem(
+      c5PlotValue, { styles: { dirs: [], ctb: [], stb: [] } }, 'Model', 5)
+    check('C5 review H1: an empty style catalog is unknown', c5PlotEmptyCatalog.status, 'unknown')
+    checkTrue('C5 review H1: the empty catalog says the style was not verified',
+      /未核对样式文件/.test(c5PlotEmptyCatalog.detail))
+    const c5PlotIncompleteCatalog = __test.preflightPlotItem(
+      c5PlotValue, { styles: { dirs: ['x'], ctb: ['monochrome.ctb'], stb: [] }, incomplete: true }, 'Model', 5)
+    check('C5 review H1: an incomplete style scan is unknown even when a style is listed',
+      c5PlotIncompleteCatalog.status, 'unknown')
+    check('C5 review H1: the unknown plot row outranks clean rows',
+      __test.preflightVerdict([{ status: 'ok' }, c5PlotEmptyCatalog]).verdict, 'unknown')
+    const c5WorkerListIncomplete = {
+      action: 'list',
+      styles: { dirs: ['x'], ctb: ['monochrome.ctb'], stb: [], incomplete: true },
+      incomplete: true,
+    }
+    check('C5 review H1: the real worker list response marks the row unknown',
+      __test.preflightPlotItem(c5PlotValue, c5WorkerListIncomplete, 'Model', 5).status, 'unknown')
+    check('C5 review H1: styles.incomplete is honored even without the top-level copy',
+      __test.preflightPlotItem(c5PlotValue, { action: 'list', styles: c5WorkerListIncomplete.styles }, 'Model', 5).status, 'unknown')
+
+    // H2: a readdir/stat/metadata failure must surface as an incomplete scan,
+    // never as an empty folder (or a hash-clean folder).
+    const c5FileAsDir = path.join(c5Ws, 'not-a-directory.txt')
+    writeFileSync(c5FileAsDir, 'not a folder', 'utf8')
+    const c5BadScan = __test.listDeliverableFiles(c5FileAsDir, { limit: 200, maxDepth: 4 })
+    check('C5 review H2: an unlistable scan root is counted as unreadable',
+      `${c5BadScan.unreadable}|${c5BadScan.unreadablePaths.join(',')}`, '1|.')
+    const c5BadFp = await __test.collectDeliveryManifestFiles({ taskDir: c5Ws, deliverableDir: c5FileAsDir })
+    check('C5 review H2: manifest collection carries the scan failure',
+      `${c5BadFp.scanUnreadable}|${c5BadFp.unreadable}|${c5BadFp.truncated}`, '1|0|false')
+    check('C5 review H2: files.fingerprint is unknown when the scan is incomplete',
+      __test.deliveryFingerprintCheck(c5BadFp).status, 'unknown')
+    checkTrue('C5 review H2: not_checked explains the incomplete scan',
+      c5BadFp.notChecked.some(item => item.id === 'files.scan' && /无法读取/.test(item.reason)))
+    check('C5 review H2: a pure scanUnreadable result is unknown too',
+      __test.deliveryFingerprintCheck({ files: [], scanUnreadable: 1 }).status, 'unknown')
+    const c5UnreadableScan = { files: [{ name: '图纸.pdf', rel: '图纸.pdf', size: 10 }], unreadable: 1, unreadablePaths: ['locked'] }
+    check('C5 review H2: preflight deliverables row is unknown for an incomplete scan',
+      __test.preflightDeliverablesItem(c5UnreadableScan, 1).status, 'unknown')
+    check('C5 review H2: preflight BOM row is unknown for an incomplete scan',
+      __test.preflightBomItem({ files: [], unreadable: 1 }, 1).status, 'unknown')
+    const c5UnreadableDecision = __test.finalizeDecide({
+      taskPaths: { taskDir: c5Ws, deliverableDir: path.join(c5Ws, '交付'), task: '任务' },
+      options: { require: ['drawing'] },
+      deliverableError: '交付目录有 1 个条目无法读取',
+      deliverableScan: { files: [{ name: '图纸.dwg', rel: '图纸.dwg', size: 32 }], unreadable: 1, unreadablePaths: ['locked'] },
+      evidence: [],
+      notChecked: [{ id: 'deliverables.scan', reason: '交付目录有 1 个条目无法读取' }],
+    })
+    check('C5 review H2: cad_finalize deliverables row is unknown for an incomplete scan',
+      c5UnreadableDecision.checks.find(row => row.id === 'deliverables')?.status, 'unknown')
+    check('C5 review H2: cad_finalize required row is unknown for an incomplete scan',
+      c5UnreadableDecision.checks.find(row => row.id === 'deliverables.drawing')?.status, 'unknown')
+    check('C5 review H2: the gate verdict is unknown, never pass',
+      c5UnreadableDecision.verdict, 'unknown')
+
+    // M1: a truncated scan that only saw non-drawing files cannot claim a
+    // content failure (fail); it is "did not finish looking" (unknown).
+    const c5TruncatedDecision = __test.finalizeDecide({
+      taskPaths: { taskDir: c5Ws, deliverableDir: path.join(c5Ws, '交付'), task: '任务' },
+      options: { require: [] },
+      deliverableScan: { files: [{ name: '说明.txt', rel: '说明.txt', size: 1 }], truncated: true },
+      evidence: [],
+      notChecked: [],
+    })
+    const c5TruncatedRow = c5TruncatedDecision.checks.find(row => row.id === 'deliverables')
+    check('C5 review M1: truncated non-drawing delivery is unknown, not fail', c5TruncatedRow?.status, 'unknown')
+    checkTrue('C5 review M1: the truncated row explains the scan limit', /超过扫描上限/.test(c5TruncatedRow?.detail ?? ''))
+    const c5TruncatedEmptyRow = __test.finalizeDecide({
+      taskPaths: { taskDir: c5Ws, deliverableDir: path.join(c5Ws, '交付'), task: '任务' },
+      options: { require: [] },
+      deliverableScan: { files: [], truncated: true },
+      evidence: [],
+      notChecked: [],
+    }).checks.find(row => row.id === 'deliverables')
+    check('C5 review M1: a truncated empty scan is unknown too', c5TruncatedEmptyRow?.status, 'unknown')
+  } finally {
+    try { rmSync(c5Ws, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
 }
 
 if (failures > 0) {

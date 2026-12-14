@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>在 DeepSeek Harness 里说一句话，让 AI 帮你读图、改图、出图</b><br/>
-  Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 · 37 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.46.1</b>
+  Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 · 38 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.46.1</b>
 </p>
 
 <p align="center">
@@ -47,7 +47,7 @@
 | 出图交付 | "这 20 张图按 1:1 出一份带书签的 PDF，再打包成 zip" | `cad_batch_plot` `cad_package` |
 | 导明细表 | "把这个装配图的明细表导成 Excel" | `cad_bom` |
 | 对比两版 | "对比这两个版本的图纸，标出改了哪里" | `cad_diff` |
-| 交付前检查 | "看看缺哪些字体、图层和标题栏符不符合国标" | `cad_fonts` `cad_standard` `cad_title` |
+| 交付前检查 | "看看缺哪些字体、图层和标题栏符不符合国标" | `cad_fonts` `cad_standard` `cad_title` `cad_finalize` |
 
 ## 安装
 
@@ -112,8 +112,8 @@ AI 会自动完成 连接 → 体检 → 出图。第一次调用要启动后台
 
 DSH 插件页带一个面板，把高频操作变成了按钮：
 
-- **交付体检**：点一下跑 9 项只读检查（当前图纸、字体、GB 图层 / 标注 / 文字样式、标题栏图名、图幅 / 打印样式、外部参照，加上交付产物、版本快照、明细表），直接给出"可以交付 / 有建议 / 还不能交付"，每条可执行的检查都附带可复制给 AI 的修复提示。
-- **交付文件树**：当前任务 `交付/` 里的 PDF 和图片可以直接预览，DWG 等文件可以下载，`中间/` 默认折叠。
+- **交付体检**：点一下跑 9 项只读检查（当前图纸、字体、GB 图层 / 标注 / 文字样式、标题栏图名、图幅 / 打印样式、外部参照，加上交付产物、版本快照、明细表），直接给出"可以交付 / 有建议 / 没查完 / 还不能交付"，每条可执行的检查都附带可复制给 AI 的修复提示。
+- **交付文件树**：当前任务 `交付/` 里的 PDF 和图片可以直接预览，DWG 等文件可以下载，`中间/` 默认折叠；`delivery.json` 标为 manifest、不计入交付物、只供下载。
 - **一键打包**：把 `交付/` 里的 DWG 连同 PDF、清单打成一个 zip。
 - **命令队列 / 版本快照回滚**：AutoCAD 忙的时候点重跑不会失败，命令会排队并显示位次（只有队首能取消）；改坏了先预演、再一键还原到之前的版本。
 - **预演模式 / 变更摘要 / 调用统计 / 导出诊断**：部分写操作（清理、图层、打印样式、文字替换、批量改属性、重命名、BOM 回写 / 写表、快照回滚 / 清理）可以先只预演不落盘；**绘图、编辑、命令、LISP、文件与打包等写操作没有预演，会直接执行**。变更摘要会报图元 / 文字数量的增减（改颜色、移动等不改变数量的编辑显示"无变化"）；失败率和耗时一目了然，出问题可导出诊断 JSON。
@@ -130,7 +130,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 ## 近期版本
 
-**v0.46.1 · 删除任务占用探测**（2026-12）：删除任务目录前先探测被 AutoCAD / PDF 阅读器打开的文件，命中时点名文件并**不删除任何文件**（此前会先删掉未占用的文件再报错）；只想清面板历史可用「仅移除记录」。**v0.46.0 · DSH 0.3.x 迁移**：兼容目标升级到 DSH 0.3.0（含各 rc），`engines.dsh` 改为 `>=0.3.0-0 <0.3.1-0`，工具与面板零改动。 **v0.45.1 · 安全与状态**（2026-12）：主题是「不要改坏你的图，改坏了要说清楚」——**危险操作提前拒绝、恢复不再谎报**：`cad_command` 不再放行 `-PLOT` / `-HATCH` / `-OPEN` 等会挂在提示符上的交互命令（毫秒级拒绝并指向替代工具，如 `cad_file export_pdf`、`cad_hatch`），`cad_connect {recover:true}` 只有在确认 AutoCAD 已空闲、且前后图元/命名对象计数一致时才报 `recovered:true`，否则如实返回 `documentDirty`；**改图必有恢复点、多文档不再切错图**：`cad_lisp` 与 `cad_file save` 默认先备份（`noBackup:true` 或 `DSH_AUTO_CAD_NO_BACKUP=1` 可关），7 个单图工具补齐 `drawing`、`routedTo`/`activeDrawing` 统一回填，面板渲染崩溃显示崩溃页而非空白，`cad_inspect` 文字压线误报大幅收敛。完整清单与迁移说明见 [CHANGELOG.md](CHANGELOG.md) v0.45.1 汇总段。 v0.45.2 仅把 npm 发布切到 Trusted Publishing（GitHub Actions / OIDC），产品行为无变化。 v0.45.3 修复包名改成 scoped 后左侧 CAD 入口与面板不显示的问题（浏览器模块 id 与包名对齐）；升级后刷新页面即可。 v0.45.4 让「删除任务」在旧工作区已不存在时不再被多工作区记录卡住（只清理历史、不猜目录）；两个工作区都在时仍会拒绝并指路「仅移除记录」。 v0.46.1 删除前先探测被 AutoCAD / PDF 阅读器占用的文件，命中时点名文件、不删任何东西。
+**v0.47.0 · 判决定稿**（2026-12）：体检新增第四态 **未查**（`unknown`，检查没跑成不再算通过），新增第 38 个工具 **`cad_finalize`** 作为交付硬闸门（不通过一律 `[DELIVERY_BLOCKED]`，没有软警告），`cad_package` / `cad_file export_pdf` 写 `交付/delivery.json` 并记录流式 SHA-256 指纹（ZIP 内嵌，`unknown` 优先于 `blocked`/`pass`）；默认行为变化与两个一版回退开关、负能力证据见 [CHANGELOG.md](CHANGELOG.md)。**v0.46.1 · 删除任务占用探测**（2026-12）：删除任务目录前先探测被 AutoCAD / PDF 阅读器打开的文件，命中时点名文件并**不删除任何文件**（此前会先删掉未占用的文件再报错）；只想清面板历史可用「仅移除记录」。**v0.46.0 · DSH 0.3.x 迁移**：兼容目标升级到 DSH 0.3.0（含各 rc），`engines.dsh` 改为 `>=0.3.0-0 <0.3.1-0`，工具与面板零改动。 **v0.45.1 · 安全与状态**（2026-12）：主题是「不要改坏你的图，改坏了要说清楚」——**危险操作提前拒绝、恢复不再谎报**：`cad_command` 不再放行 `-PLOT` / `-HATCH` / `-OPEN` 等会挂在提示符上的交互命令（毫秒级拒绝并指向替代工具，如 `cad_file export_pdf`、`cad_hatch`），`cad_connect {recover:true}` 只有在确认 AutoCAD 已空闲、且前后图元/命名对象计数一致时才报 `recovered:true`，否则如实返回 `documentDirty`；**改图必有恢复点、多文档不再切错图**：`cad_lisp` 与 `cad_file save` 默认先备份（`noBackup:true` 或 `DSH_AUTO_CAD_NO_BACKUP=1` 可关），7 个单图工具补齐 `drawing`、`routedTo`/`activeDrawing` 统一回填，面板渲染崩溃显示崩溃页而非空白，`cad_inspect` 文字压线误报大幅收敛。完整清单与迁移说明见 [CHANGELOG.md](CHANGELOG.md) v0.45.1 汇总段。 v0.45.2 仅把 npm 发布切到 Trusted Publishing（GitHub Actions / OIDC），产品行为无变化。 v0.45.3 修复包名改成 scoped 后左侧 CAD 入口与面板不显示的问题（浏览器模块 id 与包名对齐）；升级后刷新页面即可。 v0.45.4 让「删除任务」在旧工作区已不存在时不再被多工作区记录卡住（只清理历史、不猜目录）；两个工作区都在时仍会拒绝并指路「仅移除记录」。 v0.46.1 删除前先探测被 AutoCAD / PDF 阅读器占用的文件，命中时点名文件、不删任何东西。
 
 ## 环境要求与已知限制
 
@@ -157,10 +157,10 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 **收费吗？能在公司里用吗？** 免费，MIT 许可，可商用；保留版权和许可声明即可。
 
-## 想精确控制？37 个工具都在这里
+## 想精确控制？38 个工具都在这里
 
 <details>
-<summary>展开查看全部 37 个工具</summary>
+<summary>展开查看全部 38 个工具</summary>
 
 | 分类 | 工具 | 用途 |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 | 读取与检查 | `cad_query` `cad_inspect` `cad_title` `cad_bench` `cad_preview` | 查图元 / 文字 / 图层 / 块 / 样式、图纸体检、标题栏图名识别、性能基准、PNG 预览 |
 | 绘制与编辑 | `cad_draw` `cad_edit` `cad_layer` `cad_dim` `cad_text` `cad_hatch` `cad_symbol` `cad_part` `cad_frame` `cad_lisp` `cad_command` `cad_undo` `cad_transaction` | 批量绘图、按句柄 / 条件编辑、图层与标注维护、查找替换、剖面线、GB 符号、参数化零件、图框、LISP、命令行、撤销、事务 |
 | 文件与出图 | `cad_file` `cad_batch_plot` `cad_layout` `cad_package` `cad_plot_style` `cad_pdf` `cad_snapshot` | 新建 / 打开 / 保存 / 另存 / 导出、PDF 出图、布局与视口、交付包、打印样式、PDF 合并拆分水印、版本快照 |
-| 交付与文档 | `cad_bom` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM 明细表导出 / 回写、GB 标准样式、缺失字体检查与修复、批量重命名、重复 / 零长图元清理 |
+| 交付与文档 | `cad_bom` `cad_finalize` `cad_standard` `cad_fonts` `cad_rename` `cad_clean` | BOM 明细表导出 / 回写、交付硬闸门取证与判决、GB 标准样式、缺失字体检查与修复、批量重命名、重复 / 零长图元清理 |
 | 对比与维护 | `cad_diff` `cad_xref` `cad_batch_attr` `cad_selftest` `cad_workspace` | 两版图纸差异（HTML 报告 / 差异标记）、外部参照管理、批量改块属性、自检、按任务管理输出目录 |
 
 </details>

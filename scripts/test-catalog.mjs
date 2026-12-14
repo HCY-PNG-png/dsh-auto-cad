@@ -37,7 +37,7 @@ function checkTrue(label, value) {
 // ---------------------------------------------------------------- catalog
 const tools = __test.toolList()
 const toolNames = tools.map(tool => tool.name)
-check('registered tool count', tools.length, 37)
+check('registered tool count', tools.length, 38)
 check('tool names are unique', new Set(toolNames).size, toolNames.length)
 check('every tool is a cad_* name', toolNames.every(name => /^cad_[a-z_]+$/.test(name)), true)
 check('every tool declares a positive timeout', tools.every(tool => Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0), true)
@@ -69,8 +69,52 @@ const totalSchema = tools.reduce((sum, tool) => sum + Number(tool.schemaChars ??
 // rather than raise the ceiling" option was kept). v0.52 (P5 描述瘦身,
 // measure-cost.mjs in CI) brings the face back down and this ceiling gets
 // tightened again. Descriptions alone keep their stricter 6,000 ceiling below.
-check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= 33500, true)
+//
+// v0.47.0 C2 (判决定稿): the 38th tool `cad_finalize` is registered. C0 had
+// trimmed 912 chars of duplicated prose across the then-37 tools (face 33,465 →
+// 32,553) to hold a 900-char reserve for it, and C2 now removes that reserve:
+// the plain 33,500 ceiling below covers the whole 38-tool face. Measured after
+// C2: **33,202** (descriptions 4,633 + schemas 28,569), cad_finalize alone 649
+// (description 199 + schema 450). v0.52 (P5 描述瘦身, measure-cost.mjs in CI)
+// brings the face back down and this ceiling gets tightened again. Descriptions
+// alone keep their stricter 6,000 ceiling below.
+const TOOL_FACE_CEILING = 33500
+check('total tool face (descriptions + schemas) stays under budget', totalDescription + totalSchema <= TOOL_FACE_CEILING, true)
 check('README documents every tool', toolNames.every(name => readme.includes(name)), true)
+
+// ---------------------------------------------- v0.47.0 C2: cad_finalize gate
+// The 38th tool is the delivery hard gate: four optional parameters, a 420 s
+// timeout (evidence plus an optional save), and exactly two outcomes — the only
+// success shape `ok:true + verdict:"pass"`, everything else throws
+// `[DELIVERY_BLOCKED]` (there is deliberately no `ok:false`). The accepted
+// values and checklist order come from the single source in index.js, so the
+// tool cannot drift from the contract the docs describe.
+const finalizeTool = __test.findTool('cad_finalize')
+const finalizeEntry = tools.find(tool => tool.name === 'cad_finalize')
+checkTrue('C2: cad_finalize is registered in the catalog', Boolean(finalizeTool))
+check('C2: cad_finalize keeps the 420 s watchdog timeout', finalizeEntry?.timeoutMs, 420000)
+check('C2: cad_finalize declares exactly drawing,require,profile,save',
+  Object.keys(finalizeTool?.parameters ?? {}).join(','), 'drawing,require,profile,save')
+check('C2: every cad_finalize parameter is optional',
+  Object.values(finalizeTool?.parameters ?? {}).filter(definition => definition.required === true).length, 0)
+checkTrue('C2: the description names the hard gate and its only success shape',
+  String(finalizeEntry?.description ?? '').includes('[DELIVERY_BLOCKED]')
+  && String(finalizeEntry?.description ?? '').includes('ok:true'))
+const finalizeChecks = __test.finalizeChecks()
+check('C2: cad_finalize accepts only require drawing/pdf', finalizeChecks.requireValues.join(','), 'drawing,pdf')
+check('C2: cad_finalize ships only the delivery profile', finalizeChecks.profiles.join(','), 'delivery')
+const finalizeCheckIds = [
+  'drawing.file', 'drawing.sheets', 'drawing.units', 'drawing.dimensions', 'drawing.titleblock',
+  'drawing.fonts', 'drawing.layers', 'drawing.lineweights', 'drawing.xref', 'drawing.scale',
+  'deliverables', 'deliverables.drawing', 'deliverables.pdf',
+]
+check('C2: the verdict covers all 13 checklist rows',
+  finalizeCheckIds.every(id => finalizeChecks.checkOrder.includes(id)), true)
+// Face budget: cad_finalize had a 900-char reserve and the whole 38-tool face
+// must stay above 32,000 — a silent shrink would mean a tool lost its description.
+const finalizeFace = String(finalizeEntry?.description ?? '').length + Number(finalizeEntry?.schemaChars ?? 0)
+check('C2: the cad_finalize face fits the 900-char reserve', finalizeFace <= 900, true)
+check('C2: the 38-tool face stays above 32,000 chars', totalDescription + totalSchema >= 32000, true)
 
 // ------------------------------------------------------------- docs layout
 const readmeLines = readme.split('\n').length
@@ -619,6 +663,91 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   check('the empty deliverable state keeps the hint', String(emptyStateNode?.node.props?.text ?? '').includes('还没有交付文件'), true)
   check('a null deliverable payload renders nothing', test.DeliverablesSection({ deliverables: null, fallbackTask: '任务', busy: null, error: null, onPreview: () => {}, onDownload: () => {} }), null)
 
+  // ---- C3: delivery.json is a manifest, shown in the tree but never counted as
+  // a PDF/DWG deliverable and never offered a drawing-preview action.
+  const c3ManifestFile = {
+    id: 'd:delivery.json', name: 'delivery.json', dir: '', ext: 'json', kind: 'manifest',
+    manifest: true, size: 120, mtime: '2026-12-14T01:02:03.000Z', preview: null,
+  }
+  const c3ManifestRow = test.DeliverableRow({
+    file: c3ManifestFile,
+    busy: null,
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  const c3ManifestBadge = collectClassStarts(c3ManifestRow, 'cadp-dl-badge')[0]
+  check('C3 client: the manifest badge says 清单', c3ManifestBadge?.node.children[0], '清单')
+  check('C3 client: the manifest badge has its own style class',
+    String(c3ManifestBadge?.node.props?.className ?? '').includes('cadp-dl-badge-manifest'), true)
+  check('C3 client: a manifest row offers download only', collectClass(c3ManifestRow, 'cadp-dl-btn').length, 1)
+  check('C3 client: the row meta visibly says manifest', treeText(c3ManifestRow).includes('manifest'), true)
+  const c3ManifestTrapRow = test.DeliverableRow({
+    file: { ...c3ManifestFile, preview: 'pdf' },
+    busy: null,
+    error: '',
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('C3 client: even a malformed preview field cannot preview a manifest',
+    collectClass(c3ManifestTrapRow, 'cadp-dl-btn').length, 1)
+  check('C3 client: manifest helpers win over the extension',
+    `${test.deliverableBadgeText({ manifest: true, ext: 'json', name: 'delivery.json' })}|${test.deliverableBadgeText({ kind: 'manifest', ext: 'json' })}|${test.deliverableKindValue({ manifest: true, kind: 'text' })}`,
+    '清单|清单|manifest')
+  check('C3 client: manifest meta includes the manifest label',
+    test.deliverableMeta({ manifest: true, size: 120, mtime: '2026-12-14T01:02:03.000Z' }).includes('manifest'), true)
+  const c3ManifestDeliverables = {
+    ...sampleDeliverables,
+    count: 3,
+    deliverableCount: 2,
+    manifestCount: 1,
+    totalBytes: 5240,
+    deliverableBytes: 5120,
+    files: [...sampleDeliverables.files, c3ManifestFile],
+  }
+  const c3ManifestTree = test.DeliverablesSection({
+    deliverables: c3ManifestDeliverables,
+    fallbackTask: '任务',
+    busy: null,
+    error: null,
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  const c3ManifestTreeText = treeText(c3ManifestTree)
+  const c3ManifestGroups = collectByType(c3ManifestTree, node => node.type === test.DeliverableGroup)
+  check('C3 client: the delivery tree passes delivery.json to its file group',
+    c3ManifestGroups.some(item => (item.node.props?.group?.files ?? []).some(file => file.id === 'd:delivery.json')), true)
+  check('C3 client: the header counts deliverables and manifests separately',
+    c3ManifestTreeText.includes('2 个 · 1 个清单'), true)
+  check('C3 client: the manifest row in the group keeps kind=manifest',
+    c3ManifestGroups.some(item => (item.node.props?.group?.files ?? []).some(file => file.id === 'd:delivery.json' && file.kind === 'manifest')), true)
+  check('C3 client: a legacy payload without C3 fields still shows the row count',
+    treeText(foldedTree).includes('2 个'), true)
+  const c3OnlyManifestTree = test.DeliverablesSection({
+    deliverables: {
+      ...sampleDeliverables,
+      count: 1,
+      deliverableCount: 0,
+      manifestCount: 1,
+      totalBytes: 120,
+      deliverableBytes: 0,
+      files: [c3ManifestFile],
+      testFiles: [],
+      testCount: 0,
+    },
+    fallbackTask: '任务',
+    busy: null,
+    error: null,
+    onPreview: () => {},
+    onDownload: () => {},
+  })
+  check('C3 client: a manifest-only tree is not hidden behind the empty state',
+    collectByType(c3OnlyManifestTree, node => componentName(node.type) === 'EmptyState').length, 0)
+  check('C3 client: a manifest-only header says 1 个清单',
+    treeText(c3OnlyManifestTree).includes('1 个清单'), true)
+  checkTrue('C3 client: the manifest badge style exists in the panel CSS',
+    clientSource.includes('.cadp-dl-badge-manifest{'))
+
   // ---- B3 one-click package: the button appears when the host advertises the
   // route, is disabled while locked, and the result summary must not lose warnings.
   const packagePayload = {
@@ -866,6 +995,42 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     },
   })
   check('the banner counts the rendered rows, not the summary', treeText(pfMismatchTree).includes('还不能交付：2 项中 0 通过 · 1 条建议 · 1 项阻断'), true)
+  // v0.47.0 C1: the fourth state is a gray banner that says the checklist is NOT
+  // delivery evidence. A partial run must never render as green/ready, even if the
+  // host summary disagrees with the rows.
+  const pfUnknownResult = {
+    ...samplePreflightResult,
+    summary: { total: 4, ok: 1, warn: 1, fail: 1, unknown: 1, verdict: 'unknown' },
+    items: [
+      { id: 'fonts', label: '字体', status: 'ok', detail: '字体都在', hints: [], fix: null, tool: 'cad_fonts', ms: 10 },
+      { id: 'standard', label: 'GB 图层/样式', status: 'warn', detail: '图层差异', hints: [], fix: null, tool: 'cad_standard', ms: 10 },
+      { id: 'xref', label: '外部参照', status: 'unknown', detail: '无法确认外部参照完整性', hints: [], fix: null, tool: 'cad_xref', ms: 10 },
+      { id: 'deliverables', label: '交付产物', status: 'fail', detail: '交付/ 为空', hints: [], fix: null, tool: null, ms: 10 },
+    ],
+  }
+  const pfUnknownTree = renderPreflightSection({ result: pfUnknownResult })
+  const collectClassContains = (node, className) => collectByType(node, item => typeof item.props?.className === 'string' && item.props.className.includes(className))
+  check('C1 四态: the unknown banner uses the fourth (gray) style', collectClassContains(pfUnknownTree, 'cadp-pf-summary-unknown').length, 1)
+  check('C1 四态: the unknown banner says it is not delivery evidence', treeText(pfUnknownTree).includes('没查完，不能作为交付依据'), true)
+  check('C1 四态: the unknown banner counts the unanswered rows', treeText(pfUnknownTree).includes('1 项未查'), true)
+  check('C1 四态: the unknown row uses the gray chip', collectClassContains(pfUnknownTree, 'cadp-pf-chip-unknown').length, 1)
+  check('C1 四态: the unknown row is labelled 未查', treeText(pfUnknownTree).includes('未查'), true)
+  check('C1 四态: the unknown verdict is never shown as blocked', treeText(pfUnknownTree).includes('还不能交付'), false)
+  // C1 compatibility: a pre-v0.47.0 payload has no unknown count/verdict; the page
+  // must render the three-state banner without errors and without an unknown chip.
+  const pfLegacyHostTree = renderPreflightSection({
+    result: {
+      ...samplePreflightResult,
+      summary: { total: 3, ok: 1, warn: 1, fail: 1 },
+    },
+  })
+  check('C1 兼容: an old host payload renders the three-state banner', treeText(pfLegacyHostTree).includes('还不能交付'), true)
+  check('C1 兼容: an old host payload has no unknown chip', collectClass(pfLegacyHostTree, 'cadp-pf-chip-unknown').length, 0)
+  checkTrue('C1 四态: the panel advertises the unknown status text', clientSource.includes("unknown: '未查'"))
+  checkTrue('C1 四态: the panel advertises the unknown verdict text', clientSource.includes("unknown: '没查完，不能作为交付依据'"))
+  checkTrue('C1 四态: the panel has the fourth (gray) summary style', clientSource.includes('.cadp-pf-summary-unknown'))
+  checkTrue('C1 四态: the panel has a gray status dot', clientSource.includes('.cadp-pf-dot-unknown'))
+  checkTrue('C1 四态: the panel has a gray status chip', clientSource.includes('.cadp-pf-chip-unknown'))
   // A disabled button is not focusable, so a lock reason must also be readable
   // when a checklist is already on screen.
   check('a locked panel with rows still shows the reason', treeText(renderPreflightSection({ lockReason: '正在打包当前任务，等它完成后再做交付体检' })).includes('正在打包当前任务'), true)
@@ -893,8 +1058,16 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   check('the client normalises a missing verdict', test.preflightVerdictOf({ total: 2, ok: 1, warn: 1, fail: 0 }).verdict, 'review')
   check('the client normalises a blocked verdict', test.preflightVerdictOf({ fail: 1 }).verdict, 'blocked')
   check('the client normalises an all-green verdict', test.preflightVerdictOf({ total: 2, ok: 2 }).verdict, 'ready')
-  check('an unknown status is treated as advisory', test.preflightStatusOf('weird'), 'warn')
+  check('C1 四态: an illegal status is unknown', test.preflightStatusOf('weird'), 'unknown')
+  check('C1 四态: the host unknown status survives', test.preflightStatusOf('unknown'), 'unknown')
   check('a known status survives', test.preflightStatusOf('fail'), 'fail')
+  check('C1 四态: the client reads the unknown count', test.preflightVerdictOf({ total: 3, ok: 1, warn: 0, fail: 0, unknown: 2, verdict: 'unknown' }).unknown, 2)
+  // Compatibility: a pre-v0.47.0 host has no `unknown` field — it must read as 0
+  // and the page must keep the three-state fallback instead of showing NaN/undefined.
+  check('C1 兼容: an old host summary has unknown 0', test.preflightVerdictOf({ total: 2, ok: 1, warn: 1 }).unknown, 0)
+  check('C1 兼容: an old host summary keeps the review fallback', test.preflightVerdictOf({ total: 2, ok: 1, warn: 1 }).verdict, 'review')
+  check('C1 四态: the client falls back to unknown without a host verdict', test.preflightVerdictOf({ total: 2, ok: 1, unknown: 1 }).verdict, 'unknown')
+  check('C1 四态: the client keeps a host blocked verdict', test.preflightVerdictOf({ fail: 1, unknown: 0, verdict: 'blocked' }).verdict, 'blocked')
   // A panel slice with every host-advertised field, so each negative case only
   // changes the one thing it is about.
   const pfPanel = overrides => ({
@@ -956,6 +1129,8 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
   check('a 200 without a body is a failure', (await test.requestPreflight('/dsh-auto-cad/preflight', '任务', 'wstoken', preflightNullImpl)).ok, false)
   check('the preflight notice lists the counts', test.preflightResultText({ summary: { total: 9, ok: 6, warn: 3, fail: 0, verdict: 'review' }, elapsedMs: 12400 }), '交付体检：9 项中 6 通过 · 3 条建议（12.4 s）；不影响交付，建议逐条看一下。')
   check('a blocked preflight becomes a warning banner', /^⚠ 交付体检：.*先处理阻断项/.test(test.preflightResultText({ summary: { total: 3, ok: 1, warn: 1, fail: 1, verdict: 'blocked' }, elapsedMs: 900 })), true)
+  check('C1 四态: an unknown run becomes a warning notice', /^⚠ 交付体检：.*没查完，不能作为交付依据/.test(test.preflightResultText({ summary: { total: 9, ok: 5, warn: 2, fail: 0, unknown: 2, verdict: 'unknown' }, elapsedMs: 12400 })), true)
+  check('C1 四态: the unknown notice lists the unanswered count', test.preflightResultText({ summary: { total: 9, ok: 5, warn: 2, fail: 0, unknown: 2, verdict: 'unknown' }, elapsedMs: 12400 }).includes('2 项未查完'), true)
   check('a clean preflight says it can be delivered', test.preflightResultText({ summary: { total: 9, ok: 9, warn: 0, fail: 0, verdict: 'ready' }, elapsedMs: 900 }).includes('可以交付。'), true)
 
   // ---- B2 wiring: the section is rendered inside the panel container and gets
@@ -1830,6 +2005,35 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
       const limitsSource = readFileSync(path.join(root, 'docs/limits.md'), 'utf8')
       const changelogSource = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
       const verificationSource = readFileSync(path.join(root, 'docs/verification/v0451-safety-state.md'), 'utf8')
+      // v0.47.0 C1: the four-state change is only done when the docs carry it.
+      checkTrue('C1 四态: guide documents the unknown state, priority and rollback',
+        guideSource.includes('没查完，不能作为交付依据')
+        && guideSource.includes('`unknown` > `fail` > `warn` > `ready`')
+        && guideSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy')
+        && guideSource.includes('会记 `unknown`'))
+      checkTrue('C1 四态: guide carries the nine-row unknown mapping table',
+        guideSource.includes('| 体检项 | 会记 `unknown`（没查成）的情况 |') && guideSource.includes('| 6 外部参照 |'))
+      checkTrue('C1 四态: limits documents the unknown priority and rollback',
+        limitsSource.includes('v0.47.0 C1 起增加 `unknown`')
+        && limitsSource.includes('判定优先级 `unknown` > `fail` > `warn` > `ready`')
+        && limitsSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy'))
+      checkTrue('C1 四态: README advertises the fourth state',
+        readme.includes('可以交付 / 有建议 / 没查完 / 还不能交付'))
+      checkTrue('C1 四态: English README advertises the fourth state', readmeEn.includes('not finished'))
+      checkTrue('C3 清单: guide documents the schema, fingerprint boundary, ZIP inclusion and rollback',
+        guideSource.includes('### 交付清单 `delivery.json` 与文件指纹')
+        && guideSource.includes('`unknown` > `blocked` > `pass`')
+        && guideSource.includes('`process` 字段为可选')
+        && guideSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0')
+        && guideSource.includes('ZIP 顶层包含这份 `delivery.json`'))
+      checkTrue('C3 清单: limits documents the manifest boundaries and rollback',
+        limitsSource.includes('## v0.47.0 C3 `delivery.json` 与文件指纹（行为变化）')
+        && limitsSource.includes('不证明图纸/PDF 内容正确')
+        && limitsSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0')
+        && limitsSource.includes('`process` 在 v0.47.0 缺失'))
+      checkTrue('C3 清单: CHANGELOG carries the C3 section',
+        changelogSource.includes('### C3 `delivery.json` + 文件指纹')
+        && changelogSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0'))
       checkTrue('B5: guide documents the boundary + empty states',
         guideSource.includes('面板错误边界与空状态（v0.45.1 B5）')
         && guideSource.includes('还没有开始画图')
@@ -1942,6 +2146,14 @@ checkTrue('batch plot no longer rejects an empty unused input array',
 checkTrue('batch plot still rejects an empty request',
   workerText.includes("if ($requests.Count -eq 0) { throw 'pass drawings (names of open drawings) or paths (DWG files) to plot' }"))
 checkTrue('COM describe helpers stay removed from the worker', !workerText.includes('function Describe-Entity'))
+// v0.47.0 C5 review H1: an incomplete plot-style directory scan must reach the
+// host through BOTH the nested styles object and the list response top level;
+// otherwise the host cannot downgrade a non-empty style name to unknown.
+checkTrue('C5 H1: worker plot-style list emits incomplete in styles and at the top level',
+  workerText.includes('stb = @($catalog.stb); incomplete = [bool]$catalog.incomplete')
+  && /if \(\$action -eq 'list'\) \{[\s\S]{0,400}?incomplete = \[bool\]\$catalog\.incomplete/.test(workerText))
+checkTrue('C5 H1: host preflight reads incomplete from the catalog/styles payload',
+  source.includes('catalog.incomplete === true || catalog.styles?.incomplete === true'))
 
 // ----------------------------------------- architecture appendix consistency
 // docs/architecture.html is a static architecture map: its version, tool/core/
@@ -2983,8 +3195,10 @@ function scanLispSource(text) {
     ['B6FRAME', 'B6HIT', 'B6GRAZE', 'B6ROT', 'B6LAYER'].every(name => verificationText.includes(name)))
   checkTrue('B6: the acceptance record states the before/after counts',
     verificationText.includes('4 → 0') || verificationText.includes('4→0'))
-  // No new tool/parameter/op for B6: the check is a rule change only.
-  check('B6: tool count is unchanged', tools.length, 37)
+  // No new tool/parameter/op for B6: the check is a rule change only. The count
+  // is 38 since v0.47.0 C2 registered cad_finalize; this gate only pins the
+  // number so a later B6-style change cannot sneak another tool in.
+  check('B6: tool count is unchanged', tools.length, 38)
   check('B6: cad_inspect still advertises overlapChecks', /overlapChecks: \{\s*type: 'boolean'/.test(source), true)
 }
 

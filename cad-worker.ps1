@@ -8416,22 +8416,24 @@ function Get-PlotStyleCatalog {
     $ctb = New-Object System.Collections.Generic.List[string]
     $stb = New-Object System.Collections.Generic.List[string]
     $files = @{}
+    $incomplete = $false
     foreach ($dir in $dirs) {
         try {
-            foreach ($file in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction Stop)) {
                 $extension = [System.IO.Path]::GetExtension($file.Name).ToLowerInvariant()
                 if ($extension -ne '.ctb' -and $extension -ne '.stb') { continue }
                 if ($files.ContainsKey($file.Name)) { continue }
                 $files[$file.Name] = $file.FullName
                 if ($extension -eq '.ctb') { $ctb.Add($file.Name) } else { $stb.Add($file.Name) }
             }
-        } catch { }
+        } catch { $incomplete = $true }
     }
     return [pscustomobject]@{
-        dirs  = @($dirs)
-        ctb   = @($ctb | Sort-Object)
-        stb   = @($stb | Sort-Object)
-        files = $files
+        dirs       = @($dirs)
+        ctb        = @($ctb | Sort-Object)
+        stb        = @($stb | Sort-Object)
+        files      = $files
+        incomplete = $incomplete
     }
 }
 
@@ -8505,7 +8507,7 @@ function Op-PlotStyle {
     $stylesPayload = $null
     if ($action -ne 'check') {
         $catalog = Get-PlotStyleCatalog -App $App
-        $stylesPayload = [ordered]@{ dirs = @($catalog.dirs); ctb = @($catalog.ctb); stb = @($catalog.stb) }
+        $stylesPayload = [ordered]@{ dirs = @($catalog.dirs); ctb = @($catalog.ctb); stb = @($catalog.stb); incomplete = [bool]$catalog.incomplete }
     }
     if ($action -eq 'list') {
         return [ordered]@{
@@ -8513,6 +8515,7 @@ function Op-PlotStyle {
             style     = $styleValue
             files     = @()
             styles    = $stylesPayload
+            incomplete = [bool]$catalog.incomplete
             failures  = @()
             closed    = @()
             dryRun    = $dryRun

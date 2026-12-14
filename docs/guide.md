@@ -474,7 +474,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 
 「版本快照」下面新增「交付文件」区块：列出**当前任务** `CAD输出/<任务>/交付/` 里的文件，也就是用户真正要交出去的东西（`cad_package` 生成的交付包、`cad_file export_pdf` / `cad_bom` / `cad_pdf` 的产物），并把它当作交付清单来看。
 
-- **文件树**：按文件夹分组（`交付/` 根目录、`交付/<包名>/`、`交付/<包名>/DWG/`…），每行显示类型徽标（PDF/DWG/DXF/ZIP/XLSX/TXT…）、文件名、大小、修改时间；`交付包` 目录里的嵌套文件同样列出（最多展开 4 层目录）。
+- **文件树**：按文件夹分组（`交付/` 根目录、`交付/<包名>/`、`交付/<包名>/DWG/`…），每行显示类型徽标（PDF/DWG/DXF/ZIP/XLSX/TXT…）、文件名、大小、修改时间；`交付包` 目录里的嵌套文件同样列出（最多展开 4 层目录）。根目录的 `delivery.json`（v0.47.0 C3）以 `清单` / `manifest` 标记显示，只提供下载（不提供 PDF/图片预览），也不计入交付物总数。
 - **预览与下载**：PDF 点「预览」在面板内逐页查看（复用出图预览的 PDF 渲染），PNG/JPG/GIF/WebP/BMP 直接内嵌显示；DWG/DXF/ZIP/XLSX/CSV/TXT 等点「下载」，PDF/图片行也有「下载」按钮，都会保存到本地并保留原文件名。桌面壳里下载沿用同一套浏览器下载实现，若桌面壳忽略该行为，可改用 Web GUI（刷新页面即可）。预览/下载前会先向宿主确认文件还在：**如果文件在两次刷新之间被删除**，那一行会原地提示「文件已不存在」，不会整块报错，也不会打开 404 页面。下一个轮询周期（最多约 5 秒）该行会自动消失。
 - **中间文件**：`CAD输出/<任务>/中间/` 里的预览 PNG、出图中间文件、临时副本等默认**折叠**（点「▸ 展开 中间文件 N 个」才有），避免过程垃圾淹没交付物；`中间/备份/` 里的版本快照不在这里重复列出，仍看上方「版本快照」。
 - **只读当前任务**：和版本快照一样，只读面板历史里记录的当前任务——面板历史还没有记录当前任务时区块只给提示（不会去读进程 cwd 或别的项目的目录）；任务在多个工作区里都有记录时，若面板缓存的当前工作区标记能确认该任务，就按这个工作区只读显示，无法确认时只给提示、不显示文件。文件列表最多 200 条（`中间/` 最多 100 条），另有目录数/条目数上限（500 个目录 / 5000 个条目）防止超宽目录树卡住面板，超出时区块会提示「只扫描了一部分」；更多文件请直接到资源管理器打开任务目录查看。交付文件树与版本快照一样固定为「当前任务」视图，**不随上方任务筛选变化**（任务筛选只影响「最近出图」与「操作时间线」）。
@@ -493,7 +493,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
 
 ### 面板交付体检（v0.41.0，B2）
 
-「交付文件」下面新增「交付体检」区块：交付前一次点击，把现在只能逐个工具问的事变成一张清单。检查全部只读，**不会修改图纸**，也不需要先打包。
+「交付文件」下面新增「交付体检」区块：交付前一次点击，把现在只能逐个工具问的事变成一张清单。检查全部只读，**不会修改图纸**，也不需要先打包。v0.47.0 起结论是四态（`ok` / `warn` / `fail` / `unknown`）：**没查完 ≠ 可以交付**。
 
 - **9 项检查**（按顺序）：
   1. **当前图纸** — `status` 读取活动图纸的名字、图元/图层/布局数、AutoCAD 版本；图纸没保存过或有未保存修改时给建议；
@@ -501,17 +501,30 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
   3. **GB 图层/样式** — `cad_standard {action:"check"}`：缺哪个 GB 图层、颜色/线型/线宽不符、标注样式哪一项数值不对（按 1:1 期望值对比）、文字样式字体；
   4. **标题栏图名** — `cad_title`：识别到的图名与来源（块属性 / 文字推断）；
   5. **图幅/打印样式** — `cad_plot_style {action:"check"}` + `{action:"list"}`：活动布局的 `canonicalMediaName`（派生 A0–A4 判断）、打印样式表是否设置、本机 `CTB/STB` 目录里有没有这个样式；
-  6. **外部参照** — `cad_xref {action:"list"}`：丢失的参照（网络路径按设计不探测，单独提示「未检查」）；
+  6. **外部参照** — `cad_xref {action:"list"}`：只有全部参照都解析成功才算通过；缺失文件、空路径、网络/UNC 未探测都记「未查」（完整性无法确认）；
   7. **交付产物** — `交付/` 里有没有文件（数量、体积、类型）；
   8. **版本快照** — `中间/备份/` 里有几份快照；
   9. **明细表** — `交付/` 里有没有导出过 CSV/XLSX。
-- **结论**：顶部一条横幅给出「可以交付 / 可以交付（有建议）/ 还不能交付」，并显示时间。每行显示彩色圆点 + 「通过 / 建议 / 阻断」标签（文字与颜色都来自宿主返回的 `status`，面板只在宿主缺字段时兜底）；失败的检查会显示「无法检查：<原因>」，不会让整次体检失败。
-- **阈值（建议级，规则版本 1）**：**只有 `交付/` 为空算 `fail`（阻断）**；缺字体、GB 样式不符、没识别到图名、图幅不是 A 系列、xref 丢失、图纸未保存、没有快照、没有明细表都是 `warn`（建议），不影响交付。这套阈值故意先按「建议级」发布，跑一段时间再收紧；改动会同时改 `PANEL_PREFLIGHT_RULES_VERSION` 和 `docs/limits.md`。
+- **结论（v0.47.0 起四态）**：顶部一条横幅给出「可以交付 / 可以交付（有建议）/ 没查完，不能作为交付依据 / 还不能交付」，并显示时间；`unknown` 的优先级最高——清单里只要有一项没查完，即使同时存在阻断项也显示「没查完」。每行显示彩色圆点 + 「通过 / 建议 / 未查 / 阻断」标签（文字与颜色都来自宿主返回的 `status`，面板只在宿主缺字段时兜底）；失败的检查会显示「无法检查：<原因>」，不会让整次体检失败。旧 host（payload 无 `unknown` 字段）按 0 处理、回三态显示，不报错。
+- **阈值与 `unknown`（建议级，规则版本 1，v0.47.0 C1）**：**只有 `交付/` 为空算 `fail`（阻断）**；缺字体、GB 样式不符、没识别到图名、图幅不是 A 系列、图纸未保存、没有快照、没有明细表仍是 `warn`（建议），不影响交付。**检查跑不了就是 `unknown`**：工具调用失败/超时、180 秒总预算用尽被跳过、本机打印样式目录读不到/没有返回可用清单（含读取不完整）且有样式名、交付目录有不可读条目、任一外部参照未解析。判定优先级 **`unknown` > `fail` > `warn` > `ready`**。要收紧阈值必须同时改 `PANEL_PREFLIGHT_RULES_VERSION` 和 `docs/limits.md`。**一版回退**：设 `DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy` 把 `unknown` 折回 `warn`（清单结论回到三态；只作用于清单行与清单 verdict，`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC` 等运行级拒绝没有 summary，仍显式返回 `verdict:"unknown"`），v0.48.0 删除。
+
+| 体检项 | 会记 `unknown`（没查成）的情况 | 仍是 `ok` / `warn` / `fail` 的情况 |
+|---|---|---|
+| 1 当前图纸 | 状态读取失败 → 整次体检直接拒绝（409 `AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`，响应带 `verdict:"unknown"`），不返回空清单 | 已保存 → `ok`；未保存过/有未保存修改 → `warn` |
+| 2 字体 | `cad_fonts` 调用失败/超时（字库或图纸读不到） | 字体都在 → `ok`；缺字体 → `warn` |
+| 3 GB 图层/样式 | `cad_standard` 调用失败/超时 | 符合模板 → `ok`；不符合/未创建 → `warn` |
+| 4 标题栏图名 | `cad_title` 调用失败/超时 | 识别到 → `ok`；没识别到 → `warn` |
+| 5 图幅/打印样式 | `cad_plot_style {action:"check"}` 失败；check 成功但 `{action:"list"}`（本机样式目录）读不到、没有返回可用清单、`incomplete:true`（目录读取不完整）或清单为空且布局指定了样式名 | 页面设置正常且样式文件已核对 → `ok`；尺寸非 A 系/样式文件找不到/未指定样式 → `warn` |
+| 6 外部参照 | `cad_xref` 调用失败；任一参照未解析（缺失/空路径/网络 UNC 按设计不探测） | 全部解析 → `ok` |
+| 7 交付产物 | 宿主目录扫描异常，或交付目录/子目录/条目元数据读不到（`scan.unreadable > 0`） | 有产物 → `ok`；`交付/` 为空 → `fail`（唯一阻断项） |
+| 8 版本快照 | （快照目录读不到时同 `unknown`） | 有快照 → `ok`；没有 → `warn` |
+| 9 明细表 | 交付目录扫描异常，或有不可读条目（`scan.unreadable > 0`） | 有 CSV/XLSX → `ok`；没有 → `warn` |
+| 任意项 | 180 秒总预算用尽/运行被取消 → 未完成项；宿主收到非法 `status` 值 → `unknown`（不再降级为 `warn`） | — |
 - **让 AI 修**：可执行的行右侧有「让 AI 修」按钮，把宿主生成的一段中文提示词复制到剪贴板（面板不内置 AI 对话框，避免和主对话抢上下文），粘贴到对话里即可让 Agent 按提示修复。
 - **进度**：一次体检通常 3–30 秒（1 次静默状态读取 + 6 次只读工具调用，共 7 次串行 worker 调用 + 3 次文件夹扫描；空图实测约 2 秒，大图/多布局会更久）。运行中按钮变「体检中…」，下方显示「正在检查：字体（第 3 项 / 共 9 项）」和进度条（运行期间面板自动切到 1 秒轮询；标题旁显示「已检查 2/9」）；结束后结果保留在 `/panel` 里，**刷新页面仍能看到上一次结论**（仅同一进程、同一任务 + 同一工作区）。宿主侧有 180 秒总预算，超出后剩余检查显示「已跳过」。
 - **互斥**：有长任务、正在打包、正在回滚快照、正在删除任务、重载插件中都会禁用按钮并说明原因；体检运行期间打包、回滚、删除、重载都会被拒绝（409；打包与快照回滚带 `PREFLIGHT_BUSY` 错误码，其余只给中文原因），快照回滚按钮同时禁用；反过来，另一个标签页已在打包/回滚时，「开始体检」也会禁用（payload 里的 `packageBusy`/`snapshots.busy`）。**重跑不再被体检拒绝**：体检期间点重跑会进入命令队列排队，等体检结束后才执行（v0.43.0，C1）。
 - **不污染时间线**：体检内部那 6 次工具调用带 `suppressPanelRecord`，不会写进「操作时间线 / 常用命令」（否则一次点击会多出 6 条可重跑的记录），也不计入调用统计；体检结果本身就是记录。
-- **接口**：`POST /dsh-auto-cad/preflight`，body `{task?, workspaceToken?}`；返回 `{ok, task, workspaceToken, drawing, layout, rules, items[], summary, elapsedMs, at}`，每项含 `{id, label, status:"ok|warn|fail", detail, hints[], fix:{label,prompt}|null, tool, ms}`。检查对象固定是 **AutoCAD 当前活动图纸**（页面上不能指定图纸/路径）；AutoCAD 不可用或没有打开图纸时返回 409（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`），不返回空清单。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
+- **接口**：`POST /dsh-auto-cad/preflight`，body `{task?, workspaceToken?}`；返回 `{ok, task, workspaceToken, drawing, layout, rules, items[], summary, elapsedMs, at}`，每项含 `{id, label, status:"ok|warn|fail|unknown", detail, hints[], fix:{label,prompt}|null, tool, ms}`，`summary` 含 `{total, ok, warn, fail, unknown, verdict}`（`verdict` 为 `ready|review|blocked|unknown`）。检查对象固定是 **AutoCAD 当前活动图纸**（页面上不能指定图纸/路径）；AutoCAD 不可用或没有打开图纸时返回 409（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`）+ `verdict:"unknown"`，不返回空清单。改 `index.js` 要重载插件，改 `client.js` 刷新页面即可。
 
 ### 面板变更摘要（v0.42.0，A2 轻量版）
 
@@ -746,10 +759,82 @@ cad_pdf {action:"render", path:"图册.pdf", page:2, width:1920, kind:"deliverab
 cad_package {paths:["图纸/01.dwg","图纸/02.dwg"], name:"减速器-交付"}
 cad_package {paths:[...], dwgVersion:"2013", dxf:true, zip:true}
 ```
-- 在 `任务/交付/<包名>/` 下生成：`<包名>.pdf`（合并 PDF）、`DWG-2013/`（按版本另存）、`DXF/`（可选）、`清单.txt`；最后打包成 `交付/<包名>.zip`。
+- 在 `任务/交付/<包名>/` 下生成：`<包名>.pdf`（合并 PDF）、`DWG-2013/`（按版本另存）、`DXF/`（可选）、`清单.txt`；v0.47.0 C3 起还会在 `任务/交付/delivery.json` 写交付清单（见下文「交付清单 delivery.json」），最后打包成 `交付/<包名>.zip`，ZIP 顶层包含这份 `delivery.json`。
 - 全部在临时副本上操作，**源 DWG 不会被修改**；逐张做字体检查并写进清单；单张失败不中断整个包，失败项出现在 `failures` 和清单里。
 - `dwgVersion` 支持 `2013`/`2018`/`2000`/`native`（其它值直接报参数错误）；`pdf`、`dxf`、`fontsCheck`、`zip` 可分别关闭。
 - 同名不同目录的图纸（如 `A/装配图.dwg` 与 `B/装配图.dwg`）会自动加 `-2`、`-3` 后缀，不会互相覆盖；`nameMap` 返回每个源文件对应的输出名。`counts` 是实际落盘数量，全部转换失败时工具直接报错而不是返回 `ok:true`。
+
+### 交付硬闸门（`cad_finalize`，v0.47.0 C2）
+```text
+cad_finalize {}                                         # 通过 → ok:true + verdict:"pass"
+cad_finalize {require:["drawing","pdf"]}                # 交付/ 缺 DWG 或 PDF → [DELIVERY_BLOCKED]，missing:["drawing"] / ["pdf"]
+cad_finalize {save:true}                                # 先保存（沿用备份策略）再取证
+cad_finalize {profile:"delivery"}                       # 省略即 delivery（本版唯一口径）
+cad_finalize {profile:"review"}                         # 其它值 → [INVALID_ARGUMENT]，不会静默按 delivery
+```
+- 一句话：打包前/后各跑一次，回答「这张图 + 当前任务的 `交付/` 能不能交付」。**只有两种结局**——通过只有 `ok:true + verdict:"pass"`；不通过一律抛 `[DELIVERY_BLOCKED]`，**没有 `ok:false` 第三态**（不能把「不能交付」降级成普通警告）。
+- 参数（全部可选）：
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `drawing` | string | — | 只对已打开图纸操作；省略 = 活动图纸 |
+| `require` | string[] | `[]` | 只收 `drawing` / `pdf`；重复、未知值、空数组 → `[INVALID_ARGUMENT]`；缺项 → `[DELIVERY_BLOCKED]`，原因带 `missing:["drawing"]` |
+| `profile` | string | `delivery` | 本版只支持 `delivery`，其它值 → `[INVALID_ARGUMENT]` |
+| `save` | boolean | `false` | `false` 只读取证、不改图；`save:true` 先 `cad_file {action:"save"}`（默认先备份）再取证 |
+
+- **成功返回**：`{ok:true, verdict:"pass", profile, task, summary:{total,ok,warn,fail,unknown}, checks:[{id,label,status,detail}], evidence:[{path,bytes,sha256,kind}], media, elapsedMs}`；`require` 非空时带 `required`，有文件未核对时带 `not_checked`。`evidence.path` 相对当前任务（如 `交付/<包名>/xxx.pdf`），`sha256` 流式计算；`media` 是活动布局的 `canonicalMediaName`（可能为 `null`）。
+- **不通过**：抛 `[DELIVERY_BLOCKED]`，`error.details = {verdict:'blocked'|'unknown', profile, task, summary, checks, reasons, missing, media, evidence, not_checked, elapsedMs}`；message 里带 `fail` / `unknown` 计数与前 6 条原因，有缺项时附 `missing:[...]`。`verdict` 优先级 **unknown > blocked > pass**（与面板四态同一优先级：没查完最高）。
+- **13 项判决**（对应 `checks[].id`、来源与级别；`require` 的两项按需追加）：
+
+| id | 来源 | ok | fail（阻断） | unknown（阻断） | warn（不阻断） |
+|---|---|---|---|---|---|
+| `drawing.file` | status / fingerprint 的 document | 已保存路径且无未保存修改（`save:true` 时先保存） | 没有保存路径 / 有未保存修改 | 读不到图纸、没有打开图纸、`save:true` 保存失败 | — |
+| `drawing.sheets` | document 的模型/图纸空间图元数 + layouts op | ≥1 布局且图元数>0 | 图元数为 0（空图） | 读不到布局/图幅/图元数 | 只有模型空间没有图纸空间布局；图幅不是 A0–A4 |
+| `drawing.units` | INSUNITS / MEASUREMENT | INSUNITS=4（或 0 未声明、按毫米）且 MEASUREMENT=1 | MEASUREMENT≠1；INSUNITS 既非 4 也非 0 | 变量读不到 | — |
+| `drawing.dimensions` | `cad_inspect`（Model + 当前活动布局） | 合计 ≥1 个 DIMENSION | 0 个（无标注线框图必须拒绝） | 已读空间 0 但有空间扫描失败 | — |
+| `drawing.titleblock` | `cad_title` | 识别到图名（块属性/文字） | 没有图名 | 没有打开的图纸、调用失败 | — |
+| `drawing.fonts` | `cad_fonts {fix:false}` | missingCount=0 | 缺字体 | 没有打开的图纸、调用失败 | — |
+| `drawing.layers` | `cad_standard {action:"check"}` | 全部符合模板 | — | 没有打开的图纸、调用失败 | 不符合（建议 apply） |
+| `drawing.lineweights` | `cad_layer list` + `inspect.byLayer` | 使用图层中 ≥2 种显式线宽 | — | 没有打开的图纸、图层表读不到 | 只有 1 种 / 都是默认随层 |
+| `drawing.xref` | `cad_xref {action:"list"}` | 无参照或全部解析 | — | 没有打开的图纸、调用失败、任一未解析（缺失/空路径/网络 UNC 未探测） | — |
+| `drawing.scale` | `cad_query {what:"text"}`（含 ATTRIB） | 找到比例 a:b | 有「比例」标签但没有可读比例值 | 读不到文字，或文字超 1000 条未全扫且没找到 | 没识别到比例字段（英文标签/块属性） |
+| `deliverables` | 当前任务 `交付/` 扫描 | ≥1 个 DWG 或 PDF | 交付/ 为空；只有图片/表格/文本 | 目录读不到 | — |
+| `deliverables.drawing`（require 时） | `交付/*.dwg` 文件头 | 至少一个非空、文件头 AC10xx 的 DWG | 缺失（`missing:["drawing"]`）、空文件、文件头不是 DWG | 文件读不到（被占用） | — |
+| `deliverables.pdf`（require 时） | `交付/*.pdf` 文件头 + 页数 | 至少一个 `%PDF-` 且页数≥1 的 PDF | 缺失（`missing:["pdf"]`）、空文件、文件头不是 PDF、0 页、结构无法解析 | 文件读不到、页数无法确认（超大文件） | — |
+
+- **用法建议**：
+  - **打包前跑一次**（`cad_finalize {require:["drawing","pdf"]}`）：提前拦住空图、无标注、缺字体、没图名、单位不对；**打包后再跑一次**：确认 `交付/` 里的 DWG/PDF 真能打开（文件头 AC10xx / `%PDF-` 与页数），避免把半成品发出去。
+  - **`save` 默认不改图**：`save:false` 只读取证，磁盘上必须是「已保存且无未保存修改」的版本；要连保存一起做才用 `save:true`（先 `cad_file save`，继承 B3 备份策略；**本工具不暴露 `noBackup` 参数**，要关闭本次备份用全局 `DSH_AUTO_CAD_NO_BACKUP=1`，或先单独 `cad_file {action:"save",noBackup:true}` 再用 `cad_finalize save:false`）。**首次保存不在本工具里做**：从没保存过的图纸先 `cad_file {action:"save", path:"..."}`。
+  - **`unknown` 与 `fail` 的区别（没查完 ≠ 不合格）**：`fail` 是查到了、确实不合格（0 个标注、缺字体、`交付/` 为空）；`unknown` 是这次没查成（AutoCAD 不可用、工具调用失败、目录/文件读不到、扫描被截断）。两者都阻断，但修法不同——先修 `unknown` 的环境/权限再重跑，`fail` 才改图；**不要把 `unknown` 当成「可以交付」**。
+  - **与面板「交付体检」的分工**：面板 9 项是建议级（有 `warn` 也能交付），`cad_finalize` 是硬闸门（`fail` / `unknown` 一律拒绝）；交付以闸门为准。
+  - **C4 负能力场景**：坏图/英制单位/改名假 PDF 这类输入按 `error.details.checks[].id` 对号入座——`drawing.units`、`deliverables.pdf` 给 `fail`，环境类问题给 `unknown`；`details.reasons` 是可以直接读给用户的原因摘要。
+
+### 交付清单 `delivery.json` 与文件指纹（`cad_package` / `cad_file export_pdf`，v0.47.0 C3）
+```text
+cad_package {paths:[...], name:"减速器-交付"}             # 交付/<包名>.zip 内也带 delivery.json
+cad_file {action:"export_pdf", path:"装配图.pdf"}           # 成功后写 交付/delivery.json
+cad_file {action:"export_pdf", path:"装配图.pdf", kind:"test"} # 落 中间/，不碰 delivery.json
+```
+- **何时写、写在哪**：`cad_package` 成功落盘后、生成 ZIP 之前，或 `cad_file {action:"export_pdf"}` 成功且输出位于当前任务 `交付/` 内时，覆盖写 `<当前任务>/交付/delivery.json`（同一文件重复运行只覆盖，不追加）。导出到 `中间/` 或任务目录之外的绝对路径不写清单。`cad_finalize` 只读取证，不写清单。
+- **schema 1**：
+  `{schema:1, generated:"ISO 时间", verdict:"pass|blocked|unknown", files:[{path,bytes,sha256,kind}], checks:[{id,status,detail}], not_checked:[{id,reason}]}`。
+  - `files[]` 是**写入时的当前任务 `交付/` 树快照**（沿用面板/闸门的 **200 个文件、深度 4** 上限），`path` 一律相对任务目录（如 `交付/<包名>/xxx.pdf`），`sha256` 用流式读计算，`kind` 是小写扩展名（`pdf` / `dwg` / `dxf` / `txt` / `json` 等）。
+  - `files[]` **排除清单自身**（根目录 `交付/delivery.json`）；`cad_package` 还会排除本次即将改写的目标 ZIP（`交付/<包名>.zip`，它要包含本清单，自指哈希不可能稳定）。包内嵌套的 `delivery.json` 是普通交付文件，仍会列入。旧 ZIP 或本次未改写的其它文件按当前指纹列入。
+  - `process` 字段为可选：v0.47.0 尚无真实工艺记录，**不伪造该字段**；v0.48+ 有任务/图纸工艺记录时再写入 `{value, source, mode, rootStyle}`。
+- **判决与检查项**：`verdict` 用与 `cad_finalize` 相同的优先级 **`unknown` > `blocked` > `pass`**（`warn` 不阻断）。
+
+  | check id | ok / warn | fail（blocked） | unknown（unknown） |
+  |---|---|---|---|
+  | `files.fingerprint` | 所有待记录文件均已计算字节数与 SHA-256 | `交付/` 里没有可记录的交付物 | 有文件读不到、目录/子目录/条目枚举失败，或文件数超过 200/深度超限导致扫描不完整（同时写入 `not_checked`） |
+  | `package.outputs`（仅打包） | 无失败，或只有 `pdf-warning`（`warn`） | 有硬失败（DWG/PDF/DXF/封面/水印等阶段失败或没有 DWG） | — |
+  | `export.pdf`（仅单文件出图） | 文件存在、非空、文件头为 `%PDF-` | 没有落盘、空文件、不是 PDF | 文件存在但读不到 |
+
+  `not_checked` 总会写明 `content.verdict`（**只记录指纹，不判断图纸/PDF 内容是否合格；内容判决请调用 `cad_finalize`**）；打包还会写 `package.zip`（ZIP 在清单之后生成并包含清单，无法自指，未列入 `files`）；读取/扫描失败分别追加 `files.sha256` / `files.scan`。`pass` 只表示「清单写入时列出的文件都被记录了指纹，且清单级检查没发现问题」，**不等于图纸内容合格**。
+- **原子写与失败**：先写同目录临时文件再 `rename` 覆盖；写入/改名失败只清理临时文件，已有 `delivery.json` 和其它交付文件保持不变。清单写入失败**不把已成功的出图/打包判为失败**：工具结果带 `deliveryManifest:{ok:false,error}` 与 warning，ZIP 也不会夹带旧清单。
+- **工具结果**：成功时 `cad_package` / `cad_file export_pdf` 多一个 `deliveryManifest` 回执：`{ok:true, path:"交付/delivery.json", verdict, generated, files:<数量>, not_checked:<数量>, sha256, bytes}`（`sha256` 是清单文件本身的摘要）；回退开关生效时为 `{skipped:true, path:"交付/delivery.json", reason}`。
+- **面板与 ZIP**：`交付/delivery.json` 在交付文件树中显示为 `manifest`（只有下载）；宿主 `/panel` 额外给 `manifestCount`、`deliverableCount`、`deliverableBytes`，页面标题按**不含清单**的交付物数量显示。面板「交付体检」的交付产物项与 `cad_finalize` 的 `deliverables` 行都不把清单算作 DWG/PDF；`cad_finalize.evidence` 仍指 `交付/` 里的文件清单（清单存在时会包含它，但 `require` 与计数不会把 JSON 当图纸）。`cad_package` 的 `<包名>.zip` **包含 `交付/delivery.json` 的同一份字节**（位于 ZIP 顶层 `delivery.json`，不是另一份清单）。
+- **一版回退开关**：`DSH_AUTO_CAD_DELIVERY_JSON=0` 时 `cad_package` 与 `cad_file export_pdf` 都**不写** `交付/delivery.json`（返回 `deliveryManifest.skipped:true`），新 ZIP 也不包含清单；已存在的旧清单不会被删除/改写。**一版后（v0.48.0）删除**。默认开启；除 `0` 以外的值都按开启处理。
+- **校验指纹**：用 `certutil -hashfile <文件> SHA256` 或 `Get-FileHash` 复算 `files[].sha256`。AutoCAD 打开着的 DWG 可能被共享锁拦住外部工具，需先关闭图纸再复算（插件自己的流式读取对占用文件仍可读）。
 
 ## 布局批量出图、明细表回写与 PDF 水印（v0.9）
 

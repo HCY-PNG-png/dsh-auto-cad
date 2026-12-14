@@ -13,7 +13,7 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `index.js` | 插件宿主：37 个 `cad_*` 工具、面板 HTTP 路由、任务 / 备份 / 快照 / 事务 / 缓存 |
+| `index.js` | 插件宿主：38 个 `cad_*` 工具、面板 HTTP 路由、任务 / 备份 / 快照 / 事务 / 缓存 |
 | `client.js` | DSH 插件页面板（无构建步骤，浏览器直接加载） |
 | `cad-worker.ps1` | 常驻 PowerShell worker：通过 COM 驱动 AutoCAD，处理重试、超时和恢复 |
 | `dump.lsp` / `review.lsp` | worker 加载的 AutoLISP：整图 dump 与体检 |

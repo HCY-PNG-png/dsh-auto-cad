@@ -336,6 +336,7 @@ window.__ModuleLoader__.load({
 .cadp-dl-badge-dwg,.cadp-dl-badge-dxf{color:var(--dsw-alias-state-business-primary,#2563eb);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2563eb) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#2563eb) 8%,transparent)}
 .cadp-dl-badge-zip{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 8%,transparent)}
 .cadp-dl-badge-table{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 30%,transparent)}
+.cadp-dl-badge-manifest{color:var(--dsw-alias-label-primary,#111827);border-color:var(--dsw-alias-border-l3,var(--dsw-alias-border-l2,#d1d5db));border-style:dashed}
 .cadp-dl-main{min-width:0}
 .cadp-dl-name{display:block;min-width:0;font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cadp-dl-meta{margin-top:1px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
@@ -488,6 +489,7 @@ window.__ModuleLoader__.load({
 .cadp-pf-summary-ready{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 7%,transparent)}
 .cadp-pf-summary-review{border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 7%,transparent)}
 .cadp-pf-summary-blocked{border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 7%,transparent)}
+.cadp-pf-summary-unknown{border-color:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 38%,var(--dsw-alias-border-l1,#e5e7eb));background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 7%,transparent)}
 .cadp-pf-meta{margin-left:auto;font-size:10px;font-weight:400;color:var(--dsw-alias-label-secondary,#6b7280);white-space:nowrap}
 .cadp-pf-list{margin-top:6px;border-top:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
 .cadp-pf-item{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1,#e5e7eb)}
@@ -496,6 +498,7 @@ window.__ModuleLoader__.load({
 .cadp-pf-dot-ok{background:var(--dsw-alias-state-success-primary,#16a34a)}
 .cadp-pf-dot-warn{background:var(--dsw-alias-state-warning-primary,#b45309)}
 .cadp-pf-dot-fail{background:var(--dsw-alias-state-error-primary,#dc2626)}
+.cadp-pf-dot-unknown{background:var(--dsw-alias-label-secondary,#6b7280)}
 .cadp-pf-body{min-width:0;flex:1 1 auto}
 .cadp-pf-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .cadp-pf-label{font-size:12px;font-weight:600}
@@ -503,6 +506,7 @@ window.__ModuleLoader__.load({
 .cadp-pf-chip-ok{color:var(--dsw-alias-state-success-primary,#16a34a);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 8%,transparent)}
 .cadp-pf-chip-warn{color:var(--dsw-alias-state-warning-primary,#b45309);border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#b45309) 8%,transparent)}
 .cadp-pf-chip-fail{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 8%,transparent)}
+.cadp-pf-chip-unknown{color:var(--dsw-alias-label-secondary,#6b7280);border-color:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 8%,transparent)}
 .cadp-pf-tool,.cadp-pf-ms{font-size:10px;color:var(--dsw-alias-label-secondary,#6b7280);font-variant-numeric:tabular-nums;white-space:nowrap}
 .cadp-pf-detail{margin-top:1px;font-size:11px;color:var(--dsw-alias-label-secondary,#6b7280);overflow-wrap:anywhere}
 .cadp-pf-hints{margin:4px 0 0;padding-left:16px;font-size:11px;color:var(--dsw-alias-label-primary,#111827);overflow-wrap:anywhere}
@@ -962,14 +966,16 @@ window.__ModuleLoader__.load({
     // B1: the 交付/中间 file tree. The host decides what is listed; the page only
     // formats rows and turns one deliverable into the shared preview dialog's
     // "plot-like" shape (kind/bytes/at/pages are read by plotMeta and the viewer).
-    const DELIVERABLE_KINDS = new Set(['pdf', 'image', 'dwg', 'dxf', 'zip', 'table', 'text'])
+    const DELIVERABLE_KINDS = new Set(['pdf', 'image', 'dwg', 'dxf', 'zip', 'table', 'text', 'manifest'])
 
     function deliverableKindValue(file) {
+      if (file?.manifest === true) return 'manifest'
       const kind = typeof file?.kind === 'string' ? file.kind : ''
       return DELIVERABLE_KINDS.has(kind) ? kind : 'other'
     }
 
     function deliverableBadgeText(file) {
+      if (file?.manifest === true || file?.kind === 'manifest') return '清单'
       const ext = typeof file?.ext === 'string' && file.ext ? file.ext.replace(/^\./, '') : ''
       const fallback = typeof file?.name === 'string' && file.name.includes('.') ? file.name.split('.').pop() : ''
       const text = String(ext || fallback || 'file').toUpperCase()
@@ -979,6 +985,7 @@ window.__ModuleLoader__.load({
 
     function deliverableMeta(file) {
       const meta = []
+      if (file?.manifest === true || file?.kind === 'manifest') meta.push('manifest')
       if (Number.isFinite(Number(file?.size)) && Number(file.size) > 0) meta.push(formatBytes(Number(file.size)))
       if (file?.mtime) {
         const text = formatTime(file.mtime)
@@ -1108,8 +1115,9 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------ B2 交付体检 (preflight)
     // The host runs nine read-only checks and returns one checklist; the panel
     // only formats it and never re-derives a status. `warn` is advisory
-    // ("建议级" rules) and only `fail` blocks a delivery.
-    const PREFLIGHT_STATUS_TEXT = { ok: '通过', warn: '建议', fail: '阻断' }
+    // ("建议级" rules), `fail` blocks a delivery, and v0.47.0 C1 adds `unknown`:
+    // the check did not answer, so the checklist cannot be delivery evidence.
+    const PREFLIGHT_STATUS_TEXT = { ok: '通过', warn: '建议', fail: '阻断', unknown: '未查' }
     // One request budget: the host's own run budget is 3 min, so a response later
     // than this means the route is hung rather than the CAD work being slow.
     const PREFLIGHT_REQUEST_TIMEOUT_MS = 240000
@@ -1117,14 +1125,20 @@ window.__ModuleLoader__.load({
       ready: '可以交付',
       review: '可以交付（有建议）',
       blocked: '还不能交付',
+      unknown: '没查完，不能作为交付依据',
     }
 
-    /** One status value from the host, normalized to the three known states. */
+    /** One status value from the host, normalized to the four known states. */
     function preflightStatusOf(value) {
-      return typeof value === 'string' && PREFLIGHT_STATUS_TEXT[value] ? value : 'warn'
+      // An illegal/unknown value is "not checked", never an advisory pass (C1).
+      return typeof value === 'string' && PREFLIGHT_STATUS_TEXT[value] ? value : 'unknown'
     }
 
-    /** Aggregate verdict of one checklist; the host's value wins when present. */
+    /**
+     * Aggregate verdict of one checklist; the host's value wins when present.
+     * A pre-v0.47.0 host has no `unknown` count: treat it as 0 and keep the
+     * three-state fallback, so an older payload still renders (C1 compatibility).
+     */
     function preflightVerdictOf(summary) {
       const value = summary && typeof summary === 'object' ? summary : {}
       const counts = {
@@ -1132,10 +1146,13 @@ window.__ModuleLoader__.load({
         ok: Number.isFinite(Number(value.ok)) ? Number(value.ok) : 0,
         warn: Number.isFinite(Number(value.warn)) ? Number(value.warn) : 0,
         fail: Number.isFinite(Number(value.fail)) ? Number(value.fail) : 0,
+        unknown: Number.isFinite(Number(value.unknown)) ? Number(value.unknown) : 0,
       }
       const verdict = typeof value.verdict === 'string' && PREFLIGHT_VERDICT_TEXT[value.verdict]
         ? value.verdict
-        : counts.fail > 0 ? 'blocked' : (counts.warn > 0 || counts.ok === 0 ? 'review' : 'ready')
+        : counts.unknown > 0 ? 'unknown'
+          : counts.fail > 0 ? 'blocked'
+            : (counts.warn > 0 || counts.ok === 0 ? 'review' : 'ready')
       return { ...counts, verdict }
     }
 
@@ -1302,7 +1319,9 @@ window.__ModuleLoader__.load({
       const parts = [`${verdict.total || 0} 项中 ${verdict.ok} 通过`]
       if (verdict.warn > 0) parts.push(`${verdict.warn} 条建议`)
       if (verdict.fail > 0) parts.push(`${verdict.fail} 项阻断`)
+      if (verdict.unknown > 0) parts.push(`${verdict.unknown} 项未查完`)
       const bodyText = `交付体检：${parts.join(' · ')}${timeText}`
+      if (verdict.verdict === 'unknown') return `⚠ ${bodyText}；没查完，不能作为交付依据（详情见「交付体检」区块）。`
       if (verdict.verdict === 'blocked') return `⚠ ${bodyText}；先处理阻断项再交付（详情见「交付体检」区块）。`
       if (verdict.verdict === 'review') return `${bodyText}；不影响交付，建议逐条看一下。`
       return `${bodyText}；可以交付。`
@@ -3435,7 +3454,7 @@ window.__ModuleLoader__.load({
       return h('span', {
         className: `cadp-dl-badge cadp-dl-badge-${kind}`,
         'aria-hidden': 'true',
-        title: deliverableBadgeText(file),
+        title: kind === 'manifest' ? '交付清单（manifest）' : deliverableBadgeText(file),
       }, deliverableBadgeText(file))
     }
 
@@ -3444,7 +3463,10 @@ window.__ModuleLoader__.load({
       const dir = typeof file?.dir === 'string' ? file.dir : ''
       const label = dir ? `${dir}/${name}` : name
       const meta = deliverableMeta(file)
-      const previewable = file?.preview === 'pdf' || file?.preview === 'image'
+      const manifest = file?.manifest === true || file?.kind === 'manifest'
+      // The manifest is text/JSON, never a drawing: even a malformed payload
+      // must not turn it into a PDF/image preview target.
+      const previewable = !manifest && (file?.preview === 'pdf' || file?.preview === 'image')
       const isBusy = Boolean(busy) && busy.id === file.id
       const busyMode = isBusy ? busy.mode : ''
       // The clicked row's buttons stay focusable while its own probe is in flight
@@ -3535,9 +3557,18 @@ window.__ModuleLoader__.load({
       const testFiles = Array.isArray(deliverables.testFiles)
         ? deliverables.testFiles.filter(file => file && typeof file.id === 'string' && file.id)
         : []
+      // `count` is the legacy count of listed rows (manifest included). The
+      // header/count decision uses deliverableCount when the C3 host provides it,
+      // so delivery.json shows up without inflating the deliverable total.
       const count = deliverableCount(deliverables.count, files.length)
+      const inferredManifestCount = files.filter(file => file.manifest === true || file.kind === 'manifest').length
+      const manifestCount = deliverableCount(deliverables.manifestCount, inferredManifestCount)
+      const deliverableFileCount = deliverableCount(
+        deliverables.deliverableCount,
+        Math.max(0, files.length - inferredManifestCount),
+      )
       const testCount = deliverableCount(deliverables.testCount, testFiles.length)
-      const totalBytes = deliverableCount(deliverables.totalBytes, 0)
+      const totalBytes = deliverableCount(deliverables.deliverableBytes, deliverableCount(deliverables.totalBytes, 0))
       const testTotalBytes = deliverableCount(deliverables.testTotalBytes, 0)
       const truncated = deliverables.truncated === true
       const testTruncated = deliverables.testTruncated === true
@@ -3548,7 +3579,8 @@ window.__ModuleLoader__.load({
       const testGroups = groupDeliverableFiles(testFiles)
       const countText = [
         task ? `任务「${task}」` : '',
-        count > 0 ? `${count} 个` : '',
+        deliverableFileCount > 0 ? `${deliverableFileCount} 个` : '',
+        manifestCount > 0 ? `${manifestCount} 个清单` : '',
         totalBytes > 0 ? formatBytes(totalBytes) : '',
         truncated ? '已截断' : '',
       ].filter(Boolean).join(' · ')
@@ -3668,11 +3700,11 @@ window.__ModuleLoader__.load({
         : 9
       // Counts come from the rows that are actually rendered, never from a summary
       // whose numbers could disagree with them (review L10).
-      const counts = { ok: 0, warn: 0, fail: 0 }
+      const counts = { ok: 0, warn: 0, fail: 0, unknown: 0 }
       for (const item of items) counts[preflightStatusOf(item.status)] += 1
       const summaryVerdict = preflightVerdictOf(result?.summary).verdict
       const verdict = items.length > 0
-        ? (counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready')
+        ? (counts.unknown > 0 ? 'unknown' : counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready')
         : summaryVerdict
       const runningTotal = progress && Number.isFinite(Number(progress.total)) && Number(progress.total) > 0
         ? Number(progress.total)
@@ -3686,6 +3718,7 @@ window.__ModuleLoader__.load({
         ? `已检查 ${Math.min(runningDone, runningTotal)}/${runningTotal}`
         : items.length > 0
           ? `${items.length} 项 · 通过 ${counts.ok} · 建议 ${counts.warn} · 阻断 ${counts.fail}`
+            + `${counts.unknown > 0 ? ` · 未查 ${counts.unknown}` : ''}`
           : `${total} 项只读检查`
       const buttonTitle = endpointMissing
         ? '当前插件版本不支持交付体检（缺少 preflight 接口）：刷新页面或重载插件'
@@ -3741,11 +3774,12 @@ window.__ModuleLoader__.load({
             lockReason ? h('div', { className: 'cadp-pf-note', role: 'status' }, lockReason) : null,
             h('div', { className: `cadp-pf-summary cadp-pf-summary-${verdict}`, role: 'status' },
               h('span', {
-                className: `cadp-pf-dot cadp-pf-dot-${verdict === 'blocked' ? 'fail' : verdict === 'review' ? 'warn' : 'ok'}`,
+                className: `cadp-pf-dot cadp-pf-dot-${verdict === 'unknown' ? 'unknown' : verdict === 'blocked' ? 'fail' : verdict === 'review' ? 'warn' : 'ok'}`,
                 'aria-hidden': 'true',
               }),
               h('span', null, `${PREFLIGHT_VERDICT_TEXT[verdict]}：${items.length} 项中 ${counts.ok} 通过`
-                + `${counts.warn > 0 ? ` · ${counts.warn} 条建议` : ''}${counts.fail > 0 ? ` · ${counts.fail} 项阻断` : ''}`),
+                + `${counts.warn > 0 ? ` · ${counts.warn} 条建议` : ''}${counts.fail > 0 ? ` · ${counts.fail} 项阻断` : ''}`
+                + `${counts.unknown > 0 ? ` · ${counts.unknown} 项未查` : ''}`),
               result && result.at ? h('span', { className: 'cadp-pf-meta' }, formatTime(result.at)) : null),
             h('div', { className: 'cadp-pf-list' }, items.map(item => {
               const status = preflightStatusOf(item.status)
@@ -4782,6 +4816,8 @@ window.__ModuleLoader__.load({
         formatPercent,
         deliverablePreviewTarget,
         deliverableBadgeText,
+        deliverableKindValue,
+        deliverableMeta,
         deliverableTaskMismatch,
         packageResultText,
         packageTaskBlockReason,
@@ -4806,4 +4842,3 @@ window.__ModuleLoader__.load({
     }
   },
 })
-

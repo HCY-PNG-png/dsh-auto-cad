@@ -610,6 +610,10 @@ const BACKUP_POLICY = new Map([
     const action = String(args.action ?? '').toLowerCase()
     return action === 'save' || action === 'clear' || (action === 'close' && args.discard === true)
   }],
+  // v0.47.0 C2: the gate itself never writes; `save:true` writes through the
+  // nested cad_file save, which owns the actual backup. The entry documents that
+  // dependency and keeps the one-entry-per-tool gate honest.
+  ['cad_finalize', args => args.save === true],
   // 只读 / 导出 / 不改图：不备份。
   ['cad_connect', false],
   ['cad_status', false],
@@ -2145,7 +2149,9 @@ async function withTransactionGuard(tool, args, exec) {
             || error.code === 'DRAWING_NOT_FOUND'
             || error.code === 'NO_ACTIVE_DOC'
           if (!shouldRollbackTransaction(tool.name, workerTouched, exec?.readOnlyProbe === true || nothingWritten)) {
-            error.message += '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
+            error.message += error.savedBeforeBlocked === true
+              ? '（当前事务仍打开：cad_finalize save:true 已将当前图纸保存到磁盘，但判决未通过；这次失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
+              : '（当前事务仍打开：这次调用没有修改图纸，失败不会自动回滚；需要时用 cad_transaction commit 或 rollback）'
             error.transactionStillOpen = true
           } else {
             const rollback = await rollbackActiveTransaction(exec)
@@ -5885,37 +5891,50 @@ function listDeliverableFiles(root, options = {}) {
   // sources) must not let unrelated files consume the file-count budget, or a
   // folder with 200 other files would hide the DWGs and even trigger a fallback.
   const matchExt = options.matchExt instanceof Set ? options.matchExt : null
-  const empty = { files: [], truncated: false, truncatedBy: '', scannedDirs: 0, scannedEntries: 0 }
+  const empty = { files: [], truncated: false, truncatedBy: '', scannedDirs: 0, scannedEntries: 0, unreadable: 0, unreadablePaths: [] }
   if (limit <= 0 || typeof root !== 'string' || !path.isAbsolute(root)) return empty
   let realRoot = ''
-  try { realRoot = realpathSync(root) } catch { return empty }
+  try { realRoot = realpathSync(root) } catch (error) {
+    // A missing folder is simply empty; any other failure means the scan could
+    // not answer and must be surfaced as incomplete to gates/manifests.
+    if (error?.code === 'ENOENT') return empty
+    return { ...empty, unreadable: 1, unreadablePaths: ['.'] }
+  }
   const files = []
   let truncated = false
   let truncatedBy = ''
   let scannedDirs = 0
   let scannedEntries = 0
+  let unreadable = 0
+  const unreadablePaths = []
+  const markUnreadable = relative => {
+    unreadable += 1
+    if (unreadablePaths.length < 8) unreadablePaths.push(String(relative || '.'))
+  }
+  const snapshot = () => ({ files, truncated, truncatedBy, scannedDirs, scannedEntries, unreadable, unreadablePaths })
   const queue = [{ dir: root, dirRel: '', depth: 0 }]
   while (queue.length > 0) {
     if (scannedDirs >= maxDirs) { truncated = true; truncatedBy = 'dirs'; break }
     const current = queue.shift()
     let entries = []
-    try { entries = readdirSync(current.dir, { withFileTypes: true }) } catch { continue }
+    try { entries = readdirSync(current.dir, { withFileTypes: true }) } catch { markUnreadable(current.dirRel); continue }
     scannedDirs += 1
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const entry of entries) {
-      if (scannedEntries >= maxEntries) { truncated = true; truncatedBy = 'entries'; return { files, truncated, truncatedBy, scannedDirs, scannedEntries } }
+      if (scannedEntries >= maxEntries) { truncated = true; truncatedBy = 'entries'; return snapshot() }
       scannedEntries += 1
       const absolute = path.join(current.dir, entry.name)
+      const childRel = current.dirRel ? `${current.dirRel}/${entry.name}` : entry.name
       if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
         if (skipDirs && skipDirs.has(entry.name)) continue
         if (current.depth + 1 > maxDepth) continue
         let realChild = ''
-        try { realChild = realpathSync(absolute) } catch { continue }
+        try { realChild = realpathSync(absolute) } catch { markUnreadable(childRel); continue }
         if (!pathInside(realRoot, realChild)) continue
         queue.push({
           dir: absolute,
-          dirRel: current.dirRel ? `${current.dirRel}/${entry.name}` : entry.name,
+          dirRel: childRel,
           depth: current.depth + 1,
         })
         continue
@@ -5924,12 +5943,12 @@ function listDeliverableFiles(root, options = {}) {
       if (PANEL_DELIVERABLE_SKIP_EXT.has(path.extname(entry.name).toLowerCase()) || entry.name.startsWith('~$')) continue
       if (matchExt && !matchExt.has(path.extname(entry.name).toLowerCase())) continue
       let stat = null
-      try { stat = statSync(absolute) } catch { continue }
+      try { stat = statSync(absolute) } catch { markUnreadable(childRel); continue }
       if (!stat.isFile()) continue
       files.push({
         absolutePath: absolute,
         name: entry.name,
-        rel: current.dirRel ? `${current.dirRel}/${entry.name}` : entry.name,
+        rel: childRel,
         dirRel: current.dirRel,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
@@ -5938,24 +5957,28 @@ function listDeliverableFiles(root, options = {}) {
         files.pop()
         truncated = true
         truncatedBy = 'files'
-        return { files, truncated, truncatedBy, scannedDirs, scannedEntries }
+        return snapshot()
       }
     }
   }
-  return { files, truncated, truncatedBy, scannedDirs, scannedEntries }
+  return snapshot()
 }
 
 /** Page-facing record of one scanned file (absolute path deliberately omitted). */
 function panelDeliverableEntry(file, scope, task) {
+  const manifest = scope === 'd' && isPanelDeliveryManifest(file.rel)
   return {
     id: panelDeliverableFileId(scope, file.rel),
     name: file.name,
     dir: file.dirRel,
     ext: path.extname(file.name).replace(/^\./, '').toLowerCase(),
-    kind: panelDeliverableKind(file.name),
+    // C3: the task manifest is shown in the tree but is not a drawing/PDF
+    // deliverable and never gets a drawing-preview action.
+    kind: manifest ? 'manifest' : panelDeliverableKind(file.name),
+    manifest,
     size: file.size,
     mtime: new Date(file.mtimeMs).toISOString(),
-    preview: panelDeliverablePreview(file.name),
+    preview: manifest ? null : panelDeliverablePreview(file.name),
     task: task || null,
   }
 }
@@ -5974,6 +5997,9 @@ function panelDeliverablesPayload(state = panelState, options = {}) {
     task: task || null,
     count: 0,
     totalBytes: 0,
+    manifestCount: 0,
+    deliverableCount: 0,
+    deliverableBytes: 0,
     truncated: false,
     testCount: 0,
     testTotalBytes: 0,
@@ -6029,6 +6055,13 @@ function panelDeliverablesPayload(state = panelState, options = {}) {
   payload.files = deliverScan.files.map(file => panelDeliverableEntry(file, 'd', task))
   payload.count = payload.files.length
   payload.totalBytes = payload.files.reduce((sum, file) => sum + (Number(file.size) || 0), 0)
+  // C3: count= is the legacy "listed rows" total; the page counts the real
+  // deliverables separately so delivery.json never inflates the DWG/PDF count.
+  payload.manifestCount = payload.files.filter(file => file.manifest === true).length
+  payload.deliverableCount = payload.files.length - payload.manifestCount
+  payload.deliverableBytes = payload.files
+    .filter(file => file.manifest !== true)
+    .reduce((sum, file) => sum + (Number(file.size) || 0), 0)
   payload.truncated = deliverScan.truncated
   const testScan = listDeliverableFiles(roots.testDir, {
     limit: testLimit,
@@ -6437,10 +6470,14 @@ async function panelPackageTaskResponse(body = {}) {
 //   which check is running while the POST is still open, and the last finished
 //   checklist stays in memory for a page refresh.
 //
-// Thresholds are ADVISORY by design ("建议级", rules version 1): a `warn` never
-// blocks a delivery — it is a suggestion. Only an empty 交付/ is `fail`, and an
-// unusable AutoCAD / no open drawing is refused before the run starts. Tighten
-// the rules together with docs/limits.md, not by editing one branch here.
+// v0.47.0 C1 adds the fourth state. `unknown` means the check could not produce an
+// answer — the tool call failed, the run budget ran out, the plot-style catalog
+// could not be read, or not every xref could be resolved. `unknown` outranks every
+// other state: a checklist with one unanswered row is NOT delivery evidence and
+// must never be rounded to `warn` / "可以交付". Thresholds stay advisory: `warn` is
+// a suggestion, only an empty 交付/ is `fail`, and an unusable AutoCAD / no open
+// drawing is still refused before the run starts. Tighten the rules together with
+// docs/limits.md, not by editing one branch here.
 const PANEL_PREFLIGHT_RULES_VERSION = 1
 const PANEL_PREFLIGHT_DETAIL_MAX = 600
 const PANEL_PREFLIGHT_HINT_MAX = 4
@@ -6505,6 +6542,16 @@ function preflightClip(text, max) {
 }
 
 /**
+ * v0.47.0 C1 one-version rollback: `DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy` folds
+ * `unknown` back to `warn` (the verdict returns to the three states). It exists so
+ * a user hit by the default change can recover without downgrading; remove it in
+ * v0.48.0 together with the guide/limits paragraphs that describe it.
+ */
+function preflightUnknownLegacy() {
+  return String(process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN ?? '').trim().toLowerCase() === 'legacy'
+}
+
+/**
  * One checklist row. `fix.prompt` is a ready-to-paste conversation prompt (the
  * panel has no AI dialog by design), `hints` are short actionable notes.
  * @returns {{id:string,label:string,status:string,detail:string,hints:string[],fix:object|null,tool:string|null,ms:number|null}}
@@ -6514,10 +6561,12 @@ function preflightItem(id, label, status, detail, options = {}) {
     ? options.hints.map(item => String(item ?? '').trim()).filter(Boolean).slice(0, PANEL_PREFLIGHT_HINT_MAX)
     : []
   const prompt = options.fix && typeof options.fix.prompt === 'string' ? options.fix.prompt.trim() : ''
+  // An illegal value is "we do not know", never an advisory pass (C1).
+  const normalized = ['ok', 'warn', 'fail', 'unknown'].includes(status) ? status : 'unknown'
   return {
     id,
     label,
-    status: ['ok', 'warn', 'fail'].includes(status) ? status : 'warn',
+    status: preflightUnknownLegacy() && normalized === 'unknown' ? 'warn' : normalized,
     detail: preflightClip(detail, PANEL_PREFLIGHT_DETAIL_MAX),
     hints,
     fix: prompt
@@ -6531,20 +6580,28 @@ function preflightItem(id, label, status, detail, options = {}) {
   }
 }
 
-/** Aggregate verdict of one checklist (the page renders the same three words). */
+/**
+ * Aggregate verdict of one checklist. Priority: unknown > blocked > review > ready.
+ * `unknown` means at least one check could not answer, so the checklist cannot be
+ * used as delivery evidence; it must not be rounded to `review`/`ready`.
+ * @returns {{total:number,ok:number,warn:number,fail:number,unknown:number,verdict:string}}
+ */
 function preflightVerdict(items) {
   const list = Array.isArray(items) ? items : []
-  const counts = { total: list.length, ok: 0, warn: 0, fail: 0 }
+  const counts = { total: list.length, ok: 0, warn: 0, fail: 0, unknown: 0 }
+  const legacy = preflightUnknownLegacy()
   for (const item of list) {
-    if (item?.status === 'ok') counts.ok += 1
-    else if (item?.status === 'fail') counts.fail += 1
-    else counts.warn += 1
+    const status = item?.status
+    const normalized = status === 'ok' || status === 'warn' || status === 'fail' || status === 'unknown'
+      ? status
+      : 'unknown'
+    counts[legacy && normalized === 'unknown' ? 'warn' : normalized] += 1
   }
   return {
     ...counts,
-    // blocked = do not deliver yet; review = can deliver with suggestions;
-    // ready = every check passed.
-    verdict: counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready',
+    // unknown = did not finish checking; blocked = do not deliver yet;
+    // review = can deliver with suggestions; ready = every check passed.
+    verdict: counts.unknown > 0 ? 'unknown' : counts.fail > 0 ? 'blocked' : counts.warn > 0 ? 'review' : 'ready',
   }
 }
 
@@ -6585,13 +6642,13 @@ function preflightScrubPaths(text) {
 }
 
 /**
- * A check whose tool call threw. It is a `warn` on purpose: a failed check means
- * "unknown", not "broken drawing", and the advisory thresholds must not turn a
- * timeout into a blocked delivery. The detail says what to re-run.
+ * A check whose tool call threw. It is `unknown` on purpose (v0.47.0 C1): a failed
+ * check means "could not check", not "broken drawing" — but it must not turn a
+ * timeout into a clean/ready checklist either. The detail says what to re-run.
  */
 function preflightUnknownItem(id, label, tool, error, ms) {
   const reason = preflightScrubPaths(String(error?.message ?? error ?? '').replace(/^\[[A-Z_]+\]\s*/, ''))
-  return preflightItem(id, label, 'warn', `无法检查：${reason || '未知错误'}。可以单独运行 ${tool ?? '对应工具'} 复核。`, {
+  return preflightItem(id, label, 'unknown', `无法检查：${reason || '未知错误'}。可以单独运行 ${tool ?? '对应工具'} 复核。`, {
     tool,
     ms,
     hints: ['可能是 AutoCAD 忙、图纸正在被编辑或该检查超时；保存图纸后重试。'],
@@ -6772,14 +6829,27 @@ function preflightPlotItem(value, catalog, activeLayout, ms) {
     if (!styleName) problems.push('没有指定打印样式表（CTB/STB），打印可能不是统一线宽/黑白')
     else if (known.size > 0 && !known.has(styleName.toLowerCase())) problems.push(`打印样式「${styleName}」在本机打印样式目录里找不到`)
   }
-  // If the CTB/STB inventory could not be read, the style name was NOT verified —
-  // say so instead of letting a bare "样式 x" look checked (review nit).
-  const catalogNote = known.size === 0 && styleName ? '（本机样式目录未读取，未核对样式文件）' : ''
+  // If the CTB/STB inventory could not be read (call failed, worker reported an
+  // incomplete directory scan, or no style files were enumerated at all), a
+  // non-empty style name was NOT verified — that is "could not check" (unknown),
+  // not an ok/warn pass. Older workers have no `incomplete` field; the empty-list
+  // check still covers them. Never let a bare "样式 x" look checked.
+  const catalogMissing = catalog === null || typeof catalog !== 'object'
+  const catalogIncomplete = !catalogMissing && (catalog.incomplete === true || catalog.styles?.incomplete === true)
+  const catalogUnavailable = Boolean(styleName) && (catalogMissing || catalogIncomplete || known.size === 0)
+  const catalogNote = catalogUnavailable ? '（本机样式目录未读到可用清单或不完整，未核对样式文件）' : ''
+  const status = catalogUnavailable ? 'unknown' : problems.length === 0 ? 'ok' : 'warn'
   if (problems.length === 0) {
-    return preflightItem('plot', '图幅/打印样式', 'ok',
-      `${paper || media || '未命名尺寸'}${styleName ? ` · 样式 ${styleName}` : ''} · ${layouts.length} 个布局${catalogNote}`, { tool: 'cad_plot_style', ms })
+    return preflightItem('plot', '图幅/打印样式', status,
+      `${paper || media || '未命名尺寸'}${styleName ? ` · 样式 ${styleName}` : ''} · ${layouts.length} 个布局${catalogNote}`, status === 'unknown'
+        ? {
+          tool: 'cad_plot_style',
+          ms,
+          hints: ['本机打印样式目录未读到可用清单（或读取不完整）；单独运行 cad_plot_style {action:"list"} 复核样式文件是否存在。'],
+        }
+        : { tool: 'cad_plot_style', ms })
   }
-  return preflightItem('plot', '图幅/打印样式', 'warn',
+  return preflightItem('plot', '图幅/打印样式', status,
     `${active?.name ? `布局 ${active.name}：` : ''}${problems.join('；')}${catalogNote}`, {
       tool: 'cad_plot_style',
       ms,
@@ -6791,7 +6861,12 @@ function preflightPlotItem(value, catalog, activeLayout, ms) {
     })
 }
 
-/** 5. External references (cad_xref {action:"list"}). */
+/**
+ * 5. External references (cad_xref {action:"list"}). Only `ok` when every reference
+ * resolved: a missing file, an empty path or a network/UNC path that was not probed
+ * means the integrity of the referenced content could not be confirmed, which is
+ * `unknown` (C1), not an advisory pass.
+ */
 function preflightXrefItem(value, ms) {
   const xrefs = Array.isArray(value?.xrefs) ? value.xrefs : []
   const count = Number.isFinite(Number(value?.count)) ? Number(value.count) : xrefs.length
@@ -6841,7 +6916,7 @@ function preflightXrefItem(value, ms) {
     return preflightItem('xref', '外部参照', 'ok',
       `${count || xrefs.length} 个外部参照全部找到${viaSupport > 0 ? `（${viaSupport} 个通过支持路径解析）` : ''}`, { tool: 'cad_xref', ms })
   }
-  return preflightItem('xref', '外部参照', 'warn', problems.join('；'), {
+  return preflightItem('xref', '外部参照', 'unknown', problems.join('；'), {
     tool: 'cad_xref',
     ms,
     hints: fixable
@@ -6855,9 +6930,25 @@ function preflightXrefItem(value, ms) {
 
 /** 6. Deliverables exist (host-side). An empty 交付/ is the only `fail`. */
 function preflightDeliverablesItem(scan, ms) {
-  const files = Array.isArray(scan?.files) ? scan.files : []
+  const allFiles = Array.isArray(scan?.files) ? scan.files : []
+  // C3: 交付/delivery.json is a manifest, not a deliverable. It must neither
+  // satisfy "the folder has products" by itself nor inflate the file/kind counts.
+  const files = allFiles.filter(file => !isPanelDeliveryManifest(file?.rel ?? file?.name))
+  const manifestCount = allFiles.length - files.length
+  const unreadable = Number(scan?.unreadable) || 0
+  if (unreadable > 0) {
+    return preflightItem('deliverables', '交付产物', 'unknown',
+      `交付/ 里有 ${unreadable} 个条目无法读取，无法确认全部产物（只核对到 ${files.length} 个可读条目）。`, {
+      tool: null,
+      ms,
+      hints: ['检查交付目录的读取权限，或在资源管理器里打开 交付/ 确认缺失的条目。'],
+    })
+  }
   if (files.length === 0) {
-    return preflightItem('deliverables', '交付产物', 'fail', '交付/ 里还没有产物（PDF / DWG / 清单 / ZIP）。', {
+    return preflightItem('deliverables', '交付产物', 'fail',
+      manifestCount > 0
+        ? '交付/ 里只有交付清单 delivery.json，没有 PDF / DWG / 其它交付产物。'
+        : '交付/ 里还没有产物（PDF / DWG / 清单 / ZIP）。', {
       tool: null,
       ms,
       hints: ['点上方「打包交付」一键生成交付包，或用 cad_package 指定图纸。', 'cad_file {action:"export_pdf"}、cad_bom {action:"extract"} 的输出也会落在 交付/。'],
@@ -6881,8 +6972,9 @@ function preflightDeliverablesItem(scan, ms) {
     .join(' · ')
   // A bounded scan must not present its cap as the folder total.
   const truncatedNote = scan?.truncated === true ? `（交付文件较多，只统计前 ${files.length} 个）` : ''
+  const manifestNote = manifestCount > 0 ? `；另有 ${manifestCount} 个交付清单未计入` : ''
   return preflightItem('deliverables', '交付产物', 'ok',
-    `${files.length} 个文件 · ${panelPreflightBytes(bytes)}${kindText ? `（${kindText}）` : ''}${truncatedNote}`, { tool: null, ms })
+    `${files.length} 个文件 · ${panelPreflightBytes(bytes)}${kindText ? `（${kindText}）` : ''}${truncatedNote}${manifestNote}`, { tool: null, ms })
 }
 
 /** 7. A version snapshot exists (host-side). */
@@ -6905,6 +6997,11 @@ function preflightSnapshotItem(records, ms) {
 /** 8. A BOM/table file exists in 交付/ (host-side). */
 function preflightBomItem(scan, ms) {
   const files = Array.isArray(scan?.files) ? scan.files : []
+  const unreadable = Number(scan?.unreadable) || 0
+  if (unreadable > 0) {
+    return preflightItem('bom', '明细表', 'unknown',
+      `交付/ 里有 ${unreadable} 个条目无法读取，无法确认是否已导出明细表。`, { tool: null, ms })
+  }
   if (files.length === 0) {
     return preflightItem('bom', '明细表', 'warn', '交付/ 里还没有明细表（CSV / XLSX）。', {
       tool: null,
@@ -6935,9 +7032,9 @@ async function panelPreflightStatus(exec) {
   return callCadSilent('status', {}, exec, PANEL_PREFLIGHT_STATUS_TIMEOUT_MS)
 }
 
-/** A check skipped because the whole run ran out of its time budget. */
+/** A check skipped because the whole run ran out of its time budget (unknown, C1). */
 function preflightSkippedItem(id, label) {
-  return preflightItem(id, label, 'warn',
+  return preflightItem(id, label, 'unknown',
     `已跳过：体检总时长超过 ${Math.round(PANEL_PREFLIGHT_BUDGET_MS / 1000)} 秒（AutoCAD 可能正忙或图纸过大），稍后重试。`, { ms: 0 })
 }
 
@@ -7206,6 +7303,10 @@ async function panelPreflightResponse(body = {}) {
       payload: {
         ok: false,
         code: error?.code ?? 'PREFLIGHT_FAILED',
+        // A refused/failed run judged nothing: the page must not render it as a
+        // pass (C1). `ok:false` stays the transport truth; `verdict` carries the
+        // four-state reading for tests and future clients.
+        verdict: 'unknown',
         error: refused ? String(error?.message ?? error) : `交付体检失败：${error?.message ?? error}`,
       },
     }
@@ -7659,13 +7760,15 @@ function panelDeliverableFileResponse(url, fileId) {
   // can show the 404 inline on the row instead of navigating the page to it
   // (a download link cannot report a missing file).
   if (url.searchParams.get('probe') === '1') {
+    const manifest = resolved.scope === 'd' && isPanelDeliveryManifest(String(fileId ?? '').replace(/^[dt]:/, ''))
     const payload = {
       ok: true,
       name: resolved.name,
       size: resolved.stat.size,
       mtime: new Date(resolved.stat.mtimeMs).toISOString(),
-      kind: panelDeliverableKind(resolved.name),
-      preview: panelDeliverablePreview(resolved.name),
+      kind: manifest ? 'manifest' : panelDeliverableKind(resolved.name),
+      manifest,
+      preview: manifest ? null : panelDeliverablePreview(resolved.name),
       scope: resolved.scope,
       task: resolved.task,
       // Lets the page detect "another session switched the workspace" for reads
@@ -8886,6 +8989,11 @@ function validateToolArgs(name, args) {
       break
     case 'cad_query':
       validateCadQueryArgs(args)
+      break
+    case 'cad_finalize':
+      // v0.47.0 C2: profile/require/save are validated host-side before any
+      // worker starts (a bad `require` must never open a drawing or scan files).
+      parseFinalizeArgs(args)
       break
     case 'cad_edit':
       validateCadEditArgs(args)
@@ -12208,28 +12316,6 @@ async function runPackage(args, exec) {
 
   let zip = null
   const hasProducts = Boolean(pdf?.path && existsSync(pdf.path)) || dwgs.length > 0
-  if (wantZip && hasProducts) {
-    const files = []
-    const walk = (current) => {
-      for (const entry of readdirSync(current, { withFileTypes: true })) {
-        const full = path.join(current, entry.name)
-        if (entry.isDirectory()) walk(full)
-        else if (entry.isFile() && !entry.name.toLowerCase().endsWith('.bak')) files.push(full)
-      }
-    }
-    walk(packageDir)
-    const zipPath = path.join(path.dirname(packageDir), `${safeName}.zip`)
-    // Pass paths, not buffers: createZip reads and deflates one file at a time
-    // instead of loading the whole deliverable into memory at once.
-    createZip(files.map(file => ({
-      name: path.relative(packageDir, file).split(path.sep).join('/'),
-      path: file,
-    })), zipPath)
-    let zipBytes = null
-    try { zipBytes = statSync(zipPath).size } catch { zipBytes = null }
-    zip = { path: zipPath, bytes: zipBytes, files: files.length }
-  }
-
   if (!hasProducts) {
     const detail = failures.map(failure => `${failure.stage}: ${failure.error}`).join('；')
     // Do not leave a half-made 交付包-<time>/ folder (清单.txt + empty DWG-2013/)
@@ -12240,6 +12326,70 @@ async function runPackage(args, exec) {
   if (dwgs.length === 0) {
     failures.push({ stage: 'dwg', error: '没有生成任何 DWG 文件；PDF 已生成，结果只包含 PDF' })
   }
+  const counts = {
+    pdf: pdf?.path && existsSync(pdf.path) ? 1 : 0,
+    dwg: dwgs.length,
+    dxf: dxfs.length,
+  }
+  const zipPath = wantZip ? path.join(path.dirname(packageDir), `${safeName}.zip`) : null
+  // C3: write the task manifest BEFORE the ZIP so the archive can include it.
+  // The ZIP itself (and the manifest) are excluded from `files`: a file cannot
+  // contain its own hash. A manifest failure is a warning, never a reason to
+  // lose the package that was already produced.
+  const manifestTaskPaths = base.taskDir && base.deliverableDir
+    ? { taskDir: base.taskDir, deliverableDir: base.deliverableDir, task: base.task }
+    : null
+  let manifestOutcome = null
+  if (manifestTaskPaths) {
+    if (!deliveryJsonEnabled()) {
+      manifestOutcome = { skipped: true, reason: 'DSH_AUTO_CAD_DELIVERY_JSON=0' }
+    } else {
+      try {
+        manifestOutcome = await writeDeliveryManifest({
+          taskPaths: manifestTaskPaths,
+          checks: [deliveryPackageCheck(counts, failures)],
+          excludeAbsPaths: zipPath ? [zipPath] : [],
+          notChecked: zipPath
+            ? [{
+              id: 'package.zip',
+              reason: 'ZIP 在清单写入后生成并包含 delivery.json，无法在 ZIP 内的清单里记录 ZIP 自身指纹；ZIP 未列入 files。',
+            }]
+            : [],
+        })
+      } catch (error) {
+        manifestOutcome = { ok: false, error: String(error?.message ?? error) }
+      }
+    }
+  }
+  if (wantZip && hasProducts) {
+    const files = []
+    const walk = (current) => {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const full = path.join(current, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile() && !entry.name.toLowerCase().endsWith('.bak')) files.push(full)
+      }
+    }
+    walk(packageDir)
+    const entries = files.map(file => ({
+      name: path.relative(packageDir, file).split(path.sep).join('/'),
+      path: file,
+    }))
+    if (manifestOutcome?.ok === true && manifestTaskPaths) {
+      entries.push({
+        name: DELIVERY_JSON_NAME,
+        path: path.join(manifestTaskPaths.deliverableDir, DELIVERY_JSON_NAME),
+      })
+    }
+    // Pass paths, not buffers: createZip reads and deflates one file at a time
+    // instead of loading the whole deliverable into memory at once.
+    createZip(entries, zipPath)
+    let zipBytes = null
+    try { zipBytes = statSync(zipPath).size } catch { zipBytes = null }
+    zip = { path: zipPath, bytes: zipBytes, files: entries.length }
+  }
+  const manifest = deliveryManifestSummary(manifestOutcome)
+  const manifestError = String(manifest?.error ?? manifestOutcome?.error ?? '未知错误')
   return {
     ok: true,
     name: safeName,
@@ -12251,11 +12401,11 @@ async function runPackage(args, exec) {
     zip,
     failures,
     nameMap: paths.map((source, index) => ({ source, stem: stems[index] })),
-    counts: {
-      pdf: pdf?.path && existsSync(pdf.path) ? 1 : 0,
-      dwg: dwgs.length,
-      dxf: dxfs.length,
-    },
+    counts,
+    ...(manifest ? { deliveryManifest: manifest } : {}),
+    ...(manifestOutcome?.ok === false
+      ? { warnings: [`写入 交付/delivery.json 失败：${manifestError}；交付文件不受影响。`] }
+      : {}),
     elapsedMs: Date.now() - started,
   }
 }
@@ -13951,6 +14101,1310 @@ function describeRecoveryVerdict(value = {}) {
   }
 }
 
+// ------------------------------------------------------------ cad_finalize
+// v0.47.0 C2: the delivery hard gate. Unlike the panel's 交付体检 (a checklist
+// with advisory rows), the gate has exactly two outcomes: the only success shape
+// is `ok:true + verdict:"pass"`, everything else throws `[DELIVERY_BLOCKED]` with
+// the per-check reasons. There is deliberately no `ok:false` third state, so a
+// caller cannot round "do not deliver" to a soft warning.
+//
+// Frozen contract (v0.47.0, 判决定稿 §5.3):
+// - `save` defaults to false: evidence only, the drawing is not written. A
+//   drawing with unsaved edits therefore blocks — the DWG on disk would not be
+//   the version that was checked. `save:true` runs `cad_file save` first (which
+//   keeps the B3 backup policy) and then takes the evidence.
+// - `require` accepts only `drawing` / `pdf`. Duplicates or unknown values are
+//   `[INVALID_ARGUMENT]` (never silently dropped); an absent artifact is
+//   `[DELIVERY_BLOCKED]` with `missing:[...]` in the reasons.
+// - `profile` accepts only `delivery`; other values are `[INVALID_ARGUMENT]`.
+// - verdict levels: "could not check" (AutoCAD unavailable, a tool call failed,
+//   a file could not be opened, the folder scan was truncated) is `unknown`;
+//   "checked and it is wrong" (no dimensions, missing font files, no title,
+//   corrupt DWG/PDF, empty 交付/) is `fail`. `unknown` outranks `fail` (same
+//   priority as the C1 preflight), so a checklist with one unanswered row can
+//   never pass because everything else happened to look fine.
+// - `warn` rows (GB layers/styles, line-weight variety, an unrecognised 比例
+//   field) stay advisory and do not block: the verdict is `pass` when no row is
+//   `fail` or `unknown`.
+const FINALIZE_PROFILE = 'delivery'
+const FINALIZE_PROFILES = new Set([FINALIZE_PROFILE])
+const FINALIZE_REQUIRE_VALUES = new Set(['drawing', 'pdf'])
+const FINALIZE_REQUIRE_LABELS = { drawing: 'DWG（drawing）', pdf: 'PDF（pdf）' }
+const FINALIZE_STATUS_VALUES = new Set(['ok', 'warn', 'fail', 'unknown'])
+const FINALIZE_CHECK_LABELS = {
+  'drawing.file': '当前图纸',
+  'drawing.sheets': '布局/图幅',
+  'drawing.units': '图形单位',
+  'drawing.dimensions': '标注',
+  'drawing.titleblock': '标题栏',
+  'drawing.fonts': '字体',
+  'drawing.layers': 'GB 图层/样式',
+  'drawing.lineweights': '线宽',
+  'drawing.xref': '外部参照',
+  'drawing.scale': '比例',
+  'deliverables': '交付产物',
+  'deliverables.drawing': '交付 DWG',
+  'deliverables.pdf': '交付 PDF',
+}
+// Scan/limit budget: the same 200/4 the panel deliverable tree uses, so the gate
+// and the file tree agree on what "the delivery" is.
+const FINALIZE_SCAN_LIMIT = PANEL_DELIVERABLE_LIMIT
+const FINALIZE_SCAN_MAX_DEPTH = PANEL_DELIVERABLE_MAX_DEPTH
+const FINALIZE_EVIDENCE_LIMIT = PANEL_DELIVERABLE_LIMIT
+const FINALIZE_TEXT_LIMIT = 1000
+const FINALIZE_VARIABLE_NAMES = ['ACADVER', 'INSUNITS', 'MEASUREMENT', 'DIMSCALE', 'LTSCALE']
+const FINALIZE_DETAIL_MAX = 400
+const FINALIZE_BLOCKED_REASON_MAX = 6
+const FINALIZE_BLOCKED_DETAIL_MAX = 160
+// Ratio token: `1:1` / `1：2` / `2 : 1`. Both sides must be > 0 (a "0:0" string
+// in a title block is not a scale).
+const FINALIZE_RATIO_PATTERN = /(?:^|[^\d.])(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)(?![\d.])/
+const FINALIZE_SCALE_LABEL_PATTERN = /比例|scale/i
+
+/** One gate row. Illegal statuses are "could not check", never a soft pass. */
+function finalizeCheck(id, status, detail) {
+  const normalized = FINALIZE_STATUS_VALUES.has(status) ? status : 'unknown'
+  return {
+    id,
+    label: FINALIZE_CHECK_LABELS[id] ?? id,
+    status: normalized,
+    detail: preflightClip(String(detail ?? ''), FINALIZE_DETAIL_MAX),
+  }
+}
+
+/** Worker error text for a gate row: keep the stable `[CODE]`, redact paths. */
+function finalizeErrorText(error) {
+  const classified = classifyCadError(error)
+  return preflightScrubPaths(String(classified?.message ?? classified ?? '未知错误')).trim() || '未知错误'
+}
+
+/**
+ * v0.47.0 C2 argument contract. Returns the normalized options; every illegal
+ * shape throws INVALID_ARGUMENT (the gate never guesses or drops a value).
+ * @returns {{profile:string,require:string[],save:boolean,drawing:string}}
+ */
+function parseFinalizeArgs(args) {
+  const value = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
+  if (value.drawing !== undefined && typeof value.drawing !== 'string') {
+    throw invalidArgument(`cad_finalize drawing 必须是已打开图纸名/路径（字符串，收到 ${describeValue(value.drawing)}）。`)
+  }
+  let profile = FINALIZE_PROFILE
+  if (value.profile !== undefined) {
+    if (typeof value.profile !== 'string' || !value.profile.trim()) {
+      throw invalidArgument(`cad_finalize profile 必须是非空字符串；本版只支持 ${FINALIZE_PROFILE}（收到 ${describeValue(value.profile)}）。`)
+    }
+    const wanted = value.profile.trim().toLowerCase()
+    if (!FINALIZE_PROFILES.has(wanted)) {
+      throw invalidArgument(`cad_finalize profile 只支持 ${FINALIZE_PROFILE}（收到「${value.profile}」）；其它判决口径不会静默按 delivery 处理。`)
+    }
+    profile = wanted
+  }
+  const require = []
+  if (value.require !== undefined) {
+    if (!Array.isArray(value.require)) {
+      throw invalidArgument(`cad_finalize require 必须是字符串数组（drawing / pdf，收到 ${describeValue(value.require)}）。`)
+    }
+    if (value.require.length === 0) {
+      throw invalidArgument('cad_finalize require 不能是空数组；不要求任何交付物时请省略该参数。')
+    }
+    const seen = new Set()
+    for (const item of value.require) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw invalidArgument(`cad_finalize require 的每一项都必须是非空字符串（收到 ${describeValue(item)}）。`)
+      }
+      const wanted = item.trim().toLowerCase()
+      if (!FINALIZE_REQUIRE_VALUES.has(wanted)) {
+        throw invalidArgument(`cad_finalize require 只支持 drawing / pdf（收到「${item}」）；本版不会忽略未知项。`)
+      }
+      if (seen.has(wanted)) {
+        throw invalidArgument(`cad_finalize require 里「${wanted}」重复了；同一项只需写一次。`)
+      }
+      seen.add(wanted)
+      require.push(wanted)
+    }
+  }
+  if (value.save !== undefined && typeof value.save !== 'boolean') {
+    throw invalidArgument(`cad_finalize save 必须是布尔值（收到 ${describeValue(value.save)}）。`)
+  }
+  return {
+    profile,
+    require,
+    save: value.save === true,
+    drawing: typeof value.drawing === 'string' && value.drawing.trim() ? value.drawing.trim() : '',
+  }
+}
+
+/**
+ * Current task folders resolved WITHOUT creating anything: the gate is read-only
+ * by default and must not leave an empty task folder behind just to say
+ * "交付/ is empty".
+ */
+function finalizeTaskPaths(workspaceDir, exec) {
+  const root = path.join(workspaceDir, outputRootName())
+  const forced = typeof exec?.forceTask === 'string' ? exec.forceTask.trim() : ''
+  let taskName = forced
+  if (!taskName) {
+    const state = readWorkspaceState(root)
+    taskName = typeof state?.current === 'string' ? state.current : ''
+  }
+  if (!taskName) {
+    return { workspace: workspaceDir, root, task: '', taskDir: null, deliverableDir: null, testDir: null, exists: false }
+  }
+  const paths = workspacePaths(workspaceDir, taskName)
+  return {
+    workspace: workspaceDir,
+    root,
+    task: paths.task,
+    taskDir: paths.taskDir,
+    deliverableDir: paths.deliverableDir,
+    testDir: paths.testDir,
+    exists: existsSync(paths.taskDir),
+  }
+}
+
+/**
+ * Test seam for the silent worker probes (`status` / `fingerprint` / `layouts` /
+ * `query`). The offline suite stubs it so no PowerShell worker is spawned; it is
+ * only ever set by tests (`setFinalizeProbeForTest`).
+ */
+let finalizeProbeOverride = null
+
+function setFinalizeProbeForTest(value) {
+  finalizeProbeOverride = typeof value === 'function' ? value : null
+}
+
+async function finalizeProbe(op, payload, exec) {
+  if (typeof finalizeProbeOverride === 'function') return finalizeProbeOverride(op, payload, exec)
+  // Same limits the watchdog table uses for these ops; `status` is read silently
+  // (callCadSilent) so a read-only gate never triggers the GB template installer.
+  return callCadSilent(op, payload, exec, op === 'status' ? 50000 : 60000)
+}
+
+/** Child exec for the nested read-only tool calls (no timeline, no rollback). */
+function finalizeChildExec(exec) {
+  return {
+    ...(exec && typeof exec === 'object' ? exec : {}),
+    suppressPanelRecord: true,
+    readOnlyProbe: true,
+  }
+}
+
+/** Run one nested public tool; a missing tool is a check failure, not a crash. */
+async function runFinalizeTool(name, args, exec) {
+  const tool = findTool(name)
+  if (!tool || typeof tool.execute !== 'function') {
+    const error = new Error(`工具 ${name} 不存在或不可调用`)
+    error.code = 'TOOL_UNAVAILABLE'
+    throw error
+  }
+  return runTool(tool, args, exec)
+}
+
+/** `save:true`: one real `cad_file save`, which keeps the B3 backup policy. */
+async function finalizeSaveDrawing(options, exec) {
+  const tool = findTool('cad_file')
+  if (!tool) return { attempted: true, ok: false, error: '工具 cad_file 不存在或不可调用' }
+  try {
+    const value = await runTool(tool, { action: 'save', ...(options.drawing ? { drawing: options.drawing } : {}) }, exec)
+    return {
+      attempted: true,
+      ok: true,
+      backup: typeof value?.backup === 'string' && value.backup ? value.backup : null,
+    }
+  } catch (error) {
+    return { attempted: true, ok: false, error: finalizeErrorText(error) }
+  }
+}
+
+/** Streaming sha256: never loads a whole DWG/PDF into memory. */
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(filePath)
+    stream.on('error', error => reject(error))
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
+// ------------------------------------------------ C3 delivery.json manifest
+// v0.47.0 C3: cad_package and cad_file export_pdf write a task-level manifest at
+// 交付/delivery.json (schema 1). `files` is the snapshot of the current 交付/
+// tree, excluding the manifest itself and (during cad_package) the ZIP that is
+// about to embed this same manifest. Fingerprints reuse the streaming sha256File
+// above; the verdict follows C2's priority: unknown > blocked > pass.
+const DELIVERY_JSON_SCHEMA = 1
+const DELIVERY_JSON_NAME = 'delivery.json'
+const DELIVERY_JSON_RELATIVE = '交付/delivery.json'
+const DELIVERY_MANIFEST_FILE_LIMIT = PANEL_DELIVERABLE_LIMIT
+const DELIVERY_MANIFEST_MAX_DEPTH = PANEL_DELIVERABLE_MAX_DEPTH
+const DELIVERY_CHECK_STATUS = new Set(['ok', 'warn', 'fail', 'unknown'])
+const DELIVERY_DETAIL_MAX = 400
+
+/** One-version rollback: DSH_AUTO_CAD_DELIVERY_JSON=0 disables only the manifest. */
+function deliveryJsonEnabled() {
+  return String(process.env.DSH_AUTO_CAD_DELIVERY_JSON ?? '').trim() !== '0'
+}
+
+/** Lowercase extension without the dot, or "other" for an extension-less file. */
+function deliveryFileKind(filePath) {
+  const ext = path.extname(String(filePath ?? '')).replace(/^\./, '').toLowerCase()
+  return ext || 'other'
+}
+
+/** Only the root 交付/delivery.json is the manifest; nested package files are normal deliverables. */
+function isPanelDeliveryManifest(relativePath) {
+  return String(relativePath ?? '').replace(/\\/g, '/').toLowerCase() === DELIVERY_JSON_NAME
+}
+
+/** One manifest check row: same four states as the preflight/finalize rows. */
+function deliveryCheck(id, status, detail) {
+  const normalized = DELIVERY_CHECK_STATUS.has(status) ? status : 'unknown'
+  return {
+    id: String(id),
+    status: normalized,
+    detail: preflightClip(preflightScrubPaths(String(detail ?? '')), DELIVERY_DETAIL_MAX),
+  }
+}
+
+/** unknown > blocked > pass, matching cad_finalize (warn is advisory). */
+function deliveryVerdictFromChecks(checks) {
+  const list = Array.isArray(checks) ? checks : []
+  if (list.some(check => check?.status === 'unknown')) return 'unknown'
+  if (list.some(check => check?.status === 'fail')) return 'blocked'
+  return 'pass'
+}
+
+/**
+ * Scan the task's 交付/ tree and fingerprint every regular deliverable. This
+ * intentionally uses the same bounded BFS as the panel/finalize evidence; an
+ * unreadable file or a truncated scan is recorded in not_checked and turns the
+ * verdict into `unknown` — it is never silently treated as verified.
+ */
+async function collectDeliveryManifestFiles(taskPaths, options = {}) {
+  const deliverableDir = taskPaths?.deliverableDir
+  if (typeof deliverableDir !== 'string' || !deliverableDir) throw new Error('无法定位当前任务的交付目录')
+  const excluded = new Set()
+  for (const item of Array.isArray(options.excludeAbsPaths) ? options.excludeAbsPaths : []) {
+    if (typeof item === 'string' && item.trim()) excluded.add(path.resolve(item).toLowerCase())
+  }
+  const scan = listDeliverableFiles(deliverableDir, {
+    limit: DELIVERY_MANIFEST_FILE_LIMIT,
+    maxDepth: DELIVERY_MANIFEST_MAX_DEPTH,
+  })
+  const files = []
+  const notChecked = []
+  let unreadable = 0
+  const scanUnreadable = Number(scan?.unreadable) || 0
+  const scanUnreadablePaths = Array.isArray(scan?.unreadablePaths) ? scan.unreadablePaths : []
+  for (const file of scan.files) {
+    const relFromDeliver = String(file?.rel ?? file?.name ?? '').replace(/\\/g, '/')
+    if (isPanelDeliveryManifest(relFromDeliver)) continue
+    if (excluded.has(path.resolve(file.absolutePath).toLowerCase())) continue
+    const relative = `交付/${relFromDeliver}`
+    try {
+      const sha256 = await sha256File(file.absolutePath)
+      let bytes = Number(file.size)
+      if (!Number.isFinite(bytes) || bytes < 0) bytes = statSync(file.absolutePath).size
+      files.push({ path: relative, bytes, sha256, kind: deliveryFileKind(relative) })
+    } catch (error) {
+      unreadable += 1
+      notChecked.push({
+        id: 'files.sha256',
+        reason: `无法读取「${relative}」计算指纹：${finalizeErrorText(error)}`,
+      })
+    }
+  }
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  if (scan.truncated === true) {
+    notChecked.push({
+      id: 'files.scan',
+      reason: `交付文件超过扫描上限（已记录 ${files.length} 个），其余文件未记录指纹`,
+    })
+  }
+  if (scanUnreadable > 0) {
+    const sample = scanUnreadablePaths.slice(0, 3).map(item => (item === '.' ? '交付/' : `交付/${item}`)).join('、')
+    notChecked.push({
+      id: 'files.scan',
+      reason: `交付目录有 ${scanUnreadable} 个条目无法读取${sample ? `（${sample}）` : ''}，无法确认全部文件。`,
+    })
+  }
+  return { files, notChecked, unreadable, scanUnreadable, truncated: scan.truncated === true }
+}
+
+function deliveryFingerprintCheck(result) {
+  const files = Array.isArray(result?.files) ? result.files : []
+  const unreadable = Number(result?.unreadable) || 0
+  const scanUnreadable = Number(result?.scanUnreadable) || 0
+  if (unreadable > 0) {
+    return deliveryCheck('files.fingerprint', 'unknown', `有 ${unreadable} 个交付文件无法读取，指纹未完整记录（见 not_checked）。`)
+  }
+  if (scanUnreadable > 0) {
+    return deliveryCheck('files.fingerprint', 'unknown', `交付目录有 ${scanUnreadable} 个条目无法读取，指纹未完整记录（见 not_checked）。`)
+  }
+  if (result?.truncated === true) {
+    return deliveryCheck('files.fingerprint', 'unknown', '交付文件超过扫描上限，未全部记录指纹（见 not_checked）。')
+  }
+  if (files.length === 0) return deliveryCheck('files.fingerprint', 'fail', '交付/ 里没有可记录的交付物。')
+  return deliveryCheck('files.fingerprint', 'ok', `${files.length} 个文件已记录字节数与 SHA-256。`)
+}
+
+/** cad_package outcome: any non-warning failure blocks; plot warnings stay advisory. */
+function deliveryPackageCheck(counts, failures) {
+  const list = Array.isArray(failures) ? failures : []
+  const hard = list.filter(item => String(item?.stage ?? '') !== 'pdf-warning')
+  const warnings = list.filter(item => String(item?.stage ?? '') === 'pdf-warning')
+  const summary = `PDF ${Number(counts?.pdf) || 0} · DWG ${Number(counts?.dwg) || 0} · DXF ${Number(counts?.dxf) || 0}`
+  const describe = item => {
+    const stage = String(item?.stage ?? 'unknown')
+    const target = item?.target ? ` ${panelBaseName(String(item.target))}` : ''
+    return `${stage}${target}：${String(item?.error ?? '')}`
+  }
+  if ((Number(counts?.pdf) || 0) + (Number(counts?.dwg) || 0) <= 0) {
+    return deliveryCheck('package.outputs', 'fail', `交付包没有生成任何 PDF 或 DWG（${summary}）。`)
+  }
+  if (hard.length > 0) {
+    const more = hard.length > 3 ? `；另 ${hard.length - 3} 项` : ''
+    return deliveryCheck('package.outputs', 'fail',
+      `交付包有 ${hard.length} 项失败（${hard.slice(0, 3).map(describe).join('；')}${more}）；已落盘：${summary}。`)
+  }
+  if (warnings.length > 0) {
+    return deliveryCheck('package.outputs', 'warn',
+      `交付包已落盘（${summary}），有 ${warnings.length} 条警告：${warnings.slice(0, 2).map(describe).join('；')}。`)
+  }
+  return deliveryCheck('package.outputs', 'ok', `交付包已落盘：${summary}。`)
+}
+
+/** cad_file export_pdf outcome: a missing/empty/non-PDF file is fail; read failure is unknown. */
+function deliveryExportPdfCheck(absolutePath, relativePath, exportResult) {
+  const label = String(relativePath || '导出的 PDF')
+  let stat = null
+  try {
+    stat = statSync(absolutePath)
+  } catch (error) {
+    const status = error?.code === 'ENOENT' ? 'fail' : 'unknown'
+    return deliveryCheck('export.pdf', status, `导出结果没有落盘（${label}）：${finalizeErrorText(error)}`)
+  }
+  if (!stat.isFile()) return deliveryCheck('export.pdf', 'fail', `导出结果不是普通文件：${label}`)
+  if (stat.size <= 0) return deliveryCheck('export.pdf', 'fail', `导出的 PDF 是空文件：${label}`)
+  let head = ''
+  try {
+    head = readFinalizeHead(absolutePath, 5)
+  } catch (error) {
+    return deliveryCheck('export.pdf', 'unknown', `读不到导出的 PDF「${label}」：${finalizeErrorText(error)}`)
+  }
+  if (!head.startsWith('%PDF-')) {
+    return deliveryCheck('export.pdf', 'fail', `导出的文件不是 PDF（文件头不是 %PDF-）：${label}`)
+  }
+  const pages = Number(exportResult?.pages)
+  return deliveryCheck('export.pdf', 'ok',
+    `已落盘：${label}${Number.isFinite(pages) && pages > 0 ? `（${pages} 页）` : ''}，${stat.size} 字节。`)
+}
+
+/** Pure manifest assembly: stable field order and only the documented schema keys. */
+function buildDeliveryManifest(input = {}) {
+  const files = (Array.isArray(input.files) ? input.files : []).map(file => ({
+    path: String(file?.path ?? ''),
+    bytes: Number(file?.bytes),
+    sha256: String(file?.sha256 ?? ''),
+    kind: String(file?.kind ?? 'other'),
+  })).filter(file => file.path)
+  const checks = (Array.isArray(input.checks) ? input.checks : []).map(check =>
+    deliveryCheck(String(check?.id ?? 'check'), check?.status, check?.detail))
+  const notChecked = (Array.isArray(input.notChecked) ? input.notChecked : [])
+    .filter(item => item && typeof item.id === 'string')
+    .map(item => ({
+      id: String(item.id),
+      reason: preflightClip(preflightScrubPaths(String(item.reason ?? '')), DELIVERY_DETAIL_MAX),
+    }))
+  const when = input.generated instanceof Date ? input.generated : new Date(input.generated ?? Date.now())
+  if (Number.isNaN(when.getTime())) throw new Error('delivery.json generated 不是有效时间')
+  const process = input.process && typeof input.process === 'object' && !Array.isArray(input.process)
+    ? input.process
+    : null
+  return {
+    schema: DELIVERY_JSON_SCHEMA,
+    generated: when.toISOString(),
+    verdict: deliveryVerdictFromChecks(checks),
+    ...(process ? { process } : {}),
+    files,
+    checks,
+    not_checked: notChecked,
+  }
+}
+
+/**
+ * Atomic replace in the same folder: write a sibling temp file then rename it.
+ * A failed write/rename removes only the temp file; an existing delivery.json
+ * (and every other deliverable) stays untouched. Test hooks are optional.
+ */
+function writeDeliveryJsonAtomic(targetPath, manifest, hooks = {}) {
+  if (typeof targetPath !== 'string' || !targetPath) throw new Error('delivery.json 路径为空')
+  const dir = path.dirname(targetPath)
+  mkdirSync(dir, { recursive: true })
+  const nonce = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`
+  const temporary = path.join(dir, `.${path.basename(targetPath)}.${nonce}.tmp`)
+  const text = `${JSON.stringify(manifest, null, 2)}\n`
+  const write = typeof hooks.writeFileSync === 'function' ? hooks.writeFileSync : writeFileSync
+  const rename = typeof hooks.renameSync === 'function' ? hooks.renameSync : renameSync
+  try {
+    write(temporary, text, 'utf8')
+    rename(temporary, targetPath)
+  } catch (error) {
+    try { rmSync(temporary, { force: true }) } catch { /* best effort */ }
+    throw error
+  }
+  return { path: targetPath, bytes: Buffer.byteLength(text, 'utf8'), text }
+}
+
+/**
+ * Collect the task tree, judge the manifest-level checks and atomically write
+ * 交付/delivery.json. The caller supplies operation-specific checks (package
+ * outcomes or the export_pdf file check); the fingerprint check is always added.
+ */
+async function writeDeliveryManifest(input = {}) {
+  const taskPaths = input?.taskPaths
+  if (!taskPaths?.deliverableDir || !taskPaths?.taskDir) throw new Error('无法定位当前任务的交付目录')
+  const fingerprint = await collectDeliveryManifestFiles(taskPaths, {
+    excludeAbsPaths: input.excludeAbsPaths,
+  })
+  const checks = [
+    ...(Array.isArray(input.checks) ? input.checks : []),
+    deliveryFingerprintCheck(fingerprint),
+  ]
+  const notChecked = Array.isArray(fingerprint.notChecked) ? [...fingerprint.notChecked] : []
+  if (Array.isArray(input.notChecked)) notChecked.push(...input.notChecked)
+  if (!notChecked.some(item => item?.id === 'content.verdict')) {
+    notChecked.push({
+      id: 'content.verdict',
+      reason: 'delivery.json 只记录文件字节数与 SHA-256，不判定图纸/PDF 内容是否合格；内容判决请调用 cad_finalize。',
+    })
+  }
+  const generated = input.now instanceof Date ? input.now : new Date(input.now ?? Date.now())
+  const manifest = buildDeliveryManifest({
+    files: fingerprint.files,
+    checks,
+    notChecked,
+    generated,
+    ...(input.process !== undefined ? { process: input.process } : {}),
+  })
+  const target = path.join(taskPaths.deliverableDir, DELIVERY_JSON_NAME)
+  const written = writeDeliveryJsonAtomic(target, manifest, input.writeHooks)
+  return {
+    ok: true,
+    path: DELIVERY_JSON_RELATIVE,
+    generated: manifest.generated,
+    verdict: manifest.verdict,
+    files: manifest.files.length,
+    checks: manifest.checks.length,
+    not_checked: manifest.not_checked.length,
+    sha256: createHash('sha256').update(written.text, 'utf8').digest('hex'),
+    bytes: written.bytes,
+    manifest,
+  }
+}
+
+/** Compact tool-result receipt (never carries an absolute path or the whole tree). */
+function deliveryManifestSummary(outcome) {
+  if (!outcome) return null
+  if (outcome.skipped) {
+    return { skipped: true, path: DELIVERY_JSON_RELATIVE, reason: String(outcome.reason ?? 'DSH_AUTO_CAD_DELIVERY_JSON=0') }
+  }
+  if (outcome.ok === false) {
+    return {
+      ok: false,
+      path: DELIVERY_JSON_RELATIVE,
+      error: preflightClip(preflightScrubPaths(String(outcome.error ?? '未知错误')), DELIVERY_DETAIL_MAX),
+    }
+  }
+  return {
+    ok: true,
+    path: DELIVERY_JSON_RELATIVE,
+    verdict: outcome.verdict,
+    generated: outcome.generated,
+    files: outcome.files,
+    not_checked: outcome.not_checked,
+    sha256: outcome.sha256,
+    bytes: outcome.bytes,
+  }
+}
+
+/**
+ * After a successful cad_file export_pdf, attach the manifest receipt when the
+ * file is inside the current task's 交付/. Exports to 中间/ or an absolute path
+ * elsewhere are not task deliverables and leave delivery.json alone. A manifest
+ * write failure warns — the exported PDF itself must never be reported as lost.
+ */
+async function attachDeliveryManifestForExport(result, exec) {
+  try {
+    const absolutePath = path.resolve(String(result?.path ?? ''))
+    const taskPaths = finalizeTaskPaths(resolveWorkspaceDir(exec), exec)
+    if (!taskPaths.taskDir || !taskPaths.deliverableDir
+      || !pathInside(taskPaths.deliverableDir, absolutePath)
+      || !existsSync(absolutePath)) return result
+    if (!deliveryJsonEnabled()) {
+      return { ...result, deliveryManifest: deliveryManifestSummary({ skipped: true, reason: 'DSH_AUTO_CAD_DELIVERY_JSON=0' }) }
+    }
+    const relative = path.relative(taskPaths.taskDir, absolutePath).split(path.sep).join('/')
+    const outcome = await writeDeliveryManifest({
+      taskPaths,
+      checks: [deliveryExportPdfCheck(absolutePath, relative, result)],
+      excludeAbsPaths: [],
+    })
+    return { ...result, deliveryManifest: deliveryManifestSummary(outcome) }
+  } catch (error) {
+    const message = preflightClip(preflightScrubPaths(String(error?.message ?? error)), DELIVERY_DETAIL_MAX)
+    return {
+      ...result,
+      deliveryManifest: deliveryManifestSummary({ ok: false, error: message }),
+      warnings: [
+        ...(Array.isArray(result?.warnings) ? result.warnings : []),
+        `写入 交付/delivery.json 失败：${message}；交付文件不受影响。`,
+      ],
+    }
+  }
+}
+
+/** First `length` bytes of a file as latin1 (DWG/PDF magic checks). */
+function readFinalizeHead(filePath, length) {
+  const fd = openSync(filePath, 'r')
+  try {
+    const buffer = Buffer.allocUnsafe(length)
+    const read = readSync(fd, buffer, 0, length, 0)
+    return buffer.subarray(0, read).toString('latin1')
+  } finally {
+    try { closeSync(fd) } catch { /* best effort */ }
+  }
+}
+
+/**
+ * Gather every fact the gate judges (drawing reads + task folder scan + file
+ * fingerprints). Nested tool calls are the public read-only tools, so the offline
+ * suite can stub them exactly like the preflight tests do.
+ */
+async function collectFinalizeFacts(options, exec) {
+  const workspaceDir = resolveWorkspaceDir(exec)
+  const taskPaths = finalizeTaskPaths(workspaceDir, exec)
+  const childExec = finalizeChildExec(exec)
+  const facts = {
+    options,
+    taskPaths,
+    saveInfo: options.save ? await finalizeSaveDrawing(options, exec) : { attempted: false, ok: true },
+    status: null,
+    document: null,
+    documentError: null,
+    layouts: null,
+    layoutsError: null,
+    variables: null,
+    variablesError: null,
+    dimensionScans: [],
+    titleScan: null,
+    titleError: null,
+    fonts: null,
+    fontsError: null,
+    standard: null,
+    standardError: null,
+    layerList: null,
+    layerError: null,
+    xrefList: null,
+    xrefError: null,
+    textQueries: [],
+    deliverableScan: null,
+    deliverableError: null,
+    deliverableExists: false,
+    evidence: [],
+    notChecked: [],
+  }
+  const drawingArgs = options.drawing ? { drawing: options.drawing } : {}
+  // 1. Document identity + units. A named drawing is read through the routable
+  //    `fingerprint`/`query variables` ops (status is not routable); the active
+  //    drawing uses one silent status read (no GB template install).
+  if (options.drawing) {
+    try {
+      facts.document = await finalizeProbe('fingerprint', { ...drawingArgs }, exec)
+    } catch (error) {
+      facts.documentError = finalizeErrorText(error)
+    }
+    try {
+      const value = await finalizeProbe('query', { what: 'variables', names: FINALIZE_VARIABLE_NAMES, ...drawingArgs }, exec)
+      facts.variables = value?.variables && typeof value.variables === 'object' ? value.variables : null
+    } catch (error) {
+      facts.variablesError = finalizeErrorText(error)
+    }
+  } else {
+    try {
+      // A parked prompt / a busy document collection can make `status` report
+      // "connected but no drawing" for a moment (the same condition the worker's
+      // B2 comment describes). This gate must not turn that transient read into
+      // six `unknown` rows, so probe again before believing it.
+      let value = await finalizeProbe('status', {}, exec)
+      for (let attempt = 0; attempt < 2 && (!value?.document || !value.document?.name); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)))
+        value = await finalizeProbe('status', {}, exec)
+      }
+      facts.status = value
+      facts.document = value?.document ?? null
+      facts.variables = value?.variables && typeof value.variables === 'object' ? value.variables : null
+    } catch (error) {
+      facts.documentError = finalizeErrorText(error)
+    }
+  }
+  const document = facts.document
+  const activeLayout = typeof document?.activeLayout === 'string' && document.activeLayout.trim() ? document.activeLayout.trim() : ''
+  // 2. Layouts / media (also the sheet facts).
+  try {
+    facts.layouts = await finalizeProbe('layouts', { ...drawingArgs }, exec)
+  } catch (error) {
+    facts.layoutsError = finalizeErrorText(error)
+  }
+  const drawingUsable = !facts.documentError && Boolean(document?.name)
+  const scannedLayouts = []
+  if (drawingUsable) {
+    // Model space always, plus the layout the user is looking at. Dimensions in
+    // other paper layouts are the v0.48 read-back's job (see docs/limits.md).
+    scannedLayouts.push('Model')
+    const activeName = activeLayout || (typeof facts.layouts?.active === 'string' ? facts.layouts.active : '')
+    if (activeName && activeName.toLowerCase() !== 'model') scannedLayouts.push(activeName)
+  }
+  for (const layout of scannedLayouts) {
+    try {
+      const value = await runFinalizeTool('cad_inspect', { layout, ...drawingArgs }, childExec)
+      facts.dimensionScans.push({
+        layout,
+        dimensions: Number(value?.summary?.dimensions) || 0,
+        entities: Number(value?.summary?.entities) || 0,
+        byLayer: value?.byLayer && typeof value.byLayer === 'object' ? value.byLayer : {},
+      })
+    } catch (error) {
+      facts.dimensionScans.push({ layout, error: finalizeErrorText(error) })
+    }
+  }
+  if (drawingUsable) {
+    try {
+      facts.titleScan = await runFinalizeTool('cad_title', { ...drawingArgs }, childExec)
+    } catch (error) {
+      facts.titleError = finalizeErrorText(error)
+    }
+    try {
+      facts.fonts = await runFinalizeTool('cad_fonts', { fix: false, ...drawingArgs }, childExec)
+    } catch (error) {
+      facts.fontsError = finalizeErrorText(error)
+    }
+    try {
+      facts.standard = await runFinalizeTool('cad_standard', { action: 'check', ...drawingArgs }, childExec)
+    } catch (error) {
+      facts.standardError = finalizeErrorText(error)
+    }
+    try {
+      facts.layerList = await runFinalizeTool('cad_layer', { action: 'list', ...drawingArgs }, childExec)
+    } catch (error) {
+      facts.layerError = finalizeErrorText(error)
+    }
+    try {
+      facts.xrefList = await runFinalizeTool('cad_xref', { action: 'list', ...drawingArgs }, childExec)
+    } catch (error) {
+      facts.xrefError = finalizeErrorText(error)
+    }
+    // The 比例 field usually lives in the title block, which can be in model space
+    // or on the active paper layout; read both (each failure stays local so one
+    // readable space still answers the check).
+    const textLayouts = ['Model']
+    if (activeLayout && activeLayout.toLowerCase() !== 'model') textLayouts.push(activeLayout)
+    for (const textLayout of textLayouts) {
+      try {
+        const value = await runFinalizeTool('cad_query', {
+          what: 'text',
+          limit: FINALIZE_TEXT_LIMIT,
+          layout: textLayout,
+          ...drawingArgs,
+        }, childExec)
+        facts.textQueries.push({ layout: textLayout, value })
+      } catch (error) {
+        facts.textQueries.push({ layout: textLayout, error: finalizeErrorText(error) })
+      }
+    }
+  }
+  // 3. Task 交付/ scan + fingerprints (host side, works without AutoCAD).
+  if (!taskPaths.taskDir || !taskPaths.deliverableDir) {
+    // No recorded task: the deliverables check reports it; nothing to scan.
+  } else {
+    try {
+      facts.deliverableExists = existsSync(taskPaths.deliverableDir)
+      const scan = listDeliverableFiles(taskPaths.deliverableDir, {
+        limit: FINALIZE_SCAN_LIMIT,
+        maxDepth: FINALIZE_SCAN_MAX_DEPTH,
+      })
+      // Keep the root probe as a fallback for older scan shapes: it separates
+      // "nothing produced yet" (fail) from "folder unreadable" (unknown).
+      if (facts.deliverableExists && scan.files.length === 0 && scan.truncated !== true) {
+        readdirSync(taskPaths.deliverableDir)
+      }
+      facts.deliverableScan = scan
+    } catch (error) {
+      facts.deliverableError = finalizeErrorText(error)
+    }
+  }
+  if (facts.deliverableScan) {
+    const files = Array.isArray(facts.deliverableScan.files) ? facts.deliverableScan.files : []
+    const scanUnreadable = Number(facts.deliverableScan.unreadable) || 0
+    if (scanUnreadable > 0) {
+      const sample = (Array.isArray(facts.deliverableScan.unreadablePaths) ? facts.deliverableScan.unreadablePaths : [])
+        .slice(0, 3).map(item => (item === '.' ? '交付/' : `交付/${item}`)).join('、')
+      const notice = `交付目录有 ${scanUnreadable} 个条目无法读取${sample ? `（${sample}）` : ''}，无法确认全部交付物。`
+      facts.deliverableError = facts.deliverableError || notice
+      facts.notChecked.push({ id: 'deliverables.scan', reason: notice })
+    }
+    for (const file of files) {
+      if (facts.evidence.length >= FINALIZE_EVIDENCE_LIMIT) {
+        facts.notChecked.push({
+          id: 'evidence',
+          reason: `交付文件超过 ${FINALIZE_EVIDENCE_LIMIT} 个，其余文件未计算指纹`,
+        })
+        break
+      }
+      const relative = `交付/${String(file.rel ?? file.name ?? '').split(path.sep).join('/')}`
+      try {
+        const sha256 = await sha256File(file.absolutePath)
+        let bytes = Number(file.size)
+        if (!Number.isFinite(bytes)) {
+          try { bytes = statSync(file.absolutePath).size } catch { bytes = null }
+        }
+        facts.evidence.push({
+          path: relative,
+          bytes,
+          sha256,
+          kind: panelDeliverableKind(file.name),
+        })
+      } catch (error) {
+        // A locked/unreadable deliverable cannot be fingerprinted; the required
+        // artifact checks still judge drawings/PDFs (and read errors there are
+        // `unknown`), so this only lands in not_checked.
+        facts.notChecked.push({
+          id: 'evidence',
+          reason: `无法读取「${relative}」计算指纹：${finalizeErrorText(error)}`,
+        })
+      }
+    }
+    if (facts.deliverableScan.truncated === true) {
+      facts.notChecked.push({
+        id: 'deliverables.scan',
+        reason: `交付文件超过扫描上限（${files.length} 个），未全部核对`,
+      })
+    }
+  }
+  return facts
+}
+
+// ------------------------------------------------------- gate row builders
+// Every builder is pure and takes the gathered facts, so the offline suite can
+// assert each threshold without AutoCAD (same seam as the preflight builders).
+
+/**
+ * One reason string when the drawing itself could not be read (no open drawing,
+ * AutoCAD unavailable, a failed fingerprint). Such a row is `unknown` — a missing
+ * drawing means "could not check", never "the title block is empty" or "there are
+ * no fonts/xrefs" (that was a live-found bug: an empty 交付/ plus no drawing used
+ * to report `fail` for the title block instead of the unanswerable `unknown`).
+ */
+function finalizeDrawingUnavailable(facts) {
+  if (facts?.documentError) return `无法读取当前图纸：${facts.documentError}`
+  if (!facts?.document || typeof facts.document.name !== 'string' || !facts.document.name) {
+    return 'AutoCAD 里没有打开的图纸，无法核对这张图。'
+  }
+  return ''
+}
+
+function finalizeDrawingFileCheck(facts) {
+  const saveInfo = facts?.saveInfo ?? { attempted: false, ok: true }
+  if (saveInfo.attempted === true && saveInfo.ok === false) {
+    return finalizeCheck('drawing.file', 'unknown',
+      `save:true 但保存失败：${saveInfo.error || '未知错误'}；无法确认磁盘上的 DWG 就是被检查的版本。`)
+  }
+  if (facts?.documentError) {
+    return finalizeCheck('drawing.file', 'unknown', `无法读取当前图纸：${facts.documentError}`)
+  }
+  const document = facts?.document
+  if (!document || typeof document.name !== 'string' || !document.name) {
+    return finalizeCheck('drawing.file', 'unknown', 'AutoCAD 里没有打开的图纸，无法核对交付源图。')
+  }
+  const label = panelBaseName(document.path) || document.name
+  if (!document.path) {
+    return finalizeCheck('drawing.file', 'fail', `图纸「${label}」还没有保存路径（没保存过）；save:true 或先 cad_file {action:"save"}。`)
+  }
+  if (document.saved === false) {
+    return finalizeCheck('drawing.file', 'fail', `图纸「${label}」有未保存的修改；磁盘上的 DWG 不是被检查的版本，save:true 或先保存。`)
+  }
+  const saved = saveInfo.attempted === true && saveInfo.ok === true
+    ? `（save:true 已先保存${saveInfo.backup ? '，改前备份已留' : ''}）`
+    : ''
+  return finalizeCheck('drawing.file', 'ok', `「${label}」已保存、无未保存修改${saved}`)
+}
+
+function finalizeSheetsCheck(facts) {
+  if (facts?.documentError) return finalizeCheck('drawing.sheets', 'unknown', `无法读取当前图纸：${facts.documentError}`)
+  const document = facts?.document
+  if (!document || !document.name) return finalizeCheck('drawing.sheets', 'unknown', 'AutoCAD 里没有打开的图纸，无法核对布局/图幅。')
+  if (facts?.layoutsError) return finalizeCheck('drawing.sheets', 'unknown', `读不到布局/图幅：${facts.layoutsError}`)
+  const layouts = Array.isArray(facts?.layouts?.layouts) ? facts.layouts.layouts : []
+  if (layouts.length === 0) return finalizeCheck('drawing.sheets', 'unknown', '没有读到任何布局（连 Model 都没有），无法核对图幅。')
+  const modelCount = Number(document.modelSpaceCount)
+  const paperCount = Number(document.paperSpaceCount)
+  if (!Number.isFinite(modelCount) || !Number.isFinite(paperCount)) {
+    return finalizeCheck('drawing.sheets', 'unknown', '读不到模型空间/图纸空间的图元数，无法确认有没有可交付内容。')
+  }
+  if (modelCount + paperCount <= 0) {
+    return finalizeCheck('drawing.sheets', 'fail', '图纸里没有图元（模型空间和布局都是空的），没有可交付的内容。')
+  }
+  const paperLayouts = layouts.filter(row => row?.isModel !== true)
+  const activeName = typeof facts.layouts?.active === 'string' && facts.layouts.active
+    ? facts.layouts.active
+    : (typeof document.activeLayout === 'string' ? document.activeLayout : '')
+  const activeRow = layouts.find(row => String(row?.name ?? '').toLowerCase() === String(activeName).toLowerCase())
+    ?? layouts[0] ?? null
+  const media = typeof activeRow?.media === 'string' ? activeRow.media.trim() : ''
+  const paper = panelPreflightPaperName(media)
+  const base = `${layouts.length} 个布局 · 模型 ${modelCount} / 图纸 ${paperCount} 图元${media ? ` · ${paper || media}` : ''}`
+  if (paperLayouts.length === 0) {
+    return finalizeCheck('drawing.sheets', 'warn', `${base}；只有模型空间，没有图纸空间布局（出图按模型范围，图幅/比例请人工确认）。`)
+  }
+  if (media && !paper) return finalizeCheck('drawing.sheets', 'warn', `${base}；图幅不是 A0–A4 国标系列。`)
+  return finalizeCheck('drawing.sheets', 'ok', base)
+}
+
+function finalizeUnitsCheck(facts) {
+  if (facts?.documentError) return finalizeCheck('drawing.units', 'unknown', `无法读取当前图纸：${facts.documentError}`)
+  const variables = facts?.variables
+  if (!variables || typeof variables !== 'object') {
+    return finalizeCheck('drawing.units', 'unknown', `读不到图形单位（${facts?.variablesError || 'INSUNITS/MEASUREMENT 为空'}）。`)
+  }
+  const insunits = Number(variables.INSUNITS)
+  const measurement = Number(variables.MEASUREMENT)
+  if (!Number.isFinite(insunits)) return finalizeCheck('drawing.units', 'unknown', '读不到 INSUNITS（图形单位），无法确认按毫米出图。')
+  if (!Number.isFinite(measurement)) return finalizeCheck('drawing.units', 'unknown', '读不到 MEASUREMENT（公制/英制），无法确认标注与填充的单位制。')
+  if (measurement !== 1) {
+    return finalizeCheck('drawing.units', 'fail', `MEASUREMENT=${measurement}（不是公制 1）：标注、填充和线型会按英制默认值工作。`)
+  }
+  // 0 (unitless) is normal for drawings drafted in mm; 4 is the explicit mm
+  // declaration. Anything else (inches, cm, …) is a real unit mismatch.
+  if (insunits !== 0 && insunits !== 4) {
+    return finalizeCheck('drawing.units', 'fail', `INSUNITS=${insunits}（不是毫米 4 也不是未声明 0）；按毫米出图/标注会出现比例偏差。`)
+  }
+  return finalizeCheck('drawing.units', 'ok', insunits === 4
+    ? 'INSUNITS=4（毫米），MEASUREMENT=1（公制）'
+    : 'INSUNITS=0（未声明单位，按毫米出图），MEASUREMENT=1（公制）')
+}
+
+function finalizeDimensionsCheck(facts) {
+  if (facts?.documentError) return finalizeCheck('drawing.dimensions', 'unknown', `无法读取当前图纸：${facts.documentError}`)
+  const scans = Array.isArray(facts?.dimensionScans) ? facts.dimensionScans : []
+  if (scans.length === 0) return finalizeCheck('drawing.dimensions', 'unknown', '没有读到任何空间的标注（图纸不可用）。')
+  const read = scans.filter(scan => !scan.error)
+  const failed = scans.filter(scan => scan.error)
+  const total = read.reduce((sum, scan) => sum + (Number(scan.dimensions) || 0), 0)
+  const byLayout = read.map(scan => `${scan.layout} ${Number(scan.dimensions) || 0}`).join(' / ')
+  if (total > 0) return finalizeCheck('drawing.dimensions', 'ok', `${total} 个标注（${byLayout}）`)
+  if (failed.length === 0) {
+    return finalizeCheck('drawing.dimensions', 'fail',
+      '没有任何尺寸标注（DIMENSION）：线框图不能作为交付；先标注，或确认没有选错空间。')
+  }
+  return finalizeCheck('drawing.dimensions', 'unknown',
+    `读到的空间都没有标注，但 ${failed.map(scan => scan.layout).join('、')} 扫描失败（${failed[0].error}），无法确认整张图没有标注。`)
+}
+
+function finalizeTitleCheck(facts) {
+  const unavailable = finalizeDrawingUnavailable(facts)
+  if (unavailable) return finalizeCheck('drawing.titleblock', 'unknown', `标题栏：${unavailable}`)
+  if (facts?.titleError) return finalizeCheck('drawing.titleblock', 'unknown', `读不到标题栏图名：${facts.titleError}`)
+  const title = String(facts?.titleScan?.title ?? '').trim()
+  if (!title) {
+    return finalizeCheck('drawing.titleblock', 'fail',
+      '没有识别到标题栏图名（cad_title 按块属性/文字启发式扫描模型空间）；标题栏字段缺失不能交付。')
+  }
+  const sourceLabels = { 'block-attr': '块属性', 'text-heuristic': '文字推断' }
+  const source = sourceLabels[facts?.titleScan?.titleSource] ?? String(facts?.titleScan?.titleSource ?? '')
+  return finalizeCheck('drawing.titleblock', 'ok', `图名「${title}」${source ? `（来源：${source}）` : ''}`)
+}
+
+function finalizeFontsCheck(facts) {
+  const unavailable = finalizeDrawingUnavailable(facts)
+  if (unavailable) return finalizeCheck('drawing.fonts', 'unknown', `字体：${unavailable}`)
+  if (facts?.fontsError) return finalizeCheck('drawing.fonts', 'unknown', `检查字体失败：${facts.fontsError}`)
+  const value = facts?.fonts
+  const styles = Array.isArray(value?.styles) ? value.styles : []
+  const missing = styles.filter(style => style?.missing === true)
+  const missingCount = Number.isFinite(Number(value?.missingCount)) ? Number(value.missingCount) : missing.length
+  if (missingCount > 0) {
+    const examples = missing.slice(0, 3).map(style => {
+      const files = Array.isArray(style?.missingFiles) ? style.missingFiles.filter(Boolean) : []
+      return `${style?.name || '未命名'}（${files.join('/') || '缺字体'}）`
+    })
+    return finalizeCheck('drawing.fonts', 'fail',
+      `${missingCount} 个文字样式缺字体：${examples.join('、')}${missing.length > examples.length ? '…' : ''}；先 cad_fonts {fix:true} 修复。`)
+  }
+  return finalizeCheck('drawing.fonts', 'ok', `${styles.length} 个文字样式的字体都在本机找到`)
+}
+
+function finalizeLayersCheck(facts) {
+  const unavailable = finalizeDrawingUnavailable(facts)
+  if (unavailable) return finalizeCheck('drawing.layers', 'unknown', `GB 图层/样式：${unavailable}`)
+  if (facts?.standardError) return finalizeCheck('drawing.layers', 'unknown', `检查 GB 图层/样式失败：${facts.standardError}`)
+  const value = facts?.standard
+  const layers = Array.isArray(value?.layers) ? value.layers : []
+  const badLayers = layers.filter(layer => layer?.ok !== true)
+  const dimStyle = value?.dimStyle ?? null
+  const dimOk = dimStyle?.ok !== false
+  const textStyles = Array.isArray(value?.textStyles) ? value.textStyles : []
+  const badText = textStyles.filter(style => style?.ok !== true)
+  if (value?.overallOk === true && badLayers.length === 0 && dimOk && badText.length === 0) {
+    return finalizeCheck('drawing.layers', 'ok', `${layers.length} 个 GB 图层、标注样式与文字样式都符合模板`)
+  }
+  const parts = []
+  if (badLayers.length > 0) {
+    const allMissing = badLayers.every(layer => layer?.exists === false)
+    parts.push(allMissing ? `图层 ${badLayers.length} 项都未创建` : `图层 ${badLayers.length} 项不符合`)
+  }
+  if (!dimOk) parts.push(`标注样式 ${dimStyle?.name || 'GB'} 不符合`)
+  if (badText.length > 0) parts.push(`文字样式 ${badText.length} 项不符合`)
+  if (parts.length === 0) parts.push('模板项目不符合（GB 模板可能未套用）')
+  return finalizeCheck('drawing.layers', 'warn', `${parts.join('；')}；建议 cad_standard {action:"apply"}`)
+}
+
+function finalizeLineweightsCheck(facts) {
+  const unavailable = finalizeDrawingUnavailable(facts)
+  if (unavailable) return finalizeCheck('drawing.lineweights', 'unknown', `线宽：${unavailable}`)
+  if (facts?.layerError) return finalizeCheck('drawing.lineweights', 'unknown', `读不到图层线宽：${facts.layerError}`)
+  const layers = Array.isArray(facts?.layerList?.layers) ? facts.layerList.layers : []
+  if (layers.length === 0) return finalizeCheck('drawing.lineweights', 'unknown', '读不到图层表，线宽无法核对。')
+  const usedNames = new Map()
+  for (const scan of Array.isArray(facts?.dimensionScans) ? facts.dimensionScans : []) {
+    const byLayer = scan?.byLayer && typeof scan.byLayer === 'object' ? scan.byLayer : null
+    if (!byLayer) continue
+    for (const [name, count] of Object.entries(byLayer)) {
+      if (!(Number(count) > 0)) continue
+      usedNames.set(String(name).toLowerCase(), String(name))
+    }
+  }
+  if (usedNames.size === 0) {
+    return finalizeCheck('drawing.lineweights', 'warn', '没有读到使用中的图层（图元可能在其它布局或扫描失败），线宽未核对。')
+  }
+  const byName = new Map(layers.map(layer => [String(layer?.name ?? '').toLowerCase(), layer]))
+  const explicit = new Map()
+  for (const key of usedNames.keys()) {
+    const value = Number(byName.get(key)?.lineweight)
+    if (!Number.isFinite(value) || value <= 0) continue
+    explicit.set(value, [...(explicit.get(value) ?? []), usedNames.get(key)])
+  }
+  const values = [...explicit.keys()].sort((a, b) => a - b)
+  if (values.length >= 2) {
+    return finalizeCheck('drawing.lineweights', 'ok', `${values.length} 种显式线宽（${values.map(mm => `${(mm / 100).toFixed(2)} mm`).join('/')}）`)
+  }
+  if (values.length === 1) {
+    return finalizeCheck('drawing.lineweights', 'warn', `使用中的图层只有 1 种显式线宽（${(values[0] / 100).toFixed(2)} mm）；打印层次可能不够。`)
+  }
+  return finalizeCheck('drawing.lineweights', 'warn', '使用中的图层都是默认/随层线宽；建议按 GB 图层设 0.25/0.35/0.50 mm。')
+}
+
+function finalizeXrefCheck(facts) {
+  const unavailable = finalizeDrawingUnavailable(facts)
+  if (unavailable) return finalizeCheck('drawing.xref', 'unknown', `外部参照：${unavailable}`)
+  if (facts?.xrefError) return finalizeCheck('drawing.xref', 'unknown', `读不到外部参照：${facts.xrefError}`)
+  const xrefs = Array.isArray(facts?.xrefList?.xrefs) ? facts.xrefList.xrefs : []
+  const count = Number.isFinite(Number(facts?.xrefList?.count)) ? Number(facts.xrefList.count) : xrefs.length
+  if (count === 0 && xrefs.length === 0) return finalizeCheck('drawing.xref', 'ok', '没有外部参照')
+  const unresolved = xrefs.filter(xref => xref?.resolved !== true)
+  if (unresolved.length === 0) {
+    const viaSupport = Number.isFinite(Number(facts?.xrefList?.viaSupportPath)) ? Number(facts.xrefList.viaSupportPath) : 0
+    return finalizeCheck('drawing.xref', 'ok', `${count || xrefs.length} 个外部参照全部找到${viaSupport > 0 ? `（${viaSupport} 个通过支持路径解析）` : ''}`)
+  }
+  const names = unresolved.slice(0, 3).map(xref => xref?.name || '?').join('、')
+  return finalizeCheck('drawing.xref', 'unknown',
+    `${unresolved.length} 个外部参照未解析（${names}${unresolved.length > 3 ? '…' : ''}）；参照内容完整性无法确认，不能算通过。`)
+}
+
+function finalizeScaleCheck(facts) {
+  if (facts?.documentError) return finalizeCheck('drawing.scale', 'unknown', `无法读取当前图纸：${facts.documentError}`)
+  // Model space + the active layout (dump.lsp reads one space per call). A
+  // single-space `textQuery` is kept as a fallback for direct unit fixtures.
+  const queries = Array.isArray(facts?.textQueries) && facts.textQueries.length > 0
+    ? facts.textQueries
+    : (facts?.textQuery ? [{ layout: 'Model', value: facts.textQuery }] : [])
+  if (queries.length === 0) return finalizeCheck('drawing.scale', 'unknown', '没有读到文字（比例字段）。')
+  const readQueries = queries.filter(query => query?.value)
+  if (readQueries.length === 0) {
+    return finalizeCheck('drawing.scale', 'unknown', `读不到文字（比例字段）：${queries[0]?.error || '未知错误'}`)
+  }
+  const matches = readQueries.flatMap(query => (Array.isArray(query.value?.matches) ? query.value.matches : []))
+  const truncated = readQueries.some(query => query.value?.truncated === true)
+  const texts = matches
+    .map(row => String(row?.text ?? ''))
+    .filter(Boolean)
+  let label = ''
+  let ratio = ''
+  for (const text of texts) {
+    const found = FINALIZE_RATIO_PATTERN.exec(text)
+    const hasLabel = FINALIZE_SCALE_LABEL_PATTERN.test(text)
+    if (found && Number(found[1]) > 0 && Number(found[2]) > 0) {
+      const value = `${Number(found[1])}:${Number(found[2])}`
+      if (!ratio) ratio = value
+      if (hasLabel) {
+        ratio = value
+        label = text
+        break
+      }
+    }
+    if (!label && hasLabel) label = text
+  }
+  if (ratio) {
+    return finalizeCheck('drawing.scale', 'ok', `比例 ${ratio}${label ? `（来自「${preflightClip(label, 60)}」）` : '（文字标注）'}`)
+  }
+  if (label) {
+    return finalizeCheck('drawing.scale', 'fail', `标题栏有「${preflightClip(label, 60)}」但没有可读的比例值（例如 1:1、1:2）。`)
+  }
+  if (truncated) {
+    return finalizeCheck('drawing.scale', 'unknown', `没有找到比例字段，且文字超过 ${FINALIZE_TEXT_LIMIT} 条（未全部扫描），无法确认。`)
+  }
+  return finalizeCheck('drawing.scale', 'warn', '没有识别到「比例」字段（可能是英文标签或块属性）；出图比例请人工确认。')
+}
+
+function finalizeDeliverablesCheck(facts) {
+  const taskPaths = facts?.taskPaths ?? {}
+  if (facts?.deliverableError) return finalizeCheck('deliverables', 'unknown', `读不到交付目录：${facts.deliverableError}`)
+  if (!taskPaths.taskDir) {
+    return finalizeCheck('deliverables', 'fail', '当前没有记录的任务（也没有 交付/ 目录）：先用 cad_package 打包或 cad_workspace {action:"begin"} 建任务。')
+  }
+  const allFiles = Array.isArray(facts?.deliverableScan?.files) ? facts.deliverableScan.files : []
+  // C3: the root delivery.json is evidence of the manifest, not a deliverable;
+  // only real products count toward the gate's DWG/PDF requirement.
+  const files = allFiles.filter(file => !isPanelDeliveryManifest(file?.rel ?? file?.name))
+  const manifestCount = allFiles.length - files.length
+  const truncated = facts?.deliverableScan?.truncated === true
+  if (files.length === 0) {
+    if (truncated) {
+      return finalizeCheck('deliverables', 'unknown', '交付文件超过扫描上限，未能确认是否包含 DWG 或 PDF。')
+    }
+    return finalizeCheck('deliverables', 'fail',
+      manifestCount > 0
+        ? '交付/ 里只有交付清单 delivery.json，没有 DWG 或 PDF。'
+        : '交付/ 里还没有产物（PDF / DWG / 清单 / ZIP）。')
+  }
+  const counts = { dwg: 0, pdf: 0, dxf: 0, zip: 0, table: 0, image: 0, text: 0, other: 0 }
+  for (const file of files) {
+    const kind = panelDeliverableKind(String(file?.name ?? ''))
+    counts[kind] = (counts[kind] ?? 0) + 1
+  }
+  const summary = `DWG ${counts.dwg} · PDF ${counts.pdf}${counts.dxf ? ` · DXF ${counts.dxf}` : ''}${counts.zip ? ' · ZIP' : ''}`
+  if (counts.dwg + counts.pdf === 0) {
+    if (truncated) {
+      return finalizeCheck('deliverables', 'unknown',
+        `交付文件超过扫描上限，只看到非图纸产物（${summary}），未能确认是否包含 DWG 或 PDF。`)
+    }
+    return finalizeCheck('deliverables', 'fail', `交付/ 里只有非图纸产物（${summary}），没有 DWG 或 PDF。`)
+  }
+  const truncatedNote = truncated ? `（只核对前 ${files.length} 个）` : ''
+  const manifestNote = manifestCount > 0 ? `；另有 ${manifestCount} 个交付清单未计入` : ''
+  return finalizeCheck('deliverables', 'ok', `${files.length} 个文件 · ${summary}${truncatedNote}${manifestNote}`)
+}
+
+/** DWG content check: header magic reads "checked", read failure is "unknown". */
+function finalizeDwgFileCheck(file) {
+  const relative = `交付/${String(file?.rel ?? file?.name ?? '').split(path.sep).join('/')}`
+  const bytes = Number(file?.size)
+  if (Number.isFinite(bytes) && bytes === 0) return { status: 'fail', detail: `「${relative}」是空文件（0 字节）。` }
+  let head = ''
+  try {
+    head = readFinalizeHead(file.absolutePath, 6)
+  } catch (error) {
+    return { status: 'unknown', detail: `读不到「${relative}」：${finalizeErrorText(error)}` }
+  }
+  if (!/^AC10\d\d/.test(head)) {
+    return { status: 'fail', detail: `「${relative}」不是 DWG 文件（文件头 ${JSON.stringify(head)}）。` }
+  }
+  return { status: 'ok', detail: `「${relative}」（${panelPreflightBytes(bytes)}，DWG ${head}）` }
+}
+
+/** PDF content check: header magic + page count; an unparsable file is "fail". */
+function finalizePdfFileCheck(file) {
+  const relative = `交付/${String(file?.rel ?? file?.name ?? '').split(path.sep).join('/')}`
+  const bytes = Number(file?.size)
+  if (Number.isFinite(bytes) && bytes === 0) return { status: 'fail', detail: `「${relative}」是空文件（0 字节）。` }
+  let head = ''
+  try {
+    head = readFinalizeHead(file.absolutePath, 5)
+  } catch (error) {
+    return { status: 'unknown', detail: `读不到「${relative}」：${finalizeErrorText(error)}` }
+  }
+  if (!head.startsWith('%PDF-')) {
+    return { status: 'fail', detail: `「${relative}」不是 PDF 文件（文件头 ${JSON.stringify(head)}）。` }
+  }
+  let pages = null
+  try {
+    pages = readPdfPageCountFromFile(file.absolutePath)
+  } catch (error) {
+    const message = finalizeErrorText(error)
+    if (/过大|上限|超过|无法读取/.test(message)) {
+      return { status: 'unknown', detail: `无法确认「${relative}」的页数：${message}` }
+    }
+    return { status: 'fail', detail: `「${relative}」的 PDF 结构无法解析：${message}` }
+  }
+  if (!(Number(pages) > 0)) return { status: 'fail', detail: `「${relative}」是 0 页 PDF。` }
+  return { status: 'ok', detail: `「${relative}」（${pages} 页，${panelPreflightBytes(bytes)}）` }
+}
+
+/**
+ * One `require` row. Absent artifact => fail + `missing`; when the scan was
+ * truncated the gate cannot know, so that case is unknown instead of a fake
+ * "missing" verdict.
+ */
+function finalizeRequiredKindCheck(kind, facts, missing) {
+  const label = FINALIZE_REQUIRE_LABELS[kind] ?? kind
+  if (facts?.deliverableError) {
+    return finalizeCheck(`deliverables.${kind}`, 'unknown', `读不到交付目录，无法确认 ${label}：${facts.deliverableError}`)
+  }
+  const files = Array.isArray(facts?.deliverableScan?.files) ? facts.deliverableScan.files : []
+  const kindOf = file => panelDeliverableKind(String(file?.name ?? ''))
+  const wanted = kind === 'drawing'
+    ? files.filter(file => kindOf(file) === 'dwg')
+    : files.filter(file => kindOf(file) === 'pdf')
+  if (wanted.length === 0) {
+    if (facts?.deliverableScan?.truncated === true) {
+      return finalizeCheck(`deliverables.${kind}`, 'unknown', `交付文件超过扫描上限，未能确认是否包含 ${label}。`)
+    }
+    if (Array.isArray(missing)) missing.push(kind)
+    return finalizeCheck(`deliverables.${kind}`, 'fail', `缺少 require 的 ${label}：交付/ 里没有 ${kind === 'drawing' ? '.dwg' : '.pdf'} 文件。`)
+  }
+  const problems = []
+  for (const file of wanted) {
+    const result = kind === 'drawing' ? finalizeDwgFileCheck(file) : finalizePdfFileCheck(file)
+    if (result.status === 'ok') {
+      return finalizeCheck(`deliverables.${kind}`, 'ok', `${result.detail}${wanted.length > 1 ? `（共 ${wanted.length} 个）` : ''}`)
+    }
+    problems.push(result)
+  }
+  const details = problems.slice(0, 3).map(problem => problem.detail).join('；')
+  if (problems.some(problem => problem.status === 'fail')) {
+    return finalizeCheck(`deliverables.${kind}`, 'fail', details)
+  }
+  return finalizeCheck(`deliverables.${kind}`, 'unknown', details)
+}
+
+/** Media of the active layout (the pass payload's `media`). */
+function finalizeMedia(facts) {
+  const layouts = Array.isArray(facts?.layouts?.layouts) ? facts.layouts.layouts : []
+  const activeName = typeof facts?.layouts?.active === 'string' && facts.layouts.active
+    ? facts.layouts.active
+    : (typeof facts?.document?.activeLayout === 'string' ? facts.document.activeLayout : '')
+  const row = layouts.find(item => String(item?.name ?? '').toLowerCase() === String(activeName).toLowerCase())
+  const media = typeof row?.media === 'string' ? row.media.trim() : ''
+  return media || null
+}
+
+/**
+ * Pure verdict over gathered facts. `verdict` is `pass` only when no row is
+ * `fail`/`unknown`; `warn` rows stay advisory. Priority mirrors C1:
+ * unknown > blocked > pass.
+ * @returns {{verdict:string,checks:object[],summary:object,missing:string[],reasons:string[],media:string|null,evidence:object[],notChecked:object[],task:string|null}}
+ */
+function finalizeDecide(facts) {
+  const options = facts?.options && typeof facts.options === 'object' ? facts.options : {}
+  const require = Array.isArray(options.require) ? options.require : []
+  const checks = [
+    finalizeDrawingFileCheck(facts),
+    finalizeSheetsCheck(facts),
+    finalizeUnitsCheck(facts),
+    finalizeDimensionsCheck(facts),
+    finalizeTitleCheck(facts),
+    finalizeFontsCheck(facts),
+    finalizeLayersCheck(facts),
+    finalizeLineweightsCheck(facts),
+    finalizeXrefCheck(facts),
+    finalizeScaleCheck(facts),
+    finalizeDeliverablesCheck(facts),
+  ]
+  const missing = []
+  for (const kind of ['drawing', 'pdf']) {
+    if (!require.includes(kind)) continue
+    checks.push(finalizeRequiredKindCheck(kind, facts, missing))
+  }
+  const summary = { total: checks.length, ok: 0, warn: 0, fail: 0, unknown: 0 }
+  for (const check of checks) summary[check.status] += 1
+  const blocking = checks.filter(check => check.status === 'fail' || check.status === 'unknown')
+  return {
+    verdict: summary.unknown > 0 ? 'unknown' : summary.fail > 0 ? 'blocked' : 'pass',
+    checks,
+    summary,
+    missing,
+    reasons: blocking.map(check => `${check.label}：${check.detail}`),
+    media: finalizeMedia(facts),
+    evidence: Array.isArray(facts?.evidence) ? facts.evidence : [],
+    notChecked: Array.isArray(facts?.notChecked) ? facts.notChecked : [],
+    task: facts?.taskPaths?.task || null,
+  }
+}
+
+/** The only failure shape: `[DELIVERY_BLOCKED]` with the per-check reasons. */
+function buildDeliveryBlockedError(decision, options, elapsedMs) {
+  const blocking = decision.checks.filter(check => check.status === 'fail' || check.status === 'unknown')
+  const shown = blocking
+    .slice(0, FINALIZE_BLOCKED_REASON_MAX)
+    .map(check => `${check.label}：${preflightClip(check.detail, FINALIZE_BLOCKED_DETAIL_MAX)}`)
+  const more = blocking.length > shown.length ? `；另有 ${blocking.length - shown.length} 项未列出（见 checks）` : ''
+  const missingText = decision.missing.length > 0 ? `；missing:${JSON.stringify(decision.missing)}` : ''
+  const headline = decision.verdict === 'unknown'
+    ? '交付判决未通过（没查完，不能作为交付依据）'
+    : '交付判决未通过（不满足交付条件）'
+  const error = new Error(
+    `[DELIVERY_BLOCKED] ${headline}；fail ${decision.summary.fail} / unknown ${decision.summary.unknown}：`
+    + `${shown.join('；')}${more}${missingText}`,
+  )
+  error.code = 'DELIVERY_BLOCKED'
+  error.details = {
+    verdict: decision.verdict,
+    profile: options?.profile ?? FINALIZE_PROFILE,
+    task: decision.task,
+    summary: decision.summary,
+    checks: decision.checks,
+    reasons: decision.reasons,
+    missing: decision.missing,
+    media: decision.media,
+    evidence: decision.evidence,
+    not_checked: decision.notChecked,
+    elapsedMs,
+  }
+  return error
+}
+
+/**
+ * Entry point of the `cad_finalize` tool: gather facts, decide, then either
+ * return the single success shape or throw `[DELIVERY_BLOCKED]`.
+ */
+async function runFinalize(args, exec) {
+  const startedAt = Date.now()
+  const options = parseFinalizeArgs(args)
+  const facts = await collectFinalizeFacts(options, exec)
+  const decision = finalizeDecide(facts)
+  if (decision.verdict !== 'pass') {
+    const error = buildDeliveryBlockedError(decision, options, Date.now() - startedAt)
+    // The wrapper must not claim "nothing was modified" after save:true
+    // successfully saved the drawing and then a different row blocked.
+    if (facts?.saveInfo?.attempted === true && facts.saveInfo.ok === true) error.savedBeforeBlocked = true
+    throw error
+  }
+  const result = {
+    ok: true,
+    verdict: 'pass',
+    profile: options.profile,
+    task: decision.task,
+    summary: decision.summary,
+    checks: decision.checks,
+    evidence: decision.evidence,
+    media: decision.media,
+    elapsedMs: Date.now() - startedAt,
+  }
+  if (options.require.length > 0) result.required = [...options.require]
+  if (decision.notChecked.length > 0) result.not_checked = decision.notChecked
+  return result
+}
+
 const tools = [
   {
     name: 'cad_connect',
@@ -13964,17 +15418,17 @@ const tools = [
       },
       acadPath: {
         type: 'string',
-        description: 'acad.exe 完整路径（存在且是文件；拒绝脚本/目录），未运行时启动用。',
+        description: 'acad.exe 完整路径（须存在且为文件；拒绝脚本/目录）。',
       },
       visible: {
         type: 'boolean',
-        description: '启动的实例是否显示窗口，默认 true。',
+        description: '启动实例是否显示窗口，默认 true。',
       },
       timeoutSeconds: {
         type: 'integer',
         minimum: 5,
         maximum: 180,
-        description: '启动等待上限，默认 180 秒。',
+        description: '启动等待上限（秒），默认 180。',
       },
     },
     output,
@@ -14067,7 +15521,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['layers', 'entities', 'count', 'text', 'bbox', 'blocks', 'styles', 'variables', 'extents'],
-        description: '要读取的数据种类。',
+        description: '读取的数据种类。',
       },
       layer: {
         type: 'string',
@@ -14079,23 +15533,23 @@ const tools = [
       },
       contains: {
         type: 'string',
-        description: 'what=text 的关键字，忽略大小写。',
+        description: 'what=text 关键字，忽略大小写。',
       },
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=variables 的系统变量名列表；省略读常用变量。',
+        description: 'what=variables 的系统变量名；省略读常用变量。',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
         minItems: 1,
         maxItems: 500,
-        description: '1–500 个实体句柄（仅 what="bbox" 使用）。',
+        description: '1–500 个实体句柄（仅 what=bbox）。',
       },
       bbox: {
         type: 'boolean',
-        description: 'entities 附带包围盒（大图会慢）。',
+        description: 'entities 附包围盒（大图慢）。',
       },
       window: {
         type: 'array',
@@ -14121,7 +15575,7 @@ const tools = [
       },
       refresh: {
         type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新查询。',
+        description: 'true 跳过缓存重新查询。',
       },
     },
     output,
@@ -14175,7 +15629,7 @@ const tools = [
         items: { type: 'object' },
         minItems: 1,
         maxItems: 1000,
-        description: '图元定义数组，每项必须含 type；arc 的 angleUnit 支持 rad/deg（默认弧度）；一次最多 1000 个。',
+        description: '图元数组，每项含 type；arc 的 angleUnit 支持 rad/deg（默认弧度）；最多 1000 个。',
       },
       layout: {
         type: 'string',
@@ -14198,13 +15652,13 @@ const tools = [
   },
   {
     name: 'cad_command',
-        description: '向 AutoCAD 命令行发送命令并等待 CMDACTIVE 归零；会自动预检交互命令/对话框并给出替代方案。只读命令免备份，variables 可临时改变量。多步逻辑用 cad_lisp，优先 cad_draw/cad_file。',
+        description: '向 AutoCAD 发送命令并等 CMDACTIVE 归零；自动预检交互命令/对话框并给出替代方案。只读命令免备份，variables 临时改变量。多步逻辑用 cad_lisp，优先 cad_draw/cad_file。',
     parameters: {
       commands: {
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: '要按顺序发送的命令行文本，不需要自己加换行。',
+        description: '按顺序发送的命令行文本，无需换行。',
       },
       variables: {
         type: 'object',
@@ -14212,13 +15666,13 @@ const tools = [
       },
       noBackup: {
         type: 'boolean',
-        description: '为 true 时本次不创建 DWG 备份（默认 false；只读命令自动跳过）。',
+        description: 'true 时本次不建 DWG 备份（默认 false；只读命令自动跳过）。',
       },
       timeoutSeconds: {
         type: 'integer',
         minimum: 5,
         maximum: 90,
-        description: '等待上限，默认 20 秒（5-90）；整次硬上限为本值+15 秒，超时 Esc 取消并报错。',
+        description: '等待上限，默认 20 秒（5-90）；硬上限 +15 秒，超时 Esc 取消并报错。',
       },      drawing: {
         type: 'string',
       },
@@ -14257,7 +15711,7 @@ const tools = [
     parameters: {
       code: {
         type: 'string',
-        description: 'AutoLISP 源码，可含多个顶层表达式；最后一个表达式的值作为 result 返回。与 file 二选一。',
+        description: 'AutoLISP 源码，可含多个顶层表达式；最后表达式的值作为 result。与 file 二选一。',
       },
       file: {
         type: 'string',
@@ -14273,7 +15727,7 @@ const tools = [
       },
       noBackup: {
         type: 'boolean',
-        description: '为 true 时本次不创建 DWG 备份（默认 false：执行前先备份磁盘上的上一版）。',
+        description: 'true 时本次不建 DWG 备份（默认 false：先备份磁盘上一版）。',
       },
     },
     output,
@@ -14314,7 +15768,7 @@ const tools = [
       view: {
         type: 'string',
         enum: ['extents', 'display', 'limits'],
-        description: '渲染范围：extents（默认）、display、limits（仅模型空间）。',
+        description: 'extents（默认）、display、limits（仅模型空间）。',
       },
       layout: {
         type: 'string',
@@ -14323,7 +15777,7 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'PNG 输出路径（可选）；不以 .png 结尾自动补；window 裁切只写回 .png。',
+        description: 'PNG 输出路径（可选）；不以 .png 结尾自动补；window 裁切只写 .png。',
       },
       window: {
         type: 'array',
@@ -14339,11 +15793,11 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: 'AutoCAD canonical media 名（高级用法，优先用 size）。',
+        description: 'AutoCAD canonical media 名（高级用法，优先 size）。',
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: '是否打印线宽；省略时跟随布局（细线不会在缩略图里消失）。',
+        description: '打印线宽；省略跟随布局（细线不会在缩略图消失）。',
       },
       rotation: {
         type: 'integer',
@@ -14509,11 +15963,11 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '要编辑的句柄数组（来自 cad_query/cad_inspect），最多 500 个；与 filter 二选一。',
+        description: '要编辑的句柄（来自 cad_query/cad_inspect），最多 500；与 filter 二选一。',
       },
       filter: {
         type: 'object',
-        description: '筛选 {layer?, type?, limit?}；与 handles 二选一。',
+        description: '筛选 {layer?, type?, limit?}；与 handles 互斥。',
         properties: {
           layer: { type: 'string' },
           type: { type: 'string' },
@@ -14527,7 +15981,7 @@ const tools = [
       },
       props: {
         type: 'object',
-        description: 'set 动作要修改的属性（至少一个）；只改传入的字段。',
+        description: 'set 要改的属性（至少一个）；只改传入字段。',
         properties: {
           layer: { type: 'string' },
           layerColor: { type: 'integer' },
@@ -14544,14 +15998,14 @@ const tools = [
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'move/copy 的位移 [dx,dy]。',
+        description: 'move/copy 位移 [dx,dy]。',
       },
       base: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'rotate/scale 的基点 [x,y]，默认 [0,0]。',
+        description: 'rotate/scale 基点 [x,y]，默认 [0,0]。',
       },
       angle: {
         type: 'number',
@@ -14559,25 +16013,25 @@ const tools = [
       factor: {
         type: 'number',
         exclusiveMinimum: 0,
-        description: 'scale 的比例因子，必须 > 0。',
+        description: 'scale 比例因子，须 > 0。',
       },
       p1: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'mirror 镜像线的第一个点 [x,y]。',
+        description: 'mirror 镜像线第一点 [x,y]。',
       },
       p2: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'mirror 镜像线的第二个点 [x,y]。',
+        description: 'mirror 镜像线第二点 [x,y]。',
       },
       keepSource: {
         type: 'boolean',
-        description: 'mirror 是否保留原图元，默认 true。',
+        description: 'mirror 保留原图元，默认 true。',
       },
     },
     output,
@@ -14590,7 +16044,7 @@ const tools = [
   },
   {
     name: 'cad_layer',
-        description: '图层管理：list；create/update 用 layers 数组批量改颜色/线宽/线型/冻结/锁定/关闭/打印；move 把 from 层对象整体迁到 to 层（可用 handles 限定、dryRun 预览）。修改前备份，不自动保存。',
+        description: '图层管理：list；create/update 用 layers 批量改颜色/线宽/线型/冻结/锁定/关闭/打印；move 把 from 层对象整体迁到 to 层（handles 限定、dryRun 预览）。修改前备份，不自动保存。',
     parameters: {
       action: {
         type: 'string',
@@ -14624,7 +16078,7 @@ const tools = [
       },
       createMissing: {
         type: 'boolean',
-        description: 'update 时图层不存在是否自动新建；默认 false（不存在则报错）。',
+        description: 'update 时图层不存在是否自动新建，默认 false（报错）。',
       },
       from: {
         type: 'string',
@@ -14637,7 +16091,7 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'move：只迁这些句柄；省略迁源图层上的全部对象。',
+        description: 'move：只迁这些句柄；省略迁源层全部对象。',
       },
       layout: {
         type: 'string',
@@ -14685,20 +16139,20 @@ const tools = [
       action: {
         type: 'string',
         enum: ['list', 'text', 'style', 'scale', 'arrow', 'update', 'associate'],
-        description: '要执行的操作，默认 list。',
+        description: '操作，默认 list。',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: '要修改的标注句柄（来自 cad_dim list 或 cad_query）。',
+        description: '标注句柄（来自 cad_dim list 或 cad_query）。',
       },
       text: {
         type: 'string',
-        description: 'text：覆盖显示值；传空字符串清除覆盖。',
+        description: 'text：覆盖显示值；空字符串清除。',
       },
       style: {
         type: 'string',
-        description: 'style：目标标注样式名（必须已存在）。',
+        description: 'style：目标样式名（须已存在）。',
       },
       scale: {
         type: 'number',
@@ -14706,11 +16160,11 @@ const tools = [
       },
       arrow1: {
         type: 'integer',
-        description: 'arrow：Arrowhead1Type 的枚举值。',
+        description: 'arrow：Arrowhead1Type 枚举值。',
       },
       arrow2: {
         type: 'integer',
-        description: 'arrow：Arrowhead2Type 的枚举值。',
+        description: 'arrow：Arrowhead2Type 枚举值。',
       },
       layout: {
         type: 'string',
@@ -14750,7 +16204,7 @@ const tools = [
   },
   {
     name: 'cad_title',
-        description: '识别标题栏图名：优先块属性，其次对 TEXT/MTEXT 按标签/关键词/字高/位置打分；返回 title、titleSource、titleCandidates；titleFromTitleBlock 复用该逻辑。',
+        description: '识别标题栏图名：优先块属性，其次按标签/关键词/字高/位置给 TEXT/MTEXT 打分；返回 title、titleSource、titleCandidates；titleFromTitleBlock 复用。',
     parameters: {
       drawing: {
         type: 'string',
@@ -14798,12 +16252,12 @@ const tools = [
   },
   {
     name: 'cad_transaction',
-        description: '事务式编辑：begin 建撤销标记与备份点，之后的修改同属一个事务；commit 保留，rollback 一次撤销。事务内工具报错会自动回滚。同一时间一个事务，不自动保存文件。',
+        description: '事务式编辑：begin 建撤销标记与备份点，之后修改同属一个事务；commit 保留，rollback 一次撤销。事务内报错自动回滚。同一时间一个事务，不自动保存。',
     parameters: {
       action: {
         type: 'string',
         enum: ['begin', 'commit', 'rollback'],
-        description: 'begin 开启事务；commit 提交；rollback 回滚到 begin 的撤销标记。',
+        description: 'begin 开启；commit 提交；rollback 回滚到 begin 标记。',
         required: true,
       },
       drawing: {
@@ -14862,7 +16316,7 @@ const tools = [
   },
   {
     name: 'cad_inspect',
-        description: '看图纸概览：文件/布局、图元与图层统计、范围/图幅、启发式体检（重复/零长/文字压线/圆重叠等）与下一步建议；支持 minTextHeight/minSize/maxSamples/overlapChecks/verbose/refresh。',
+        description: '看图纸概览：文件/布局、图元与图层统计、范围/图幅、启发式体检（重复/零长/文字压线/圆重叠等）与下一步建议。',
     parameters: {
       layout: {
         type: 'string',
@@ -14884,19 +16338,19 @@ const tools = [
         type: 'integer',
         minimum: 1,
         maximum: 50,
-        description: '每个问题返回的示例句柄数量，默认 12，最大 50。',
+        description: '每个问题的示例句柄数，默认 12，最大 50。',
       },
       overlapChecks: {
         type: 'boolean',
-        description: '是否检查文字压线与同半径圆重叠（近似检测），默认 true。',
+        description: '检查文字压线与同半径圆重叠（近似），默认 true。',
       },
       verbose: {
         type: 'boolean',
-        description: '为 true 时同时返回 info 级提示（默认 false 折叠）。',
+        description: 'true 时返回 info 提示（默认 false 折叠）。',
       },
       refresh: {
         type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新扫描（默认 false）。',
+        description: 'true 跳过缓存重新扫描（默认 false）。',
       },
     },
     output,
@@ -15007,7 +16461,7 @@ const tools = [
   },
   {
     name: 'cad_batch_plot',
-        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF（返回 finalPdf）；支持 drawing 单张别名、layouts、previewPng、marginMm、标题书签。在临时副本上操作。',
+        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF（返回 finalPdf）。在临时副本上操作。',
     parameters: {
       drawing: {
         type: 'string',
@@ -15030,7 +16484,7 @@ const tools = [
       },
       merge: {
         type: 'boolean',
-        description: '是否合并成一份 PDF，默认 true；false 时只输出单张裁切 PDF 到 交付/。',
+        description: '是否合并为一份 PDF，默认 true；false 只输出单张裁切 PDF 到 交付/。',
       },
       marginMm: {
         type: 'number',
@@ -15039,7 +16493,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: '高级用法：强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
+        description: '强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
       },
       layout: {
         type: 'string',
@@ -15047,35 +16501,35 @@ const tools = [
       layouts: {
         type: 'array',
         items: { type: 'string' },
-        description: '布局模式：["all"] 或布局名数组；每布局一页，书签「图纸名 - 布局名」；与模型模式互斥。',
+        description: '["all"] 或布局名数组；每布局一页，书签「图纸名 - 布局名」；与模型模式互斥。',
       },
       scale: {
         type: 'string',
-        description: 'layouts 模式比例，默认 1:1；模型模式只支持 1:1，其它值报错（可用 DSH_AUTO_CAD_BATCH_SCALE=warn 降级）。',
+        description: 'layouts 比例，默认 1:1；模型模式仅 1:1，其它值报错（DSH_AUTO_CAD_BATCH_SCALE=warn 降级）。',
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: '模型模式是否打印线宽；省略时逐张跟随布局。',
+        description: '模型模式是否打印线宽；省略逐张跟随布局。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: '模型模式是否按打印样式表打印；省略时逐张跟随布局。',
+        description: '模型模式是否按打印样式表打印；省略逐张跟随布局。',
       },
       plotStyle: {
         type: 'string',
-        description: '模型模式的打印样式表名（如 monochrome.ctb）；省略时逐张跟随布局；"." 表示无。',
+        description: '模型模式样式表名（如 monochrome.ctb）；省略逐张跟随布局；"." 表示无。',
       },
       previewPng: {
         type: 'boolean',
       },
       previewSize: {
         type: 'string',
-        description: 'previewPng 分辨率档，默认 fhd（hd/qhd/4k）。',
+        description: 'previewPng 档位，默认 fhd（hd/qhd/4k）。',
       },
       titles: {
         type: 'array',
         items: { type: 'string' },
-        description: '按图纸顺序指定书签标题（与输入顺序一致）；缺项回退标题栏/文件名。',
+        description: '按图纸顺序指定书签标题；缺项回退标题栏/文件名。',
       },
       titleMap: {
         type: 'object',
@@ -15083,11 +16537,11 @@ const tools = [
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从临时副本识别图名（默认 false；先块属性，再文字启发式；读不到回退文件名）。',
+        description: '是否从临时副本识别图名（默认 false；先块属性再文字启发式；读不到回退文件名）。',
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock=true 时的属性 tag（如 TITLE）；省略自动识别。',
+        description: 'titleFromTitleBlock=true 的属性 tag（如 TITLE）；省略自动识别。',
       },
     },
     output,
@@ -15338,7 +16792,7 @@ const tools = [
     parameters: {
       includePreview: {
         type: 'boolean',
-        description: '是否测试 PNG 预览（会多花约 4 秒），默认 true。',
+        description: '是否测 PNG 预览（约 +4 秒），默认 true。',
       },
       includeSave: {
         type: 'boolean',
@@ -15388,7 +16842,7 @@ const tools = [
     parameters: {
       force: {
         type: 'boolean',
-        description: '为 true 时即使检测到已有标题栏也强制再画一层（默认 false）。',
+        description: '已有标题栏也强制再画（默认 false）。',
       },
       paper: {
         type: 'string',
@@ -15403,11 +16857,11 @@ const tools = [
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '图框左下角在模型空间的插入点 [x,y]，默认 [0,0]。',
+        description: '图框左下角插入点 [x,y]，默认 [0,0]。',
       },
       landscape: {
         type: 'boolean',
-        description: '是否横向；默认 A0–A3 横向、A4 纵向（与内置模板一致）。',
+        description: '是否横向；默认 A0–A3 横、A4 纵（同内置模板）。',
       },
       titleBlock: {
         type: 'boolean',
@@ -15415,7 +16869,7 @@ const tools = [
       },
       fields: {
         type: 'object',
-        description: '标题栏内容；只填传入的字段。',
+        description: '标题栏内容；只填传入字段。',
         properties: {
           title: { type: 'string' },
           drawingNo: { type: 'string' },
@@ -15429,9 +16883,9 @@ const tools = [
         },
       },
       marginLeft: { type: 'number', description: '左边距（mm），默认 25。' },
-      marginRight: { type: 'number', description: '右边距（mm），默认 5（A0/A1 为 10）。' },
-      marginTop: { type: 'number', description: '上边距（mm），默认 5（A0/A1 为 10）。' },
-      marginBottom: { type: 'number', description: '下边距（mm），默认 5（A0/A1 为 10）。' },
+      marginRight: { type: 'number', description: '右边距（mm），默认 5（A0/A1 10）。' },
+      marginTop: { type: 'number', description: '上边距（mm），默认 5（A0/A1 10）。' },
+      marginBottom: { type: 'number', description: '下边距（mm），默认 5（A0/A1 10）。' },
       drawing: { type: 'string' },
     },
     output,
@@ -15484,39 +16938,39 @@ const tools = [
       before: {
         type: 'string',
         required: true,
-        description: '旧版 DWG 路径或整个文件夹。相对路径按当前工作区解析。',
+        description: '旧版 DWG 路径或文件夹；相对路径按当前工作区解析。',
       },
       after: {
         type: 'string',
         required: true,
-        description: '新版 DWG 路径或整个文件夹（与 before 同为文件或同为文件夹）。',
+        description: '新版 DWG 路径或文件夹（与 before 同型）。',
       },
       layout: {
         type: 'string',
       },
       report: {
         type: 'boolean',
-        description: '是否生成 HTML 差异报告；目录模式默认 true，单文件模式默认 false。',
+        description: '生成 HTML 差异报告；目录模式默认 true，单文件默认 false。',
       },
       reportName: {
         type: 'string',
-        description: 'HTML 报告文件名（落到当前任务 中间/），默认 差异报告-<时间>.html。',
+        description: 'HTML 报告文件名（落任务 中间/），默认 差异报告-<时间>.html。',
       },
       mark: {
         type: 'boolean',
-        description: '是否生成差异标记 DWG（红色圆标新增/修改、叉标删除，DIF_MARK 层）；目录模式每对一张。',
+        description: '生成差异标记 DWG（红圈新增/修改、叉标删除，DIF_MARK 层）；目录模式每对一张。',
       },
       tolerance: {
         type: 'number',
         minimum: 0,
         maximum: 1000,
-        description: '坐标容差（mm），默认 0.001，范围 0–1000。',
+        description: '坐标容差（mm），默认 0.001（0–1000）。',
       },
       detailLimit: {
         type: 'integer',
         minimum: 1,
         maximum: 500,
-        description: '每类最多返回多少条明细，默认 50，最大 500。',
+        description: '每类最多明细条数，默认 50，最大 500。',
       },
     },
     output,
@@ -15761,7 +17215,7 @@ const tools = [
       },
       name: {
         type: 'string',
-        description: 'create 的布局名（与 layout 等价，二选一）。',
+        description: 'create 布局名（与 layout 二选一）。',
       },
       paper: {
         type: 'string',
@@ -15786,18 +17240,18 @@ const tools = [
         type: 'number',
         minimum: 0,
         maximum: 100,
-        description: 'viewport 默认范围距纸边的边距（mm），默认 10。',
+        description: 'viewport 范围距纸边（mm），默认 10。',
       },
       viewCenter: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '视口目标点 [x,y]（模型坐标）；省略则用模型范围中心。',
+        description: '视口目标点 [x,y]（模型坐标）；省略用模型范围中心。',
       },
       clear: {
         type: 'boolean',
-        description: 'viewport 前是否删除布局里已有视口，默认 true。',
+        description: 'viewport 前是否删除已有视口，默认 true。',
       },
       path: {
         type: 'string',
@@ -15808,26 +17262,26 @@ const tools = [
       },
       plotScale: {
         type: 'string',
-        description: 'export 的打印比例，默认 1:1。',
+        description: 'export 打印比例，默认 1:1。',
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export 越界时：true=打大一号图幅再裁回；省略/false=报 PLOT_CONTENT_CLIPPED。',
+        description: 'export 越界：true=换大图幅裁回；省略/false=报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
         minimum: 0,
         maximum: 20,
-        description: '自动换纸裁回时额外白边（0–20mm），默认 0。',
+        description: '换纸裁回时额外白边（0–20mm），默认 0。',
       },
       kind: {
         type: 'string',
         enum: ['deliverable', 'test'],
-        description: 'export 输出相对路径落到任务 交付/（默认）还是 中间/。',
+        description: 'export 输出目录：交付/（默认）或 中间/。',
       },
       drawing: {
         type: 'string',
-        description: 'export 时要出图的已打开图纸名/路径（省略用当前活动图纸）。',
+        description: 'export 的已打开图纸名/路径（省略用活动图纸）。',
       },
     },
     output,
@@ -15886,7 +17340,7 @@ const tools = [
   },
   {
     name: 'cad_rename',
-    description: '批量重命名：scope=drawing 改图层/块/文字样式/标注样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 精确映射或 rule 替换/前后缀；默认 dryRun=true。',
+    description: '批量重命名：scope=drawing 改图层/块/文字样式/标注样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 或 rule（查找替换/前后缀）；默认 dryRun=true。',
     parameters: {
       scope: {
         type: 'string',
@@ -15900,7 +17354,7 @@ const tools = [
       },
       mapping: {
         type: 'object',
-        description: '精确映射 {旧名: 新名}；文件可省略扩展名（沿用原扩展名）。',
+        description: '精确映射 {旧名: 新名}；文件可省略扩展名。',
       },
       rule: {
         type: 'object',
@@ -15921,7 +17375,7 @@ const tools = [
       extensions: {
         type: 'array',
         items: { type: 'string' },
-        description: 'scope=files 的文件扩展名过滤，默认 ["dwg","dxf","pdf"]。',
+        description: 'scope=files 扩展名过滤，默认 ["dwg","dxf","pdf"]。',
       },
       recursive: {
         type: 'boolean',
@@ -15958,13 +17412,13 @@ const tools = [
   },
   {
     name: 'cad_clean',
-        description: '清理模型空间：删完全重复图元、零长线、零半径圆/弧、空文字，再 PURGE+AUDIT。默认直接清理并保存（自动备份）；dryRun=true 只统计；steps 可选；重复判定严格。',
+        description: '清理模型空间：删完全重复图元、零长线、零半径圆/弧、空文字，再 PURGE+AUDIT。默认直接清理并保存（自动备份）；dryRun=true 只统计；重复判定严格。',
     parameters: {
       steps: {
         type: 'array',
         items: { type: 'string', enum: ['duplicates', 'zero', 'text', 'purge', 'audit'] },
         minItems: 1,
-        description: '要执行的清理步骤，默认全部；传子集可只做其中几项，例如 ["purge","audit"]。',
+        description: '清理步骤，默认全部；可传子集，如 ["purge","audit"]。',
       },
       dryRun: {
         type: 'boolean',
@@ -15987,27 +17441,27 @@ const tools = [
   },
   {
     name: 'cad_hatch',
-        description: '创建剖面线/填充：point=[x,y] 内部点自动识别闭合边界（含孤岛），或 boundary=[句柄] 用闭合实体；pattern 默认 ANSI31，solid=true 实体填充；可设 scale/angle/layer/color。',
+        description: '创建剖面线/填充：point=[x,y] 内部点自动识别闭合边界（含孤岛），或 boundary=[句柄]；pattern 默认 ANSI31，solid=true 实体填充；可设 scale/angle/layer/color。',
     parameters: {
       point: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '闭合边界内部的一个点 [x,y]；与 boundary 二选一。',
+        description: '闭合边界内一点 [x,y]；与 boundary 二选一。',
       },
       boundary: {
         type: 'array',
         items: { type: 'string' },
-        description: '一个闭合实体的句柄；与 point 二选一。',
+        description: '闭合实体句柄；与 point 二选一。',
       },
       pattern: {
         type: 'string',
-        description: '图案名，默认 ANSI31（机械图常用）。',
+        description: '图案名，默认 ANSI31（机械常用）。',
       },
       solid: {
         type: 'boolean',
-        description: 'true 时用实体填充，默认 false。',
+        description: 'true 实体填充，默认 false。',
       },
       scale: {
         type: 'number',
@@ -16051,7 +17505,7 @@ const tools = [
   },
   {
     name: 'cad_symbol',
-        description: '插入 GB 简化符号：roughness 表面粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记。',
+        description: '插入 GB 简化符号：roughness 粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记。',
     parameters: {
       type: {
         type: 'string',
@@ -16064,7 +17518,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '插入点 [x,y]，默认 [0,0]；符号尖点/基准三角形尖端/箭头尖/公差框格左下角。',
+        description: '插入点 [x,y]，默认 [0,0]；尖点/基准三角形尖端/箭头尖/公差框格左下角。',
       },
       height: {
         type: 'number',
@@ -16077,7 +17531,7 @@ const tools = [
       },
       label: {
         type: 'string',
-        description: '基准/箭头/剖切符号里的字母，默认 "A"。',
+        description: '基准/箭头/剖切符号的字母，默认 "A"。',
       },
       value: {
         type: 'string',
@@ -16095,20 +17549,20 @@ const tools = [
       },
       leader: {
         type: 'boolean',
-        description: 'tolerance 是否在框格左侧画引出线（带箭头），默认 false。',
+        description: 'tolerance 画左侧引出线（带箭头），默认 false。',
       },
       variant: {
         type: 'string',
         enum: ['removed', 'basic', 'none'],
-        description: 'removed 去除材料（默认）、basic 基本符号、none 不去除材料。',
+        description: 'removed 去除材料（默认）、basic 基本符号、none 不去除。',
       },
       annotate: {
         type: 'boolean',
-        description: '粗糙度是否画标注横线并写数值，默认 true。',
+        description: '粗糙度画标注横线并写数值，默认 true。',
       },
       filled: {
         type: 'boolean',
-        description: '基准三角形是否实心填充，默认 false（空白三角形）。',
+        description: '基准三角形实心填充，默认 false（空白）。',
       },
       drawing: { type: 'string' },
     },
@@ -16215,18 +17669,18 @@ const tools = [
         type: 'string',
         required: true,
         enum: PART_TYPES,
-        description: '零件类型：gear、shaft、bolt、nut、washer、key、pin、bearing、spring。',
+        description: '零件类型：gear/shaft/bolt/nut/washer/key/pin/bearing/spring。',
       },
       params: {
         type: 'object',
-        description: '类型参数对象，见工具说明；不同 type 用不同字段，省略时用各类型的默认值。',
+        description: '类型参数对象（见工具说明）；省略用各类型默认值。',
       },
       position: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '插入点 [x,y]，默认 [0,0]（零件局部原点的位置）。',
+        description: '插入点 [x,y]，默认 [0,0]（零件局部原点）。',
       },
       rotation: {
         type: 'number',
@@ -16298,13 +17752,13 @@ const tools = [
   },
   {
     name: 'cad_xref',
-        description: '管理外部参照：list 列参照/路径/是否存在/引用数；bind 绑定为块；repair 改路径（mapping）；pack 把参照复制到 DWG 同目录的 参照/ 并重指向。修改类默认保存并备份。',
+        description: '管理外部参照：list 列参照/路径/是否存在/引用数；bind 绑为块；repair 改路径（mapping）；pack 复制参照到 DWG 同目录 参照/ 并重指向。修改类默认保存并备份。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['list', 'bind', 'repair', 'pack'],
-        description: '要执行的操作：list / bind / repair / pack。',
+        description: 'list / bind / repair / pack。',
       },
       drawing: {
         type: 'string',
@@ -16312,15 +17766,15 @@ const tools = [
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'bind 时要绑定的参照名列表；省略表示绑定全部。',
+        description: 'bind 的参照名列表；省略绑定全部。',
       },
       mapping: {
         type: 'object',
-        description: 'repair 的 {参照名: 新路径} 映射。',
+        description: 'repair 的 {参照名: 新路径}。',
       },
       targetDir: {
         type: 'string',
-        description: 'pack 的目标文件夹（相对路径按会话工作区解析）；省略用 DWG 所在目录下的 参照/。',
+        description: 'pack 目标文件夹（相对会话工作区）；省略用 参照/。',
       },
       save: {
         type: 'boolean',
@@ -16426,11 +17880,11 @@ const tools = [
   },
   {
     name: 'cad_fonts',
-        description: '检查文字样式字体是否本机存在（SHX/TrueType/默认、缺失样式引用数）；fix=true 可替换缺失字体（mapping 或自动回退 SHX→simplex/txt、大字体→gbcbig、TrueType→simsun）；改前备份。',
+        description: '检查文字样式字体是否本机存在（SHX/TrueType/默认、缺失引用数）；fix=true 可替换缺失字体（mapping 或自动回退 SHX→simplex/txt、大字体→gbcbig、TrueType→simsun）；改前备份。',
     parameters: {
       fix: {
         type: 'boolean',
-        description: '默认 false（只检查）；true 时把缺失字体替换为 mapping 指定或内置回退字体。',
+        description: '默认 false（只检查）；true 时按 mapping 或内置回退替换缺失字体。',
       },
       save: {
         type: 'boolean',
@@ -16470,7 +17924,7 @@ const tools = [
         type: 'object',
         required: true,
         minProperties: 1,
-        description: '属性 {tag: 新值}，值支持 {filename}/{date} 等占位符。',
+        description: '{tag: 新值}，值支持 {filename}/{date} 等占位符。',
       },
       dryRun: {
         type: 'boolean',
@@ -16517,32 +17971,32 @@ const tools = [
     parameters: {
       find: {
         type: 'string',
-        description: '要查找的文本；regex=true 时按正则处理。省略表示匹配所有文字（例如统一字高）。',
+        description: '要查找的文本；regex=true 按正则。省略=匹配所有文字（如统一字高）。',
       },
       replace: {
         type: 'string',
-        description: '替换文本；只有传了它才会改文字内容。可以传空字符串表示删除匹配片段。',
+        description: '替换文本；传空字符串删除匹配片段。只有传了它才改文字。',
       },
       regex: {
         type: 'boolean',
-        description: 'find 是否按正则表达式处理，默认 false（字面查找）。',
+        description: 'find 按正则处理，默认 false（字面）。',
       },
       matchCase: {
         type: 'boolean',
-        description: '是否区分大小写，默认 false。',
+        description: '区分大小写，默认 false。',
       },
       height: {
         type: 'number',
       },
       style: {
         type: 'string',
-        description: '统一改成这个文字样式（必须已存在）。',
+        description: '统一文字样式（须已存在）。',
       },
       types: {
         type: 'array',
         items: { type: 'string', enum: ['text', 'mtext', 'attrib'] },
         minItems: 1,
-        description: '要处理的文字类型，默认 ["text","mtext","attrib"]。',
+        description: '文字类型，默认 ["text","mtext","attrib"]。',
       },
       layer: {
         type: 'string',
@@ -16603,7 +18057,7 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面目录；输入 path/paths，输出 name（相对路径落 交付/）。',
+        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面目录；输入 path/paths，输出 name（落 交付/）。',
     parameters: {
       action: {
         type: 'string',
@@ -16630,12 +18084,12 @@ const tools = [
         type: 'integer',
         minimum: 200,
         maximum: 4000,
-        description: 'render 的 PNG 宽度（像素），默认 1600。',
+        description: 'render PNG 宽度（px），默认 1600。',
       },
       kind: {
         type: 'string',
         enum: ['deliverable', 'test'],
-        description: 'render 输出目录：省略落 中间/，deliverable 落 交付/。',
+        description: 'render 输出目录：省略 中间/，deliverable 交付/。',
       },
       order: {
         type: 'string',
@@ -16649,7 +18103,7 @@ const tools = [
       titles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'merge 时每份 PDF 的书签标题，与 paths 顺序对应；省略用文件名。',
+        description: 'merge 的书签标题，与 paths 顺序对应；省略用文件名。',
       },
       watermark: {
         type: 'string',
@@ -16657,42 +18111,42 @@ const tools = [
       },
       pageNumbers: {
         type: 'boolean',
-        description: 'stamp 是否在页面底部居中加「n / N」页码，默认 false。',
+        description: 'stamp 页脚居中加「n / N」页码，默认 false。',
       },
       fontSize: {
         type: 'number',
         minimum: 4,
         maximum: 500,
-        description: 'stamp 水印字号，默认 56，范围 4–500。',
+        description: 'stamp 水印字号，默认 56（4–500）。',
       },
       numberSize: {
         type: 'number',
         minimum: 4,
         maximum: 500,
-        description: 'stamp 页码字号，默认 10，范围 4–500。',
+        description: 'stamp 页码字号，默认 10（4–500）。',
       },
       title: {
         type: 'string',
       },
       subtitle: {
         type: 'string',
-        description: 'cover 的封面副标题。',
+        description: 'cover 副标题。',
       },
       author: {
         type: 'string',
-        description: 'cover 的封面作者/单位。',
+        description: 'cover 作者/单位。',
       },
       date: {
         type: 'string',
-        description: 'cover 的封面日期文字，默认今天。',
+        description: 'cover 日期文字，默认今天。',
       },
       toc: {
         type: 'boolean',
-        description: 'cover 是否生成目录页，默认 true。',
+        description: 'cover 带目录页，默认 true。',
       },
       cover: {
         type: 'boolean',
-        description: 'cover 是否生成封面页，默认 true。',
+        description: 'cover 生成封面页，默认 true。',
       },
     },
     output,
@@ -16712,7 +18166,7 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；可批量处理已打开图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒时 switchDevice 切到 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true。',
+        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；批量处理图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒用 switchDevice 切 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true。',
     parameters: {
       action: {
         type: 'string',
@@ -16735,7 +18189,7 @@ const tools = [
       layouts: {
         type: 'array',
         items: { type: 'string' },
-        description: '要处理的布局名列表，默认 ["all"]；大小写不敏感。',
+        description: '布局名列表，默认 ["all"]；大小写不敏感。',
       },
       style: {
         type: 'string',
@@ -16743,19 +18197,19 @@ const tools = [
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: '是否启用打印样式（PlotWithPlotStyles），建议出图时 true。',
+        description: '启用打印样式（PlotWithPlotStyles），出图建议 true。',
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: '是否打印线宽（PlotWithLineweights）。',
+        description: '打印线宽（PlotWithLineweights）。',
       },
       scaleLineweights: {
         type: 'boolean',
-        description: '是否按打印比例缩放线宽（ScaleLineweights）。',
+        description: '按打印比例缩放线宽（ScaleLineweights）。',
       },
       showPlotStyles: {
         type: 'boolean',
-        description: '是否在屏幕上显示打印样式（ShowPlotStyles）。',
+        description: '屏幕显示打印样式（ShowPlotStyles）。',
       },
       paper: {
         type: 'string',
@@ -16767,15 +18221,15 @@ const tools = [
       },
       save: {
         type: 'boolean',
-        description: 'apply 是否存盘；当前图纸省略时只改内存，paths/drawings 批量默认保存。',
+        description: 'apply 存盘；当前图纸省略只改内存，批量默认保存。',
       },
       switchDevice: {
         type: 'boolean',
-        description: '媒体被拒时先切到 DWG To PDF.pc3 再设 media。',
+        description: '媒体被拒时先切 DWG To PDF 再设 media。',
       },
       strict: {
         type: 'boolean',
-        description: '图幅未生效时直接 ok:false，不只警告（默认 false）。',
+        description: '图幅未生效时 ok:false，不只警告（默认 false）。',
       },
       dryRun: {
         type: 'boolean',
@@ -16849,7 +18303,7 @@ const tools = [
   },
   {
     name: 'cad_bom',
-        description: '明细表：extract 导出带属性块与 TABLE 为 CSV/XLSX（可 block/tags 过滤、template=gb）；writeback 用 CSV/XLSX 写回块属性（按句柄或 key 匹配、自动识别表头/合并单元格）；write-table 把表写成 AutoCAD TABLE。写操作默认 dryRun=true。',
+        description: '明细表：extract 把属性块/TABLE 导出为 CSV/XLSX（block/tags 过滤、template=gb）；writeback 用 CSV/XLSX 回写块属性（按句柄或 key，识别表头/合并单元格）；write-table 写成 AutoCAD TABLE。写操作默认 dryRun=true。',
     parameters: {
       action: {
         type: 'string',
@@ -16865,7 +18319,7 @@ const tools = [
       },
       includeTables: {
         type: 'boolean',
-        description: 'extract：是否同时导出 AutoCAD 表格（TABLE），默认 true。',
+        description: 'extract：同时导出 AutoCAD TABLE，默认 true。',
       },
       format: {
         type: 'string',
@@ -16874,28 +18328,28 @@ const tools = [
       template: {
         type: 'string',
         enum: ['gb', 'plain'],
-        description: 'extract 的 xlsx 排版：gb（默认，国标）或 plain（简单表）。',
+        description: 'extract 排版：gb（默认，国标）/plain。',
       },
       title: {
         type: 'string',
       },
       drawingNo: {
         type: 'string',
-        description: 'extract 的 xlsx 图号（写在标题下方）。',
+        description: 'extract 的 xlsx 图号（标题下方）。',
       },
       name: {
         type: 'string',
       },
       csv: {
         type: 'string',
-        description: 'writeback/write-table：要读取的 CSV 或 XLSX 路径（相对路径按会话工作区解析）。',
+        description: 'writeback/write-table：CSV/XLSX 路径（相对会话工作区）。',
       },
       insertion: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'write-table：TABLE 插入点 [x,y]（模型单位），默认 [0,0]。',
+        description: 'write-table：插入点 [x,y]（模型单位），默认 [0,0]。',
       },
       rowHeight: {
         type: 'number',
@@ -16903,20 +18357,20 @@ const tools = [
       },
       colWidth: {
         type: 'number',
-        description: 'write-table：默认列宽（mm），默认 30；columnWidths 可逐列覆盖。',
+        description: 'write-table：列宽（mm），默认 30；columnWidths 覆盖。',
       },
       columnWidths: {
         type: 'array',
         items: { type: 'number' },
         minItems: 1,
-        description: 'write-table：逐列宽度数组；省略按内容自动计算。',
+        description: 'write-table：逐列宽度；省略自动计算。',
       },
       layer: {
         type: 'string',
       },
       style: {
         type: 'string',
-        description: 'write-table：AutoCAD TABLE 样式名（可选，默认当前表格样式）。',
+        description: 'write-table：TABLE 样式名（默认当前）。',
       },
       title: {
         type: 'string',
@@ -16927,7 +18381,7 @@ const tools = [
       sheetIndex: {
         type: 'integer',
         minimum: 1,
-        description: 'writeback/write-table：xlsx 工作表序号（1 起）；sheet 优先。',
+        description: 'writeback/write-table：工作表序号（1 起）；sheet 优先。',
       },
       headerRow: {
         type: 'integer',
@@ -17050,7 +18504,7 @@ const tools = [
   },
   {
     name: 'cad_standard',
-        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME 等 8 层颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；apply 默认保存。',
+        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME 等 8 层颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；默认保存。',
     parameters: {
       action: {
         type: 'string',
@@ -17059,7 +18513,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: '出图比例，用于标注样式尺寸，默认 1:1；支持 1:2、2:1、1:5 等。',
+        description: '出图比例，用于标注样式，默认 1:1；支持 1:2、2:1、1:5 等。',
       },
       dimStyleName: {
         type: 'string',
@@ -17099,7 +18553,7 @@ const tools = [
         required: true,
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 文件路径（最多 500）；必须是存在的 .dwg（目录会被拒绝）。重名自动加序号。',
+        description: 'DWG 路径（最多 500）；必须是存在的 .dwg（目录会被拒绝）。重名自动加序号。',
       },
       name: {
         type: 'string',
@@ -17107,19 +18561,19 @@ const tools = [
       dwgVersion: {
         type: 'string',
         enum: ['native', '2018', '2013', '2000'],
-        description: 'DWG 版本：2013（默认）/2018/2000/native（复制原文件）。',
+        description: 'DWG 版本：2013（默认）/2018/2000/native。',
       },
       pdf: {
         type: 'boolean',
-        description: '是否生成合并 PDF，默认 true。',
+        description: '生成合并 PDF，默认 true。',
       },
       cover: {
         type: 'boolean',
-        description: '是否为合并 PDF 生成封面页，默认 true。',
+        description: '合并 PDF 带封面页，默认 true。',
       },
       toc: {
         type: 'boolean',
-        description: '封面是否带目录页，默认 true。',
+        description: '封面带目录页，默认 true。',
       },
       titles: {
         type: 'array',
@@ -17128,23 +18582,23 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射目录图名，例如 {"10_减速器装配图":"减速器装配图"}；优先级高于标题栏识别。',
+        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先于标题栏。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从标题栏识别图名进目录，默认 true；读不到回退 titles/titleMap/文件名。',
+        description: '是否从标题栏识别图名，默认 true；读不到回退 titles/titleMap/文件名。',
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock 时指定属性 tag（如 TITLE）；省略自动识别。',
+        description: 'titleFromTitleBlock 的属性 tag（如 TITLE）；省略自动识别。',
       },
       watermark: {
         type: 'string',
-        description: '给最终 PDF 每页叠加的水印文字（只支持英文/数字等 Latin-1 字符）。',
+        description: '最终 PDF 每页水印文字（仅英文/数字等 Latin-1）。',
       },
       pageNumbers: {
         type: 'boolean',
-        description: '是否在最终 PDF 每页底部加「n / N」页码，默认 false。',
+        description: '最终 PDF 每页底部加「n / N」页码，默认 false。',
       },
       coverTitle: {
         type: 'string',
@@ -17160,19 +18614,19 @@ const tools = [
       },
       coverDate: {
         type: 'string',
-        description: '封面日期文字，默认今天。',
+        description: '封面日期，默认今天。',
       },
       dxf: {
         type: 'boolean',
-        description: '是否同时导出 DXF，默认 false。',
+        description: '同时导出 DXF，默认 false。',
       },
       fontsCheck: {
         type: 'boolean',
-        description: '是否逐张检查缺失字体并写进清单，默认 true。',
+        description: '逐张检查缺失字体并写进清单，默认 true。',
       },
       zip: {
         type: 'boolean',
-        description: '是否把交付包打成 zip，默认 true。',
+        description: '交付包打成 zip，默认 true。',
       },
     },
     output,
@@ -17191,14 +18645,40 @@ const tools = [
     },
   },
   {
+    name: 'cad_finalize',
+        description: '交付硬闸门：按 profile=delivery 只读取证并判定能否交付；通过只有 ok:true + verdict:"pass" + checks + evidence（sha256 指纹）+ media，不通过一律抛 [DELIVERY_BLOCKED]（没有 ok:false）。save 默认 false（不改图），true 先保存再取证；require 只支持 drawing/pdf。',
+    parameters: {
+      drawing: {
+        type: 'string',
+      },
+      require: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '必须存在的交付物：drawing / pdf；重复或未知值 → [INVALID_ARGUMENT]；缺项 → [DELIVERY_BLOCKED]，原因带 missing:[...]。',
+      },
+      profile: {
+        type: 'string',
+        description: '判决口径，本版只支持 delivery（省略同 delivery）；其它值 → [INVALID_ARGUMENT]。',
+      },
+      save: {
+        type: 'boolean',
+        description: '默认 false 只读取证；true 先 cad_file save 再取证（沿用 B3 备份策略）。',
+      },
+    },
+    output,
+    timeoutMs: 420000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => runFinalize(args, exec),
+  },
+  {
     name: 'cad_file',
-        description: '图纸文件操作：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/预览；越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
+        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/预览；越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换图幅裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'clear', 'close', 'list'],
-        description: '要执行的文件操作。',
+        description: '文件操作。',
       },
       path: {
         type: 'string',
@@ -17219,7 +18699,7 @@ const tools = [
       },
       paperSize: {
         type: 'string',
-        description: 'export_pdf 的图纸尺寸名，必须是 DWG To PDF.pc3 里的规范名称。',
+        description: 'export_pdf 图纸名，须为 DWG To PDF.pc3 的规范名称。',
       },
       scale: {
         type: 'string',
@@ -17232,14 +18712,14 @@ const tools = [
       plotArea: {
         type: 'string',
         enum: ['extents', 'display', 'limits', 'layout'],
-        description: '打印范围，默认 extents；模型空间有效，layout 用布局自带设置。',
+        description: '打印范围，默认 extents；仅模型空间；layout 用布局设置。',
       },
       rotation: {
         type: 'integer',
       },
       center: {
         type: 'boolean',
-        description: 'export_pdf 是否居中打印，默认 true。',
+        description: 'export_pdf 居中打印，默认 true。',
       },
       plotConfig: {
         type: 'string',
@@ -17247,33 +18727,33 @@ const tools = [
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: 'export_pdf 是否打印线宽；省略时跟随布局。',
+        description: 'export_pdf 打印线宽；省略跟随布局。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: 'export_pdf 是否按打印样式表打印；省略时跟随布局。',
+        description: 'export_pdf 打印样式表；省略跟随布局。',
       },
       plotStyle: {
         type: 'string',
-        description: 'export_pdf 的样式表名（如 monochrome.ctb）；省略跟随布局；"." 表示无。',
+        description: 'export_pdf 样式表名（monochrome.ctb）；省略跟随布局；"." 表示无。',
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export_pdf 越界时 true=打大一号图幅再裁回；省略/false=硬报 PLOT_CONTENT_CLIPPED。',
+        description: 'export_pdf 越界：true=换大图幅裁回；省略/false=硬报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
         minimum: 0,
         maximum: 20,
-        description: '自动换纸裁回时额外白边（0–20mm），默认 0（同 cad_batch_plot）。',
+        description: '换纸裁回时额外白边（0–20mm），默认 0。',
       },
       discard: {
         type: 'boolean',
-        description: 'close 时是否丢弃未保存的修改，默认 false。',
+        description: 'close 时丢弃未保存修改，默认 false。',
       },
       all: {
         type: 'boolean',
-        description: 'close 时关闭除当前外的所有图纸；配合 discard 清理测试图。',
+        description: 'close 关闭其它所有图纸；配合 discard 清理测试图。',
       },
       kind: {
         type: 'string',
@@ -17281,7 +18761,7 @@ const tools = [
       },
       template: {
         type: 'string',
-        description: 'action=new 时的国标模板："GB-A3"/"A3"/.dwt 路径；省略则普通新建。',
+        description: 'new 的国标模板："GB-A3"/"A3"/.dwt；省略普通新建。',
       },
       drawing: {
         type: 'string',
@@ -17374,22 +18854,23 @@ const tools = [
           ],
         }
       }
+      if (action === 'export_pdf') return attachDeliveryManifestForExport(result, exec)
       return result
     },
   },
   {
     name: 'cad_workspace',
-        description: '管理输出目录：begin 新建/切换任务（交付/ 与 中间/），current 查看当前任务，list 列任务，forget 清当前标记；cad_file 相对路径自动落到任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。',
+        description: '管理输出目录：begin 新建/切换任务（交付/ 与 中间/），current 查看，list 列任务，forget 清标记；cad_file 相对路径自动落到任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['begin', 'current', 'list', 'forget'],
-        description: '要执行的目录操作。',
+        description: '目录操作。',
       },
       task: {
         type: 'string',
-        description: 'begin 的任务名（会作为文件夹名，自动清理非法字符）；省略用当前图纸名或"任务"。',
+        description: 'begin 任务名（作文件夹名，清理非法字符）；省略用图纸名或"任务"。',
       },
     },
     output,
@@ -17459,7 +18940,7 @@ const tools = [
   },
   {
     name: 'cad_snapshot',
-        description: '版本快照：每个写操作前自动备份 DWG 到 中间/备份/ 并写 .json 元数据；list 列历史、capture 立即拍、restore 还原（默认 dryRun）、prune 每图保留最近 N 份。快照是磁盘上最后保存的版本。',
+        description: '版本快照：写操作前自动备份 DWG 到 中间/备份/ 并写 .json 元数据；list 列历史、capture 立即拍、restore 还原（默认 dryRun）、prune 每图留最近 N 份。快照是磁盘上最后保存的版本。',
     parameters: {
       action: {
         type: 'string',
@@ -17473,25 +18954,25 @@ const tools = [
       },
       target: {
         type: 'string',
-        description: 'restore 的覆盖目标 DWG（相对路径按会话工作区解析）；省略则用快照元数据里记录的源路径。',
+        description: 'restore 的目标 DWG（相对会话工作区）；省略用快照记录的源路径。',
       },
       keep: {
         type: 'integer',
         minimum: 0,
         maximum: 200,
-        description: 'prune 时每张图纸保留最近几份，默认 20，范围 0–200。',
+        description: 'prune 时每图保留最近几份，默认 20（0–200）。',
       },
       label: {
         type: 'string',
-        description: 'capture 时写入元数据的标签（默认 manual）。',
+        description: 'capture 的元数据标签（默认 manual）。',
       },
       force: {
         type: 'boolean',
-        description: 'capture 时即使图纸自上次快照以来没变化也再拍一份（默认 false，未变化时跳过）。',
+        description: 'capture 时即使无变化也再拍一份（默认 false，未变化时跳过）。',
       },
       includeManual: {
         type: 'boolean',
-        description: 'prune 时是否连 manual 快照一起按 keep 淘汰；默认 false（manual 全部保留）。',
+        description: 'prune 时是否连 manual 快照一起淘汰；默认 false（manual 全留）。',
       },
       dryRun: {
         type: 'boolean',
@@ -18341,4 +19822,41 @@ export const __test = {
       Object.entries(tool.parameters ?? {}).map(([key, definition]) => [key, String(definition.description ?? '')]),
     ),
   })),
+  // v0.47.0 C2: cad_finalize contract + pure verdict, and the silent-probe seam
+  // so the offline suite can judge every row without spawning a worker.
+  parseFinalizeArgs,
+  collectFinalizeFacts,
+  finalizeDecide,
+  runFinalize,
+  sha256File,
+  finalizeChecks: () => ({
+    requireValues: [...FINALIZE_REQUIRE_VALUES],
+    profiles: [...FINALIZE_PROFILES],
+    evidenceLimit: FINALIZE_EVIDENCE_LIMIT,
+    scanLimit: FINALIZE_SCAN_LIMIT,
+    checkOrder: Object.keys(FINALIZE_CHECK_LABELS),
+  }),
+  setFinalizeProbeForTest,
+  finalizeProbeForTest: () => finalizeProbeOverride,
+  // v0.47.0 C3: delivery.json schema 1 helpers (pure/low-level seams so the
+  // offline suite can assert fingerprint content, atomic failure and rollback).
+  deliveryJsonEnabled,
+  deliveryFileKind,
+  isPanelDeliveryManifest,
+  deliveryCheck,
+  deliveryVerdictFromChecks,
+  collectDeliveryManifestFiles,
+  deliveryFingerprintCheck,
+  deliveryPackageCheck,
+  deliveryExportPdfCheck,
+  buildDeliveryManifest,
+  writeDeliveryJsonAtomic,
+  writeDeliveryManifest,
+  deliveryManifestSummary,
+  deliveryManifestSchema: () => ({
+    schema: DELIVERY_JSON_SCHEMA,
+    path: DELIVERY_JSON_RELATIVE,
+    limit: DELIVERY_MANIFEST_FILE_LIMIT,
+    maxDepth: DELIVERY_MANIFEST_MAX_DEPTH,
+  }),
 }

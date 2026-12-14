@@ -2,6 +2,62 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.47.0 判决定稿（C1 四态 + C2 闸门 + C3 清单 + C4 负能力矩阵）
+
+v0.47.0 的主题是「判不了 ≠ 通过」。**C1 把交付体检从三态扩展为四态**：新增 `unknown`（检查没跑成/没查完）；只要有一项没查完，结论就是「没查完，不能作为交付依据」，不再被算作 `warn`/「可以交付」。**这是默认行为变化（breaking）**，提供一版回退开关。C2 已补 `cad_finalize` 硬闸门，C3 已补 `交付/delivery.json` 与流式文件指纹；C4 已补 40 条负能力断言、同源 `/panel` 浏览器灰条证据与真机 6 场景复验；发版（C5）随后补。
+
+### C0 工具面预算（2026-12-13）
+
+- 为第 38 个工具 `cad_finalize` 预留 900 字符；37 个工具删重复/模板化描述 **185 处共 −912 字符**，工具面 **33,465 → 32,553**（上限 33,500 不变）；`test-catalog` 新增「37 工具面 + 900 预留 ≤ 33,500」断言。
+
+### C1 四态判决（2026-12-13）**breaking**
+
+- **host**：`preflightItem` 状态白名单加 `unknown`，非法值 → `unknown`（原来降级 `warn`）；`preflightVerdict` 增 `unknown` 计数，优先级 **unknown > blocked > review > ready**；检查抛错、预算跳过、打印样式目录读不到、任一外部参照未解析都记 `unknown`；运行级拒绝（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC`）payload 增 `verdict:"unknown"`。
+- **面板**：第四色灰条 `unknown`「没查完，不能作为交付依据」、灰色「未查」chip/圆点、横幅与通知计数；`preflightStatusOf` 未知值归一 `unknown`；`preflightVerdictOf` 读 `summary.unknown`（旧 host 缺字段按 0，三态兜底）。样式沿用现有 CSS 变量，不新增全局 CSS。
+- **回退**：`DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy` 把 `unknown` 折回 `warn`（清单结论回三态；只作用于清单行与清单 verdict，`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC` 等运行级拒绝没有清单 summary，仍显式带 `verdict:"unknown"`），**一版后（v0.48.0）删除**。
+- **测试**：`test-host` +27（四态矩阵、非法值、2 项 unknown→verdict unknown、legacy、拒绝 payload），`test-catalog` +26（第四色/文案/旧 payload 兼容/文档关键词门禁）；全量离线 14 套件 **4,225** 断言全绿。面板灰条与旧 host 三态截图见 `中间/v0.47.0-c1/` 验收记录。
+- **文档**：guide 交付体检节改四态并新增 9 项 `unknown` 映射表与回退开关；limits 同步 unknown 优先级；README / README.en 首屏改四态。
+- **兼容**：旧 host + 新 client 正常三态显示；新 host + 旧 client（浏览器缓存）会把 `unknown` 当 `warn` 显示，刷新页面即可。
+
+### C2 `cad_finalize` 硬闸门（2026-12-14）
+
+**第 38 个工具落地**：`cad_finalize { drawing?, require?, profile?, save? }`（参数全部可选）给交付一个硬闸门——打包前/后跑一次，回答「这张图和当前任务的 `交付/` 能不能交付」。**只有两种结局**：通过返回 `ok:true + verdict:"pass"`；不通过一律抛 `[DELIVERY_BLOCKED]`（`error.details` 带 `checks` / `reasons` / `missing` / `summary` / `evidence` / `not_checked`），**没有 `ok:false` 第三态**，调用方无法把「不能交付」降级成软警告。
+
+- **13 项判决**（`drawing.*` + `deliverables*`）：当前图纸（已保存、无未保存修改）、布局/图幅（≥1 布局、有图元、A0–A4）、图形单位（INSUNITS=4 或 0 且 MEASUREMENT=1）、标注（合计 ≥1 个 DIMENSION，只扫 Model + 当前活动布局）、标题栏图名、字体（缺字体即拒）、GB 图层/样式与线宽（建议级 `warn`）、外部参照（未解析记 `unknown`）、比例字段（文字/ATTRIB 里的 `a:b`）、`交付/` 至少有 DWG/PDF；`require` 时再查 DWG 文件头 AC10xx、PDF 文件头 `%PDF-` 与页数。
+- **判决优先级 `unknown > blocked > pass`**：`unknown`（没查成/没查完，如 AutoCAD 不可用、工具调用失败、目录/文件读不到、扫描截断）与 `fail`（查到了但不合格）**都阻断**；`warn`（GB 图层/线宽/比例字段未识别）不阻断。与 C1 面板四态同一优先级，交付以闸门为准。
+- **参数口径**：`profile` 只接受 `delivery`（省略 = delivery，其它值 `[INVALID_ARGUMENT]`）；`require` 只接受 `drawing` / `pdf`（重复/未知/空数组 `[INVALID_ARGUMENT]`，缺项 `[DELIVERY_BLOCKED]` + `missing:["drawing"]`）；`save` 默认 **false**（只读取证、不改图），`true` 先 `cad_file {action:"save"}`（继承 B3 备份策略：默认先备份；**本工具不暴露 `noBackup` 参数**，要关闭备份用全局 `DSH_AUTO_CAD_NO_BACKUP=1`，或先单独 `cad_file {action:"save",noBackup:true}` 再用 `cad_finalize save:false`）再取证，首次保存仍需先 `cad_file save`。
+- **evidence 指纹**：`evidence[]` 扫 `交付/`（≤200 个文件）给 `{path, bytes, sha256, kind}`，`path` 一律相对当前任务（如 `交付/<包名>/...`），`sha256` 流式计算；读不到的文件进 `not_checked`，不影响结论。`media` 是活动布局的 `canonicalMediaName`（可能为 `null`）。
+- **计数与工具面**：工具 **37→38**、`cad_finalize` 工具面 **649**（`timeoutMs` 420000），38 工具总面 **33,202 ≤ 33,500**；worker op 仍 41、面板路由仍 16。`cad_finalize` **不在 core 工具集**（`DSH_AUTO_CAD_TOOLSET=core` 时不可用）。
+- **测试**：`test-host` **2,183 → 2,276（+93）**、`test-catalog` **990 → 999（+9）**，全量 14 套件 **4,225 → 4,327（+102）** 断言全绿、0 失败。`test-catalog` 同步改工具数断言（37→38）、删除 C0 的「37 工具面 + 900 预留」常量并保留 33,500 上限、新增 `cad_finalize` 目录/参数/描述/判决顺序断言；`test-host` 覆盖参数契约、`[DELIVERY_BLOCKED]` 结构、`missing:[...]`、真实文件 sha256、`save` 两种语义、多布局与 unknown/fail 分界，以及「没有打开图纸」时 `drawing.*` 全判 `unknown`（不误报标题栏缺失/字体齐全）。
+- **真机验收（AutoCAD 2026 / R25.1.164.0.0）**：干净交付 **pass**（13 ok / 0 warn，`media` A3）；未保存修改 **blocked**（`drawing.file` fail，`save:true` 后 pass 并留改前备份）；无标注线框图 **blocked**（`drawing.dimensions` fail）；缺字体 **blocked**（`drawing.fonts` fail）；`require:["drawing"]` 但只有 PDF **blocked** 且 `missing:["drawing"]`；`evidence.sha256` 与 `certutil` 独立复算一致。重载插件后会话内实测补一处修正：**没有打开图纸时 `drawing.titleblock/fonts/layers/xref` 统一判 `unknown`**（此前会把「没查」误报成标题栏缺失 fail / 字体齐全 ok），并补 7 条离线断言。脚本与日志见 `中间/v0.47.0-c2/验收记录.md`。
+- **文档**：guide 新增「交付硬闸门」节（参数表/成功返回/`[DELIVERY_BLOCKED]` 结构/13 项判决表/用法）；limits 新增本批行为边界；README / README.en 工具数与工具表由计数负责人同步。
+
+### C3 `delivery.json` + 文件指纹（2026-12-14）
+
+- **落盘时机**：`cad_package` 成功落盘后、生成 ZIP 前，以及 `cad_file {action:"export_pdf"}` 成功且输出在当前任务 `交付/` 内时，覆盖写 `<当前任务>/交付/delivery.json`。`cad_file export_pdf` 落 `中间/` 或任务外绝对路径不写；`cad_finalize`（C2）仍只读取证，不写清单。
+- **schema 1**：`{schema:1, generated, verdict:"pass|blocked|unknown", files:[{path,bytes,sha256,kind}], checks:[{id,status,detail}], not_checked:[{id,reason}]}`。`files[]` 是写入时当前任务 `交付/` 树快照（≤200 个文件、深度 4），`path` 相对任务目录（`交付/...`），`sha256` 复用 C2 的流式 `sha256File`；根 `交付/delivery.json` 自身不列入，`cad_package` 还排除本次即将改写的目标 ZIP（自指哈希不稳定），包内嵌套的 `delivery.json` 与旧 ZIP 按普通文件列入。v0.47 尚无真实工艺记录，**`process` 不伪造/不输出**（可选字段，v0.48+ 再填）。
+- **判决**：与 `cad_finalize` 同一优先级 **`unknown` > `blocked` > `pass`**，`warn` 不阻断。`files.fingerprint` 在无交付物时 `fail`、有文件读不到或扫描截断时 `unknown`（并进 `not_checked`）；`package.outputs` 对硬失败 `fail`、仅 `pdf-warning` `warn`；`export.pdf` 对缺失/空文件/非 `%PDF-` `fail`、读不到 `unknown`。`not_checked` 必含 `content.verdict`：**指纹只证明记录时文件字节未变，不证明图纸/PDF 内容合格**；内容判决仍看 `cad_finalize`。
+- **原子写与失败**：同目录临时文件 + `rename`；写入/改名失败只删临时文件，旧 `delivery.json` 与其它交付物不变。清单写失败不把已完成的打包/出图变失败：工具结果带 `deliveryManifest:{ok:false,error}` 与 warning，ZIP 不夹带旧清单。结果成功时多一个 `deliveryManifest` 回执（`path/verdict/generated/files/not_checked/sha256/bytes`）。
+- **面板与 ZIP 兼容**：根 `delivery.json` 在交付文件树里标 `manifest:true`、`kind:"manifest"`、仅下载不预览；`/panel` 新增 `manifestCount` / `deliverableCount` / `deliverableBytes`，页头按不含清单的交付物总数显示；交付体检的交付产物行与 `cad_finalize` 的 `deliverables` 行都不把清单计入交付物/DWG/PDF。`cad_package` 的 ZIP 顶层包含同一份 `delivery.json`；同名重跑时旧 ZIP 被改写，新清单不会把该 ZIP 写入 `files[]`。旧任务无清单时行为不变。
+- **回退**：`DSH_AUTO_CAD_DELIVERY_JSON=0` 时打包与 `export_pdf` 都不写清单（`deliveryManifest.skipped:true`），新 ZIP 不含清单，旧清单不删；默认开启，**一版后（v0.48.0）删除**。
+- **测试**：`test-host` **2,276 → 2,352（+76）**、`test-catalog` **999 → 1,016（+17）**、`test-host-safety` **464 → 486（+22，假 worker 端到端）**；全量离线 14 套件 **4,327 → 4,442** 断言全绿。覆盖 schema/真实临时文件 bytes+sha256、流式指纹、200 文件截断→unknown、空交付→blocked、包失败与 `pdf-warning` 判决、原子写失败保护旧清单/其它文件、重复覆盖、相对路径、`not_checked`、`manifest` 标记与计数排除、旧 payload、ZIP 内嵌与同名重跑、回退开关。
+- **文档**：guide 新增「交付清单 `delivery.json` 与文件指纹」节（schema/检查项/回执/回退/复算）；limits 新增 C3 行为边界；README / README.en 交付文件树一段补 manifest 行为（行数不变）；本批不新增工具/参数/路由/op（工具 38 / 工具面 33,202 / 路由 16 / op 41 不变）。
+
+### C4 负能力测试矩阵（2026-12-14）
+
+- **离线断言 +40**：`scripts/test-host-safety.mjs` **486 → 526**；全量 14 套件 **4,442 → 4,482**，0 失败。新增 C4 块覆盖：面板 9 项中 2 项 `unknown`（计数 2、不并入 `warn`、verdict `unknown` 且绝不 `ready`）；无 AutoCAD 时面板 409 `AUTOCAD_UNAVAILABLE` + `verdict:"unknown"`；`cad_finalize` 在无 AutoCAD / 空交付 / 仅 PNG / 缺字体 / `require:["drawing"]` 仅 PDF / 无标注线框图下分别给出 `unknown` 或 `blocked`（不通过一律 `[DELIVERY_BLOCKED]`）；真实 PowerShell `FileShare.None` 锁住 DXF 时 `delivery.json` 的 `files.fingerprint` = `unknown`（DXF 不进 `files[]`、`not_checked` 记 `files.sha256`），解锁后可重新指纹。
+- **基线→复验**：`c4-probe.mjs` 对 v0.46.1 tag 与工作区跑同一组输入。v0.46.1 面板 2 个 `unknown` 会折成 `warn/review`、无 AutoCAD 的拒绝 payload 无 `verdict`，且没有 `cad_finalize`/`delivery.json` 能力；C3 开工前及 C4 后 8 个矩阵场景均符合期望。证据：`中间/v0.47.0-c4/baseline-v0461.json`、`baseline-c3-before.json`、`after-c4.json`。
+- **同源 `/panel` 浏览器证据**：真实 Chrome 159.0.8154.58 + 真实 `client.js` + React 18.3.1 UMD + `registerPanelRoutes()` 真实 `/panel` resource 响应（16 条路由）；`/panel.preflight.last.summary` 为 `total 9 / ok 5 / warn 2 / fail 0 / unknown 2 / verdict unknown`，DOM 渲染 `.cadp-pf-summary-unknown`、横幅「没查完，不能作为交付依据：9 项中 5 通过 · 2 条建议 · 2 项未查」、字体/外部参照两行「未查」，无 `ready` class、无浏览器错误；截图 `panel-unknown-same-origin.png`（1064×669，SHA256 `2bfcd3a7…`）与 `panel-unknown-same-origin-full.png`。是独立同源 harness，不加载完整 DSH 外壳、不触碰真实面板状态。
+- **真机复验（AutoCAD 2026 / R25.1.164.0.0）**：`real-negative.mjs` 6 场景 / 22 项脚本断言 / 29 次工具调用全过；干净对照 pass，空交付、仅 PNG、`require:["drawing"]` 仅 PDF（`missing:["drawing"]`）、无标注线框图（`drawing.dimensions` fail + `[DELIVERY_BLOCKED]`）、叠加缺失字体（`drawing.fonts` fail，error 级）均按期望拒绝；脚本只关闭自己保存的临时图纸，原有 `Drawing16.dwg` 保持打开。
+- **计数与范围**：仅改测试；产品代码 / 工具 38 / 路由 16 / op 41 / 工具面 33,202 均不变。证据与复跑脚本在 `中间/v0.47.0-c4/`（`验收记录.md`）。
+
+### C5 文档、复审与发版（2026-12-14）
+
+- **文档**：新增 [docs/verification/v0470-decision.md](docs/verification/v0470-decision.md)（C0–C5 基线/复验证据、面板截图、真机结果、负能力矩阵对照与复审收口）；README / README.en「近期版本」补 v0.47.0 摘要；CONTRIBUTING 工具数 37→38；README.md 保持 189 行。
+- **独立复审（三轮，`c5-reviewer`）**：首轮 **0 Blocker / 2 High / 2 Medium / 4 Low**，修复后第三轮 **0 Blocker / 0 High / 0 Medium，可发布**。修复：H1 打印样式目录读取不完整/空清单被当成已核对（worker `incomplete` 经 `styles` 与 `list` 顶部透传，宿主对有样式名且清单缺失/不完整/为空判 `unknown`）；H2 不可读子目录/条目被静默跳过（`listDeliverableFiles` 增 `unreadable`/`unreadablePaths`，清单 `files.fingerprint`、`cad_finalize`、体检交付/明细表判 `unknown` 并写 `not_checked`；真实 ACL 不可读子目录探针通过）；M1 扫描截断后未见 DWG/PDF 由 `fail` 改为 `unknown`；M2 文档澄清 `cad_finalize` 不暴露 `noBackup` 参数；L1–L3（legacy 作用范围、基线证据引用、`save:true` 事务提示）同步修正。`test-host` +20、`test-catalog` +2。
+- **发版前门槛**：全量离线 14 套件 **4,504** 断言 0 失败（`test-host` **2,372** / `test-catalog` **1,018** / `test-host-safety` **526** / 其余 588）；`DSH_AUTO_CAD_IT=1 npm run test:integration` 全过；PowerShell 7.7.0 / Windows PowerShell 5.1 双 AST 0 错误、worker/LISP ASCII-only；工具 38 / 路由 16 / op 41 / 工具面 33,202 不变。
+- **发布**：v0.47.0 的 tag、GitHub/CNB Release、npm latest 与附件 SHA256 在发版完成后回填任务清单 / 验证记录 §10。
+
 ## v0.46.1 删除任务：先探测被占用文件（不半删 + 点名受阻文件）
 
 v0.46.1 修「删除任务目录」在文件被其它程序打开时的失败体验：Windows 不允许删除含打开文件的目录，`rmSync` 在遇到占用前**已经删掉了未占用的文件**（任务目录被删一半），错误也只说「可能被 AutoCAD/资源管理器占用」，不说是哪个文件。工具/路由/payload 不变，只改删除任务时的预检与错误信息。

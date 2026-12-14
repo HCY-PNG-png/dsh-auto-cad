@@ -268,7 +268,7 @@
       <h1>dsh-auto-cad <span class="accent">软件架构</span></h1>
       <p class="meta">
         <span>v0.46.1</span><span>DSH 0.3.0 · Windows · AutoCAD 2026</span>
-        <span><b>37</b> 个 <code>cad_*</code> 工具（core 17）</span>
+        <span><b>38</b> 个 <code>cad_*</code> 工具（core 17）</span>
         <span><b>16</b> 条面板路由</span>
         <span><b>41</b> 个 worker op</span>
       </p>
@@ -349,7 +349,7 @@
         <div class="card k1" xmlns="http://www.w3.org/1999/xhtml">
           <div class="card-head"><span class="dot"></span><span class="card-title">Agent 会话</span><span class="tag">模型侧</span></div>
           <div class="card-sub"><b><code>cad_*</code> 工具调用</b>与结果回填 · JSON Schema 校验参数 · 结果进对话上下文</div>
-          <div class="card-body">工具面可裁剪：默认注册 <b>37</b> 个，<code>DSH_AUTO_CAD_TOOLSET=core</code> 时只注册 <b>17</b> 个常用工具。</div>
+          <div class="card-body">工具面可裁剪：默认注册 <b>38</b> 个，<code>DSH_AUTO_CAD_TOOLSET=core</code> 时只注册 <b>17</b> 个常用工具。</div>
           <div class="chips"><span>串行排队</span><span>结构化错误码</span><span>工具结果</span></div>
         </div>
       </foreignObject>
@@ -382,7 +382,7 @@
             <span><code>clientModules</code> 客户端包</span>
           </div>
           <div class="kernel">
-            <div class="kbox"><h4>工具面</h4><p>37 个 <code>cad_*</code>：参数 schema + execute；core 子集 17 个，链式工具不受影响</p></div>
+            <div class="kbox"><h4>工具面</h4><p>38 个 <code>cad_*</code>：参数 schema + execute；core 子集 17 个，链式工具不受影响</p></div>
             <div class="kbox"><h4>编排与保护</h4><p>串行队列 · 每 op 硬超时（提前 10 s 兜底）· 取消/进度 · 事务回滚 · 错误码分类</p></div>
             <div class="kbox"><h4>缓存</h4><p>图纸指纹 → worker 整图 dump（4 张 / 10 min）· review/preview 复用 · 缩略图 5 min</p></div>
             <div class="kbox"><h4>面板与诊断</h4><p><code>/panel</code> 聚合 · 环境健康条（C2，后台缓存探测）· 调用统计（D1）· 重跑白名单 · 任务删除 · 快照回滚（预演 + planToken 确认）· <code>panel-routes.json</code> · <code>/diagnostics</code></p></div>
@@ -452,7 +452,7 @@
         <div class="card kr" xmlns="http://www.w3.org/1999/xhtml">
           <div class="card-head"><span class="dot"></span><span class="card-title">关键数字</span><span class="tag">v0.46.1</span></div>
           <div class="stats">
-            <div class="stat"><b>37</b><span>个 cad_* 工具（core 17）</span></div>
+            <div class="stat"><b>38</b><span>个 cad_* 工具（core 17）</span></div>
             <div class="stat"><b>16</b><span>条面板 HTTP 路由</span></div>
             <div class="stat"><b>41</b><span>个 worker op</span></div>
             <div class="stat"><b>4</b><span>张图 dump 缓存 · 10 min</span></div>
