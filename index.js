@@ -18,6 +18,7 @@ import {
   copyFileSync,
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -36,7 +37,7 @@ import { Readable } from 'node:stream'
 import { deflateRawSync } from 'node:zlib'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { analyzePdfContent, createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfPageBox, readPdfPageCount, readPdfPageCountFromFile, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
+import { analyzePdfContent, createTextPdfPage, cropPdf, extractPdfPages, parsePdf, readPdfOutlines, readPdfOutlinesDetailed, readPdfPageBox, readPdfPageCount, readPdfPageCountFromFile, mergePdfs, reorderPdf, rotatePdf, stampPdf } from './pdf-tools.js'
 import { cropPng } from './png-tools.js'
 import { readXlsxSheet, detectHeaderRow, normalizeHeaderCell, resolveHeaderRow } from './bom-tools.js'
 import { checkDshVersion, detectDshVersion } from './dsh-version.js'
@@ -617,6 +618,7 @@ const BACKUP_POLICY = new Map([
   // 只读 / 导出 / 不改图：不备份。
   ['cad_connect', false],
   ['cad_status', false],
+  ['cad_deliver', false],
   ['cad_query', false],
   ['cad_preview', false],
   ['cad_title', false],
@@ -916,6 +918,9 @@ function describeBlockingIssues(issues) {
  */
 const HARD_TIMEOUT_MS = {
   connect: 230000,
+  // v0.48.0 D2: internal readback worker op (bounded again per call by the
+  // cad_deliver total budget; this is only the fallback ceiling).
+  deliver_readback: 65000,
   recover: 45000,
   // v0.45.1 B2: the internal abort op (Esc + CMDACTIVE poll + optional dialog
   // close + counter reads) can take ~13-20 s in the worst case on the real
@@ -2251,6 +2256,7 @@ const previewResultCache = new Map()
 const READ_ONLY_OPS = new Set([
   'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover', 'abort',
   'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff',
+  'deliver_readback',
 ])
 
 function invalidateDrawingCaches() {
@@ -5928,7 +5934,13 @@ function listDeliverableFiles(root, options = {}) {
       if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
         if (skipDirs && skipDirs.has(entry.name)) continue
-        if (current.depth + 1 > maxDepth) continue
+        if (current.depth + 1 > maxDepth) {
+          if (options.flagDepthTruncation === true) {
+            truncated = true
+            truncatedBy = 'depth'
+          }
+          continue
+        }
         let realChild = ''
         try { realChild = realpathSync(absolute) } catch { markUnreadable(childRel); continue }
         if (!pathInside(realRoot, realChild)) continue
@@ -6542,16 +6554,6 @@ function preflightClip(text, max) {
 }
 
 /**
- * v0.47.0 C1 one-version rollback: `DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy` folds
- * `unknown` back to `warn` (the verdict returns to the three states). It exists so
- * a user hit by the default change can recover without downgrading; remove it in
- * v0.48.0 together with the guide/limits paragraphs that describe it.
- */
-function preflightUnknownLegacy() {
-  return String(process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN ?? '').trim().toLowerCase() === 'legacy'
-}
-
-/**
  * One checklist row. `fix.prompt` is a ready-to-paste conversation prompt (the
  * panel has no AI dialog by design), `hints` are short actionable notes.
  * @returns {{id:string,label:string,status:string,detail:string,hints:string[],fix:object|null,tool:string|null,ms:number|null}}
@@ -6566,7 +6568,7 @@ function preflightItem(id, label, status, detail, options = {}) {
   return {
     id,
     label,
-    status: preflightUnknownLegacy() && normalized === 'unknown' ? 'warn' : normalized,
+    status: normalized,
     detail: preflightClip(detail, PANEL_PREFLIGHT_DETAIL_MAX),
     hints,
     fix: prompt
@@ -6589,13 +6591,12 @@ function preflightItem(id, label, status, detail, options = {}) {
 function preflightVerdict(items) {
   const list = Array.isArray(items) ? items : []
   const counts = { total: list.length, ok: 0, warn: 0, fail: 0, unknown: 0 }
-  const legacy = preflightUnknownLegacy()
   for (const item of list) {
     const status = item?.status
     const normalized = status === 'ok' || status === 'warn' || status === 'fail' || status === 'unknown'
       ? status
       : 'unknown'
-    counts[legacy && normalized === 'unknown' ? 'warn' : normalized] += 1
+    counts[normalized] += 1
   }
   return {
     ...counts,
@@ -8994,6 +8995,10 @@ function validateToolArgs(name, args) {
       // v0.47.0 C2: profile/require/save are validated host-side before any
       // worker starts (a bad `require` must never open a drawing or scan files).
       parseFinalizeArgs(args)
+      break
+    case 'cad_deliver':
+      // v0.48.0 D1: all five parameters are validated before any file/worker I/O.
+      parseDeliverArgs(args)
       break
     case 'cad_edit':
       validateCadEditArgs(args)
@@ -12341,24 +12346,20 @@ async function runPackage(args, exec) {
     : null
   let manifestOutcome = null
   if (manifestTaskPaths) {
-    if (!deliveryJsonEnabled()) {
-      manifestOutcome = { skipped: true, reason: 'DSH_AUTO_CAD_DELIVERY_JSON=0' }
-    } else {
-      try {
-        manifestOutcome = await writeDeliveryManifest({
-          taskPaths: manifestTaskPaths,
-          checks: [deliveryPackageCheck(counts, failures)],
-          excludeAbsPaths: zipPath ? [zipPath] : [],
-          notChecked: zipPath
-            ? [{
-              id: 'package.zip',
-              reason: 'ZIP 在清单写入后生成并包含 delivery.json，无法在 ZIP 内的清单里记录 ZIP 自身指纹；ZIP 未列入 files。',
-            }]
-            : [],
-        })
-      } catch (error) {
-        manifestOutcome = { ok: false, error: String(error?.message ?? error) }
-      }
+    try {
+      manifestOutcome = await writeDeliveryManifest({
+        taskPaths: manifestTaskPaths,
+        checks: [deliveryPackageCheck(counts, failures)],
+        excludeAbsPaths: zipPath ? [zipPath] : [],
+        notChecked: zipPath
+          ? [{
+            id: 'package.zip',
+            reason: 'ZIP 在清单写入后生成并包含 delivery.json，无法在 ZIP 内的清单里记录 ZIP 自身指纹；ZIP 未列入 files。',
+          }]
+          : [],
+      })
+    } catch (error) {
+      manifestOutcome = { ok: false, error: String(error?.message ?? error) }
     }
   }
   if (wantZip && hasProducts) {
@@ -14333,18 +14334,18 @@ function sha256File(filePath) {
 // tree, excluding the manifest itself and (during cad_package) the ZIP that is
 // about to embed this same manifest. Fingerprints reuse the streaming sha256File
 // above; the verdict follows C2's priority: unknown > blocked > pass.
-const DELIVERY_JSON_SCHEMA = 1
+// v0.48.0 D6: schema 2 is a compatible extension of the v0.47 manifest. The
+// original manifest-level fields keep their names and meaning; a `readback`
+// sub-object now carries the cad_deliver result. Schema 1 files remain readable
+// and are upgraded when cad_deliver rewrites the task manifest.
+const DELIVERY_JSON_SCHEMA = 2
+const DELIVERY_JSON_LEGACY_SCHEMAS = new Set([1, 2])
 const DELIVERY_JSON_NAME = 'delivery.json'
 const DELIVERY_JSON_RELATIVE = '交付/delivery.json'
 const DELIVERY_MANIFEST_FILE_LIMIT = PANEL_DELIVERABLE_LIMIT
 const DELIVERY_MANIFEST_MAX_DEPTH = PANEL_DELIVERABLE_MAX_DEPTH
 const DELIVERY_CHECK_STATUS = new Set(['ok', 'warn', 'fail', 'unknown'])
 const DELIVERY_DETAIL_MAX = 400
-
-/** One-version rollback: DSH_AUTO_CAD_DELIVERY_JSON=0 disables only the manifest. */
-function deliveryJsonEnabled() {
-  return String(process.env.DSH_AUTO_CAD_DELIVERY_JSON ?? '').trim() !== '0'
-}
 
 /** Lowercase extension without the dot, or "other" for an extension-less file. */
 function deliveryFileKind(filePath) {
@@ -14376,6 +14377,50 @@ function deliveryVerdictFromChecks(checks) {
 }
 
 /**
+ * D-05: combine the manifest-level verdict (pass|blocked|unknown) with the
+ * cad_deliver readback verdict (pass|fail|unknown). unknown wins over
+ * everything; either a manifest-level block or a readback failure blocks;
+ * only otherwise is the combined verdict pass. The readback's own literal
+ * `fail` is kept untouched inside `readback.verdict`.
+ */
+function combineDeliveryVerdicts(manifestVerdict, readbackVerdict) {
+  if (manifestVerdict === 'unknown' || readbackVerdict === 'unknown') return 'unknown'
+  if (manifestVerdict === 'blocked' || readbackVerdict === 'fail') return 'blocked'
+  return 'pass'
+}
+
+/**
+ * Manifest fingerprinting/writes must obey the same D-01 task boundary as
+ * cad_deliver's input scan: a 交付 directory that is a symlink/junction to
+ * outside the task is refused before reading or writing any external file.
+ */
+function deliverEnsureExistingDirInsideTask(taskPaths, dirPath, label) {
+  const taskDir = taskPaths?.taskDir
+  if (typeof taskDir !== 'string' || !taskDir) throw new Error('无法定位当前任务目录')
+  const resolvedTask = path.resolve(taskDir)
+  const resolvedDir = path.resolve(String(dirPath ?? ''))
+  if (!dirPath || !deliverPathInsideOrSame(resolvedTask, resolvedDir)) {
+    throw new Error(`${label}不在当前任务目录内。`)
+  }
+  let realTask
+  try {
+    realTask = realpathSync(resolvedTask)
+  } catch (error) {
+    throw new Error(`当前任务目录不存在或无法读取：${error?.code ?? error?.message ?? 'unknown'}`)
+  }
+  let realDir
+  try {
+    realDir = realpathSync(resolvedDir)
+  } catch (error) {
+    throw new Error(`${label}不存在或无法读取：${error?.code ?? error?.message ?? 'unknown'}`)
+  }
+  if (!deliverPathInsideOrSame(realTask, realDir)) {
+    throw new Error(`${label}的真实路径越出当前任务目录（符号链接/目录联接不跟随）。`)
+  }
+  return { realTask, realDir }
+}
+
+/**
  * Scan the task's 交付/ tree and fingerprint every regular deliverable. This
  * intentionally uses the same bounded BFS as the panel/finalize evidence; an
  * unreadable file or a truncated scan is recorded in not_checked and turns the
@@ -14384,6 +14429,7 @@ function deliveryVerdictFromChecks(checks) {
 async function collectDeliveryManifestFiles(taskPaths, options = {}) {
   const deliverableDir = taskPaths?.deliverableDir
   if (typeof deliverableDir !== 'string' || !deliverableDir) throw new Error('无法定位当前任务的交付目录')
+  deliverEnsureExistingDirInsideTask(taskPaths, deliverableDir, '交付目录')
   const excluded = new Set()
   for (const item of Array.isArray(options.excludeAbsPaths) ? options.excludeAbsPaths : []) {
     if (typeof item === 'string' && item.trim()) excluded.add(path.resolve(item).toLowerCase())
@@ -14501,6 +14547,28 @@ function deliveryExportPdfCheck(absolutePath, relativePath, exportResult) {
     `已落盘：${label}${Number.isFinite(pages) && pages > 0 ? `（${pages} 页）` : ''}，${stat.size} 字节。`)
 }
 
+/**
+ * v0.48.0 D6: the persistent part of a cad_deliver result embedded under
+ * `delivery.json#readback`. It is the complete structured verdict (including
+ * the global checks/pairs needed to reproduce it) minus only the transient
+ * write receipt attached to the tool return value.
+ */
+function deliverReadbackPayload(result) {
+  const source = result && typeof result === 'object' ? result : {}
+  const payload = {
+    ok: source.ok === true,
+    verdict: String(source.verdict ?? 'unknown'),
+    counts: source.counts && typeof source.counts === 'object' ? source.counts : {},
+    files: Array.isArray(source.files) ? source.files : [],
+    missing: Array.isArray(source.missing) ? source.missing : [],
+    not_checked: Array.isArray(source.not_checked) ? source.not_checked : [],
+    checks: Array.isArray(source.checks) ? source.checks : [],
+    pairs: Array.isArray(source.pairs) ? source.pairs : [],
+  }
+  if (source.process !== undefined) payload.process = source.process
+  return payload
+}
+
 /** Pure manifest assembly: stable field order and only the documented schema keys. */
 function buildDeliveryManifest(input = {}) {
   const files = (Array.isArray(input.files) ? input.files : []).map(file => ({
@@ -14522,15 +14590,26 @@ function buildDeliveryManifest(input = {}) {
   const process = input.process && typeof input.process === 'object' && !Array.isArray(input.process)
     ? input.process
     : null
-  return {
+  const readback = input.readback && typeof input.readback === 'object' && !Array.isArray(input.readback)
+    ? input.readback
+    : null
+  const manifestVerdict = deliveryVerdictFromChecks(checks)
+  const readbackVerdict = readback
+    ? (readback.verdict === 'pass' || readback.verdict === 'fail' || readback.verdict === 'unknown'
+      ? readback.verdict
+      : 'unknown')
+    : null
+  const manifest = {
     schema: DELIVERY_JSON_SCHEMA,
     generated: when.toISOString(),
-    verdict: deliveryVerdictFromChecks(checks),
+    verdict: readback ? combineDeliveryVerdicts(manifestVerdict, readbackVerdict) : manifestVerdict,
     ...(process ? { process } : {}),
     files,
     checks,
     not_checked: notChecked,
   }
+  if (readback) manifest.readback = readback
+  return manifest
 }
 
 /**
@@ -14604,12 +14683,287 @@ async function writeDeliveryManifest(input = {}) {
   }
 }
 
+// ------------------------------------------- v0.48.0 D6 readback manifest
+// `cad_deliver` default-full runs are allowed to upgrade 交付/delivery.json to
+// schema 2. The v0.47 manifest-level fields remain: fresh fingerprints and a
+// fresh files.fingerprint row are computed now, while other manifest-level
+// checks already present in a valid schema 1/2 manifest (package.outputs,
+// export.pdf, …) are carried forward. The old `readback` is always replaced.
+
+function normalizeStoredDeliveryChecks(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  const rows = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (!id) continue
+    const status = DELIVERY_CHECK_STATUS.has(item.status) ? item.status : 'unknown'
+    rows.push(deliveryCheck(id, status, String(item.detail ?? '')))
+  }
+  return rows
+}
+
+function normalizeStoredDeliveryNotChecked(raw) {
+  const list = Array.isArray(raw) ? raw : []
+  const rows = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (!id) continue
+    rows.push({
+      id,
+      reason: preflightClip(preflightScrubPaths(String(item.reason ?? '')), DELIVERY_DETAIL_MAX),
+    })
+  }
+  return rows
+}
+
+/**
+ * Read a previous manifest without trusting it blindly. Only schema 1/2
+ * objects are understood; unreadable/corrupt files are reported so the
+ * caller can rebuild while saying what happened. No schema-1 file is an error
+ * merely because it has no `readback`.
+ */
+function readExistingDeliveryManifest(taskPaths) {
+  if (!taskPaths?.deliverableDir) return { status: 'missing' }
+  const target = path.join(taskPaths.deliverableDir, DELIVERY_JSON_NAME)
+  let raw
+  try {
+    raw = readFileSync(target, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { status: 'missing' }
+    return { status: 'unreadable', error: `旧交付清单无法读取：${error?.code ?? error?.message ?? 'unknown'}` }
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    return { status: 'invalid', error: `旧交付清单不是有效 JSON：${error?.message ?? 'parse error'}` }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'invalid', error: '旧交付清单根节点不是对象' }
+  }
+  if (!DELIVERY_JSON_LEGACY_SCHEMAS.has(parsed.schema)) {
+    return { status: 'invalid', error: `旧交付清单 schema=${String(parsed.schema)} 不受支持` }
+  }
+  // Structural validation: a damaged field must not be silently read as "no
+  // checks passed/failed". Anything structurally invalid is treated as an
+  // unreadable manifest-level conclusion (see writeDeliverManifestRecord:
+  // manifest-level unknown, never pass).
+  if (typeof parsed.generated !== 'string' || !parsed.generated.trim()) {
+    return { status: 'invalid', error: '旧交付清单 generated 缺失或不是字符串' }
+  }
+  if (!Array.isArray(parsed.files) || parsed.files.some(file => !deliverPlainObject(file)
+    || typeof file.path !== 'string' || !file.path.trim()
+    || typeof file.bytes !== 'number' || !Number.isFinite(file.bytes) || file.bytes < 0
+    || typeof file.sha256 !== 'string' || typeof file.kind !== 'string')) {
+    return { status: 'invalid', error: '旧交付清单 files 不是有效的文件指纹数组' }
+  }
+  if (!Array.isArray(parsed.checks) || parsed.checks.some(check => !deliverPlainObject(check)
+    || typeof check.id !== 'string' || !check.id.trim()
+    || !DELIVERY_CHECK_STATUS.has(check.status)
+    || typeof check.detail !== 'string')) {
+    return { status: 'invalid', error: '旧交付清单 checks 不是有效的清单级检查数组' }
+  }
+  if (!Array.isArray(parsed.not_checked) || parsed.not_checked.some(item => !deliverPlainObject(item)
+    || typeof item.id !== 'string' || !item.id.trim() || typeof item.reason !== 'string')) {
+    return { status: 'invalid', error: '旧交付清单 not_checked 不是有效的未查项数组' }
+  }
+  if (parsed.verdict !== 'pass' && parsed.verdict !== 'blocked' && parsed.verdict !== 'unknown') {
+    return { status: 'invalid', error: `旧交付清单 verdict=${String(parsed.verdict)} 不是 pass/blocked/unknown` }
+  }
+  if (parsed.process !== undefined && !deliverPlainObject(parsed.process)) {
+    return { status: 'invalid', error: '旧交付清单 process 不是对象' }
+  }
+  let readbackVerdict = null
+  if (parsed.readback !== undefined) {
+    if (!deliverPlainObject(parsed.readback)
+      || (parsed.readback.verdict !== 'pass' && parsed.readback.verdict !== 'fail' && parsed.readback.verdict !== 'unknown')) {
+      return { status: 'invalid', error: '旧交付清单 readback.verdict 不是 pass/fail/unknown' }
+    }
+    readbackVerdict = parsed.readback.verdict
+  }
+  const checks = normalizeStoredDeliveryChecks(parsed.checks)
+  const manifestVerdict = deliveryVerdictFromChecks(checks)
+  const expectedVerdict = readbackVerdict === null
+    ? manifestVerdict
+    : combineDeliveryVerdicts(manifestVerdict, readbackVerdict)
+  if (parsed.verdict !== expectedVerdict) {
+    return {
+      status: 'invalid',
+      error: `旧交付清单 verdict 与 checks/readback 不一致（声明 ${parsed.verdict}，复算 ${expectedVerdict}）`,
+    }
+  }
+  return {
+    status: 'ok',
+    schema: parsed.schema,
+    verdict: expectedVerdict,
+    checks,
+    notChecked: normalizeStoredDeliveryNotChecked(parsed.not_checked),
+    hadReadback: readbackVerdict !== null,
+  }
+}
+
+function deliverManifestErrorText(error) {
+  return preflightClip(preflightScrubPaths(String(error?.message ?? error ?? '未知错误')), DELIVERY_DETAIL_MAX)
+}
+
+/**
+ * Build and atomically persist schema 2 for a default-full cad_deliver run.
+ * The readback sub-object is built from the pre-receipt result, so the file
+ * never contains a self-referential receipt hash.
+ */
+async function writeDeliverManifestRecord(taskPaths, result, options = {}) {
+  if (!taskPaths?.taskDir || !taskPaths?.deliverableDir) throw new Error('当前没有任务目录，无法写入交付清单。')
+  const fingerprint = await collectDeliveryManifestFiles(taskPaths)
+  const existing = readExistingDeliveryManifest(taskPaths)
+  const checks = [deliveryFingerprintCheck(fingerprint)]
+  const notChecked = [...(Array.isArray(fingerprint.notChecked) ? fingerprint.notChecked : [])]
+  if (existing.status === 'ok') {
+    for (const row of existing.checks) {
+      if (row.id === 'files.fingerprint' || row.id === 'files.scan' || row.id === 'files.sha256') continue
+      if (checks.some(item => item.id === row.id && item.status === row.status && item.detail === row.detail)) continue
+      checks.push(row)
+    }
+    for (const item of existing.notChecked) {
+      if (item.id === 'content.verdict' || item.id === 'files.scan' || item.id === 'files.sha256') continue
+      if (notChecked.some(row => row?.id === item.id && String(row?.reason ?? '') === item.reason)) continue
+      notChecked.push(item)
+    }
+  } else if (existing.status !== 'missing') {
+    // D-03/D-05: an unreadable/damaged manifest means its manifest-level
+    // conclusion could not be checked. Keep the manifest-level verdict unknown
+    // instead of silently treating the old forbidden/unknown state as absent.
+    const detail = `旧交付清单${existing.status === 'unreadable' ? '无法读取' : '结构无效'}（${preflightClip(preflightScrubPaths(String(existing.error ?? '未知原因')), 200)}）；旧清单级检查无法读取，按 unknown 处理，本次已按回读结果重建 schema ${DELIVERY_JSON_SCHEMA}。`
+    checks.push(deliveryCheck('manifest.previous', 'unknown', detail))
+    notChecked.push({
+      id: 'manifest.previous',
+      reason: detail,
+    })
+  }
+  const generated = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now())
+  const readback = deliverReadbackPayload(result)
+  const manifest = buildDeliveryManifest({
+    files: fingerprint.files,
+    checks,
+    notChecked,
+    generated,
+    readback,
+    ...(result?.process !== undefined ? { process: result.process } : {}),
+  })
+  const target = path.join(taskPaths.deliverableDir, DELIVERY_JSON_NAME)
+  const written = writeDeliveryJsonAtomic(target, manifest, options.hooks ?? {})
+  return {
+    receipt: {
+      kind: 'manifest',
+      ok: true,
+      path: DELIVERY_JSON_RELATIVE,
+      schema: manifest.schema,
+      verdict: manifest.verdict,
+      readbackVerdict: readback.verdict,
+      generated: manifest.generated,
+      bytes: written.bytes,
+      sha256: createHash('sha256').update(written.text, 'utf8').digest('hex'),
+    },
+    manifest,
+  }
+}
+
+/** Windows path identity key (resolved/lowercased, extended-length prefix removed). */
+function deliverFsPathKey(value) {
+  let key = path.resolve(String(value ?? ''))
+  if (process.platform === 'win32') {
+    key = key.replace(/^\\\\\?\\/, '').toLowerCase()
+  }
+  return key
+}
+
+/** Resolve an `out` report path and refuse symlink/outside/alias-manifest escapes before creating anything. */
+function deliverResolveOutTarget(taskPaths, out) {
+  if (!taskPaths?.taskDir) throw new Error('当前没有任务目录，无法写入回读报告。')
+  const taskDir = path.resolve(taskPaths.taskDir)
+  let realTask
+  try {
+    realTask = realpathSync(taskDir)
+  } catch (error) {
+    throw new Error(`当前任务目录不存在或不可读：${error?.code ?? error?.message ?? 'unknown'}`)
+  }
+  const target = path.resolve(taskDir, ...String(out).split('/'))
+  if (!deliverPathInsideOrSame(taskDir, target) || target === taskDir) {
+    throw new Error('报告路径越出当前任务目录。')
+  }
+  let existing = null
+  try {
+    existing = lstatSync(target)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw new Error(`报告目标无法读取：${error?.code ?? error?.message ?? 'unknown'}`)
+  }
+  if (existing?.isSymbolicLink()) throw new Error('报告目标是符号链接，不跟随写入。')
+  if (existing?.isDirectory()) throw new Error('报告目标是一个目录，不能作为 JSON 文件写入。')
+  if (existing && !existing.isFile()) throw new Error('报告目标不是普通文件。')
+  let ancestor = path.dirname(target)
+  let realAncestor = ''
+  for (;;) {
+    try {
+      realAncestor = realpathSync(ancestor)
+      break
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw new Error(`报告目录无法读取：${error?.code ?? error?.message ?? 'unknown'}`)
+      const parent = path.dirname(ancestor)
+      if (parent === ancestor) throw new Error('报告目录不存在且无法创建。')
+      ancestor = parent
+    }
+  }
+  if (!deliverPathInsideOrSame(realTask, realAncestor)) throw new Error('报告目录的真实路径越出当前任务目录（符号链接不跟随）。')
+  // D-05: `out` must never update the root task manifest, including when a
+  // junction/symlink alias inside the task resolves to 交付/delivery.json.
+  let resolvedTargetReal
+  if (existing) {
+    try {
+      resolvedTargetReal = realpathSync(target)
+    } catch (error) {
+      throw new Error(`报告目标无法解析真实路径：${error?.code ?? error?.message ?? 'unknown'}`)
+    }
+  } else {
+    resolvedTargetReal = path.join(realAncestor, path.relative(ancestor, target))
+  }
+  const canonicalDeliver = path.resolve(taskPaths.deliverableDir ?? path.join(taskDir, DELIVERABLE_SUBDIR))
+  let canonicalManifestReal
+  try {
+    canonicalManifestReal = realpathSync(path.join(canonicalDeliver, DELIVERY_JSON_NAME))
+  } catch (error) {
+    if (error?.code && error.code !== 'ENOENT') {
+      throw new Error(`无法核对任务清单路径：${error?.code ?? error?.message ?? 'unknown'}`)
+    }
+    try {
+      canonicalManifestReal = path.join(realpathSync(canonicalDeliver), DELIVERY_JSON_NAME)
+    } catch {
+      canonicalManifestReal = path.join(canonicalDeliver, DELIVERY_JSON_NAME)
+    }
+  }
+  if (deliverFsPathKey(resolvedTargetReal) === deliverFsPathKey(canonicalManifestReal)) {
+    throw new Error('out 不能经路径别名指向任务清单 交付/delivery.json；out 只写独立报告。')
+  }
+  return target
+}
+
+/** Atomically write the standalone `out` result (same bytes as the core result). */
+function writeDeliverOutReport(taskPaths, out, result, options = {}) {
+  const target = deliverResolveOutTarget(taskPaths, out)
+  const payload = deliverReadbackPayload(result)
+  const written = writeDeliveryJsonAtomic(target, payload, options.hooks ?? {})
+  return {
+    kind: 'out',
+    ok: true,
+    path: String(out),
+    bytes: written.bytes,
+    sha256: createHash('sha256').update(written.text, 'utf8').digest('hex'),
+  }
+}
+
 /** Compact tool-result receipt (never carries an absolute path or the whole tree). */
 function deliveryManifestSummary(outcome) {
   if (!outcome) return null
-  if (outcome.skipped) {
-    return { skipped: true, path: DELIVERY_JSON_RELATIVE, reason: String(outcome.reason ?? 'DSH_AUTO_CAD_DELIVERY_JSON=0') }
-  }
   if (outcome.ok === false) {
     return {
       ok: false,
@@ -14642,9 +14996,6 @@ async function attachDeliveryManifestForExport(result, exec) {
     if (!taskPaths.taskDir || !taskPaths.deliverableDir
       || !pathInside(taskPaths.deliverableDir, absolutePath)
       || !existsSync(absolutePath)) return result
-    if (!deliveryJsonEnabled()) {
-      return { ...result, deliveryManifest: deliveryManifestSummary({ skipped: true, reason: 'DSH_AUTO_CAD_DELIVERY_JSON=0' }) }
-    }
     const relative = path.relative(taskPaths.taskDir, absolutePath).split(path.sep).join('/')
     const outcome = await writeDeliveryManifest({
       taskPaths,
@@ -15405,6 +15756,4261 @@ async function runFinalize(args, exec) {
   return result
 }
 
+// ------------------------------------------------------- v0.48.0 D1 cad_deliver
+// D1 only freezes the interface, argument validation, file discovery/fingerprint,
+// pairing and the result contract. Per-file checks are deliberately left
+// `ok:null` ("not checked yet") until D2–D5 wire the real readback/check logic;
+// a D1 call therefore never returns a false pass. No worker operation or route is
+// added here, and report/manifest writing remains D6 work.
+const DELIVER_TOOL_NAME = 'cad_deliver'
+const DELIVER_PROFILE = 'delivery'
+const DELIVER_PROFILES = new Set([DELIVER_PROFILE])
+const DELIVER_REQUIRE_VALUES = new Set(['drawing', 'pdf', 'xlsx'])
+const DELIVER_SCAN_LIMIT = PANEL_DELIVERABLE_LIMIT
+const DELIVER_SCAN_MAX_DEPTH = PANEL_DELIVERABLE_MAX_DEPTH
+const DELIVER_DETAIL_MAX = 400
+const DELIVER_REQUIRE_KINDS = Object.freeze({
+  drawing: Object.freeze(['dwg', 'dxf']),
+  pdf: Object.freeze(['pdf']),
+  xlsx: Object.freeze(['xlsx']),
+})
+const DELIVER_SUPPORTED_KIND = new Map([
+  ['.dwg', 'dwg'],
+  ['.dxf', 'dxf'],
+  ['.pdf', 'pdf'],
+  ['.xlsx', 'xlsx'],
+])
+const DELIVER_DRAWING_CHECK_IDS = Object.freeze([
+  'drawing.dimensions', 'drawing.units', 'drawing.sheets', 'drawing.scale',
+  'drawing.titleblock', 'drawing.fonts', 'drawing.lineweights', 'drawing.dim_values',
+])
+const DELIVER_STANDARD_CHECK_IDS = Object.freeze([
+  'standard.material', 'standard.fit', 'standard.ra', 'standard.heat_treatment',
+])
+const DELIVER_GEAR_CHECK_IDS = Object.freeze([
+  'gear.process_match', 'gear.contour_closed', 'gear.params',
+  'gear.process_default', 'gear.process_declared', 'gear.process_unrecorded',
+])
+const DELIVER_PDF_CHECK_IDS = Object.freeze(['pdf.sheet', 'pdf.text'])
+const DELIVER_PAIR_CHECK_IDS = Object.freeze(['pair.sheet_match', 'pair.title_match'])
+const DELIVER_CHECK_SEVERITY = new Map([
+  ['drawing.dimensions', 'error'], ['drawing.units', 'error'], ['drawing.sheets', 'error'],
+  ['drawing.scale', 'error'], ['drawing.titleblock', 'warn'], ['drawing.fonts', 'warn'],
+  ['drawing.lineweights', 'warn'], ['drawing.dim_values', 'error'],
+  ['pdf.sheet', 'warn'], ['pdf.text', 'error'],
+  ['pair.sheet_match', 'error'], ['pair.title_match', 'warn'],
+  ['gear.process_match', 'warn'], ['gear.contour_closed', 'error'], ['gear.params', 'error'],
+  ['gear.process_default', 'warn'], ['gear.process_declared', 'warn'], ['gear.process_unrecorded', 'warn'],
+  ['standard.material', 'error'], ['standard.fit', 'error'], ['standard.ra', 'error'],
+  ['standard.heat_treatment', 'error'], ['bom.rows', 'error'], ['input.files', 'error'],
+])
+const DELIVER_FILE_CHECK_PLAN = Object.freeze({
+  dwg: Object.freeze([...DELIVER_DRAWING_CHECK_IDS, ...DELIVER_STANDARD_CHECK_IDS, ...DELIVER_GEAR_CHECK_IDS]),
+  dxf: Object.freeze([...DELIVER_DRAWING_CHECK_IDS, ...DELIVER_STANDARD_CHECK_IDS, ...DELIVER_GEAR_CHECK_IDS]),
+  pdf: Object.freeze([...DELIVER_PDF_CHECK_IDS]),
+  xlsx: Object.freeze(['bom.rows']),
+})
+const DELIVER_D1_PENDING = 'v0.48.0 D1：检查逻辑尚未接入（接口与文件发现已就绪，待 D2–D5）。'
+
+/** One cad_deliver check row. `ok` is three-state: true / false / null (unknown). */
+function deliverCheck(id, ok, severity, detail) {
+  return {
+    id: String(id),
+    ok: ok === true ? true : ok === false ? false : null,
+    severity: severity === 'warn' ? 'warn' : 'error',
+    detail: preflightClip(preflightScrubPaths(String(detail ?? '')), DELIVER_DETAIL_MAX),
+  }
+}
+
+/**
+ * Split a task-relative input into a stable forward-slash path. Absolute paths,
+ * drive-relative paths, `..`, control characters and Windows-invalid filename
+ * characters are rejected here (pure, before any workspace state file is read).
+ */
+function deliverRelativePath(rawValue, label) {
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    throw invalidArgument(`${label} 必须是非空字符串（收到 ${describeValue(rawValue)}）。`)
+  }
+  const raw = rawValue.trim()
+  if (/[\u0000-\u001f<>:"|?*]/.test(raw)) {
+    throw invalidArgument(`${label} 含有不允许的路径字符（收到「${raw}」）。`)
+  }
+  if (path.isAbsolute(raw) || raw.startsWith('\\\\') || raw.startsWith('//') || /^[A-Za-z]:/.test(raw)) {
+    throw invalidArgument(`${label} 必须是当前任务目录内的相对路径（收到「${raw}」）；绝对路径不接受。`)
+  }
+  const slashes = raw.replace(/\\/g, '/')
+  if (slashes.split('/').includes('..')) {
+    throw invalidArgument(`${label} 不允许包含 ..（收到「${raw}」）；相对路径不能越出当前任务目录。`)
+  }
+  const normalized = path.posix.normalize(slashes).replace(/^\.\//, '').replace(/\/+$/, '')
+  if (!normalized || normalized === '.' || normalized.startsWith('../')) {
+    throw invalidArgument(`${label} 必须指向当前任务目录内的文件或子目录（收到「${raw}」）。`)
+  }
+  return normalized
+}
+
+/**
+ * v0.48.0 D1 argument contract (D0 D-01/D-06). Every illegal shape throws
+ * [INVALID_ARGUMENT] before the tool opens a file, starts a worker, or writes a
+ * manifest. `pathsExplicit` distinguishes an omitted paths option (default
+ * 交付/) from an explicitly supplied non-empty list.
+ */
+function parseDeliverArgs(args) {
+  const value = args && typeof args === 'object' && !Array.isArray(args) ? args : {}
+  let paths = []
+  let pathsExplicit = false
+  if (value.paths !== undefined) {
+    pathsExplicit = true
+    if (!Array.isArray(value.paths)) {
+      throw invalidArgument(`cad_deliver paths 必须是字符串数组（收到 ${describeValue(value.paths)}）。`)
+    }
+    if (value.paths.length === 0) {
+      throw invalidArgument('cad_deliver paths 不能是空数组；要使用默认的 交付/ 请省略该参数。')
+    }
+    if (value.paths.length > DELIVER_SCAN_LIMIT) {
+      throw invalidArgument(`cad_deliver paths 一次最多 ${DELIVER_SCAN_LIMIT} 项（收到 ${value.paths.length} 项）。请分批回读。`)
+    }
+    const seen = new Set()
+    for (const item of value.paths) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw invalidArgument(`cad_deliver paths 的每一项都必须是非空字符串（收到 ${describeValue(item)}）。`)
+      }
+      const normalized = deliverRelativePath(item, 'cad_deliver paths')
+      const key = normalized.toLowerCase()
+      if (seen.has(key)) {
+        throw invalidArgument(`cad_deliver paths 里「${normalized}」重复了；同一路径只需写一次。`)
+      }
+      seen.add(key)
+      paths.push(normalized)
+    }
+  }
+  let profile = DELIVER_PROFILE
+  if (value.profile !== undefined) {
+    if (typeof value.profile !== 'string' || !value.profile.trim()) {
+      throw invalidArgument(`cad_deliver profile 必须是非空字符串；本版只支持 ${DELIVER_PROFILE}（收到 ${describeValue(value.profile)}）。`)
+    }
+    const wanted = value.profile.trim().toLowerCase()
+    if (!DELIVER_PROFILES.has(wanted)) {
+      throw invalidArgument(`cad_deliver profile 只支持 ${DELIVER_PROFILE}（收到「${value.profile}」）；其它值不会静默按 delivery 处理。`)
+    }
+    profile = wanted
+  }
+  const require = []
+  if (value.require !== undefined) {
+    if (!Array.isArray(value.require)) {
+      throw invalidArgument(`cad_deliver require 必须是字符串数组（drawing / pdf / xlsx，收到 ${describeValue(value.require)}）。`)
+    }
+    if (value.require.length === 0) {
+      throw invalidArgument('cad_deliver require 不能是空数组；不要求任何交付物时请省略该参数。')
+    }
+    const seen = new Set()
+    for (const item of value.require) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw invalidArgument(`cad_deliver require 的每一项都必须是非空字符串（收到 ${describeValue(item)}）。`)
+      }
+      const wanted = item.trim().toLowerCase()
+      if (!DELIVER_REQUIRE_VALUES.has(wanted)) {
+        throw invalidArgument(`cad_deliver require 只支持 drawing / pdf / xlsx（收到「${item}」）；未知项不会被忽略。`)
+      }
+      if (seen.has(wanted)) {
+        throw invalidArgument(`cad_deliver require 里「${wanted}」重复了；同一项只需写一次。`)
+      }
+      seen.add(wanted)
+      require.push(wanted)
+    }
+  }
+  let out = null
+  if (value.out !== undefined) {
+    if (typeof value.out !== 'string' || !value.out.trim()) {
+      throw invalidArgument(`cad_deliver out 必须是非空字符串路径（收到 ${describeValue(value.out)}）。`)
+    }
+    const normalized = deliverRelativePath(value.out, 'cad_deliver out')
+    if (path.posix.extname(normalized).toLowerCase() !== '.json') {
+      throw invalidArgument(`cad_deliver out 必须是 .json 报告路径（收到「${normalized}」）。`)
+    }
+    if (normalized.toLowerCase() === '交付/delivery.json') {
+      throw invalidArgument('cad_deliver out 不能指向任务清单 交付/delivery.json；out 只写独立报告，任务清单由省略 out 的默认全量回读更新。')
+    }
+    out = normalized
+  }
+  if (value.readback !== undefined && typeof value.readback !== 'boolean') {
+    throw invalidArgument(`cad_deliver readback 必须是布尔值（收到 ${describeValue(value.readback)}）。`)
+  }
+  return {
+    paths,
+    pathsExplicit,
+    require,
+    profile,
+    out,
+    readback: value.readback !== false,
+  }
+}
+
+/** Extension -> normalized kind, or '' for a non-readback file. */
+function deliverKindForPath(relativePath) {
+  return DELIVER_SUPPORTED_KIND.get(path.posix.extname(String(relativePath ?? '')).toLowerCase()) ?? ''
+}
+
+/** Only the root task manifest is self-excluded; nested package manifests remain ordinary files. */
+function deliverIsRootManifest(taskRelativePath) {
+  return String(taskRelativePath ?? '').replace(/\\/g, '/').toLowerCase() === '交付/delivery.json'
+}
+
+function deliverPathInsideOrSame(root, target) {
+  try {
+    if (typeof root !== 'string' || typeof target !== 'string') return false
+    const relative = path.relative(path.resolve(root), path.resolve(target))
+    return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Bounded input discovery. It never creates a task, never follows a symlink out
+ * of the task, never reads content, and never starts AutoCAD. A missing default
+ * 交付/ is simply an empty input (the entry check turns that into fail); an
+ * explicit missing path / unreadable entry / truncation is an issue that makes
+ * the entry check unknown.
+ */
+function scanDeliverInputs(taskPaths, options = {}) {
+  const files = []
+  const unsupported = []
+  const issues = []
+  const seen = new Set()
+  const limit = DELIVER_SCAN_LIMIT
+  let used = 0
+  let truncated = false
+  const taskDir = taskPaths?.taskDir
+  if (!taskDir) {
+    issues.push({ code: 'no-task', path: '', message: '当前没有任务目录，无法定位交付文件。' })
+    return { files, unsupported, issues, truncated }
+  }
+  let realTask = ''
+  try {
+    realTask = realpathSync(taskDir)
+  } catch (error) {
+    issues.push({ code: 'unreadable', path: '.', message: `当前任务目录无法读取：${error?.code ?? error?.message ?? 'unknown'}` })
+    return { files, unsupported, issues, truncated }
+  }
+  const reserve = absolute => {
+    const key = path.resolve(absolute).toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  }
+  const recordTruncated = message => {
+    truncated = true
+    if (!issues.some(issue => issue.code === 'truncated')) issues.push({ code: 'truncated', path: '', message })
+  }
+  const scanDirectory = (rootAbs, prefix) => {
+    let realRoot = ''
+    try {
+      realRoot = realpathSync(rootAbs)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        issues.push({ code: 'unreadable', path: prefix, message: `输入「${prefix}」无法读取：${error?.code ?? error?.message ?? 'unknown'}` })
+      }
+      return
+    }
+    if (!deliverPathInsideOrSame(realTask, realRoot)) {
+      issues.push({ code: 'outside', path: prefix, message: `输入「${prefix}」的真实路径越出当前任务目录。` })
+      return
+    }
+    const scan = listDeliverableFiles(rootAbs, {
+      limit: Math.max(0, limit - used),
+      maxDepth: DELIVER_SCAN_MAX_DEPTH,
+      flagDepthTruncation: true,
+    })
+    for (const file of scan.files) {
+      const rel = `${prefix ? `${prefix}/` : ''}${String(file.rel ?? file.name).replace(/\\/g, '/')}`
+      if (deliverIsRootManifest(rel)) continue
+      if (!reserve(file.absolutePath)) continue
+      if (used >= limit) {
+        recordTruncated(`输入超过扫描上限（最多 ${limit} 个条目、深度 ${DELIVER_SCAN_MAX_DEPTH} 层）。`)
+        break
+      }
+      used += 1
+      const kind = deliverKindForPath(rel)
+      if (kind) files.push({ path: rel, kind, absolutePath: file.absolutePath, bytes: Number(file.size) || 0 })
+      else unsupported.push({ path: rel })
+    }
+    for (const unreadablePath of scan.unreadablePaths ?? []) {
+      const rel = `${prefix ? `${prefix}/` : ''}${String(unreadablePath).replace(/\\/g, '/')}`
+      issues.push({ code: 'unreadable', path: rel, message: `输入「${rel}」无法读取或目录枚举不完整。` })
+    }
+    if (scan.truncated === true) {
+      recordTruncated(`输入超过扫描上限（最多 ${limit} 个条目、深度 ${DELIVER_SCAN_MAX_DEPTH} 层）。`)
+    }
+  }
+  if (!options.pathsExplicit) {
+    const root = taskPaths.deliverableDir || path.join(taskDir, DELIVERABLE_SUBDIR)
+    scanDirectory(root, DELIVERABLE_SUBDIR)
+  } else {
+    for (const rel of options.paths ?? []) {
+      if (used >= limit) {
+        recordTruncated(`输入超过扫描上限（最多 ${limit} 个条目、深度 ${DELIVER_SCAN_MAX_DEPTH} 层）。`)
+        break
+      }
+      const abs = path.resolve(taskDir, ...rel.split('/'))
+      if (!deliverPathInsideOrSame(taskDir, abs)) {
+        issues.push({ code: 'outside', path: rel, message: `路径「${rel}」越出当前任务目录。` })
+        continue
+      }
+      let stat = null
+      try {
+        stat = lstatSync(abs)
+      } catch (error) {
+        if (error?.code === 'ENOENT') issues.push({ code: 'missing', path: rel, message: `输入路径「${rel}」不存在。` })
+        else issues.push({ code: 'unreadable', path: rel, message: `输入「${rel}」无法读取：${error?.code ?? error?.message ?? 'unknown'}` })
+        continue
+      }
+      if (stat.isSymbolicLink()) {
+        issues.push({ code: 'unreadable', path: rel, message: `输入「${rel}」是符号链接，不跟随读取。` })
+        continue
+      }
+      let real = ''
+      try {
+        real = realpathSync(abs)
+      } catch (error) {
+        issues.push({ code: 'unreadable', path: rel, message: `输入「${rel}」无法读取：${error?.code ?? error?.message ?? 'unknown'}` })
+        continue
+      }
+      if (!deliverPathInsideOrSame(realTask, real)) {
+        issues.push({ code: 'outside', path: rel, message: `输入「${rel}」的真实路径越出当前任务目录。` })
+        continue
+      }
+      if (stat.isDirectory()) {
+        scanDirectory(abs, rel)
+        continue
+      }
+      if (!stat.isFile()) {
+        issues.push({ code: 'unreadable', path: rel, message: `输入「${rel}」不是普通文件或目录。` })
+        continue
+      }
+      if (deliverIsRootManifest(rel) || !reserve(abs)) continue
+      if (used >= limit) {
+        recordTruncated(`输入超过扫描上限（最多 ${limit} 个条目、深度 ${DELIVER_SCAN_MAX_DEPTH} 层）。`)
+        break
+      }
+      used += 1
+      const kind = deliverKindForPath(rel)
+      if (kind) files.push({ path: rel, kind, absolutePath: abs, bytes: stat.size })
+      else unsupported.push({ path: rel })
+    }
+  }
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  unsupported.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return { files, unsupported, issues, truncated }
+}
+
+/** Streaming SHA-256 for every discovered regular file. */
+async function fingerprintDeliverInputs(scan) {
+  const files = []
+  const issues = []
+  for (const item of scan.files) {
+    try {
+      const stat = statSync(item.absolutePath)
+      if (!stat.isFile()) throw new Error('不是普通文件')
+      const sha256 = await sha256File(item.absolutePath)
+      files.push({ path: item.path, kind: item.kind, bytes: stat.size, sha256, checks: [] })
+    } catch (error) {
+      issues.push({
+        code: 'unreadable',
+        path: item.path,
+        message: `输入「${item.path}」无法读取或计算 SHA-256：${error?.code ?? error?.message ?? 'unknown'}`,
+      })
+    }
+  }
+  return { files, issues }
+}
+
+function deliverTitleKey(value) {
+  return String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+/**
+ * D-04 pairing rules. Same-directory same-stem always wins and claims its PDF
+ * first; a different-stem drawing never steals a same-stem PDF. Only then does
+ * the title/bookmark fallback run, and only when the match is unique in BOTH
+ * directions (one PDF for the drawing and one drawing for the PDF). Without
+ * hints a different stem stays unresolved, and multiple candidates in one
+ * directory are reported as ambiguous — never guessed. D4 supplies real hints
+ * from D3 title-block facts (drawingTitles) and D2 PDF facts (pdfBookmarks).
+ */
+function pairDeliverFiles(files, hints = {}) {
+  const input = Array.isArray(files) ? files : []
+  const pdfs = input.filter(file => file?.kind === 'pdf')
+  const drawings = input.filter(file => file?.kind === 'dwg' || file?.kind === 'dxf')
+  const pairs = []
+  const ambiguous = []
+  const unresolved = []
+  const drawingTitles = hints.drawingTitles && typeof hints.drawingTitles === 'object' ? hints.drawingTitles : {}
+  const pdfBookmarks = hints.pdfBookmarks && typeof hints.pdfBookmarks === 'object' ? hints.pdfBookmarks : {}
+  const dirOf = file => path.posix.dirname(file.path)
+  const stemOf = file => path.posix.basename(file.path).replace(/\.[^.]+$/, '').toLowerCase()
+  const claimedBySameStem = new Set()
+  const decided = new Set()
+  // Pass 1: same-stem in the same directory. A paired DWG and DXF with the same
+  // stem both point at the same PDF; that is the documented same-source case.
+  for (const drawing of drawings) {
+    const stem = stemOf(drawing)
+    const inDir = pdfs.filter(pdf => dirOf(pdf) === dirOf(drawing))
+    const sameStem = inDir.filter(pdf => stemOf(pdf) === stem)
+    if (sameStem.length === 1) {
+      pairs.push({ drawing: drawing.path, pdf: sameStem[0].path, basis: 'same-stem' })
+      claimedBySameStem.add(sameStem[0].path)
+      decided.add(drawing.path)
+    } else if (sameStem.length > 1) {
+      ambiguous.push({ drawing: drawing.path, candidates: sameStem.map(pdf => pdf.path) })
+      decided.add(drawing.path)
+    }
+  }
+  // Pass 2: title/bookmark fallback over unclaimed PDFs in the same directory.
+  // Candidates are collected for every remaining drawing first, then accepted
+  // only when the match is reciprocal (unique PDF AND unique drawing source).
+  // A DWG and DXF with the same directory+stem are one source (they may both
+  // pair with the same PDF); different stems with the same title stay ambiguous.
+  const titleCandidates = new Map()
+  const pdfCandidateSources = new Map()
+  for (const drawing of drawings) {
+    if (decided.has(drawing.path)) continue
+    const title = deliverTitleKey(drawingTitles[drawing.path])
+    if (!title) continue
+    const matches = pdfs.filter(pdf => {
+      if (dirOf(pdf) !== dirOf(drawing) || claimedBySameStem.has(pdf.path)) return false
+      if (deliverTitleKey(stemOf(pdf)) === title) return true
+      const marks = Array.isArray(pdfBookmarks[pdf.path]) ? pdfBookmarks[pdf.path] : []
+      return marks.some(mark => deliverTitleKey(mark) === title)
+    })
+    if (matches.length === 0) continue
+    titleCandidates.set(drawing.path, matches)
+    const sourceKey = `${dirOf(drawing)}\u0000${stemOf(drawing)}`
+    for (const pdf of matches) {
+      if (!pdfCandidateSources.has(pdf.path)) pdfCandidateSources.set(pdf.path, new Set())
+      pdfCandidateSources.get(pdf.path).add(sourceKey)
+    }
+  }
+  for (const drawing of drawings) {
+    if (decided.has(drawing.path)) continue
+    const matches = titleCandidates.get(drawing.path) ?? []
+    if (matches.length === 1) {
+      const contenders = pdfCandidateSources.get(matches[0].path) ?? new Set()
+      if (contenders.size === 1) {
+        pairs.push({ drawing: drawing.path, pdf: matches[0].path, basis: 'title' })
+        decided.add(drawing.path)
+        continue
+      }
+      ambiguous.push({ drawing: drawing.path, candidates: matches.map(pdf => pdf.path) })
+      decided.add(drawing.path)
+      continue
+    }
+    if (matches.length > 1) {
+      ambiguous.push({ drawing: drawing.path, candidates: matches.map(pdf => pdf.path) })
+      decided.add(drawing.path)
+      continue
+    }
+    const inDir = pdfs.filter(pdf => dirOf(pdf) === dirOf(drawing))
+    if (inDir.length === 1) unresolved.push({ drawing: drawing.path, candidates: [inDir[0].path] })
+    else if (inDir.length > 1) ambiguous.push({ drawing: drawing.path, candidates: inDir.map(pdf => pdf.path) })
+  }
+  pairs.sort((a, b) => (a.drawing < b.drawing ? -1 : a.drawing > b.drawing ? 1 : a.pdf < b.pdf ? -1 : a.pdf > b.pdf ? 1 : 0))
+  ambiguous.sort((a, b) => (a.drawing < b.drawing ? -1 : a.drawing > b.drawing ? 1 : 0))
+  unresolved.sort((a, b) => (a.drawing < b.drawing ? -1 : a.drawing > b.drawing ? 1 : 0))
+  return { pairs, ambiguous, unresolved }
+}
+
+// ------------------------------------------- v0.48.0 D2 safe readback foundation
+// D2 connects the real readback sources (AutoCAD temporary-copy readback,
+// analyzePdfContent, bom-tools XLSX reader) and keeps every not-yet-implemented
+// check at ok:null. It never upgrades a check to pass: D3–D5 own the rules.
+const DELIVER_READBACK = Object.freeze({
+  schema: 'deliver-readback-1',
+  perFileTimeoutMs: 65000,
+  totalBudgetMs: 270000,
+  openTimeoutMs: 25000,
+  lispTimeoutMs: 30000,
+  rowLimit: 50000,
+  cleanupAbortLimitMs: 20000,
+  cleanupCloseTimeoutMs: 15000,
+  stageCleanupDelaysMs: Object.freeze([0, 120, 250, 400, 700, 1000, 1500]),
+})
+
+/** Test seam (mirrors finalizeProbeOverride): production never sets this. */
+let deliverReadbackTestHook = null
+function setDeliverReadbackForTest(hook) {
+  if (hook && typeof hook === 'object') deliverReadbackTestHook = hook
+  else if (typeof hook === 'function') deliverReadbackTestHook = { read: hook }
+  else deliverReadbackTestHook = null
+}
+function deliverReadbackProbeForTest() {
+  return deliverReadbackTestHook
+}
+
+function deliverErrorText(error) {
+  return String(error?.message ?? error ?? '未知错误')
+}
+
+function deliverScrubIssue(text, max = 360) {
+  return preflightClip(preflightScrubPaths(String(text ?? '')), max)
+}
+
+function deliverSleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)))
+}
+
+/** DXF POLYLINE 70 flags 8/16/64 mean 3D polyline / mesh / polyface mesh. */
+function deliverEntityPointStride(entity) {
+  if (entity?.type === 'POLYLINE' && Number.isInteger(entity.flags) && (entity.flags & (8 | 16 | 64)) !== 0) return 3
+  return 2
+}
+
+/** Parse the LISP comma-separated coordinate text into [[x,y],...] or triples. */
+function parseDeliverPointsText(text, stride = 2) {
+  const width = stride === 3 ? 3 : 2
+  const out = []
+  if (typeof text !== 'string' || !text.trim()) return out
+  const values = text.split(',').map(part => Number(part))
+  if (values.length === 0 || values.length % width !== 0 || values.some(value => !Number.isFinite(value))) return out
+  for (let index = 0; index + width <= values.length; index += width) {
+    out.push(values.slice(index, index + width))
+  }
+  return out
+}
+
+function normalizeDeliverEntity(raw) {
+  const entity = raw && typeof raw === 'object' ? { ...raw } : { type: '', handle: '' }
+  const pointsText = typeof entity.points === 'string' ? entity.points : ''
+  entity.points = parseDeliverPointsText(pointsText, deliverEntityPointStride(entity))
+  if (!Array.isArray(entity.attributes)) entity.attributes = []
+  return entity
+}
+
+/**
+ * Normalise worker readback data into the facts D3–D5 consume. Pure; throws on
+ * an unexpected shape so a malformed worker payload can never look like facts.
+ */
+function normalizeDeliverDrawingFacts(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('回读结果不是结构化对象')
+  if (raw.schema !== DELIVER_READBACK.schema) throw new Error(`回读结果 schema 不符（收到 ${String(raw.schema ?? '空')}）`)
+  const layouts = (Array.isArray(raw.layouts) ? raw.layouts : []).map(layout => ({
+    ...layout,
+    entities: (Array.isArray(layout.entities) ? layout.entities : []).map(normalizeDeliverEntity),
+  }))
+  if (!layouts.some(layout => layout?.isModel === true || layout?.name === 'Model')) throw new Error('回读结果缺少模型空间')
+  const blocks = (Array.isArray(raw.blocks) ? raw.blocks : []).map(block => ({
+    ...block,
+    entities: (Array.isArray(block.entities) ? block.entities : []).map(normalizeDeliverEntity),
+  }))
+  return {
+    schema: raw.schema,
+    format: typeof raw.format === 'string' ? raw.format : '',
+    variables: raw.variables && typeof raw.variables === 'object' && !Array.isArray(raw.variables) ? { ...raw.variables } : {},
+    variablesMissing: Array.isArray(raw.variablesMissing) ? raw.variablesMissing.map(String) : [],
+    layouts,
+    blocks,
+    layers: Array.isArray(raw.layers) ? raw.layers.map(layer => ({ ...layer })) : [],
+    textStyles: Array.isArray(raw.textStyles) ? raw.textStyles.map(style => ({ ...style })) : [],
+    dimStyles: Array.isArray(raw.dimStyles) ? raw.dimStyles.map(style => ({ ...style, vars: { ...(style.vars ?? {}) } })) : [],
+    summary: raw.summary && typeof raw.summary === 'object' ? { ...raw.summary } : {},
+    counts: raw.counts && typeof raw.counts === 'object' ? { ...raw.counts } : {},
+    complete: raw.complete === true,
+    coverageNotes: Array.isArray(raw.coverageNotes) ? raw.coverageNotes.map(String) : [],
+    sectionErrors: Array.isArray(raw.sectionErrors) ? raw.sectionErrors.map(String) : [],
+    rowMismatches: Array.isArray(raw.rowMismatches) ? raw.rowMismatches.map(String) : [],
+    layoutMetaError: typeof raw.layoutMetaError === 'string' ? raw.layoutMetaError : '',
+    cleanup: raw.cleanup && typeof raw.cleanup === 'object' ? { ...raw.cleanup } : null,
+    timings: raw.timings && typeof raw.timings === 'object' ? { ...raw.timings } : {},
+  }
+}
+
+// ------------------------------------------------ v0.48.0 D3 drawing checks
+// Pure rules over the normalized D2 facts. D3 answers the eight `drawing.*`
+// rows for a complete, safely read drawing; every other D3/D4 rule stays
+// pending. A missing/incomplete readback NEVER reaches these rules and stays
+// ok:null. Details carry the file path, the check id and measured/expected
+// values or the failing entity so a caller can act without guessing.
+const DELIVER_DIM_REL_TOLERANCE = 0.002
+const DELIVER_DIM_REL_EPSILON = 1e-12
+
+const DELIVER_TITLE_TAG_ORDER = Object.freeze([
+  'TITLE', 'DRAWINGTITLE', 'DRAWINGNAME', '图样名称', '图名', '图纸名称',
+  'SHEETTITLE', 'SHEETNAME', '标题',
+])
+const DELIVER_TITLE_TAG_WEIGHT = new Map(DELIVER_TITLE_TAG_ORDER.map((tag, index) =>
+  [tag, (DELIVER_TITLE_TAG_ORDER.length - index) * 10]))
+const DELIVER_TITLE_BLOCK_HINTS = Object.freeze(['title', 'frame', 'border', '标题', '图框', '边框'])
+const DELIVER_TITLE_BOM_HINTS = Object.freeze(['bom', 'partslist', 'parts list', '明细表', '表格'])
+const DELIVER_TITLE_LABELS = Object.freeze(['图名', '图纸名称', '图样名称', '标题'])
+const DELIVER_TITLE_FIELDS = Object.freeze([
+  '设计', '审核', '工艺', '标准化', '批准', '比例', '材料', '重量', '日期', '单位名称',
+  '图号', '图样代号', '制图', '校核', '标记', '处数', '分区', '签名', '名称', '序号',
+  '数量', '装置名称', '技术要求', 'design', 'drawn', 'checked', 'date', 'scale',
+  'material', 'weight', 'sheet', 'rev',
+])
+const DELIVER_TITLE_KEYWORD_RE = /装配图|零件图|部件图|总装图|减速器|齿轮|箱体|机构|装配体/
+const DELIVER_TITLE_NOISE_RE = /技术要求|材料|比例|重量|公差|粗糙度|热处理|未注|设计|审核|制图|校核/
+// Curated Chinese-capable font names. Deliberately no generic "gb*"/"hz*"
+// wildcard: gbenor.shx/gbeitc.shx are Latin companions and only gbcbig.shx is
+// the Chinese big font. Unknown custom fonts stay conservatively unproven.
+const DELIVER_CJK_SHX_FONT_RE = /^(?:gbcbig|hztxt|hztxtb|hzfs|hzdx|hzht|chineset)(?:\.shx)?$/i
+const DELIVER_CJK_TRUETYPE_FONT_RE = /^(?:simsun|simsunb|nsimsun|simhei|simfang|simkai|simli|simyou|msyh|msyhbd|msyhl|msjh|msjhbd|msjhl|mingliu|mingliub|pmingliu|deng|dengb|dengl|stsong|stkaiti|stfangsong|stxihei|stzhongs|sthupo|stxinwei|stliti|stcaiyun|stxingka|fzstk|fzytk|arialuni|notosanscjk[a-z0-9-]*|notoserifcjk[a-z0-9-]*|notosanssc[a-z0-9-]*|notoserifsc[a-z0-9-]*|sourcehansans[a-z0-9-]*|sourcehanserif[a-z0-9-]*)(?:\.(?:ttf|ttc|otf))?$/i
+
+/** Strip common TEXT/MTEXT formatting so labels and numeric overrides can be read. */
+function deliverPlainCadText(raw) {
+  let text = String(raw ?? '')
+  text = text.replace(/\\P/gi, ' ').replace(/\\~/g, ' ')
+  text = text.replace(/\\[ACcFfHhQqWwTtp][^;]*;/g, '')
+  text = text.replace(/\\[LlOoKk]/g, '')
+  text = text.replace(/\\([\\{}])/g, '$1')
+  text = text.replace(/[{}]/g, '')
+  text = text.replace(/%%[cC]/g, 'Ø').replace(/%%[dD]/g, '°').replace(/%%[pP]/g, '±')
+  text = text.replace(/%%%/g, '%').replace(/%%[uUoOkK]/g, '')
+  return text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * D5 text normalizer that keeps MTEXT paragraph boundaries (\\P) as newlines.
+ * Technical-requirement clauses rely on these breaks; deliverPlainCadText's
+ * single-line behavior for title/dimension checks stays unchanged.
+ */
+function deliverCadTextWithParagraphs(raw) {
+  return String(raw ?? '')
+    .split(/\\P|\r\n|\r|\n/)
+    .map(part => deliverPlainCadText(part))
+    .filter(Boolean)
+    .join('\n')
+}
+
+function deliverCompactTag(raw) {
+  return String(raw ?? '').trim().replace(/[\s_-]+/g, '').toUpperCase()
+}
+
+function deliverIsScaleTag(raw) {
+  const key = deliverCompactTag(raw)
+  return key.includes('SCALE') || key.includes('比例')
+}
+
+function deliverLayoutRows(drawing) {
+  const rows = []
+  const layouts = Array.isArray(drawing?.layouts) ? drawing.layouts : []
+  for (let layoutIndex = 0; layoutIndex < layouts.length; layoutIndex += 1) {
+    const layout = layouts[layoutIndex] ?? {}
+    const entities = Array.isArray(layout.entities) ? layout.entities : []
+    for (const entity of entities) rows.push({ layout, layoutIndex, entity: entity ?? {} })
+  }
+  return rows
+}
+
+function deliverContainerLabel(container, isBlock = false) {
+  const name = String(container?.name ?? '').trim()
+  if (isBlock) return `块定义「${name || '未命名'}」`
+  if (container?.isModel === true || name === 'Model') return '模型空间'
+  return `纸空间「${name || '未命名布局'}」`
+}
+
+function deliverPlainNumber(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return String(value ?? '')
+  if (Math.abs(number) >= 1e-9 && Math.abs(number) < 1e-4) return number.toExponential(4)
+  return String(Number(number.toPrecision(12)))
+}
+
+function deliverRelativePercent(delta, expected) {
+  if (!(expected > 0)) return ''
+  const percent = (delta / expected) * 100
+  return `${Number(percent.toFixed(4))}%`
+}
+
+function deliverDimensionValueParse(raw) {
+  const rawText = String(raw ?? '')
+  if (rawText === '') return { kind: 'auto', detail: '默认显示（原始替代串为空）' }
+  const cleaned = deliverPlainCadText(rawText)
+  if (!cleaned) {
+    return {
+      kind: 'unknown',
+      reason: '非空替代文字仅含空白或格式码，AutoCAD 会抑制/清空显示，不能当作默认自动值',
+    }
+  }
+  let core = cleaned
+  const prefix = /^(?:Ø|Φ|φ|⌀|[Rr](?=[\s+\-.\d<]))/.exec(core)
+  if (prefix) core = core.slice(prefix[0].length).trimStart()
+  const suffix = /\s*mm$/i.exec(core)
+  if (suffix) core = core.slice(0, core.length - suffix[0].length).trimEnd()
+  if (core === '<>') return { kind: 'auto', detail: '自动值占位 <>' }
+  if (core.endsWith('°') && core.slice(0, -1).trim() === '<>') return { kind: 'auto', detail: '自动值占位 <>°' }
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(core)) {
+    return { kind: 'number', value: Number(core), cleaned }
+  }
+  return {
+    kind: 'unknown',
+    reason: `替代文字「${preflightClip(cleaned, 48)}」不是可比较的单个数值（只接受纯数值、直径/半径前缀和 mm 后缀；占位符/公差/表达式等复合文字不猜测）`,
+  }
+}
+
+/**
+ * Resolve DIMLFAC for one DIMENSION from the effective dimension style.
+ * Missing table context is reserved for pure unit tests; production always
+ * passes drawing.dimStyles plus variables.DIMSTYLE. Negative factors apply to
+ * paper space only (model space then uses 1); a block definition's insertion
+ * space is not known here, so a negative factor is unjudgeable there.
+ */
+function deliverDimensionScale(entity, context) {
+  if (!context || typeof context !== 'object' || !Array.isArray(context.dimStyles)) {
+    return { ok: true, factor: 1, rawFactor: 1, rounding: 0, styleName: '' }
+  }
+  const styles = context.dimStyles.filter(style => style && typeof style === 'object')
+  const ownName = String(entity?.dimStyleName ?? '').trim()
+  const defaultName = String(context.defaultDimStyleName ?? '').trim()
+  const wanted = ownName || defaultName
+  if (!wanted) return { ok: false, reason: 'dimStyleName 为空且无法确定默认 DIMSTYLE，不能确认 DIMLFAC' }
+  const style = styles.find(item => String(item.name ?? '').trim().toLowerCase() === wanted.toLowerCase())
+  if (!style) {
+    return {
+      ok: false,
+      reason: `标注样式「${preflightClip(wanted, 48)}」${ownName ? '' : '（空的 dimStyleName 回退到默认样式）'}不在回读的 DIMSTYLE 表中，无法确认 DIMLFAC`,
+    }
+  }
+  const vars = style.vars && typeof style.vars === 'object' ? style.vars : {}
+  const raw = Object.prototype.hasOwnProperty.call(vars, '144') ? vars['144'] : 1
+  if (typeof raw === 'boolean') return { ok: false, reason: `标注样式「${wanted}」的 DIMLFAC(144)=${String(raw)} 无效` }
+  const factor = Number(raw)
+  if (!Number.isFinite(factor) || factor === 0) {
+    return { ok: false, reason: `标注样式「${wanted}」的 DIMLFAC(144)=${preflightClip(String(raw), 32)} 无效，无法换算期望显示值` }
+  }
+  const rawRound = Object.prototype.hasOwnProperty.call(vars, '45') ? vars['45'] : 0
+  if (typeof rawRound === 'boolean') return { ok: false, reason: `标注样式「${wanted}」的 DIMRND(45)=${String(rawRound)} 无效` }
+  const rounding = Number(rawRound)
+  if (!Number.isFinite(rounding) || rounding < 0) {
+    return { ok: false, reason: `标注样式「${wanted}」的 DIMRND(45)=${preflightClip(String(rawRound), 32)} 无效，无法确定期望显示值` }
+  }
+  let effective = factor
+  if (factor < 0) {
+    const space = String(context.space ?? '')
+    if (space === 'paper') effective = Math.abs(factor)
+    else if (space === 'model') effective = 1
+    else return { ok: false, reason: `标注样式「${wanted}」的 DIMLFAC=${factor} 为负，所在空间（${space || '未知'}）无法确认；负比例因子只作用于纸空间` }
+  }
+  return { ok: true, factor: effective, rawFactor: factor, rounding, styleName: String(style.name ?? wanted) }
+}
+
+function deliverDimensionComparison(entity, context = null) {
+  const parsed = deliverDimensionValueParse(entity?.text)
+  if (parsed.kind === 'unknown') return { status: 'unknown', reason: parsed.reason }
+  if (entity?.measurement === null || entity?.measurement === undefined || entity?.measurement === ''
+    || !Number.isFinite(Number(entity.measurement))) {
+    return { status: 'unknown', reason: 'Measurement 不可得（缺失或非有限数值）' }
+  }
+  const measurement = Number(entity.measurement)
+  let kind = null
+  if (Number.isInteger(entity?.dimKind)) kind = entity.dimKind
+  else if (entity?.flags !== null && entity?.flags !== undefined && Number.isFinite(Number(entity.flags))) {
+    kind = Math.trunc(Number(entity.flags)) & 7
+  }
+  const linear = kind !== null && [0, 1, 3, 4].includes(kind)
+  if (parsed.kind === 'auto') {
+    // Auto display is generated by AutoCAD from Measurement, so angular and
+    // ordinate annotations pass without forcing a length conversion. Linear
+    // auto text still needs a resolvable style to know DIMLFAC is well-defined.
+    if (kind === null) {
+      return { status: 'unknown', reason: '自动显示缺少 dimKind/flags，无法确认是否线性标注以及 DIMLFAC 是否适用' }
+    }
+    if (linear) {
+      const scale = deliverDimensionScale(entity, context)
+      if (!scale.ok) return { status: 'unknown', reason: scale.reason }
+    }
+    return { status: 'pass', mode: 'auto' }
+  }
+  if (kind === null) return { status: 'unknown', reason: '显式数值替代缺少 dimKind/flags，无法判断标注类型' }
+  if (!linear) {
+    return { status: 'unknown', reason: `dimKind=${kind}（角度/坐标等非长度类标注）的显式数值替代不能把原始 Measurement 直接按长度 0.2% 规则比较` }
+  }
+  const scale = deliverDimensionScale(entity, context)
+  if (!scale.ok) return { status: 'unknown', reason: scale.reason }
+  const expected = measurement * scale.factor
+  if (!Number.isFinite(expected)) return { status: 'unknown', reason: 'Measurement × DIMLFAC 溢出/非有限，无法比较' }
+  const display = parsed.value
+  const targets = [expected]
+  let roundedExpected = null
+  if (scale.rounding > 0) {
+    roundedExpected = Math.round(expected / scale.rounding) * scale.rounding
+    if (Number.isFinite(roundedExpected) && Math.abs(roundedExpected - expected) > 1e-12) targets.push(roundedExpected)
+  }
+  let basis = scale.factor === 1
+    ? `Measurement ${deliverPlainNumber(measurement)}`
+    : `Measurement ${deliverPlainNumber(measurement)} × DIMLFAC ${deliverPlainNumber(scale.factor)} = ${deliverPlainNumber(expected)}`
+  if (scale.rounding > 0 && roundedExpected !== null && Math.abs(roundedExpected - expected) > 1e-12) {
+    basis += `（DIMRND ${deliverPlainNumber(scale.rounding)} 取整候选 ${deliverPlainNumber(roundedExpected)}）`
+  }
+  let bestTarget = expected
+  let bestDelta = Infinity
+  let bestRelative = Infinity
+  for (const target of targets) {
+    const delta = Math.abs(display - target)
+    const relative = target === 0 ? (display === 0 ? 0 : Infinity) : delta / Math.abs(target)
+    if (relative < bestRelative) {
+      bestTarget = target
+      bestDelta = delta
+      bestRelative = relative
+    }
+  }
+  if (bestRelative <= DELIVER_DIM_REL_TOLERANCE + DELIVER_DIM_REL_EPSILON) {
+    return { status: 'pass', mode: 'number', scaled: scale.factor !== 1, rounded: bestTarget !== expected }
+  }
+  const relativeText = bestTarget === 0
+    ? '显示非 0（期望 0）'
+    : `${deliverRelativePercent(bestDelta, Math.abs(bestTarget))} > 0.2%`
+  return {
+    status: 'fail',
+    mode: 'number',
+    detail: `显示「${preflightClip(parsed.cleaned, 40)}」(${deliverPlainNumber(display)}) vs ${basis}，相对偏差 ${relativeText}`,
+  }
+}
+
+function deliverDrawingDimensionsResult(drawing) {
+  const rows = deliverLayoutRows(drawing).filter(row => row.entity.type === 'DIMENSION')
+  const model = rows.filter(row => row.layout.isModel === true || row.layout.name === 'Model').length
+  const paper = rows.length - model
+  if (rows.length > 0) {
+    const paperLayouts = Array.isArray(drawing?.layouts)
+      ? drawing.layouts.filter(layout => !(layout?.isModel === true || layout?.name === 'Model'))
+      : []
+    const paperCounts = paperLayouts.map(layout => {
+      const count = rows.filter(row => row.layout === layout).length
+      return `${String(layout?.name ?? '未命名布局')} ${count}`
+    })
+    const where = paperLayouts.length > 0 ? `模型空间 ${model} 个；纸空间 ${paper} 个（${paperCounts.join(' / ')}）` : `模型空间 ${model} 个；纸空间 0 个`
+    return { ok: true, detail: `发现 ${rows.length} 个 DIMENSION：${where}（期望模型空间 + 纸空间均纳入统计）。` }
+  }
+  const blockDims = (Array.isArray(drawing?.blocks) ? drawing.blocks : [])
+    .reduce((sum, block) => sum + (Array.isArray(block?.entities) ? block.entities.filter(entity => entity?.type === 'DIMENSION').length : 0), 0)
+  return {
+    ok: false,
+    detail: `模型空间和全部纸空间均没有 DIMENSION（已扫描 ${Array.isArray(drawing?.layouts) ? drawing.layouts.length : 0} 个布局${blockDims > 0 ? `；块定义内 ${blockDims} 个不计作布局标注` : ''}）；期望至少有尺寸标注，线框图不能作为交付。`,
+  }
+}
+
+function deliverDrawingUnitsResult(drawing) {
+  const variables = drawing?.variables && typeof drawing.variables === 'object' ? drawing.variables : {}
+  const missing = Array.isArray(drawing?.variablesMissing) ? drawing.variablesMissing.map(String) : []
+  if (missing.includes('INSUNITS')) return { ok: null, detail: '回读没有取到 $INSUNITS（系统变量缺失）；无法确认图形单位是否已声明，期望非 0。' }
+  const raw = variables.INSUNITS
+  if (typeof raw === 'boolean' || raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+    return { ok: null, detail: '回读事实缺少 $INSUNITS（图形单位）；无法判定是否非 0。' }
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value) || !Number.isInteger(value)) {
+    return { ok: null, detail: `$INSUNITS=${preflightClip(String(raw), 40)} 不是可判定的整数单位码；无法判定。` }
+  }
+  const names = { 1: '英寸', 2: '英尺', 3: '英里', 4: '毫米', 5: '厘米', 6: '米', 7: '千米', 8: '微英寸', 9: '密耳', 10: '码', 11: '埃', 12: '纳米', 13: '微米', 14: '分米' }
+  const label = names[value] ? `（${names[value]}）` : ''
+  if (value === 0) {
+    return { ok: false, detail: '$INSUNITS=0（未设置/未声明图形单位）；期望非 0（工程图通常声明 4=毫米），否则插入与标注可能按错误单位换算。' }
+  }
+  return { ok: true, detail: `$INSUNITS=${value}${label}；已声明图形单位（期望非 0）。` }
+}
+
+function deliverDrawingSheetsResult(drawing) {
+  const layouts = Array.isArray(drawing?.layouts) ? drawing.layouts.filter(layout => layout && typeof layout === 'object') : []
+  if (layouts.length === 0) return { ok: null, detail: '回读事实没有任何布局（含模型空间），无法确认是否有可交付的图纸内容。' }
+  const counts = layouts.map(layout => ({
+    layout,
+    name: String(layout.name ?? '').trim() || '未命名布局',
+    isModel: layout.isModel === true || layout.name === 'Model',
+    count: Array.isArray(layout.entities) ? layout.entities.length : 0,
+  }))
+  const nonEmpty = counts.filter(row => row.count > 0)
+  if (nonEmpty.length === 0) {
+    return { ok: false, detail: `全部 ${counts.length} 个布局（${counts.map(row => row.name).join('、')}）都是空的（0 个图元）；期望至少一个布局有实体，空图不能交付。` }
+  }
+  const summary = counts.map(row => `${row.isModel ? '模型空间' : `纸空间「${row.name}」`} ${row.count} 图元`).join('、')
+  return { ok: true, detail: `${nonEmpty.length}/${counts.length} 个布局有实体：${summary}；期望至少一个布局有实体。` }
+}
+
+const DELIVER_SCALE_LABEL_RE = /比例尺|比例|\bSCALE\b/gi
+
+/** Parse a ratio only at the very start; trailing letters/colon/digits make it malformed. */
+function deliverParseScaleRatioAt(text) {
+  const found = /^(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)/.exec(String(text ?? ''))
+  if (!found) return { matched: false, valid: false }
+  const raw = `${found[1]}:${found[2]}`
+  const tail = String(text).slice(found[0].length)
+  // A sentence-final period ("比例 1:100." / "SCALE 1:1.") is punctuation, but
+  // "1:1abc", "1:1:1" and "1:1.2.3" are malformed tokens.
+  if (/^(?:[\d:A-Za-z_]|\.\d|\.[A-Za-z])/.test(tail)) return { matched: true, valid: false, raw }
+  const left = Number(found[1])
+  const right = Number(found[2])
+  if (!(left > 0) || !(right > 0)) return { matched: true, valid: false, raw }
+  return { matched: true, valid: true, value: `${left}:${right}`, raw }
+}
+
+/**
+ * Leniently extract a ratio from prose TEXT/MTEXT. Natural connectors
+ * ("比例为1:2", "比例尺是1:2", "SCALE IS 1:2") are accepted, as is a trailing
+ * disclaimer ("比例 1:2（未按比例打印）"). A negated label itself is skipped.
+ * Non-field mentions such as "图中比例仅供参考" simply yield valid:false and
+ * never poison a dedicated SCALE ATTRIB; with no valid evidence the check
+ * still fails at the end.
+ */
+function deliverParseScaleLabeledText(raw) {
+  const text = deliverPlainCadText(raw)
+  if (!text) return { matched: false, valid: false }
+  const labelRe = new RegExp(DELIVER_SCALE_LABEL_RE.source, DELIVER_SCALE_LABEL_RE.flags)
+  let match
+  let matched = false
+  while ((match = labelRe.exec(text)) !== null) {
+    const before = text.slice(0, match.index)
+    const negatedBefore = /(?:未按|不按|未标|非按|无|非|不)\s*$/.test(before)
+      || /\b(?:do\s+not|not\s+to|not|no)\s*$/i.test(before)
+    if (negatedBefore) continue
+    matched = true
+    const afterLabel = text.slice(match.index + match[0].length)
+      .replace(/^\s*(?:(?:约为|约等于|大约是|大约|约|为|是|取|is)\s*)?(?:[:：=]\s*)?/i, '')
+    const ratio = deliverParseScaleRatioAt(afterLabel)
+    if (ratio.valid) return { matched: true, valid: true, value: ratio.value, raw: text }
+  }
+  return { matched, valid: false, raw: text }
+}
+
+/** Whole-string ratio used for standalone TEXT cells and generic ATTRIB values. */
+function deliverParseScaleStandalone(raw) {
+  const text = deliverPlainCadText(raw)
+  if (!text) return null
+  const ratio = deliverParseScaleRatioAt(text)
+  return ratio.valid ? { value: ratio.value, raw: text } : null
+}
+
+function deliverParseScaleAttribute(attr) {
+  const text = deliverPlainCadText(attr?.value)
+  if (!deliverIsScaleTag(attr?.tag)) return null
+  const labeled = deliverParseScaleLabeledText(text)
+  if (labeled.valid) return { valid: true, value: labeled.value }
+  const ratio = deliverParseScaleRatioAt(text)
+  return { valid: ratio.valid, value: ratio.valid ? ratio.value : '' }
+}
+
+function deliverDrawingScaleResult(drawing) {
+  const dedicatedInvalid = []
+  const validAnchored = []
+  const standalone = []
+  const rows = deliverLayoutRows(drawing)
+  for (const { layout, entity } of rows) {
+    if (entity.type === 'INSERT') {
+      const blockName = String(entity.effectiveName || entity.blockName || 'INSERT').trim()
+      for (const attr of Array.isArray(entity.attributes) ? entity.attributes : []) {
+        if (!attr) continue
+        const tag = String(attr.tag ?? '').trim() || '?'
+        const value = deliverPlainCadText(attr.value)
+        const source = `块属性 ${blockName}.${tag}=${preflightClip(value || '（空）', 48)}`
+        if (deliverIsScaleTag(attr.tag)) {
+          const parsed = deliverParseScaleAttribute(attr)
+          if (parsed?.valid === true) validAnchored.push({ source, value: parsed.value })
+          else dedicatedInvalid.push({ source })
+        } else {
+          const ratio = deliverParseScaleStandalone(attr.value)
+          if (ratio) standalone.push({ value: ratio.value, source: `独立比例属性 ${blockName}.${tag}=${ratio.raw}` })
+        }
+      }
+    }
+  }
+  for (const { layout, entity } of rows) {
+    if (entity.type !== 'TEXT' && entity.type !== 'MTEXT') continue
+    const text = deliverPlainCadText(entity.text)
+    if (!text) continue
+    const labelled = deliverParseScaleLabeledText(text)
+    if (labelled.valid) {
+      validAnchored.push({
+        source: `${deliverContainerLabel(layout)} 文字「${preflightClip(text, 56)}」`,
+        value: labelled.value,
+      })
+      continue
+    }
+    // Unlabelled prose is never a bad anchor; only a whole-cell N:M is a weaker
+    // valid candidate. Incidental substrings remain ignored.
+    const ratio = deliverParseScaleStandalone(text)
+    if (ratio) standalone.push({ value: ratio.value, source: `${deliverContainerLabel(layout)} 独立比例文字「${ratio.raw}」` })
+  }
+  if (dedicatedInvalid.length > 0) {
+    const examples = dedicatedInvalid.slice(0, 3).map(item => item.source).join('；')
+    return { ok: false, detail: `专用比例属性字段存在但无法解析为有效的 N:M（N、M 均须 > 0）：${examples}${dedicatedInvalid.length > 3 ? `；另 ${dedicatedInvalid.length - 3} 处` : ''}；坏锚点不会被其它有效候选掩盖，期望例如 1:1、1:2、2:1。` }
+  }
+  if (validAnchored.length > 0) {
+    const chosen = validAnchored[0]
+    const more = validAnchored.length > 1 ? `；另 ${validAnchored.length - 1} 处有效比例证据` : ''
+    return { ok: true, detail: `可解析比例 ${chosen.value}（来源：${chosen.source}${more}）；期望 N:M 且 N、M 均 > 0，已覆盖 TEXT/MTEXT 与 ATTRIB。` }
+  }
+  if (standalone.length > 0) {
+    return { ok: true, detail: `可解析比例 ${standalone[0].value}（来源：${standalone[0].source}；无「比例/SCALE」标签，仅接受整段值就是 N:M 的独立文字/属性）。` }
+  }
+  return { ok: false, detail: '未找到可解析的比例字段：模型/纸空间 TEXT、MTEXT 与 INSERT 的 ATTRIB 中均没有有效的「比例/SCALE」值或独立 N:M 文字/属性；期望例如「比例 1:1」或 SCALE=1:2。' }
+}
+
+function deliverDrawingTitleblockResult(drawing) {
+  const rows = deliverLayoutRows(drawing)
+  const attrCandidates = []
+  for (const { entity } of rows) {
+    if (entity.type !== 'INSERT') continue
+    const blockName = String(entity.effectiveName || entity.blockName || 'INSERT').trim()
+    const blockKey = blockName.toLowerCase()
+    if (DELIVER_TITLE_BOM_HINTS.some(hint => blockKey.includes(hint))) continue
+    const blockHint = DELIVER_TITLE_BLOCK_HINTS.some(hint => blockKey.includes(hint))
+    for (const attr of Array.isArray(entity.attributes) ? entity.attributes : []) {
+      if (!attr) continue
+      const value = deliverPlainCadText(attr.value)
+      if (!value) continue
+      const tag = deliverCompactTag(attr.tag)
+      const base = DELIVER_TITLE_TAG_WEIGHT.get(tag) ?? 0
+      if (base <= 0) continue // only title-name tags qualify; MATERIAL/SCALE/DWGNO/图号/NAME never do
+      const score = base + (blockHint ? 20 : 0)
+      attrCandidates.push({
+        value,
+        score,
+        tag: String(attr.tag ?? '').trim() || tag,
+        blockName,
+        handle: String(entity.handle ?? '').trim(),
+      })
+    }
+  }
+  if (attrCandidates.length > 0) {
+    attrCandidates.sort((a, b) => b.score - a.score)
+    const best = attrCandidates[0]
+    return { ok: true, title: best.value, detail: `图名「${preflightClip(best.value, 72)}」（来源：块属性 ${best.tag} @ ${best.blockName}${best.handle ? ` handle ${best.handle}` : ''}；优先于文字启发式）。` }
+  }
+
+  const textRows = []
+  for (const row of rows) {
+    const { layout, layoutIndex, entity } = row
+    if (entity.type !== 'TEXT' && entity.type !== 'MTEXT') continue
+    const value = deliverPlainCadText(entity.text)
+    if (!value) continue
+    textRows.push({
+      layout,
+      layoutIndex,
+      value,
+      handle: String(entity.handle ?? '').trim(),
+      layer: String(entity.layer ?? ''),
+      height: Number.isFinite(Number(entity.height)) ? Number(entity.height) : 0,
+      x: Number.isFinite(Number(entity.x1)) ? Number(entity.x1) : 0,
+      y: Number.isFinite(Number(entity.y1)) ? Number(entity.y1) : 0,
+    })
+  }
+  const labelKey = value => String(value ?? '').trim().replace(/[：:]$/, '')
+  const labelSet = new Set(DELIVER_TITLE_LABELS)
+  const fieldSet = new Set(DELIVER_TITLE_FIELDS.map(labelKey))
+  const candidates = []
+  const inlineRe = /^(图名|图纸名称|图样名称|标题)\s*(?:[:：]\s*|\s+)(.+)$/
+  for (let order = 0; order < textRows.length; order += 1) {
+    const row = textRows[order]
+    const inline = inlineRe.exec(row.value)
+    if (inline) {
+      const value = inline[2].trim()
+      if (value && value.length <= 80 && !DELIVER_TITLE_NOISE_RE.test(value)) {
+        candidates.push({ value, score: 200 + Math.min(40, value.length), height: row.height, order, row, reason: `整段文字含「${inline[1]}」标签` })
+      }
+    }
+  }
+  const labelsByLayout = new Map()
+  for (const row of textRows) {
+    if (!labelSet.has(labelKey(row.value))) continue
+    if (!labelsByLayout.has(row.layoutIndex)) labelsByLayout.set(row.layoutIndex, [])
+    labelsByLayout.get(row.layoutIndex).push(row)
+  }
+  for (let order = 0; order < textRows.length; order += 1) {
+    const row = textRows[order]
+    const key = labelKey(row.value)
+    if (inlineRe.test(row.value)) continue
+    if (labelSet.has(key) || fieldSet.has(key)) continue
+    if (row.value.length < 2 || row.value.length > 120 || row.value.endsWith('名称')) continue
+    if (DELIVER_TITLE_NOISE_RE.test(row.value)) continue
+    if (/^[\s\d.,:+\-/%=()RrXx]+$/.test(row.value)) continue
+    let nearLabel = ''
+    const labels = labelsByLayout.get(row.layoutIndex) ?? []
+    for (const label of labels) {
+      const dx = row.x - label.x
+      const dy = row.y - label.y
+      if (dx > -80 && dx < 200 && dy > -120 && dy < 120) { nearLabel = label.value; break }
+    }
+    const hasKeyword = DELIVER_TITLE_KEYWORD_RE.test(row.value)
+    const titleLayer = /(?:^|[^A-Za-z])(?:TITLE|FRAME)(?:$|[^A-Za-z])/i.test(row.layer) || /标题|图框/.test(row.layer)
+    // A keyword alone is not evidence: notes such as "本机构装配后…" are not
+    // titles. Accept text only next to a title label, or when a title-like
+    // keyword also sits on a TITLE/FRAME layer.
+    if (!nearLabel && !(hasKeyword && titleLayer)) continue
+    let score = 0
+    const reasons = []
+    if (hasKeyword) { score += 45; reasons.push('标题关键词') }
+    if (nearLabel) { score += 80; reasons.push(`邻近「${nearLabel}」标签`) }
+    if (titleLayer) { score += 15; reasons.push('标题层') }
+    if (row.height >= 5) score += 20
+    else if (row.height >= 3.5) score += 10
+    score += Math.max(0, Math.round(row.height * 3))
+    if (/TEXT|TITLE|FRAME/i.test(row.layer)) score += 10
+    if (row.value.length >= 5) score += 8
+    candidates.push({ value: row.value, score, height: row.height, order: textRows.length + order, row, reason: reasons.join('、') })
+  }
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score || b.height - a.height || a.order - b.order)
+    const best = candidates[0]
+    return {
+      ok: true,
+      title: best.value,
+      detail: `图名「${preflightClip(best.value, 72)}」（来源：文字启发式，${deliverContainerLabel(best.row.layout)}${best.row.handle ? ` handle ${best.row.handle}` : ''}；${best.reason}）。`,
+    }
+  }
+  return {
+    ok: false,
+    detail: '未识别到标题栏图名：模型/纸空间没有标题类块属性（TITLE/图样名称/图名/图纸名称等，且排除 BOM 表块），文字中也没有「图名/图纸名称/图样名称/标题」标签下的可靠候选；任意 INSERT 的 MATERIAL/SCALE 等属性或任意大号文字均不当作标题栏。',
+  }
+}
+
+function deliverFontLooksChineseCapable(fontFile) {
+  const base = path.posix.basename(String(fontFile ?? '').trim().replace(/\\/g, '/')).toLowerCase()
+  if (!base) return false
+  return DELIVER_CJK_SHX_FONT_RE.test(base) || DELIVER_CJK_TRUETYPE_FONT_RE.test(base)
+}
+
+function deliverBigFontLooksChineseCapable(bigFontFile) {
+  const base = path.posix.basename(String(bigFontFile ?? '').trim().replace(/\\/g, '/')).toLowerCase()
+  if (!base) return false
+  return DELIVER_CJK_SHX_FONT_RE.test(base)
+}
+
+function deliverStyleMissingFonts(style) {
+  const missing = []
+  const push = value => { if (value && !missing.includes(value)) missing.push(value) }
+  const fontFile = String(style?.fontFile ?? '').trim()
+  const bigFile = String(style?.bigFontFile ?? '').trim()
+  for (const file of Array.isArray(style?.missingFiles) ? style.missingFiles : []) push(String(file ?? '').trim())
+  if (style?.missing === true && missing.length === 0) push('缺失标记')
+  if (!String(style?.fontPath ?? '').trim()) push(fontFile || '主字体未解析')
+  if (bigFile && !String(style?.bigFontPath ?? '').trim()) push(bigFile)
+  return missing
+}
+
+function deliverDrawingFontsResult(drawing) {
+  const styles = (Array.isArray(drawing?.textStyles) ? drawing.textStyles : []).filter(style => style && typeof style === 'object')
+  if (styles.length === 0) return { ok: null, detail: '回读事实没有文字样式表，无法验证中文样式与主/大字体；期望至少一个主字体与配置的大字体都可解析。' }
+  const missingRows = []
+  const chineseRows = []
+  for (const style of styles) {
+    const missing = deliverStyleMissingFonts(style)
+    const name = String(style.name ?? '').trim() || '未命名样式'
+    if (missing.length > 0) missingRows.push(`${name}（缺 ${missing.join('/')}）`)
+    else if (deliverFontLooksChineseCapable(style.fontFile)
+      || (deliverBigFontLooksChineseCapable(style.bigFontFile) && String(style.bigFontPath ?? '').trim())) chineseRows.push(name)
+  }
+  if (missingRows.length > 0) {
+    return {
+      ok: false,
+      detail: `${missingRows.length}/${styles.length} 个文字样式的字体未通过验证（主字体和大字体都必须可解析）：${missingRows.slice(0, 3).join('、')}${missingRows.length > 3 ? '…' : ''}；中文可能缺字或显示为问号。`,
+    }
+  }
+  if (chineseRows.length === 0) {
+    return {
+      ok: false,
+      detail: `${styles.length} 个文字样式的主字体/大字体均可解析，但没有可用的中文样式（需已解析的受支持中文字体如 simfang/SimSun/黑体/微软雅黑，或已解析的中文大字库如 gbcbig.shx；gbenor/gbeitc 等拉丁主字体或任意未知大字体不算）；中文显示无法保证。`,
+    }
+  }
+  return { ok: true, detail: `${styles.length} 个文字样式的主字体与大字体均已解析，可用中文样式：${chineseRows.slice(0, 4).join('、')}${chineseRows.length > 4 ? '…' : ''}。` }
+}
+
+function deliverDrawingLineweightsResult(drawing) {
+  const layers = (Array.isArray(drawing?.layers) ? drawing.layers : []).filter(layer => layer && typeof layer === 'object')
+  const layerByName = new Map(layers.map(layer => [String(layer.name ?? '').toLowerCase(), layer]))
+  const blocks = (Array.isArray(drawing?.blocks) ? drawing.blocks : []).filter(block => block && typeof block === 'object')
+  const blockByName = new Map(blocks.map(block => [String(block.name ?? '').toLowerCase(), block]))
+  const values = new Map()
+  let unresolved = 0
+  const addValue = value => {
+    if (!values.has(value)) values.set(value, 0)
+    values.set(value, values.get(value) + 1)
+  }
+  const isPlotOff = layer => Boolean(layer) && (layer.plot === false || layer.plot === 0 || layer.plot === '0')
+  const resolveEntity = (entity, inheritedLayer, parentWeight, parentUnresolved) => {
+    let layerName = String(entity?.layer ?? '')
+    if ((layerName === '' || layerName.toLowerCase() === '0') && inheritedLayer !== null && inheritedLayer !== undefined) {
+      layerName = inheritedLayer
+    }
+    const layer = layerByName.get(layerName.toLowerCase())
+    const plotOff = isPlotOff(layer)
+    let value = null
+    let unresolved = false
+    let byLayer = false
+    const raw = entity.lineweight
+    if (raw === null || raw === undefined || raw === '') byLayer = true
+    else {
+      const direct = Number(raw)
+      if (!Number.isFinite(direct)) unresolved = true
+      if (direct === -1) byLayer = true
+      else if (direct > 0) value = direct
+      else if (direct === -2) {
+        // ByBlock resolves to the containing INSERT's effective lineweight.
+        if (parentUnresolved) unresolved = true
+        else if (parentWeight !== null && parentWeight !== undefined) value = parentWeight
+      }
+      // -3 (Default) and explicit 0 are not positive explicit printed weights.
+    }
+    if (!unresolved && byLayer) {
+      if (!layer) unresolved = true
+      else {
+        const layerValue = Number(layer.lineweight)
+        if (Number.isFinite(layerValue) && layerValue > 0) value = layerValue
+      }
+    }
+    return { layerName, plotOff, value, unresolved }
+  }
+  const visitEntity = (entity, inheritedLayer, parentWeight, parentUnresolved, stack) => {
+    if (!entity || typeof entity !== 'object') return
+    if (entity.type === 'INSERT') {
+      // An INSERT is a container, not plotted geometry itself. Resolve its
+      // effective layer/lineweight as the inheritance context for block children.
+      const insert = resolveEntity(entity, inheritedLayer, parentWeight, parentUnresolved)
+      const effectiveName = String(entity.effectiveName ?? '').trim()
+      const rawName = String(entity.blockName ?? '').trim()
+      const block = (effectiveName && blockByName.get(effectiveName.toLowerCase()))
+        || (rawName && blockByName.get(rawName.toLowerCase()))
+        || null
+      if (!block) { unresolved += 1; return }
+      const key = String(block.name ?? block.handle ?? '').toLowerCase()
+      if (!key || stack.has(key) || stack.size >= 12) { unresolved += 1; return }
+      stack.add(key)
+      for (const child of Array.isArray(block.entities) ? block.entities : []) {
+        visitEntity(child, insert.layerName, insert.unresolved ? null : insert.value, insert.unresolved, stack)
+      }
+      stack.delete(key)
+      return
+    }
+    const resolved = resolveEntity(entity, inheritedLayer, parentWeight, parentUnresolved)
+    if (resolved.plotOff) return
+    if (resolved.unresolved) { unresolved += 1; return }
+    if (resolved.value !== null) addValue(resolved.value)
+  }
+  for (const { entity } of deliverLayoutRows(drawing)) {
+    visitEntity(entity, null, null, false, new Set())
+  }
+  const found = [...values.keys()].sort((a, b) => a - b)
+  const labels = found.map(value => `${(value / 100).toFixed(2)} mm`)
+  if (found.length >= 2) {
+    return { ok: true, detail: `模型/纸布局及已插入块内的有效可打印图元中解析到 ${found.length} 种显式线宽：${labels.join('、')}；期望至少 2 种（显式实体线宽，或随层/随块解析到的有效显式线宽；plot=0 图层不计数）。` }
+  }
+  if (unresolved > 0) {
+    return { ok: null, detail: `有 ${unresolved} 个随层/随块图元无法解析有效线宽（图层表缺少对应图层或嵌套块上下文不可用），目前仅确认 ${found.length} 种显式线宽${found.length ? `（${labels.join('、')}）` : ''}；无法判定是否达到 2 种，期望至少 2 种。` }
+  }
+  if (found.length === 1) {
+    return { ok: false, detail: `仅 1 种有效显式线宽（${labels[0]}）；期望至少 2 种显式线宽，默认/随层默认值及 plot=0 不可打印图层不计数，打印层次可能不足。` }
+  }
+  return { ok: false, detail: '没有解析到有效显式线宽（图元线宽与所用图层线宽全为默认、0、未设置或位于 plot=0 不可打印图层）；期望至少 2 种显式线宽（如 0.25/0.50 mm）。' }
+}
+
+function deliverDrawingDimValuesResult(drawing) {
+  const dimensionRows = []
+  for (const { layout, entity } of deliverLayoutRows(drawing)) {
+    if (entity.type !== 'DIMENSION') continue
+    const handle = String(entity.handle ?? '').trim()
+    dimensionRows.push({
+      entity,
+      locator: `${deliverContainerLabel(layout)}${handle ? ` handle ${handle}` : ''}`,
+      space: layout.isModel === true || layout.name === 'Model' ? 'model' : 'paper',
+    })
+  }
+  for (const block of Array.isArray(drawing?.blocks) ? drawing.blocks : []) {
+    for (const entity of Array.isArray(block?.entities) ? block.entities : []) {
+      if (entity?.type !== 'DIMENSION') continue
+      const handle = String(entity.handle ?? '').trim()
+      dimensionRows.push({
+        entity,
+        locator: `${deliverContainerLabel(block, true)}${handle ? ` handle ${handle}` : ''}`,
+        space: 'block',
+      })
+    }
+  }
+  if (dimensionRows.length === 0) {
+    return { ok: true, detail: '未发现 DIMENSION（模型空间、纸空间、块定义均 0 个），本项无需比对；是否缺标注由 drawing.dimensions 判定。' }
+  }
+  const counts = { model: 0, paper: 0, block: 0 }
+  let passedAuto = 0
+  let passedNumber = 0
+  let passedScaled = 0
+  const failures = []
+  const unknowns = []
+  const comparisonContext = {
+    dimStyles: Array.isArray(drawing?.dimStyles) ? drawing.dimStyles : [],
+    defaultDimStyleName: drawing?.variables?.DIMSTYLE ?? '',
+  }
+  for (const row of dimensionRows) {
+    counts[row.space] += 1
+    const result = deliverDimensionComparison(row.entity, { ...comparisonContext, space: row.space })
+    if (result.status === 'pass') {
+      if (result.mode === 'auto') passedAuto += 1
+      else {
+        passedNumber += 1
+        if (result.scaled === true) passedScaled += 1
+      }
+    } else if (result.status === 'fail') failures.push(`${row.locator}：${result.detail}`)
+    else unknowns.push(`${row.locator}：${result.reason}`)
+  }
+  const coverage = `共 ${dimensionRows.length} 个 DIMENSION（模型 ${counts.model}、纸空间 ${counts.paper}、块定义 ${counts.block}）`
+  if (unknowns.length > 0) {
+    const extra = failures.length > 0 ? `；另有 ${failures.length} 处已知偏差超过 0.2%：${failures.slice(0, 2).join('；')}` : ''
+    return {
+      ok: null,
+      detail: `${coverage}；其中 ${unknowns.length} 个无法判定：${unknowns.slice(0, 3).join('；')}${unknowns.length > 3 ? `；另 ${unknowns.length - 3} 个` : ''}${extra}。无法确认全部显示值，记 unknown（阈值 0.2%，无法判断不折成通过/告警）。`,
+    }
+  }
+  if (failures.length > 0) {
+    return {
+      ok: false,
+      detail: `${coverage}；发现 ${failures.length} 处显示值与 Measurement 的相对偏差超过 0.2%：${failures.slice(0, 3).join('；')}${failures.length > 3 ? `；另 ${failures.length - 3} 处` : ''}。`,
+    }
+  }
+  return {
+    ok: true,
+    detail: `${coverage}；${passedAuto + passedNumber} 个全部通过（自动显示 ${passedAuto}、数值替代 ${passedNumber}${passedScaled > 0 ? `，含 DIMLFAC 缩放 ${passedScaled} 个` : ''}），显示值与期望测量值相对偏差均 ≤ 0.2%。`,
+  }
+}
+
+function deliverDrawingCheckRow(id, filePath, result) {
+  const severity = DELIVER_CHECK_SEVERITY.get(id) ?? 'error'
+  return deliverCheck(id, result.ok, severity, `${filePath} [${id}] ${result.detail}`)
+}
+
+/**
+ * Pure D3 decision over one complete normalized drawing fact. The caller must
+ * have checked safety/completeness; an incomplete fact returns all null here
+ * as a second line of defence. No rule mutates the facts or opens a file.
+ */
+function evaluateDeliverDrawing(drawing, filePath = '图纸') {
+  const label = String(filePath || '图纸')
+  if (!drawing || typeof drawing !== 'object' || drawing.complete !== true) {
+    return DELIVER_DRAWING_CHECK_IDS.map(id =>
+      deliverDrawingCheckRow(id, label, { ok: null, detail: '回读事实不完整或不可用，无法判定此项。' }))
+  }
+  return [
+    deliverDrawingCheckRow('drawing.dimensions', label, deliverDrawingDimensionsResult(drawing)),
+    deliverDrawingCheckRow('drawing.units', label, deliverDrawingUnitsResult(drawing)),
+    deliverDrawingCheckRow('drawing.sheets', label, deliverDrawingSheetsResult(drawing)),
+    deliverDrawingCheckRow('drawing.scale', label, deliverDrawingScaleResult(drawing)),
+    deliverDrawingCheckRow('drawing.titleblock', label, deliverDrawingTitleblockResult(drawing)),
+    deliverDrawingCheckRow('drawing.fonts', label, deliverDrawingFontsResult(drawing)),
+    deliverDrawingCheckRow('drawing.lineweights', label, deliverDrawingLineweightsResult(drawing)),
+    deliverDrawingCheckRow('drawing.dim_values', label, deliverDrawingDimValuesResult(drawing)),
+  ]
+}
+
+function deliverIncompleteDrawingText(drawing) {
+  const value = drawing && typeof drawing === 'object' ? drawing : {}
+  const notes = []
+  if (value.summary?.truncated === true) notes.push('图元超过回读行数上限被截断')
+  if (Number(value.summary?.skipped) > 0) notes.push(`跳过 ${Number(value.summary.skipped)} 个无法 entget 的图元`)
+  if (Array.isArray(value.sectionErrors) && value.sectionErrors.length) notes.push(`分区抽取错误 ${value.sectionErrors.join('；')}`)
+  if (Array.isArray(value.rowMismatches) && value.rowMismatches.length) notes.push(`声明/实读行数不一致 ${value.rowMismatches.slice(0, 3).join('；')}`)
+  if (Array.isArray(value.coverageNotes) && value.coverageNotes.length) notes.push(value.coverageNotes.join('；'))
+  if (value.layoutMetaError) notes.push(value.layoutMetaError)
+  return notes.join('；') || '完整性标志未通过'
+}
+
+/**
+ * D3 row builder for one DWG/DXF file. Safety failures, budget skips,
+ * readback=false and incomplete coverage all stay ok:null with their reason;
+ * only fact.ok && fact.complete enters the pure rules.
+ */
+function deliverDrawingChecks(file, options = {}) {
+  const filePath = String(file?.path ?? '图纸')
+  const unavailable = detail => DELIVER_DRAWING_CHECK_IDS.map(id =>
+    deliverDrawingCheckRow(id, filePath, { ok: null, detail }))
+  if (options.readback === false) return unavailable('readback=false：跳过 AutoCAD 图纸回读，无法判定此项。')
+  const fact = options.fact && typeof options.fact === 'object' ? options.fact : null
+  if (!fact) return unavailable('没有可用的图纸回读事实，无法判定此项。')
+  if (fact.skipped === true && fact.ok !== true) {
+    return unavailable(`${fact.error || 'CAD 回读被跳过'}；未取得完整事实，无法判定此项。`)
+  }
+  if (fact.ok !== true || !fact.drawing) {
+    return unavailable(`图纸回读失败：${fact.error || '未知原因'}；未取得事实，无法判定此项。`)
+  }
+  if (fact.drawing.complete !== true) {
+    return unavailable(`图纸回读覆盖不完整（${preflightClip(deliverIncompleteDrawingText(fact.drawing), 220)}）；不能作为通过依据，无法判定此项。`)
+  }
+  return evaluateDeliverDrawing(fact.drawing, filePath)
+}
+
+/**
+ * D2.4 PDF facts via the existing analyzePdfContent (no second PDF parser).
+ * Every page returned by the analyzer is kept; readPdfOutlinesDetailed provides
+ * the bookmark titles D4's pair.title_match can use together with the outline
+ * walk's completeness (a truncated/dangling outline tree is not "no bookmarks").
+ * Errors become facts, never thrown at the tool boundary.
+ */
+function readDeliverPdfFacts(buffer) {
+  let bytes
+  try {
+    bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? [])
+  } catch (error) {
+    return { ok: false, error: deliverErrorText(error), pages: [], pageCount: 0, pagesAnalyzed: 0, summary: null, bookmarks: [], bookmarksComplete: false, bookmarksNotes: [], complete: false }
+  }
+  let analysis
+  try {
+    analysis = analyzePdfContent(bytes)
+  } catch (error) {
+    return { ok: false, error: deliverErrorText(error), pages: [], pageCount: 0, pagesAnalyzed: 0, summary: null, bookmarks: [], bookmarksComplete: false, bookmarksNotes: [], complete: false }
+  }
+  let bookmarks = []
+  let bookmarksError = ''
+  let bookmarksComplete = false
+  let bookmarksNotes = []
+  try {
+    const outline = readPdfOutlinesDetailed(bytes)
+    bookmarks = outline.entries.map(entry => String(entry?.title ?? '').trim()).filter(Boolean)
+    bookmarksComplete = outline.complete === true
+    bookmarksNotes = Array.isArray(outline.notes) ? outline.notes.map(String) : []
+  } catch (error) {
+    bookmarksError = deliverErrorText(error)
+  }
+  const pages = Array.isArray(analysis.pages) ? analysis.pages.map(page => ({ ...page })) : []
+  const summary = analysis.summary && typeof analysis.summary === 'object' ? { ...analysis.summary } : {}
+  const pageCount = Number.isFinite(Number(summary.pages)) ? Number(summary.pages) : pages.length
+  const pagesAnalyzed = Number.isFinite(Number(summary.pagesAnalyzed)) ? Number(summary.pagesAnalyzed) : pages.length
+  const facts = {
+    ok: true,
+    error: null,
+    pages,
+    pageCount,
+    pagesAnalyzed,
+    summary,
+    bookmarks: [...new Set(bookmarks)],
+    bookmarksComplete: bookmarksComplete === true && !bookmarksError,
+    bookmarksNotes,
+    complete: pageCount > 0 && pagesAnalyzed === pageCount,
+  }
+  if (bookmarksError) facts.bookmarksError = bookmarksError
+  return facts
+}
+
+/**
+ * D2.4 XLSX facts via the existing bom-tools reader. Every sheet is tried, a
+ * BOM-like candidate is selected by header score (same idea as BOM writeback),
+ * and the selected sheet's full string rows are kept for D5's bom.rows check.
+ */
+function readDeliverXlsxFacts(buffer) {
+  let bytes
+  try {
+    bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer ?? [])
+  } catch (error) {
+    return { ok: false, error: deliverErrorText(error), sheetNames: [], sheets: [], rows: [], complete: false }
+  }
+  let first
+  try {
+    first = readXlsxSheet(bytes, { fillMerged: true })
+  } catch (error) {
+    return { ok: false, error: deliverErrorText(error), sheetNames: [], sheets: [], rows: [], complete: false }
+  }
+  const names = Array.isArray(first.sheetNames) && first.sheetNames.length > 0
+    ? first.sheetNames.map(String)
+    : [String(first.sheetName ?? '')]
+  const parsedSheets = []
+  for (const name of names) {
+    let parsed
+    try {
+      parsed = name === first.sheetName ? first : readXlsxSheet(bytes, { sheet: name, fillMerged: true })
+    } catch (error) {
+      parsedSheets.push({ name, ok: false, error: deliverErrorText(error), rows: [] })
+      continue
+    }
+    const rows = (Array.isArray(parsed.rows) ? parsed.rows : []).map(row =>
+      (Array.isArray(row) ? row : []).map(cell => String(cell ?? '')))
+    const nonEmptyRows = rows.filter(row => row.some(cell => cell.trim() !== '')).length
+    let detected = null
+    try { detected = detectHeaderRow(rows) } catch { detected = null }
+    const headerIndex = detected && Number.isInteger(detected.index) && detected.index >= 0 ? detected.index : -1
+    const dataRows = headerIndex >= 0
+      ? rows.slice(headerIndex + 1).filter(row => row.some(cell => cell.trim() !== '')).length
+      : null
+    parsedSheets.push({
+      name: String(parsed.sheetName ?? name),
+      ok: true,
+      error: null,
+      rowCount: rows.length,
+      nonEmptyRows,
+      headerRow: headerIndex >= 0 ? headerIndex + 1 : null,
+      headerScore: Number(detected?.score) || 0,
+      dataRows,
+      rows,
+    })
+  }
+  const good = parsedSheets.filter(sheet => sheet.ok)
+  if (good.length === 0) {
+    const message = parsedSheets.map(sheet => `${sheet.name}: ${sheet.error}`).join('；') || '工作簿里没有可读工作表'
+    return { ok: false, error: message, sheetNames: names, sheets: parsedSheets.map(({ rows, ...rest }) => rest), rows: [], complete: false }
+  }
+  const allSheetsRead = good.length === parsedSheets.length
+  let selected = good[0]
+  for (const sheet of good.slice(1)) {
+    if (sheet.headerScore > selected.headerScore
+      || (sheet.headerScore === selected.headerScore && sheet.rows.length > selected.rows.length)) {
+      selected = sheet
+    }
+  }
+  return {
+    ok: true,
+    error: null,
+    sheetNames: names,
+    sheets: parsedSheets.map(({ rows, ...rest }) => rest),
+    selectedSheet: selected.name,
+    selectedHeaderRow: selected.headerRow,
+    selectedHeaderScore: selected.headerScore,
+    selectedDataRows: selected.dataRows,
+    selectedNonEmptyRows: selected.nonEmptyRows,
+    rows: selected.rows,
+    // A workbook with any unreadable/unsupported worksheet is not complete:
+    // bom.rows cannot rule out that the unreadable sheet held the real BOM.
+    complete: allSheetsRead,
+  }
+}
+
+function deliverErrorLooksTimeout(error) {
+  if (error?.code === 'TIMEOUT') return true
+  const text = deliverErrorText(error)
+  return /没有返回|没有返回可解析的结果|已中止本次调用|已取消|watchdog|did not return|TIMEOUT/i.test(text)
+}
+
+/** Real worker readback: one internal op on the staged copy, bounded by host watchdog. */
+async function readDeliverDrawingViaWorker(context) {
+  const value = await callCadSilent('deliver_readback', {
+    copyPath: context.copyPath,
+    openTimeoutMs: DELIVER_READBACK.openTimeoutMs,
+    lispTimeoutMs: DELIVER_READBACK.lispTimeoutMs,
+    rowLimit: DELIVER_READBACK.rowLimit,
+  }, context.exec, context.timeoutMs, false)
+  return value
+}
+
+/**
+ * Host-side cleanup after a failed/timed-out readback: best-effort Esc (only
+ * when a watchdog/user cancel killed the worker) and a path-scoped
+ * close(discard) of the staged copy. Never uses the bare active-document close.
+ */
+async function cleanupDeliverDrawingViaWorker(context) {
+  const result = { abortAttempted: false, abortResult: null, closeAttempted: false, closed: false, error: '', note: '' }
+  if (context.timeout === true) {
+    result.abortAttempted = true
+    try { result.abortResult = await abortAfterKilledCall('deliver_readback', Date.now(), 'deliver-readback-timeout') }
+    catch (error) { result.abortResult = { attempted: false, error: deliverErrorText(error) } }
+  }
+  result.closeAttempted = true
+  try {
+    const value = await callCadSilent('file', { action: 'close', path: context.copyPath, discard: true }, undefined, DELIVER_READBACK.cleanupCloseTimeoutMs, false)
+    result.closed = true
+    result.note = `closed ${String(value?.name ?? '')}`.trim()
+  } catch (error) {
+    const message = deliverErrorText(error)
+    if (/no open drawing matches/i.test(message)) {
+      result.closed = true
+      result.note = 'the staged copy was not open (already closed or never opened)'
+    } else {
+      result.error = message
+    }
+  }
+  return result
+}
+
+function resolveDeliverRuntime(explicit) {
+  const hook = explicit ?? deliverReadbackTestHook
+  const runtime = {
+    read: typeof hook?.read === 'function' ? hook.read.bind(hook) : readDeliverDrawingViaWorker,
+    cleanup: typeof hook?.cleanup === 'function' ? hook.cleanup.bind(hook) : cleanupDeliverDrawingViaWorker,
+  }
+  if (Number.isFinite(Number(hook?.totalBudgetMs)) && Number(hook.totalBudgetMs) > 0) runtime.totalBudgetMs = Number(hook.totalBudgetMs)
+  if (Number.isFinite(Number(hook?.perFileTimeoutMs)) && Number(hook.perFileTimeoutMs) > 0) runtime.perFileTimeoutMs = Number(hook.perFileTimeoutMs)
+  return runtime
+}
+
+async function cleanupDeliverStageDir(stageDir) {
+  let lastError = ''
+  for (const delay of DELIVER_READBACK.stageCleanupDelaysMs) {
+    if (delay > 0) await deliverSleep(delay)
+    try {
+      if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true })
+      if (!existsSync(stageDir)) return { ok: true, error: '' }
+    } catch (error) {
+      lastError = deliverErrorText(error)
+    }
+  }
+  return { ok: !existsSync(stageDir), error: lastError || (existsSync(stageDir) ? '临时副本目录仍然存在' : '') }
+}
+
+/**
+ * Read one drawing through an isolated temporary copy. Responsibilities:
+ *   - copy the source into a fresh %TEMP%\dsh-cad-deliver-* folder; the worker
+ *     only receives that copy path;
+ *   - verify the copy's SHA-256 against the recorded fingerprint before reading;
+ *   - call the readback runtime (worker or offline test seam);
+ *   - on any failure/timeout, run cleanup; always re-hash the source, remove the
+ *     temporary folder and refuse facts when source/folder safety is not proven.
+ */
+async function readOneDeliverDrawing(file, absolutePath, options = {}, exec = undefined, runtime = null) {
+  const worker = runtime ?? resolveDeliverRuntime(null)
+  const fact = {
+    kind: 'drawing',
+    ok: false,
+    complete: false,
+    drawing: null,
+    error: null,
+    sourceIntact: true,
+    stageCleaned: false,
+    cleanup: null,
+    timeout: false,
+  }
+  const stageDir = mkdtempSync(path.join(tmpdir(), 'dsh-cad-deliver-'))
+  const extension = path.extname(file.path).toLowerCase() === '.dxf' ? '.dxf' : '.dwg'
+  const copyPath = path.join(stageDir, `input${extension}`)
+  const timeoutMs = Math.max(5000, Number(options.timeoutMs) || DELIVER_READBACK.perFileTimeoutMs)
+  let failure = null
+  let rawFacts = null
+  try {
+    copyFileSync(absolutePath, copyPath)
+    let copyStat
+    let copyHash
+    try {
+      copyStat = statSync(copyPath)
+      copyHash = await sha256File(copyPath)
+    } catch (error) {
+      throw new Error(`无法校验临时副本指纹：${deliverErrorText(error)}`)
+    }
+    if (copyHash !== file.sha256 || copyStat.size !== file.bytes) {
+      throw new Error('临时副本的 SHA-256/字节数与登记指纹不一致（源文件可能在复制过程中发生了变化）')
+    }
+    let value
+    try {
+      value = await worker.read({
+        action: 'read',
+        file: { path: file.path, kind: file.kind, bytes: file.bytes, sha256: file.sha256 },
+        absolutePath,
+        copyPath,
+        stageDir,
+        timeoutMs,
+        openTimeoutMs: DELIVER_READBACK.openTimeoutMs,
+        lispTimeoutMs: DELIVER_READBACK.lispTimeoutMs,
+        rowLimit: DELIVER_READBACK.rowLimit,
+        exec,
+      })
+    } catch (error) {
+      fact.timeout = deliverErrorLooksTimeout(error)
+      throw error
+    }
+    rawFacts = normalizeDeliverDrawingFacts(value)
+    const cleanup = rawFacts.cleanup
+    if (!cleanup || cleanup.closed !== true || cleanup.activeRestored !== true) {
+      let extra = ''
+      try {
+        const cleaned = await worker.cleanup({ action: 'safety-cleanup', copyPath, stageDir, timeout: false, exec })
+        fact.cleanup = cleaned ?? null
+        if (!cleaned?.closed) extra = cleaned?.error ? `（补清理失败：${deliverErrorText(cleaned.error)}）` : '（补清理未确认关闭）'
+      } catch (cleanupError) {
+        extra = `（补清理异常：${deliverErrorText(cleanupError)}）`
+      }
+      const why = !cleanup
+        ? '回读结果缺少清理回执'
+        : `临时图纸关闭=${cleanup.closed === true ? '是' : '否'}、原活动图恢复=${cleanup.activeRestored === true ? '是' : '否'}${cleanup.closeError ? `；${cleanup.closeError}` : ''}${cleanup.restoreError ? `；${cleanup.restoreError}` : ''}`
+      throw new Error(`回读后的清理未确认（${why}）${extra}`)
+    }
+    fact.cleanup = cleanup
+    fact.drawing = rawFacts
+    fact.ok = true
+    fact.complete = rawFacts.complete === true
+  } catch (error) {
+    failure = error
+    fact.ok = false
+    fact.complete = false
+    fact.drawing = null
+    fact.error = deliverErrorText(error)
+    // Always try a path-scoped cleanup on failure: a killed worker may have left
+    // the copy open or AutoCAD parked at a prompt.
+    try {
+      const cleaned = await worker.cleanup({ action: 'failure-cleanup', copyPath, stageDir, timeout: fact.timeout === true, exec })
+      if (cleaned) fact.cleanup = { ...(fact.cleanup ?? {}), ...cleaned }
+    } catch (cleanupError) {
+      fact.cleanup = { ...(fact.cleanup ?? {}), error: deliverErrorText(cleanupError) }
+    }
+  }
+  // Re-hash the deliverable: a readback must never change the source bytes.
+  try {
+    const afterStat = statSync(absolutePath)
+    const afterHash = await sha256File(absolutePath)
+    if (afterStat.size !== file.bytes || afterHash !== file.sha256) {
+      fact.sourceIntact = false
+      const message = '源文件在回读前后的字节/SHA-256 不一致（回读不应改动源文件）'
+      fact.ok = false
+      fact.complete = false
+      fact.drawing = null
+      fact.error = fact.error ? `${fact.error}；${message}` : message
+    }
+  } catch (error) {
+    fact.sourceIntact = false
+    const message = `回读后无法复核源文件指纹：${deliverErrorText(error)}`
+    fact.ok = false
+    fact.complete = false
+    fact.drawing = null
+    fact.error = fact.error ? `${fact.error}；${message}` : message
+  }
+  const stage = await cleanupDeliverStageDir(stageDir)
+  fact.stageCleaned = stage.ok === true
+  if (!stage.ok) {
+    fact.ok = false
+    fact.complete = false
+    fact.drawing = null
+    const message = `临时副本目录未能清理（${stage.error || '仍存在'}）`
+    fact.error = fact.error ? `${fact.error}；${message}` : message
+  }
+  if (failure && fact.error && !fact.error.includes(deliverErrorText(failure))) fact.error = `${deliverErrorText(failure)}；${fact.error}`
+  return fact
+}
+
+/**
+ * D2 facts collection for every discovered file. Drawings are read only when
+ * options.readback is true; PDF/XLSX facts are always collected (D-01). The
+ * return value stays internal: the public result keeps the frozen D1 shape.
+ */
+async function collectDeliverFacts(files, options = {}, exec = undefined, runtime = null) {
+  const worker = runtime ?? resolveDeliverRuntime(null)
+  const input = Array.isArray(files) ? files : []
+  const totalBudgetMs = Number.isFinite(Number(worker?.totalBudgetMs)) && Number(worker.totalBudgetMs) > 0
+    ? Number(worker.totalBudgetMs)
+    : DELIVER_READBACK.totalBudgetMs
+  const perFileTimeoutMs = Number.isFinite(Number(worker?.perFileTimeoutMs)) && Number(worker.perFileTimeoutMs) > 0
+    ? Number(worker.perFileTimeoutMs)
+    : DELIVER_READBACK.perFileTimeoutMs
+  const byPath = {}
+  const issues = []
+  const notChecked = []
+  let drawingsAttempted = 0
+  let drawingsRead = 0
+  let cadElapsedMs = 0
+  let budgetExhausted = false
+  for (const file of input) {
+    if (!file || typeof file.path !== 'string') continue
+    if (file.kind === 'pdf') {
+      let fact
+      try {
+        const buffer = readFileSync(file.absolutePath)
+        const bufferHash = createHash('sha256').update(buffer).digest('hex')
+        if (buffer.length !== file.bytes || bufferHash !== file.sha256) {
+          throw new Error('读取到的内容与登记指纹不一致（文件可能在回读期间发生变化）')
+        }
+        fact = { kind: 'pdf', ...readDeliverPdfFacts(buffer) }
+      } catch (error) {
+        fact = { kind: 'pdf', ok: false, error: deliverErrorText(error), pages: [], pageCount: 0, pagesAnalyzed: 0, summary: null, bookmarks: [], complete: false }
+      }
+      byPath[file.path] = fact
+      if (!fact.ok) {
+        const message = `${file.path}: PDF 内容分析失败：${deliverScrubIssue(fact.error, 240)}；相关 PDF 检查记为 unknown。`
+        issues.push({ path: file.path, code: 'pdf-unreadable', message })
+        notChecked.push(message)
+      }
+      continue
+    }
+    if (file.kind === 'xlsx') {
+      let fact
+      try {
+        const buffer = readFileSync(file.absolutePath)
+        const bufferHash = createHash('sha256').update(buffer).digest('hex')
+        if (buffer.length !== file.bytes || bufferHash !== file.sha256) {
+          throw new Error('读取到的内容与登记指纹不一致（文件可能在回读期间发生变化）')
+        }
+        fact = { kind: 'xlsx', ...readDeliverXlsxFacts(buffer) }
+      } catch (error) {
+        fact = { kind: 'xlsx', ok: false, error: deliverErrorText(error), sheetNames: [], sheets: [], rows: [], complete: false }
+      }
+      byPath[file.path] = fact
+      if (!fact.ok) {
+        const message = `${file.path}: XLSX 读取失败：${deliverScrubIssue(fact.error, 240)}；bom.rows 检查记为 unknown。`
+        issues.push({ path: file.path, code: 'xlsx-unreadable', message })
+        notChecked.push(message)
+      }
+      continue
+    }
+    if (file.kind !== 'dwg' && file.kind !== 'dxf') continue
+    if (options.readback === false) {
+      byPath[file.path] = { kind: 'drawing', skipped: true, ok: null, complete: false, drawing: null, error: null }
+      continue
+    }
+    const remaining = totalBudgetMs - cadElapsedMs
+    if (remaining < 5000) {
+      budgetExhausted = true
+      byPath[file.path] = { kind: 'drawing', skipped: true, ok: null, complete: false, drawing: null, error: 'CAD 回读总预算已用尽，未回读该图纸' }
+      const message = `${file.path}: 回读总预算已用尽，未回读该图纸；相关检查记为 unknown。`
+      issues.push({ path: file.path, code: 'budget', message })
+      notChecked.push(message)
+      continue
+    }
+    const timeoutMs = Math.min(perFileTimeoutMs, remaining)
+    const clock = Date.now()
+    let fact
+    try {
+      fact = await readOneDeliverDrawing(file, file.absolutePath, { timeoutMs }, exec, worker)
+    } catch (error) {
+      fact = { kind: 'drawing', ok: false, complete: false, drawing: null, error: deliverErrorText(error), sourceIntact: false, stageCleaned: false }
+    }
+    cadElapsedMs += Date.now() - clock
+    drawingsAttempted += 1
+    byPath[file.path] = fact
+    if (fact.ok && fact.complete) {
+      drawingsRead += 1
+      continue
+    }
+    const shown = deliverScrubIssue(fact.error || '回读未完成', 260)
+    let message
+    if (fact.ok && !fact.complete) {
+      const notes = []
+      const drawing = fact.drawing ?? {}
+      if (drawing.summary?.truncated === true) notes.push('图元超过回读行数上限被截断')
+      if (Number(drawing.summary?.skipped) > 0) notes.push(`跳过 ${Number(drawing.summary.skipped)} 个无法 entget 的图元`)
+      if (Array.isArray(drawing.sectionErrors) && drawing.sectionErrors.length) notes.push(`分区抽取错误 ${drawing.sectionErrors.join('；')}`)
+      if (Array.isArray(drawing.rowMismatches) && drawing.rowMismatches.length) notes.push(`声明/实读行数不一致 ${drawing.rowMismatches.slice(0, 3).join('；')}`)
+      if (Array.isArray(drawing.coverageNotes) && drawing.coverageNotes.length) notes.push(drawing.coverageNotes.join('；'))
+      if (drawing.layoutMetaError) notes.push(drawing.layoutMetaError)
+      message = `${file.path}: 图纸回读覆盖不完整（${deliverScrubIssue(notes.join('；') || '完整性标志未通过', 260)}）；相关检查记为 unknown。`
+      issues.push({ path: file.path, code: 'incomplete', message })
+    } else {
+      message = `${file.path}: 图纸回读失败：${shown}；相关图纸/标准/齿轮检查记为 unknown。`
+      issues.push({ path: file.path, code: fact.timeout ? 'timeout' : 'readback', message })
+      drawingsRead += 0
+    }
+    notChecked.push(message)
+  }
+  return {
+    byPath,
+    issues,
+    notChecked,
+    stats: { drawingsAttempted, drawingsRead, cadElapsedMs, budgetExhausted },
+  }
+}
+
+function deliverPendingDetail(kind, options = {}) {
+  const fact = options.fact && typeof options.fact === 'object' ? options.fact : null
+  if (kind === 'dwg' || kind === 'dxf') {
+    if (options.readback === false) return 'readback=false：跳过 AutoCAD 图纸回读（相关检查记 unknown）。'
+    if (fact?.skipped === true) return `v0.48.0 D3：${fact.error || 'CAD 回读被跳过'}；相关检查记为 unknown。`
+    if (fact?.ok === true && fact.drawing) {
+      const drawing = fact.drawing
+      const counts = drawing.counts ?? {}
+      const paperLayouts = Math.max(0, (Array.isArray(drawing.layouts) ? drawing.layouts.filter(layout => layout && layout.isModel !== true && layout.name !== 'Model').length : 0))
+      const base = `v0.48.0 D3：已安全回读临时副本（模型 ${Number(counts.modelEntities) || 0} 图元、纸空间 ${Number(counts.paperEntities) || 0} 图元 / ${paperLayouts} 个纸布局、块定义 ${Number(counts.blockDefinitions) || 0} 个含 ${Number(counts.blockEntities) || 0} 图元）；v0.48.0 D5 的标准/齿轮规则尚未接入，本项保持 unknown。`
+      return drawing.complete === true ? base : `${base} 覆盖不完整，不能作为通过依据。`
+    }
+    if (fact && fact.ok !== true) return `v0.48.0 D3：图纸回读失败：${fact.error || '未知原因'}；相关检查无法判定（unknown）。`
+    return DELIVER_D1_PENDING
+  }
+  if (kind === 'pdf') {
+    return 'v0.48.0 D4：PDF 检查由 deliverPdfChecks 直接评估；本占位不用于生产结果。'
+  }
+  if (kind === 'xlsx') {
+    if (fact?.ok === true) {
+      const dataRows = fact.selectedDataRows === null || fact.selectedDataRows === undefined ? '无法判定' : `${fact.selectedDataRows} 行数据`
+      return `v0.48.0 D2：已复用 bom-tools 读取工作簿（${Array.isArray(fact.sheetNames) ? fact.sheetNames.length : 0} 个工作表，候选「${fact.selectedSheet ?? '无'}」${fact.selectedHeaderRow ? `第 ${fact.selectedHeaderRow} 行表头、` : ''}${dataRows}）；bom.rows 检查逻辑待 D5 接入。`
+    }
+    if (fact && fact.ok !== true) return `v0.48.0 D2：XLSX 读取失败：${fact.error || '未知原因'}；bom.rows 检查逻辑待 D5 接入，保持 unknown。`
+    return DELIVER_D1_PENDING
+  }
+  return DELIVER_D1_PENDING
+}
+
+/**
+ * Rows whose rules still belong to D5 (standard.*, gear.*, bom.rows). Once D3
+ * has evaluated drawing rows, callers pass drawingChecked:true so only the
+ * pending ids remain. D4 rows (pdf.*, pair.*) are evaluated by their own
+ * functions and never come from this placeholder builder.
+ */
+function deliverPendingChecks(kind, options = {}) {
+  const ids = [...(DELIVER_FILE_CHECK_PLAN[kind] ?? [])]
+  if (options.drawingChecked === true && (kind === 'dwg' || kind === 'dxf')) {
+    for (const id of DELIVER_DRAWING_CHECK_IDS) {
+      const index = ids.indexOf(id)
+      if (index >= 0) ids.splice(index, 1)
+    }
+  }
+  const detail = deliverPendingDetail(kind, options)
+  return ids.map(id => deliverCheck(id, null, DELIVER_CHECK_SEVERITY.get(id) ?? 'error', detail))
+}
+
+// ---------------------------------------------- v0.48.0 D4 PDF & pair checks
+// Pure rules over D2 PDF facts (analyzePdfContent / readPdfOutlines) and D3
+// drawing facts. `pdf.sheet` is advisory (warn) and checks every page's
+// /MediaBox against the ISO 216 A/B series ±2 mm; `pdf.text` is an error and
+// requires a real text layer on EVERY page — a zero text-operator count is only
+// a failure when the content stream decoded completely and no unexpanded Form
+// XObject could hide text, otherwise it stays unknown. `pair.sheet_match`
+// compares the page formats declared by the CanonicalMediaName of non-empty
+// paper layouts (the Model tab default is NOT a trustworthy sheet format) with
+// every PDF page; `pair.title_match` compares D3's own title-block result with
+// the PDF filename and a complete outline/bookmark walk.
+// Missing evidence is never a silent pass: incomplete facts stay ok:null, an
+// absent title is a warn-level failure of pair.title_match, ambiguous pairing
+// is unknown, and a drawing with no PDF candidate simply has no pair.* rows.
+const DELIVER_PDF_SHEET_TOLERANCE_MM = 2
+const DELIVER_PDF_EPSILON_MM = 1e-9
+const DELIVER_ISO216_A_SIZES = Object.freeze([
+  Object.freeze({ name: 'A0', shortMm: 841, longMm: 1189 }),
+  Object.freeze({ name: 'A1', shortMm: 594, longMm: 841 }),
+  Object.freeze({ name: 'A2', shortMm: 420, longMm: 594 }),
+  Object.freeze({ name: 'A3', shortMm: 297, longMm: 420 }),
+  Object.freeze({ name: 'A4', shortMm: 210, longMm: 297 }),
+  Object.freeze({ name: 'A5', shortMm: 148, longMm: 210 }),
+  Object.freeze({ name: 'A6', shortMm: 105, longMm: 148 }),
+  Object.freeze({ name: 'A7', shortMm: 74, longMm: 105 }),
+  Object.freeze({ name: 'A8', shortMm: 52, longMm: 74 }),
+  Object.freeze({ name: 'A9', shortMm: 37, longMm: 52 }),
+  Object.freeze({ name: 'A10', shortMm: 26, longMm: 37 }),
+])
+// ISO 216 also defines the B series; both A and B sheets are accepted by
+// pdf.sheet. (C envelopes are ISO 269, not ISO 216.)
+const DELIVER_ISO216_B_SIZES = Object.freeze([
+  Object.freeze({ name: 'B0', shortMm: 1000, longMm: 1414 }),
+  Object.freeze({ name: 'B1', shortMm: 707, longMm: 1000 }),
+  Object.freeze({ name: 'B2', shortMm: 500, longMm: 707 }),
+  Object.freeze({ name: 'B3', shortMm: 353, longMm: 500 }),
+  Object.freeze({ name: 'B4', shortMm: 250, longMm: 353 }),
+  Object.freeze({ name: 'B5', shortMm: 176, longMm: 250 }),
+  Object.freeze({ name: 'B6', shortMm: 125, longMm: 176 }),
+  Object.freeze({ name: 'B7', shortMm: 88, longMm: 125 }),
+  Object.freeze({ name: 'B8', shortMm: 62, longMm: 88 }),
+  Object.freeze({ name: 'B9', shortMm: 44, longMm: 62 }),
+  Object.freeze({ name: 'B10', shortMm: 31, longMm: 44 }),
+])
+const DELIVER_ISO216_SIZES = Object.freeze([...DELIVER_ISO216_A_SIZES, ...DELIVER_ISO216_B_SIZES])
+const DELIVER_ISO216_LABEL = 'ISO 216 A/B 系列（A0–A10、B0–B10）'
+
+function deliverFormatMm(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '?'
+  return String(Math.round(number * 100) / 100)
+}
+
+function deliverSizeLabel(widthMm, heightMm) {
+  return `${deliverFormatMm(widthMm)}×${deliverFormatMm(heightMm)} mm`
+}
+
+function deliverSignedMm(value) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return '?'
+  const rounded = Math.round(number * 100) / 100
+  return `${rounded > 0 ? '+' : ''}${rounded}`
+}
+
+/** ISO 216 A/B-series size whose short/long edges are both within ±2 mm, or null. */
+function deliverIso216SizeFor(widthMm, heightMm) {
+  if (typeof widthMm !== 'number' || typeof heightMm !== 'number') return null
+  if (!Number.isFinite(widthMm) || !Number.isFinite(heightMm) || widthMm <= 0 || heightMm <= 0) return null
+  const shortMm = Math.min(widthMm, heightMm)
+  const longMm = Math.max(widthMm, heightMm)
+  for (const size of DELIVER_ISO216_SIZES) {
+    if (Math.abs(shortMm - size.shortMm) <= DELIVER_PDF_SHEET_TOLERANCE_MM + DELIVER_PDF_EPSILON_MM
+      && Math.abs(longMm - size.longMm) <= DELIVER_PDF_SHEET_TOLERANCE_MM + DELIVER_PDF_EPSILON_MM) return size
+  }
+  return null
+}
+
+function deliverNearestIso216(widthMm, heightMm) {
+  const shortMm = Math.min(widthMm, heightMm)
+  const longMm = Math.max(widthMm, heightMm)
+  let best = null
+  for (const size of DELIVER_ISO216_SIZES) {
+    const shortDelta = shortMm - size.shortMm
+    const longDelta = longMm - size.longMm
+    const maxAbs = Math.max(Math.abs(shortDelta), Math.abs(longDelta))
+    if (!best || maxAbs < best.maxAbs) best = { size, shortDelta, longDelta, maxAbs }
+  }
+  return best
+}
+
+function deliverPdfCountText(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : (value === undefined || value === null ? '缺失' : String(value))
+}
+
+/**
+ * The only gate for PDF rows: corrupt/encrypted PDFs (fact.ok false), zero-page
+ * PDFs and partially analysed documents (e.g. pagesAnalyzed < pageCount) never
+ * reach a pass/fail rule. A truncated/forged summary cannot make complete true.
+ */
+function deliverPdfFactsGate(fact) {
+  if (!fact || typeof fact !== 'object') return '没有可用的 PDF 分析事实'
+  if (fact.ok !== true) return `PDF 内容分析失败：${fact.error || '未知原因'}`
+  const pages = Array.isArray(fact.pages) ? fact.pages : []
+  if (typeof fact.pageCount !== 'number' || !Number.isInteger(fact.pageCount) || fact.pageCount <= 0) {
+    return `PDF 页数异常（声明 ${deliverPdfCountText(fact.pageCount)} 页，至少应有 1 页）`
+  }
+  if (fact.complete !== true || fact.pagesAnalyzed !== fact.pageCount || pages.length !== fact.pageCount) {
+    return `PDF 页分析不完整（声明 ${fact.pageCount} 页、已分析 ${deliverPdfCountText(fact.pagesAnalyzed)} 页、保留 ${pages.length} 页事实）`
+  }
+  return ''
+}
+
+/** Per-page /MediaBox reading: missing/unreadable vs measured (possibly non-positive). */
+function deliverPdfPageMediaSize(page) {
+  if (!page || typeof page !== 'object') return { status: 'missing', reason: '缺少该页的分析结果' }
+  const box = page.mediaBoxMm
+  if (!box || typeof box !== 'object') return { status: 'missing', reason: '/MediaBox 缺失或不可读' }
+  const widthMm = box.widthMm
+  const heightMm = box.heightMm
+  if (typeof widthMm !== 'number' || typeof heightMm !== 'number' || !Number.isFinite(widthMm) || !Number.isFinite(heightMm)) {
+    return { status: 'missing', reason: '/MediaBox 尺寸不是有限数值' }
+  }
+  if (widthMm <= 0 || heightMm <= 0) return { status: 'invalid', widthMm, heightMm }
+  return { status: 'ok', widthMm, heightMm }
+}
+
+function deliverPdfOutsideText(item) {
+  if (item.invalid) return `第 ${item.page} 页 /MediaBox ${deliverSizeLabel(item.widthMm, item.heightMm)} 不是正尺寸`
+  const nearest = item.nearest
+  return `第 ${item.page} 页 ${deliverSizeLabel(item.widthMm, item.heightMm)}（最接近 ${nearest.size.name} ${nearest.size.shortMm}×${nearest.size.longMm} mm：短边差 ${deliverSignedMm(nearest.shortDelta)} mm、长边差 ${deliverSignedMm(nearest.longDelta)} mm）`
+}
+
+function deliverPdfSheetResult(fact) {
+  const problem = deliverPdfFactsGate(fact)
+  if (problem) return { ok: null, detail: `${problem}；无法判定 /MediaBox 是否落在 ISO 216 ±2 mm 内。` }
+  const pages = fact.pages
+  const good = []
+  const outside = []
+  const unmeasured = []
+  pages.forEach((page, index) => {
+    const n = index + 1
+    const size = deliverPdfPageMediaSize(page)
+    if (size.status === 'missing') {
+      unmeasured.push({ page: n, reason: size.reason })
+      return
+    }
+    if (size.status === 'invalid') {
+      outside.push({ page: n, invalid: true, widthMm: size.widthMm, heightMm: size.heightMm })
+      return
+    }
+    const iso = deliverIso216SizeFor(size.widthMm, size.heightMm)
+    if (iso) good.push({ page: n, widthMm: size.widthMm, heightMm: size.heightMm, name: iso.name })
+    else outside.push({ page: n, invalid: false, widthMm: size.widthMm, heightMm: size.heightMm, nearest: deliverNearestIso216(size.widthMm, size.heightMm) })
+  })
+  const outsideText = outside.slice(0, 3).map(deliverPdfOutsideText).join('；')
+  if (unmeasured.length > 0) {
+    const unmeasuredText = unmeasured.slice(0, 3).map(item => `第 ${item.page} 页（${item.reason}）`).join('；')
+    const tail = outside.length > 0 ? `；另有 ${outside.length} 页已知不符合：${outside.slice(0, 2).map(deliverPdfOutsideText).join('；')}` : ''
+    return {
+      ok: null,
+      detail: `共 ${pages.length} 页，其中 ${unmeasured.length} 页 /MediaBox 无法读取，不能判定全部页面是否落在 ISO 216 ±2 mm 内：${unmeasuredText}${unmeasured.length > 3 ? `；另 ${unmeasured.length - 3} 页` : ''}${tail}。`,
+    }
+  }
+  if (outside.length > 0) {
+    return {
+      ok: false,
+      detail: `共 ${pages.length} 页 /MediaBox 未全部落在 ${DELIVER_ISO216_LABEL} ±2 mm 内：${outsideText}${outside.length > 3 ? `；另 ${outside.length - 3} 页` : ''}${good.length > 0 ? `（另有 ${good.length} 页符合）` : ''}。`,
+    }
+  }
+  const goodText = good.map(item => `第 ${item.page} 页 ${deliverSizeLabel(item.widthMm, item.heightMm)}（${item.name}${item.widthMm < item.heightMm ? '，纵向' : item.widthMm > item.heightMm ? '，横向' : ''}）`).join('、')
+  return {
+    ok: true,
+    detail: `共 ${pages.length} 页 /MediaBox 均在 ${DELIVER_ISO216_LABEL} ±2 mm 内：${goodText}。`,
+  }
+}
+
+/**
+ * Why a textCount=0 page cannot be trusted as "definitely no text layer".
+ * Positive text operators are direct evidence and need no reliability flag; a
+ * zero count is only a real failure when the content stream was fully decoded,
+ * the operator scan completed, and no unexpanded Form XObject could hide text.
+ */
+function deliverPdfTextReliabilityProblem(page) {
+  if (!page || typeof page !== 'object') return '缺少该页的分析结果'
+  if (page.contentStreamsReadable !== true || page.contentAnalysisComplete !== true) {
+    const reasons = Array.isArray(page.contentStreamsErrors) ? page.contentStreamsErrors.map(String).filter(Boolean) : []
+    const shown = reasons.length > 0 ? reasons.slice(0, 3).join('、') : '可能使用了未支持的过滤器、损坏的流或超出分析预算'
+    return `内容流无法完整解码/分析（${shown}），textCount=0 不能证明没有文字层`
+  }
+  if (page.formXObjectsUnresolved === true) return '页面调用的 XObject 无法解析，可能在未展开的 Form XObject 中含文字'
+  const forms = Number(page.formXObjects)
+  if (Number.isFinite(forms) && forms > 0) {
+    return `页面调用 ${forms} 个 Form XObject（现有分析器不展开其内容，文字可能在其中）`
+  }
+  return ''
+}
+
+function deliverPdfTextResult(fact) {
+  const problem = deliverPdfFactsGate(fact)
+  if (problem) return { ok: null, detail: `${problem}；无法确认每一页都有真实文字层。` }
+  const pages = fact.pages
+  const withText = []
+  const noText = []
+  const unmeasured = []
+  pages.forEach((page, index) => {
+    const n = index + 1
+    const count = page && typeof page === 'object' ? page.textCount : undefined
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+      unmeasured.push({ page: n, reason: `缺少可判定的文字层计数（textCount=${deliverPdfCountText(count)}）` })
+      return
+    }
+    if (count > 0) {
+      withText.push({ page: n, count })
+      return
+    }
+    const reliability = deliverPdfTextReliabilityProblem(page)
+    if (reliability) unmeasured.push({ page: n, reason: reliability })
+    else noText.push(n)
+  })
+  if (unmeasured.length > 0) {
+    const badText = unmeasured.slice(0, 3).map(item => `第 ${item.page} 页（${item.reason}）`).join('；')
+    const tail = noText.length > 0 ? `；另有 ${noText.length} 页已知没有文字层（第 ${noText.slice(0, 6).join('、')} 页）` : ''
+    return {
+      ok: null,
+      detail: `共 ${pages.length} 页，其中 ${unmeasured.length} 页无法确认真实文字层（不足以判定为没有文字）：${badText}${unmeasured.length > 3 ? `；另 ${unmeasured.length - 3} 页` : ''}${tail}。`,
+    }
+  }
+  if (noText.length > 0) {
+    return {
+      ok: false,
+      detail: `已检查全部 ${pages.length} 页，其中 ${noText.length} 页没有真实文字层（textCount=0，可能为空白页、仅有图形或扫描图像）：第 ${noText.slice(0, 12).join('、')} 页${noText.length > 12 ? ` 等` : ''}；pdf.text 要求每一页都有可检测到的文字层。`,
+    }
+  }
+  const countsText = withText.map(item => `第 ${item.page} 页 ${item.count}`).join('、')
+  return {
+    ok: true,
+    detail: `已检查全部 ${pages.length} 页，每页都有真实文字层（各页文字操作 Tj/TJ 等命中数：${countsText}）。`,
+  }
+}
+
+function deliverPdfRow(id, filePath, result) {
+  const severity = DELIVER_CHECK_SEVERITY.get(id) ?? 'error'
+  return deliverCheck(id, result.ok, severity, `${filePath} [${id}] ${result.detail}`)
+}
+
+function evaluateDeliverPdf(fact, filePath = '交付/图纸.pdf') {
+  const label = String(filePath || '交付/图纸.pdf')
+  return [
+    deliverPdfRow('pdf.sheet', label, deliverPdfSheetResult(fact)),
+    deliverPdfRow('pdf.text', label, deliverPdfTextResult(fact)),
+  ]
+}
+
+function deliverPdfChecks(file, options = {}) {
+  return evaluateDeliverPdf(options.fact, String(file?.path ?? '交付/图纸.pdf'))
+}
+
+function deliverDrawingFactProblem(fact, options = {}) {
+  if (options.readback === false) return 'readback=false：跳过 AutoCAD 图纸回读'
+  if (!fact || typeof fact !== 'object') return '没有可用的图纸回读事实'
+  if (fact.skipped === true && fact.ok !== true) return fact.error || 'CAD 回读被跳过'
+  if (fact.ok !== true || !fact.drawing) return `图纸回读失败：${fact.error || '未知原因'}`
+  if (fact.drawing.complete !== true) return `图纸回读覆盖不完整（${preflightClip(deliverIncompleteDrawingText(fact.drawing), 160)}）`
+  return ''
+}
+
+/**
+ * Canonical AutoCAD media names carry their physical size in the name, e.g.
+ * `ISO_A3_(420.00_x_297.00_MM)` or `ANSI_A_(11.00_x_8.50_Inches)`. Pixel /
+ * raster media (`FHD_(1920.00_x_1080.00_Pixels)`) and empty names return null:
+ * they do not declare a physical paper size we could compare with a PDF.
+ */
+function deliverParseMediaSheetMm(mediaName) {
+  if (typeof mediaName !== 'string') return null
+  const name = mediaName.trim()
+  if (!name) return null
+  const match = /\(\s*([0-9]+(?:\.[0-9]+)?)\s*(?:_?[xX]_?|\s*[×xX]\s*)\s*([0-9]+(?:\.[0-9]+)?)\s*[_\s]*(MM|Inches|IN)\s*\)/i.exec(name)
+  if (!match) return null
+  const factor = match[3].toLowerCase() === 'mm' ? 1 : 25.4
+  const widthMm = Number(match[1]) * factor
+  const heightMm = Number(match[2]) * factor
+  if (!Number.isFinite(widthMm) || !Number.isFinite(heightMm) || widthMm <= 0 || heightMm <= 0) return null
+  return { widthMm, heightMm, unit: factor === 1 ? 'mm' : 'inches', raw: name }
+}
+
+/**
+ * Determine the DWG sheet format(s) from the page setup of paper layouts that
+ * actually carry entities. The Model tab's CanonicalMediaName is NOT used: it
+ * is only the tab's default page setup and a model-space plot may legitimately
+ * choose another paper size at plot time (using it would cause false errors).
+ * Model-only drawings therefore cannot confirm a sheet format here and stay
+ * unknown. Every relevant paper layout must declare a parseable physical media
+ * size — one missing/pixel media layout cannot be masked by another valid one.
+ */
+function deliverDrawingSheetFormats(drawing) {
+  const layouts = Array.isArray(drawing?.layouts) ? drawing.layouts.filter(layout => layout && typeof layout === 'object') : []
+  const hasEntities = layout => Array.isArray(layout.entities) && layout.entities.length > 0
+  const isModel = layout => layout.isModel === true || layout.name === 'Model'
+  const paperWithContent = layouts.filter(layout => !isModel(layout) && hasEntities(layout))
+  if (paperWithContent.length === 0) {
+    const modelHasContent = layouts.some(layout => isModel(layout) && hasEntities(layout))
+    return {
+      ok: false,
+      detail: modelHasContent
+        ? '图纸只在模型空间有图元、没有任何包含图元的纸布局；模型标签的页面设置只是默认值（打印时可另选图幅），不能作为确定的 DWG 图幅'
+        : '图纸没有任何包含图元的纸布局（纸布局为空或不存在），无法从纸布局页面设置确定 DWG 图幅',
+    }
+  }
+  const chosen = paperWithContent
+  const scope = '纸布局'
+  const formats = []
+  const problems = []
+  for (const layout of chosen) {
+    const name = String(layout.name ?? '').trim() || '未命名布局'
+    const media = typeof layout.media === 'string' ? layout.media.trim() : ''
+    if (!media) {
+      problems.push(`${scope}「${preflightClip(name, 40)}」没有页面设置媒体（CanonicalMediaName 为空）`)
+      continue
+    }
+    const size = deliverParseMediaSheetMm(media)
+    if (!size) {
+      problems.push(`${scope}「${preflightClip(name, 40)}」的页面设置媒体「${preflightClip(media, 64)}」不是可解析的毫米/英寸物理图幅`)
+      continue
+    }
+    formats.push({ layout: name, media, widthMm: size.widthMm, heightMm: size.heightMm })
+  }
+  if (problems.length > 0) {
+    return {
+      ok: false,
+      detail: `${problems.slice(0, 3).join('；')}${problems.length > 3 ? `；另 ${problems.length - 3} 个布局` : ''}；无法确定 DWG 图幅`,
+    }
+  }
+  return { ok: true, formats, scope }
+}
+
+/** Compare a measured page size with one declared drawing format (±2 mm per edge). */
+function deliverSheetSizeMatches(widthMm, heightMm, format) {
+  if (typeof widthMm !== 'number' || typeof heightMm !== 'number' || !Number.isFinite(widthMm) || !Number.isFinite(heightMm)) return false
+  if (widthMm <= 0 || heightMm <= 0) return false
+  const shortMm = Math.min(widthMm, heightMm)
+  const longMm = Math.max(widthMm, heightMm)
+  const formatShort = Math.min(format.widthMm, format.heightMm)
+  const formatLong = Math.max(format.widthMm, format.heightMm)
+  return Math.abs(shortMm - formatShort) <= DELIVER_PDF_SHEET_TOLERANCE_MM + DELIVER_PDF_EPSILON_MM
+    && Math.abs(longMm - formatLong) <= DELIVER_PDF_SHEET_TOLERANCE_MM + DELIVER_PDF_EPSILON_MM
+}
+
+function deliverPairSheetResult(drawingFact, pdfFact, pdfPath, options = {}) {
+  const drawingProblem = deliverDrawingFactProblem(drawingFact, options)
+  if (drawingProblem) return { ok: null, detail: `${drawingProblem}；无法取得图纸图幅事实，不能与 PDF「${pdfPath}」的幅面对照。` }
+  const pdfProblem = deliverPdfFactsGate(pdfFact)
+  if (pdfProblem) return { ok: null, detail: `配对 PDF「${pdfPath}」${pdfProblem}；无法读取 /MediaBox，不能对照图纸图幅。` }
+  const sheets = deliverDrawingSheetFormats(drawingFact.drawing)
+  if (!sheets.ok) return { ok: null, detail: `无法确定 DWG 图幅：${sheets.detail}；不能确认与 PDF「${pdfPath}」的幅面一致。` }
+  const formats = sheets.formats
+  const formatsShort = `${formats.slice(0, 4).map(format => `布局「${preflightClip(format.layout, 24)}」${deliverSizeLabel(format.widthMm, format.heightMm)}`).join('、')}${formats.length > 4 ? `、另 ${formats.length - 4} 个布局` : ''}`
+  const pages = pdfFact.pages
+  const measured = []
+  const unmeasured = []
+  pages.forEach((page, index) => {
+    const n = index + 1
+    const size = deliverPdfPageMediaSize(page)
+    if (size.status === 'missing') {
+      unmeasured.push({ page: n, reason: size.reason })
+      return
+    }
+    const invalid = size.status === 'invalid'
+    const matchedFormats = invalid ? [] : formats.filter(format => deliverSheetSizeMatches(size.widthMm, size.heightMm, format))
+    measured.push({ page: n, widthMm: size.widthMm, heightMm: size.heightMm, invalid, matchedFormats })
+  })
+  const outsidePages = measured.filter(item => item.matchedFormats.length === 0)
+  const uncoveredFormats = formats.filter(format => !measured.some(item => item.matchedFormats.includes(format)))
+  const issues = []
+  for (const item of outsidePages) {
+    const got = deliverSizeLabel(item.widthMm, item.heightMm)
+    const iso = item.invalid ? null : deliverIso216SizeFor(item.widthMm, item.heightMm)
+    issues.push(item.invalid
+      ? `PDF 第 ${item.page} 页 MediaBox ${got} 不是正尺寸，不可能与图纸图幅一致`
+      : `PDF 第 ${item.page} 页 MediaBox ${got}${iso ? `（${iso.name}）` : ''}与图纸图幅（${formatsShort}）不一致`)
+  }
+  for (const format of uncoveredFormats) {
+    issues.push(`PDF 没有任何页面覆盖图纸布局「${preflightClip(format.layout, 24)}」的图幅 ${deliverSizeLabel(format.widthMm, format.heightMm)}`)
+  }
+  if (unmeasured.length > 0) {
+    const unknownText = `PDF 第 ${unmeasured.slice(0, 4).map(item => `${item.page} 页（${item.reason}）`).join('、')}${unmeasured.length > 4 ? ` 等 ${unmeasured.length} 页` : ''} /MediaBox 无法读取，无法确认是否与图纸图幅（${formatsShort}）一致`
+    const known = issues.length > 0 ? `；另有已知不一致：${issues.slice(0, 2).join('；')}${issues.length > 2 ? `；另 ${issues.length - 2} 项` : ''}` : ''
+    return { ok: null, detail: `${unknownText}${known}。` }
+  }
+  if (issues.length > 0) {
+    return {
+      ok: false,
+      detail: `图纸${sheets.scope}图幅 ${formatsShort} 与 PDF「${pdfPath}」不一致（容差 ±2 mm）：${issues.slice(0, 3).join('；')}${issues.length > 3 ? `；另 ${issues.length - 3} 项` : ''}。`,
+    }
+  }
+  const pagesShort = `${measured.slice(0, 6).map(item => `第 ${item.page} 页 ${deliverSizeLabel(item.widthMm, item.heightMm)}`).join('、')}${measured.length > 6 ? `、另 ${measured.length - 6} 页` : ''}`
+  return {
+    ok: true,
+    detail: `图纸${sheets.scope}图幅：${formatsShort}；PDF「${pdfPath}」共 ${pages.length} 页 MediaBox：${pagesShort}；逐页与图纸图幅双向对应，均在 ±2 mm 内。`,
+  }
+}
+
+function deliverPairTitleResult(drawingFact, pdfFact, pdfPath, options = {}) {
+  const drawingProblem = deliverDrawingFactProblem(drawingFact, options)
+  if (drawingProblem) return { ok: null, detail: `${drawingProblem}；无法读取标题栏图名，不能与 PDF「${pdfPath}」的书签/文件名对照。` }
+  const titleInfo = deliverDrawingTitleblockResult(drawingFact.drawing)
+  const pdfName = path.posix.basename(String(pdfPath ?? ''))
+  const pdfStem = pdfName.replace(/\.[^.]+$/, '')
+  if (titleInfo.ok !== true || !titleInfo.title) {
+    return {
+      ok: false,
+      detail: `未识别到标题栏图名，没有可匹配的图名来源，无法与 PDF「${preflightClip(pdfName, 80)}」的文件名/书签对照（drawing.titleblock 同时记为 warn 不合格）。`,
+    }
+  }
+  const title = String(titleInfo.title)
+  const key = deliverTitleKey(title)
+  const titleShown = preflightClip(title, 72)
+  const stemShown = preflightClip(pdfStem, 72)
+  const filenameMatch = key !== '' && deliverTitleKey(pdfStem) === key
+  const bookmarksAvailable = Boolean(pdfFact && pdfFact.ok === true && !pdfFact.bookmarksError && Array.isArray(pdfFact.bookmarks))
+  const bookmarksComplete = bookmarksAvailable && pdfFact.complete === true && pdfFact.bookmarksComplete === true
+  const bookmarks = bookmarksAvailable ? pdfFact.bookmarks.map(value => String(value ?? '')).filter(Boolean) : []
+  const bookmarkMatches = bookmarks.filter(mark => deliverTitleKey(mark) === key)
+  if (filenameMatch && bookmarkMatches.length > 0) {
+    return { ok: true, detail: `标题栏图名「${titleShown}」同时匹配 PDF 文件名「${stemShown}」与书签「${preflightClip(bookmarkMatches[0], 72)}」。` }
+  }
+  if (filenameMatch) {
+    return { ok: true, detail: `标题栏图名「${titleShown}」与 PDF 文件名「${stemShown}」一致（忽略大小写与多余空白）。` }
+  }
+  if (bookmarkMatches.length > 0) {
+    return { ok: true, detail: `标题栏图名「${titleShown}」与 PDF 书签「${preflightClip(bookmarkMatches[0], 72)}」一致（文件名「${stemShown}」不相同）。` }
+  }
+  const mismatchText = `标题栏图名「${titleShown}」与 PDF 文件名「${stemShown}」不一致`
+  if (!bookmarksComplete) {
+    let why
+    if (pdfFact && pdfFact.bookmarksError) why = `书签提取失败（${deliverScrubIssue(pdfFact.bookmarksError, 120)}）`
+    else if (!pdfFact) why = 'PDF 分析事实不可用，书签不可读'
+    else if (pdfFact.ok !== true) why = 'PDF 内容分析失败，书签不可读'
+    else if (!Array.isArray(pdfFact.bookmarks)) why = 'PDF 分析事实没有提供书签列表'
+    else if (pdfFact.complete !== true) why = 'PDF 页分析不完整，书签列表不能作为完整依据'
+    else if (pdfFact.bookmarksComplete !== true) {
+      const notes = Array.isArray(pdfFact.bookmarksNotes) && pdfFact.bookmarksNotes.length > 0
+        ? `（${pdfFact.bookmarksNotes.slice(0, 3).map(note => preflightClip(String(note), 48)).join('、')}）`
+        : ''
+      why = `PDF 书签读取不完整${notes}，书签列表可能被截断或断链，不能作为完整依据`
+    } else why = 'PDF 分析事实没有证明书签列表完整'
+    return { ok: null, detail: `${mismatchText}，且${why}；无法确认 PDF 书签是否包含该图名。` }
+  }
+  const shown = bookmarks.slice(0, 6).map(value => `「${preflightClip(value, 48)}」`).join('、')
+  const bookmarkText = bookmarks.length > 0 ? `共 ${bookmarks.length} 个书签：${shown}${bookmarks.length > 6 ? '…' : ''}` : '该 PDF 没有书签'
+  return { ok: false, detail: `${mismatchText}，也不在 PDF 的任何书签中（${bookmarkText}）。` }
+}
+
+/**
+ * The two pair.* rows for one drawing. `options.pairInfo` is produced by
+ * runDeliver from pairDeliverFiles: a paired PDF with its fact, or the
+ * ambiguous/unresolved candidates. No candidate at all means "not applicable"
+ * and yields no rows (D-04 ③); ambiguous/unresolved yields two ok:null rows
+ * with the frozen severities.
+ */
+function deliverPairChecks(file, options = {}) {
+  const filePath = String(file?.path ?? '图纸')
+  const info = options.pairInfo && typeof options.pairInfo === 'object' ? options.pairInfo : null
+  if (!info || info.status === 'none') return []
+  const severity = id => DELIVER_CHECK_SEVERITY.get(id) ?? 'error'
+  const unknownRows = detail => DELIVER_PAIR_CHECK_IDS.map(id =>
+    deliverCheck(id, null, severity(id), `${filePath} [${id}] ${detail}`))
+  const candidates = Array.isArray(info.candidates) ? info.candidates.map(String) : []
+  if (options.readback === false) {
+    return unknownRows('readback=false：跳过 AutoCAD 图纸回读，无法读取图纸图幅/标题栏图名，不能对照 PDF，本项记为 unknown。')
+  }
+  if (info.status === 'ambiguous') {
+    const list = candidates.join('、') || '未知'
+    const detail = candidates.length > 1
+      ? `同目录有多个 PDF 候选（${list}），无法唯一配对，不能对照图纸图幅/标题栏图名（不猜配对），本项记为 unknown。`
+      : `同目录 PDF「${list}」同时匹配多个图纸来源（同标题/同名校验竞争），无法唯一确定归属，不能对照图纸图幅/标题栏图名（不猜配对），本项记为 unknown。`
+    return unknownRows(detail)
+  }
+  if (info.status === 'unresolved') {
+    return unknownRows(`同目录 PDF 候选（${candidates.join('、') || '未知'}）既不是同 stem，也没有唯一的标题/书签匹配，无法确认配对；不能对照图纸图幅/标题栏图名，本项记为 unknown。`)
+  }
+  if (info.status !== 'paired') {
+    return unknownRows(`配对状态不可用（${String(info.status ?? '未知')}），无法对照图纸图幅/标题栏图名，本项记为 unknown。`)
+  }
+  const pdfPath = String(info.pdfPath ?? info.pdf ?? 'PDF')
+  const sheet = deliverPairSheetResult(options.fact, info.pdfFact, pdfPath, options)
+  const title = deliverPairTitleResult(options.fact, info.pdfFact, pdfPath, options)
+  return [
+    deliverCheck('pair.sheet_match', sheet.ok, severity('pair.sheet_match'), `${filePath} [pair.sheet_match] ${sheet.detail}`),
+    deliverCheck('pair.title_match', title.ok, severity('pair.title_match'), `${filePath} [pair.title_match] ${title.detail}`),
+  ]
+}
+
+// ------------------------------------ v0.48.0 D5 standards / gear / bom.rows
+// The three rule families below are pure over already-normalized D2 facts
+// (plus a read-only per-drawing workspace record for gear). They never open,
+// edit, or close a file. Missing evidence is either an explicit `false` when
+// the frozen rule knows the field is invalid/empty, or `null` when the check
+// could not run; an unspecified anchored field is not invented into a failure.
+//
+// Standards checks deliberately do NOT regex-scan the whole drawing. Materials,
+// Ra and heat treatment are read only from qualified title-block attributes and
+// from the "技术要求" section; fit codes come from technical-requirement clauses
+// or a dedicated 配合 attribute. The frozen tables live in lib/standards.json.
+const DELIVER_STANDARDS_SCHEMA = 'dsh-auto-cad-deliver-standards-1'
+const DELIVER_STANDARDS_COUNTS = Object.freeze({
+  materials: 30,
+  fits: 40,
+  roughness: 14,
+  heat_treatments: 15,
+})
+const DELIVER_MATERIAL_TAGS = new Set(['MATERIAL', 'MATERIALGRADE', 'MATL', '材料', '材质', '材料牌号'])
+const DELIVER_RA_TAGS = new Set(['RA', 'ROUGHNESS', 'SURFACEROUGHNESS', 'RAVALUE', '表面粗糙度', '粗糙度'])
+const DELIVER_HEAT_TAGS = new Set([
+  'HEATTREATMENT', 'HEATTREAT', 'HEAT', 'THERMALTREATMENT', '热处理', '热处理方式', '热处理要求',
+])
+const DELIVER_FIT_TAGS = new Set(['FIT', 'FITTOLERANCE', 'FITCODE', '配合', '配合公差', '配合标注'])
+const DELIVER_TECH_REQ_TAGS = new Set([
+  '技术要求', '技术条件', 'TECHREQ', 'TECHREQUIREMENT', 'TECHREQUIREMENTS',
+  'TECHNICALREQUIREMENT', 'TECHNICALREQUIREMENTS', 'TECHNICALNOTES', '技术说明',
+])
+const DELIVER_MATERIAL_GROUP_KEYS = new Set(['碳素结构钢', '优质碳素结构钢', '合金结构钢', '弹簧钢', '高碳铬轴承钢', '奥氏体不锈钢', '灰铸铁', '球墨铸铁', '铸造铝合金'])
+let deliverStandardsCache = null
+
+function deliverPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function deliverFoldText(raw) {
+  return String(raw ?? '').normalize('NFKC').replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').trim()
+}
+
+function deliverMaterialKey(raw) {
+  return String(raw ?? '').normalize('NFKC')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/[－—–]/g, '-')
+    .replace(/♯/g, '#')
+    .toUpperCase()
+}
+
+function deliverHeatKey(raw) {
+  return String(raw ?? '').normalize('NFKC').replace(/\s+/g, '').toUpperCase()
+}
+
+/** Structural validation for the frozen standards table (also used by tests). */
+function validateDeliverStandards(raw) {
+  if (!deliverPlainObject(raw)) return { ok: false, error: '标准表根节点不是对象' }
+  if (raw.schema !== DELIVER_STANDARDS_SCHEMA) return { ok: false, error: `标准表 schema 不符：${String(raw.schema ?? '空')}` }
+  if (raw.version !== 1) return { ok: false, error: `标准表 version 不为 1：${String(raw.version ?? '空')}` }
+  if (!deliverPlainObject(raw.tables)) return { ok: false, error: '标准表缺少 tables 对象' }
+  for (const tableKey of Object.keys(DELIVER_STANDARDS_COUNTS)) {
+    const table = raw.tables[tableKey]
+    if (!deliverPlainObject(table)) return { ok: false, error: `标准表缺少 ${tableKey}` }
+    if (!Array.isArray(table.entries)) return { ok: false, error: `${tableKey}.entries 不是数组` }
+    const expected = DELIVER_STANDARDS_COUNTS[tableKey]
+    if (table.expectedCount !== expected) return { ok: false, error: `${tableKey}.expectedCount 应为 ${expected}` }
+    if (table.entries.length !== expected) return { ok: false, error: `${tableKey} 条目数应为 ${expected}，实际 ${table.entries.length}` }
+    if (typeof table.source !== 'string' || !table.source.trim()) return { ok: false, error: `${tableKey} 缺少来源依据` }
+    const seen = new Map()
+    const remember = (key, label, index) => {
+      if (seen.has(key)) return `${tableKey}[${index}] 的${label}与 ${seen.get(key)} 重复`
+      seen.set(key, `第 ${index + 1} 条`)
+      return ''
+    }
+    for (let index = 0; index < table.entries.length; index += 1) {
+      const entry = table.entries[index]
+      if (!deliverPlainObject(entry)) return { ok: false, error: `${tableKey}[${index}] 不是对象` }
+      if (typeof entry.source !== 'string' || !entry.source.trim()) return { ok: false, error: `${tableKey}[${index}] 缺少来源依据` }
+      if (tableKey === 'materials') {
+        if (typeof entry.value !== 'string' || !entry.value.trim()) return { ok: false, error: `materials[${index}] 缺少 value` }
+        if (entry.aliases !== undefined && (!Array.isArray(entry.aliases) || entry.aliases.some(alias => typeof alias !== 'string' || !alias.trim()))) {
+          return { ok: false, error: `materials[${index}] aliases 必须是非空字符串数组` }
+        }
+        if (entry.group !== undefined && (typeof entry.group !== 'string' || !DELIVER_MATERIAL_GROUP_KEYS.has(entry.group))) {
+          return { ok: false, error: `materials[${index}] group 不在已核对的材料组内` }
+        }
+        for (const value of [entry.value, ...(entry.aliases ?? [])]) {
+          const key = deliverMaterialKey(value)
+          if (!key) return { ok: false, error: `materials[${index}] 存在空键值` }
+          const duplicate = remember(key, `键值「${value}」`, index)
+          if (duplicate) return { ok: false, error: duplicate }
+        }
+      } else if (tableKey === 'fits') {
+        if (typeof entry.code !== 'string' || !/^[A-Za-z]{1,2}\d{1,2}$/.test(entry.code)) return { ok: false, error: `fits[${index}] code 格式非法` }
+        if (entry.kind !== 'hole' && entry.kind !== 'shaft') return { ok: false, error: `fits[${index}] kind 必须是 hole/shaft` }
+        if (entry.kind === 'hole' && !/^[A-Z]/.test(entry.code)) return { ok: false, error: `fits[${index}] 孔代号应以大写字母开头` }
+        if (entry.kind === 'shaft' && !/^[a-z]/.test(entry.code)) return { ok: false, error: `fits[${index}] 轴代号应以小写字母开头` }
+        const grade = Number(entry.code.match(/\d+$/)[0])
+        if (!Number.isInteger(entry.grade) || entry.grade !== grade) return { ok: false, error: `fits[${index}] grade 与 code 不一致` }
+        const duplicate = remember(entry.code, `代号「${entry.code}」`, index)
+        if (duplicate) return { ok: false, error: duplicate }
+      } else if (tableKey === 'roughness') {
+        if (typeof entry.value !== 'number' || !Number.isFinite(entry.value) || entry.value <= 0) return { ok: false, error: `roughness[${index}] value 必须是正数` }
+        if (index > 0 && !(entry.value > table.entries[index - 1].value)) return { ok: false, error: 'roughness 必须按数值严格递增' }
+        const duplicate = remember(String(entry.value), `数值「${entry.value}」`, index)
+        if (duplicate) return { ok: false, error: duplicate }
+      } else {
+        if (typeof entry.value !== 'string' || !entry.value.trim()) return { ok: false, error: `heat_treatments[${index}] 缺少 value` }
+        if (entry.aliases !== undefined && (!Array.isArray(entry.aliases) || entry.aliases.some(alias => typeof alias !== 'string' || !alias.trim()))) {
+          return { ok: false, error: `heat_treatments[${index}] aliases 必须是非空字符串数组` }
+        }
+        for (const value of [entry.value, ...(entry.aliases ?? [])]) {
+          const key = deliverHeatKey(value)
+          if (!key) return { ok: false, error: `heat_treatments[${index}] 存在空键值` }
+          const duplicate = remember(key, `键值「${value}」`, index)
+          if (duplicate) return { ok: false, error: duplicate }
+        }
+      }
+    }
+  }
+  return { ok: true }
+}
+
+/** Validate and compile a raw standards document into read-only lookup maps. */
+function deliverPrepareStandards(raw) {
+  const validation = validateDeliverStandards(raw)
+  if (!validation.ok) return { ok: false, error: validation.error, data: null }
+  const tables = raw.tables
+  const data = {
+    schema: raw.schema,
+    version: raw.version,
+    materialEntries: tables.materials.entries.map(entry => ({ value: entry.value, aliases: [...(entry.aliases ?? [])], group: entry.group ?? '', source: entry.source })),
+    fitEntries: tables.fits.entries.map(entry => ({ code: entry.code, kind: entry.kind, grade: entry.grade, source: entry.source })),
+    roughnessEntries: tables.roughness.entries.map(entry => ({ value: entry.value, display: entry.display ?? String(entry.value), source: entry.source })),
+    heatEntries: tables.heat_treatments.entries.map(entry => ({ value: entry.value, aliases: [...(entry.aliases ?? [])], source: entry.source })),
+    materialLookup: new Map(),
+    fitLookup: new Map(),
+    roughnessLookup: new Map(),
+    heatLookup: new Map(),
+  }
+  for (const entry of data.materialEntries) {
+    for (const value of [entry.value, ...entry.aliases]) data.materialLookup.set(deliverMaterialKey(value), entry)
+  }
+  for (const entry of data.fitEntries) data.fitLookup.set(entry.code, entry)
+  for (const entry of data.roughnessEntries) data.roughnessLookup.set(Number(entry.value), entry)
+  for (const entry of data.heatEntries) {
+    for (const value of [entry.value, ...entry.aliases]) data.heatLookup.set(deliverHeatKey(value), entry)
+  }
+  return { ok: true, error: null, data }
+}
+
+function deliverStandardsState() {
+  if (deliverStandardsCache) return deliverStandardsCache
+  try {
+    const raw = JSON.parse(readFileSync(path.join(packageDir, 'lib', 'standards.json'), 'utf8'))
+    deliverStandardsCache = deliverPrepareStandards(raw)
+  } catch (error) {
+    deliverStandardsCache = { ok: false, error: `标准表 lib/standards.json 无法读取或 JSON 无效：${deliverErrorText(error)}`, data: null }
+  }
+  return deliverStandardsCache
+}
+
+function deliverResolveStandards(override) {
+  if (override === undefined) return deliverStandardsState()
+  if (override === null || override === false) return { ok: false, error: '标准表不可用', data: null }
+  if (deliverPlainObject(override) && override.ok === true && override.data) return override
+  return deliverPrepareStandards(override)
+}
+
+function deliverTitleblockBomHint(entity) {
+  const name = String(entity?.effectiveName || entity?.blockName || '').toLowerCase()
+  return DELIVER_TITLE_BOM_HINTS.some(hint => name.includes(hint))
+    || name.includes('材料表') || name.includes('明细栏')
+}
+
+/** Qualified title-block INSERT for D5 title-block fields (not every INSERT). */
+function deliverIsTitleblockInsert(entity) {
+  if (!entity || entity.type !== 'INSERT') return false
+  if (deliverTitleblockBomHint(entity)) return false
+  const name = String(entity.effectiveName || entity.blockName || '').toLowerCase()
+  if (DELIVER_TITLE_BLOCK_HINTS.some(hint => name.includes(hint))) return true
+  return (Array.isArray(entity.attributes) ? entity.attributes : [])
+    .some(attr => DELIVER_TITLE_TAG_WEIGHT.has(deliverCompactTag(attr?.tag)))
+}
+
+/**
+ * Flatten top-level layout TEXT/MTEXT and INSERT attributes into text nodes.
+ * Block definitions are intentionally excluded here: technical requirements and
+ * title-block fields are anchors on a layout, not arbitrary ATTDEF templates.
+ */
+function deliverTextNodes(drawing) {
+  const nodes = []
+  for (const { layout, layoutIndex, entity } of deliverLayoutRows(drawing)) {
+    const type = String(entity?.type ?? '')
+    if (type === 'TEXT' || type === 'MTEXT') {
+      const text = deliverCadTextWithParagraphs(entity.text)
+      if (!text) continue
+      const x = Number(entity.x1)
+      const y = Number(entity.y1)
+      const height = Number(entity.height)
+      nodes.push({
+        kind: 'text', layout, layoutIndex, handle: String(entity.handle ?? '').trim(), tag: '',
+        text, rawText: String(entity.text ?? ''), x: Number.isFinite(x) ? x : NaN, y: Number.isFinite(y) ? y : NaN,
+        height: Number.isFinite(height) && height > 0 ? height : 3.5, order: nodes.length,
+      })
+    } else if (type === 'INSERT') {
+      const qualified = deliverIsTitleblockInsert(entity)
+      for (const attr of Array.isArray(entity.attributes) ? entity.attributes : []) {
+        if (!attr) continue
+        const x = Number(attr.x)
+        const y = Number(attr.y)
+        const height = Number(attr.height)
+        nodes.push({
+          kind: 'attribute', layout, layoutIndex, handle: String(entity.handle ?? '').trim(),
+          tag: deliverCompactTag(attr.tag), rawTag: String(attr.tag ?? ''), text: deliverCadTextWithParagraphs(attr.value),
+          rawText: String(attr.value ?? ''), x: Number.isFinite(x) ? x : NaN, y: Number.isFinite(y) ? y : NaN,
+          height: Number.isFinite(height) && height > 0 ? height : 3.5, order: nodes.length,
+          titleblock: qualified, blockName: String(entity.effectiveName || entity.blockName || ''),
+        })
+      }
+    }
+  }
+  return nodes
+}
+
+/**
+ * Extract only "技术要求" sections. A section is either one TEXT/MTEXT with an
+ * inline 技术要求 heading, a technical-requirement attribute value, or a
+ * label-only heading plus the contiguous below rows in the same layout.
+ */
+function deliverTechnicalRequirementSections(drawing, nodesInput) {
+  const nodes = Array.isArray(nodesInput) ? nodesInput : deliverTextNodes(drawing)
+  const sections = []
+  const headingRe = /技\s*术\s*要\s*求/g
+  const stripHeading = text => text.replace(/^[\s:：;；,，、.。]+/, '').trim()
+  for (const node of nodes) {
+    if (node.kind === 'attribute') {
+      if (!DELIVER_TECH_REQ_TAGS.has(node.tag)) continue
+      const plain = deliverFoldText(node.text)
+      if (!plain) continue
+      const inline = plain.replace(/^技\s*术\s*要\s*求\s*[:：]?\s*/, '').trim()
+      sections.push({ layout: node.layout, handle: node.handle, source: `属性 ${node.tag}`, text: inline || plain })
+      continue
+    }
+    if (node.kind !== 'text') continue
+    headingRe.lastIndex = 0
+    const match = headingRe.exec(node.text)
+    if (!match) continue
+    const after = stripHeading(node.text.slice(match.index + match[0].length))
+    if (after) {
+      sections.push({ layout: node.layout, handle: node.handle, source: '技术要求段', text: after })
+      continue
+    }
+    // Label-only heading: gather contiguous TEXT/MTEXT rows below in this layout.
+    const siblings = nodes
+      .filter(item => item.kind === 'text' && item.layoutIndex === node.layoutIndex && item.handle !== node.handle && Number.isFinite(item.y) && Number.isFinite(item.x))
+      .sort((a, b) => b.y - a.y || a.x - b.x || a.order - b.order)
+    if (!Number.isFinite(node.y) || !Number.isFinite(node.x)) continue
+    const collected = []
+    let previousY = node.y
+    const maxGap = Math.max(24, 5 * (node.height || 3.5))
+    for (const row of siblings) {
+      if (row.y > node.y + 0.01) continue
+      const gap = previousY - row.y
+      if (gap > maxGap) continue
+      if (/技\s*术\s*要\s*求/.test(row.text) || /齿轮参数(?:表)?|齿轮数据/.test(row.text)) break
+      collected.push(row.text)
+      previousY = row.y
+    }
+    if (collected.length > 0) sections.push({ layout: node.layout, handle: node.handle, source: '技术要求段（标题下续行）', text: collected.join('\n') })
+  }
+  return sections.filter(section => String(section.text ?? '').trim() !== '')
+}
+
+// A plain TEXT/MTEXT field is accepted as a title-block field only with
+// structural evidence: either it sits in the neighbourhood of a qualified
+// title-block INSERT (same layout), or it belongs to a TEXT-drawn title-block
+// cluster containing a hard title-block label (图名/图号/比例/设计/审核…).
+// A lone note "材料：…" / "Ra3.25" / "配合：H7" elsewhere on the drawing is
+// NOT an anchor.
+const DELIVER_TITLEBLOCK_HARD_LABEL_RE = /^(?:图名|图纸名称|图样名称|标题|图号|图样代号|比例|设计|审核|制图|校核|批准|日期|重量|单位名称|张数|共\s*\d+\s*张|第\s*\d+\s*张)\s*(?:[:：=]|\s|$)/
+
+function deliverTitleblockTextLines(drawing, nodesInput) {
+  const nodes = Array.isArray(nodesInput) ? nodesInput : deliverTextNodes(drawing)
+  const regions = new Map()
+  for (const { layout, layoutIndex, entity } of deliverLayoutRows(drawing)) {
+    if (!deliverIsTitleblockInsert(entity)) continue
+    const points = []
+    for (const attr of Array.isArray(entity.attributes) ? entity.attributes : []) {
+      const x = Number(attr?.x)
+      const y = Number(attr?.y)
+      if (Number.isFinite(x) && Number.isFinite(y)) points.push([x, y])
+    }
+    if (points.length === 0) {
+      const x = Number(entity.x1)
+      const y = Number(entity.y1)
+      if (Number.isFinite(x) && Number.isFinite(y)) points.push([x, y])
+    }
+    if (points.length === 0) continue
+    const xs = points.map(point => point[0])
+    const ys = points.map(point => point[1])
+    const region = {
+      minX: Math.min(...xs) - 110, maxX: Math.max(...xs) + 110,
+      minY: Math.min(...ys) - 35, maxY: Math.max(...ys) + 35,
+    }
+    if (!regions.has(layoutIndex)) regions.set(layoutIndex, [])
+    regions.get(layoutIndex).push(region)
+  }
+  const textNodes = nodes.filter(node => node.kind === 'text')
+  const hardNodes = textNodes.filter(node => node.text.split('\n').some(line => DELIVER_TITLEBLOCK_HARD_LABEL_RE.test(line.trim())))
+  const output = []
+  for (const node of textNodes) {
+    const lines = node.text.split('\n').map(line => line.trim()).filter(Boolean)
+    if (lines.length === 0) continue
+    let qualified = false
+    if (Number.isFinite(node.x) && Number.isFinite(node.y)) {
+      for (const region of regions.get(node.layoutIndex) ?? []) {
+        if (node.x >= region.minX && node.x <= region.maxX && node.y >= region.minY && node.y <= region.maxY) {
+          qualified = true
+          break
+        }
+      }
+    }
+    if (!qualified && lines.some(line => DELIVER_TITLEBLOCK_HARD_LABEL_RE.test(line))) qualified = true
+    if (!qualified && Number.isFinite(node.x) && Number.isFinite(node.y)) {
+      qualified = hardNodes.some(other => other.layoutIndex === node.layoutIndex && other.order !== node.order
+        && Number.isFinite(other.x) && Number.isFinite(other.y)
+        && Math.abs(other.x - node.x) <= 160 && Math.abs(other.y - node.y) <= 80)
+    }
+    if (!qualified) continue
+    for (const line of lines) output.push({ node, line, text: line, source: '标题栏文本字段' })
+  }
+  return output
+}
+
+/** Split technical-requirement text into clauses and strip list numbering. */
+function deliverRequirementClauses(sections) {
+  const clauses = []
+  for (const section of Array.isArray(sections) ? sections : []) {
+    const text = deliverFoldText(section?.text)
+    for (const rawClause of text.split(/[\n；;。，,]+/)) {
+      let clause = rawClause.trim()
+      if (!clause) continue
+      clause = clause.replace(/^(?:(?:\d+|[一二三四五六七八九十]+)\s*[.、．)）]|[（(]\s*(?:\d+|[一二三四五六七八九十]+)\s*[）)]|[-*•·])\s*/, '').trim()
+      if (clause) clauses.push({ raw: rawClause.trim(), text: clause, source: section?.source ?? '技术要求段' })
+    }
+  }
+  return clauses
+}
+
+function deliverCleanAnchoredValue(raw) {
+  let value = deliverFoldText(raw).replace(/^[\s:：=]+/, '').trim()
+  const pairs = [['「', '」'], ['『', '』'], ['“', '”'], ['"', '"'], ["'", "'"]]
+  for (const [left, right] of pairs) {
+    if (value.startsWith(left) && value.endsWith(right) && value.length > left.length + right.length - 1) {
+      value = value.slice(left.length, value.length - right.length).trim()
+    }
+  }
+  return value.replace(/[；;。，,]+$/, '').trim()
+}
+
+function deliverStandardAnchorLabel(source, rawText) {
+  return `${source}「${preflightClip(rawText || '（空）', 56)}」`
+}
+
+/**
+ * Parse one anchored material field ("材料：45钢", "材料应选用45钢",
+ * "材质为Q235-A"). Only text starting with an explicit material label is
+ * accepted, never a bare grade word elsewhere in the drawing.
+ */
+function deliverMaterialValueFromText(text) {
+  let rest = deliverFoldText(text).replace(/^(?:齿轮|零件|工件|轴|齿圈|毛坯|本体)\s*/, '')
+  const label = /^(材料牌号|材料|材质)/.exec(rest)
+  if (!label) return null
+  rest = rest.slice(label[0].length)
+  let separated = false
+  const colon = /^\s*[:：=]\s*/.exec(rest)
+  if (colon && colon[0].length > 0) {
+    rest = rest.slice(colon[0].length)
+    separated = true
+  } else {
+    const space = /^\s+/.exec(rest)
+    if (space) {
+      rest = rest.slice(space[0].length)
+      separated = true
+    }
+  }
+  // Only grade-introducing connectors are consumed. Quality clauses such as
+  // "材料应符合…", "材料应有质量证明书", "材料应进行调质" are NOT material values.
+  const connector = /^(?:(?:应|须|需|可)\s*)?(?:选用|选取|选定|采用|使用|选择|为|是|取)\s*/.exec(rest)
+    || /^(?:(?:应|须|需|可)\s*)?选(?!型|定|材|配|用|取|择)\s*/.exec(rest)
+  if (connector) {
+    rest = rest.slice(connector[0].length)
+    separated = true
+  } else {
+    if (/^(?:应|须|需|可)/.test(rest)) return null
+    if (!separated && /^[\u4e00-\u9fff]/.test(rest)) return null
+    if (!separated && !/^[0-9A-Za-z]/.test(rest)) return null
+  }
+  return deliverCleanAnchoredValue(rest)
+}
+
+/** D5 material anchors: qualified title-block fields (ATTRIB or explicit TEXT field) + 技术要求 clauses. */
+function deliverMaterialAnchors(drawing) {
+  const nodes = deliverTextNodes(drawing)
+  const sections = deliverTechnicalRequirementSections(drawing, nodes)
+  const anchors = []
+  for (const node of nodes) {
+    if (node.kind !== 'attribute' || !node.titleblock || !DELIVER_MATERIAL_TAGS.has(node.tag)) continue
+    const raw = deliverCleanAnchoredValue(node.text)
+    anchors.push({
+      source: `标题栏 ${node.tag}`,
+      raw,
+      value: raw,
+      label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw),
+    })
+  }
+  // TEXT/MTEXT title-block fields need structural title-block qualification;
+  // a lone note elsewhere on the drawing is never scanned.
+  for (const item of deliverTitleblockTextLines(drawing, nodes)) {
+    const value = deliverMaterialValueFromText(item.line)
+    if (value === null) continue
+    anchors.push({ source: '标题栏文本字段', raw: item.line, value, label: deliverStandardAnchorLabel('标题栏文本 ', item.line) })
+  }
+  for (const clause of deliverRequirementClauses(sections)) {
+    const value = deliverMaterialValueFromText(clause.text)
+    if (value === null) continue
+    anchors.push({ source: '技术要求', raw: clause.text, value, label: deliverStandardAnchorLabel('技术要求 ', clause.text) })
+  }
+  const seen = new Set()
+  return anchors.filter(anchor => {
+    const key = `${anchor.value}|${deliverFoldText(anchor.raw)}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function deliverMaterialResult(drawing, standards) {
+  const anchors = deliverMaterialAnchors(drawing)
+  if (anchors.length === 0) {
+    return { ok: true, detail: '锚定字段未指定材料（标题栏没有 MATERIAL/材料/材质 字段，技术要求也没有「材料…」条款）；按冻结口径整项未指定不凭空要求，不以全文扫描猜材料。' }
+  }
+  const invalid = anchors.filter(anchor => !anchor.value || !standards.materialLookup.has(deliverMaterialKey(anchor.value)))
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      detail: `锚定材料缺失或不在 ${standards.materialEntries.length} 条材料表内：${invalid.slice(0, 4).map(anchor => `${anchor.label}${anchor.value ? ' → 表外/不识别' : ' → 缺值'}`).join('、')}${invalid.length > 4 ? `…（共 ${invalid.length} 处）` : ''}；表外值不猜测、不临场补默认。`,
+    }
+  }
+  const verified = anchors.slice(0, 6).map(anchor => {
+    const entry = standards.materialLookup.get(deliverMaterialKey(anchor.value))
+    return `${anchor.label}=${entry.value}`
+  }).join('、')
+  return { ok: true, detail: `锚定材料 ${anchors.length} 处均在材料表（${standards.materialEntries.length} 条）内：${verified}${anchors.length > 6 ? '…' : ''}。` }
+}
+
+function deliverStripHeatAnnotation(raw) {
+  let value = deliverFoldText(raw)
+  const match = /\s*[（(]([^（）()]*)[）)]\s*$/.exec(value)
+  if (match && value.slice(0, match.index).trim()) value = value.slice(0, match.index).trim()
+  return value
+}
+
+function deliverHeatLookup(standards, raw) {
+  const stripped = deliverStripHeatAnnotation(raw)
+  if (!stripped) return null
+  return standards.heatLookup.get(deliverHeatKey(stripped)) ?? null
+}
+
+const DELIVER_HEAT_ROOT_RE = /退火|正火|淬火|回火|调质|渗碳|渗氮|氮化|共渗|时效|固溶|深冷|热处理|冷处理|去应力|稳定化/
+// Narrative / prohibitive / quality-note wording is not a treatment value:
+// "不得有淬火裂纹", "避免淬火变形", "不经淬火处理", "调质后硬度…". A short
+// stand-alone clause that names a heat-treatment operation without such
+// narrative markers is a treatment designation and is checked against the
+// 15-entry table even when its exact wording (完全退火 / 等温淬火 / 去氢退火…)
+// is not in the table.
+const DELIVER_HEAT_NARRATIVE_RE = /无需|无须|不需|不必|不需要|不用|不做|不进行|不采用|不处理|不要求|不规定|不限定|不指定|取消|免去|免除|不得|不应|禁止|严禁|避免|防止|不允许|不准|不经|不宜|不能|不可|不会|不产生|不发生|不出现|不形成|不引起|不(?:调质|淬火|回火|退火|正火|渗碳|渗氮|氮化|共渗|时效|固溶|深冷|热处理)|裂纹|裂缝|变形|剥落|过热|过烧|脱碳|软点|白点|硬度|金相|组织|要求|检验|检查|试验|测量|控制|保证|确保|注意|以免|按|参照|依据|符合|执行|如果|否则|之后|以后|之前|以前|温度|时间|速度|后应|后需|前应|应进行|应采用|应选用|应符合|应达到|应避免|应防止|应有|应为|应无|钢|铁|合金|材料|金属/
+
+function deliverHeatStripSubjectPrefix(raw) {
+  let value = deliverFoldText(raw)
+  for (let round = 0; round < 3; round += 1) {
+    const next = value.replace(/^(?:(?:齿轮|齿圈|齿部|齿面|零件|工件|毛坯|本体|全部|整体|局部)\s*)?(?:(?:应|须|需|可|要求)?\s*(?:进行|采用|选用|使用|经|作|做)?\s*)?/, '')
+    if (next === value) break
+    value = next
+  }
+  return value
+}
+
+/** D5 heat-treatment anchors: qualified title-block heat attributes + explicit 技术要求 clauses. */
+function deliverHeatAnchors(drawing, standards) {
+  const nodes = deliverTextNodes(drawing)
+  const sections = deliverTechnicalRequirementSections(drawing, nodes)
+  const anchors = []
+  for (const node of nodes) {
+    if (node.kind !== 'attribute' || !node.titleblock || !DELIVER_HEAT_TAGS.has(node.tag)) continue
+    const raw = deliverCleanAnchoredValue(node.text)
+    const entry = deliverHeatLookup(standards, raw)
+    anchors.push({ source: `标题栏 ${node.tag}`, raw, entry, mode: 'attribute', valid: Boolean(entry), label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw) })
+  }
+  const labelRe = /^(?:热处理(?:方式|要求|工艺)?|Heat\s*treatment)(?=\s|[:：=]|为|采用|选用|使用|$)\s*(?:(?:[:：=]|为|采用|选用|使用)\s*)?(.*)$/i
+  for (const item of deliverTitleblockTextLines(drawing, nodes)) {
+    const label = labelRe.exec(item.line)
+    if (!label) continue
+    const raw = deliverCleanAnchoredValue(label[1] ?? '')
+    const entry = deliverHeatLookup(standards, raw)
+    anchors.push({ source: '标题栏文本字段', raw: item.line, entry, mode: 'label', valid: Boolean(entry) && raw !== '', label: deliverStandardAnchorLabel('标题栏文本 ', item.line) })
+  }
+  for (const clause of deliverRequirementClauses(sections)) {
+    const label = labelRe.exec(clause.text)
+    if (label) {
+      const raw = deliverCleanAnchoredValue(label[1] ?? '')
+      const entry = deliverHeatLookup(standards, raw)
+      anchors.push({ source: '技术要求', raw: clause.text, entry, mode: 'label', valid: Boolean(entry) && raw !== '', label: deliverStandardAnchorLabel('技术要求 ', clause.text) })
+      continue
+    }
+    // A whole standalone treatment clause (e.g. "2. 调质处理" or
+    // "调质处理（HB220-250）") is also an anchored value; no substring scan.
+    let candidate = deliverHeatStripSubjectPrefix(clause.text)
+    let entry = deliverHeatLookup(standards, candidate)
+    if (entry) {
+      anchors.push({ source: '技术要求', raw: clause.text, entry, mode: 'natural', valid: true, label: deliverStandardAnchorLabel('技术要求 ', clause.text) })
+    } else {
+      // A stand-alone clause that clearly names a heat-treatment operation
+      // ("1. 盐浴渗氮。") is an anchor even when the exact wording is absent
+      // from the 15-entry table. Do not silently drop out-of-table values.
+      const phrase = deliverStripHeatAnnotation(candidate)
+      // "...后精加工/后磨削" describes a following non-heat operation, not a
+      // heat-treatment value. If everything after the last 后 has no heat root,
+      // treat the clause as narrative and stay unspecified.
+      const afterLastHou = phrase.includes('后') ? phrase.slice(phrase.lastIndexOf('后') + 1).trim() : ''
+      const postHeatNarrative = phrase.includes('后') && afterLastHou !== '' && !DELIVER_HEAT_ROOT_RE.test(afterLastHou)
+      if (DELIVER_HEAT_ROOT_RE.test(phrase) && phrase.length <= 30 && !DELIVER_HEAT_NARRATIVE_RE.test(phrase) && !postHeatNarrative) {
+        anchors.push({ source: '技术要求', raw: clause.text, entry: null, mode: 'natural', valid: false, label: deliverStandardAnchorLabel('技术要求 ', clause.text) })
+      }
+    }
+  }
+  const seen = new Set()
+  return anchors.filter(anchor => {
+    const key = `${anchor.valid}|${anchor.entry?.value ?? ''}|${deliverHeatKey(deliverFoldText(anchor.raw))}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function deliverHeatResult(drawing, standards) {
+  const anchors = deliverHeatAnchors(drawing, standards)
+  if (anchors.length === 0) {
+    return { ok: true, detail: `锚定字段未指定热处理（标题栏没有热处理字段，技术要求也没有「热处理…」条款或独立的热处理词条）；按冻结口径整项未指定不凭空要求，表外/提法不清的值不会被近似放行。` }
+  }
+  const invalid = anchors.filter(anchor => !anchor.valid)
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      detail: `锚定热处理缺失或不在 ${standards.heatEntries.length} 条热处理表内：${invalid.slice(0, 4).map(anchor => `${anchor.label} → ${anchor.raw && anchor.mode !== 'label' ? '表外/无有效条目' : '缺值/表外值'}`).join('、')}${invalid.length > 4 ? `…（共 ${invalid.length} 处）` : ''}；不猜测工艺。`,
+    }
+  }
+  const values = [...new Set(anchors.map(anchor => anchor.entry.value))]
+  return { ok: true, detail: `锚定热处理 ${anchors.length} 处均在热处理表（${standards.heatEntries.length} 条）内：${values.map(value => `「${value}」`).join('、')}（来源：${anchors.slice(0, 4).map(anchor => anchor.source).join('、')}${anchors.length > 4 ? '…' : ''}）。` }
+}
+
+function deliverParseRaOccurrences(rawText) {
+  const text = deliverFoldText(rawText)
+  const occurrences = []
+  const tokenRe = /(?<![A-Za-z])Ra(?![A-Za-z])/gi
+  let match
+  while ((match = tokenRe.exec(text)) !== null) {
+    let rest = text.slice(match.index + match[0].length)
+    rest = rest.replace(/^\s*(?:(?:<=|>=|≤|⩽|≥|⩾|[=:：])\s*)*/, '')
+    const number = /^(\d+(?:\.\d+)?)(?![0-9])/.exec(rest)
+    if (!number || /^\.\d/.test(rest.slice(number[0].length))) {
+      occurrences.push({ raw: `Ra${preflightClip(rest.split(/[，,；;。\n]/)[0] ?? '', 24)}`, value: null, valid: false, reason: 'Ra 后没有有效数字' })
+      continue
+    }
+    const value = Number(number[1])
+    occurrences.push({ raw: `Ra${number[1]}`, value, valid: false, reason: '' , display: number[1] })
+  }
+  return occurrences
+}
+
+function deliverRaValueEntry(standards, value) {
+  if (!Number.isFinite(value) || value <= 0) return null
+  return standards.roughnessLookup.get(Number(value)) ?? null
+}
+
+function deliverRaAnchorSufficient(standards, anchor) {
+  if (!anchor) return false
+  if (anchor.kind === 'numeric') {
+    anchor.entry = deliverRaValueEntry(standards, anchor.value)
+    anchor.valid = Boolean(anchor.entry)
+    if (!anchor.valid && !anchor.reason) anchor.reason = `数值 ${anchor.value} 不在 Ra 优先数系内`
+    return anchor.valid
+  }
+  if (anchor.kind === 'token') {
+    anchor.entry = deliverRaValueEntry(standards, anchor.value)
+    anchor.valid = Boolean(anchor.entry)
+    if (!anchor.valid && !anchor.reason) anchor.reason = anchor.value === null ? 'Ra 后没有有效数字' : `数值 ${anchor.display ?? anchor.value} 不在 Ra 优先数系内`
+    return anchor.valid
+  }
+  return false
+}
+
+/** D5 Ra anchors: qualified title-block roughness fields + explicit 技术要求 Ra tokens/labels. */
+function deliverRaAnchors(drawing, standards) {
+  const nodes = deliverTextNodes(drawing)
+  const anchors = []
+  for (const node of nodes) {
+    if (node.kind !== 'attribute' || !node.titleblock || !DELIVER_RA_TAGS.has(node.tag)) continue
+    const raw = deliverCleanAnchoredValue(node.text)
+    const tokens = deliverParseRaOccurrences(raw)
+    if (tokens.length > 0) {
+      for (const token of tokens) {
+        anchors.push({ source: `标题栏 ${node.tag}`, raw, kind: 'token', value: token.value, display: token.display ?? token.raw, reason: token.reason, label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw) })
+      }
+    } else {
+      const pure = /^\s*(\d+(?:\.\d+)?)\s*(?:μm|um|微米)?\s*$/i.exec(raw)
+      if (pure) anchors.push({ source: `标题栏 ${node.tag}`, raw, kind: 'numeric', value: Number(pure[1]), display: pure[1], reason: '', label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw) })
+      else anchors.push({ source: `标题栏 ${node.tag}`, raw, kind: 'token', value: null, display: '', reason: raw ? '字段值中没有可解析的 Ra 数值' : 'Ra 字段为空/缺值', label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw) })
+    }
+  }
+  // Ra symbols/labels are read only from anchored 技术要求 clauses and from
+  // structurally qualified title-block TEXT lines (or qualified RA attributes
+  // above). Ordinary notes elsewhere on a layout are not scanned.
+  const sections = deliverTechnicalRequirementSections(drawing, nodes)
+  const textInputs = [
+    ...deliverRequirementClauses(sections).map(clause => ({ text: clause.text, raw: clause.raw, source: '技术要求' })),
+    ...deliverTitleblockTextLines(drawing, nodes).map(item => ({ text: item.line, raw: item.line, source: '标题栏文本字段' })),
+  ]
+  for (const input of textInputs) {
+    const tokens = deliverParseRaOccurrences(input.text)
+    for (const token of tokens) {
+      anchors.push({ source: input.source, raw: input.raw, kind: 'token', value: token.value, display: token.display ?? token.raw, reason: token.reason, label: deliverStandardAnchorLabel(`${input.source} `, token.raw) })
+    }
+    const label = /(?:表面粗糙度|粗糙度)\s*(?:要求)?\s*(?:[:：=]\s*)?(.*)$/.exec(input.text)
+    if (label) {
+      const tail = label[1] ?? ''
+      if (!/(?<![A-Za-z])Ra(?![A-Za-z])/i.test(tail)) {
+        const number = /^\s*(?:(?:<=|>=|≤|⩽|≥|⩾|[=:：])\s*)*(\d+(?:\.\d+)?)(?![0-9])/.exec(tail)
+        if (number && !/^\.\d/.test(tail.slice(tail.indexOf(number[1]) + number[1].length))) {
+          anchors.push({ source: input.source, raw: input.raw, kind: 'numeric', value: Number(number[1]), display: number[1], reason: '', label: deliverStandardAnchorLabel(`${input.source} `, input.raw) })
+        } else {
+          anchors.push({ source: input.source, raw: input.raw, kind: 'token', value: null, display: '', reason: '粗糙度字段存在但没有有效 Ra 数值', label: deliverStandardAnchorLabel(`${input.source} `, input.raw) })
+        }
+      }
+    }
+  }
+  for (const anchor of anchors) deliverRaAnchorSufficient(standards, anchor)
+  const seen = new Set()
+  return anchors.filter(anchor => {
+    const key = `${anchor.kind}|${anchor.value ?? 'null'}|${anchor.display ?? ''}|${anchor.valid}|${anchor.reason ?? ''}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function deliverRaResult(drawing, standards) {
+  const anchors = deliverRaAnchors(drawing, standards)
+  if (anchors.length === 0) {
+    return { ok: true, detail: `锚定字段未指定表面粗糙度（标题栏没有 RA/表面粗糙度 字段，技术要求没有 Ra 或「表面粗糙度…」条款）；按冻结口径整项未指定不凭空要求，不从图纸其它文字里扫 Ra。` }
+  }
+  const invalid = anchors.filter(anchor => !anchor.valid)
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      detail: `锚定 Ra 缺失、无有效数字或不在 ${standards.roughnessEntries.length} 个优先值内：${invalid.slice(0, 4).map(anchor => `${anchor.label} → ${anchor.reason}`).join('、')}${invalid.length > 4 ? `…（共 ${invalid.length} 处）` : ''}；不把任意浮点数当优先数。`,
+    }
+  }
+  const values = [...new Set(anchors.map(anchor => anchor.entry.display))]
+  return { ok: true, detail: `锚定 Ra ${anchors.length} 处均在优先数系（${standards.roughnessEntries.length} 个值）内：Ra ${values.join('、Ra ')} μm；来源：${anchors.slice(0, 4).map(anchor => anchor.source).join('、')}${anchors.length > 4 ? '…' : ''}。` }
+}
+
+function deliverParseFitPairs(rawText) {
+  const text = deliverFoldText(rawText)
+  const pairs = []
+  const pairRe = /([A-Za-z]{1,2}\s*\d{1,2})\s*[\/／]\s*([A-Za-z]{1,2}\s*\d{1,2})(?![A-Za-z0-9])/g
+  let match
+  while ((match = pairRe.exec(text)) !== null) {
+    pairs.push({ raw: match[0], hole: match[1].replace(/\s+/g, ''), shaft: match[2].replace(/\s+/g, '') })
+  }
+  return pairs
+}
+
+/** Diameter-led annotations inside 技术要求, used to catch a missing half like φ40H7/g or φ40H7/. */
+function deliverFitDiameterTokens(rawText) {
+  const text = deliverFoldText(rawText)
+  const tokens = []
+  const tokenRe = /(?:φ|Φ|Ø|⌀|∅|%%[cC])\s*\d+(?:\.\d+)?\s*([A-Za-z][A-Za-z0-9/]*(?:\s*\/\s*[A-Za-z0-9/]+)?)/g
+  let match
+  while ((match = tokenRe.exec(text)) !== null) {
+    tokens.push({ raw: match[0].trim(), token: match[1].trim() })
+  }
+  return tokens
+}
+
+/** Bare fit-like slash tokens (H7/g, H7/) without a diameter prefix; GB/T, M8/10 and Ra3.2/6.3 are excluded. */
+function deliverFitSlashTokens(rawText) {
+  const text = deliverFoldText(rawText)
+  const tokens = []
+  const tokenRe = /[A-Za-z][A-Za-z0-9]*\s*\/\s*[A-Za-z0-9/]*/g
+  let match
+  while ((match = tokenRe.exec(text)) !== null) {
+    const compact = match[0].replace(/\s+/g, '')
+    const parts = compact.split('/')
+    if (parts.length < 2) continue
+    const left = parts[0]
+    const right = parts.slice(1).join('/')
+    if (!/^[A-Za-z]{1,2}\d{1,2}$/.test(left)) continue
+    if (right && !/^[A-Za-z]/.test(right)) continue
+    tokens.push({ raw: match[0].trim(), token: compact })
+  }
+  return tokens
+}
+
+function deliverFitMalformedReason(token) {
+  const parts = String(token).split('/')
+  if (parts.length !== 2) return '斜杠两侧必须各有一个孔/轴公差带代号'
+  if (!parts[0]) return '孔公差带（斜杠左侧）缺值'
+  if (!parts[1]) return '轴公差带（斜杠右侧）缺值'
+  return '拆不出完整的「孔代号/轴代号」两个公差带'
+}
+
+function deliverFitPairAnchor(standards, pair, source, rawClause) {
+  const hole = standards.fitLookup.get(pair.hole) ?? null
+  const shaft = standards.fitLookup.get(pair.shaft) ?? null
+  const reasons = []
+  if (!hole) reasons.push(`${pair.hole} 不在配合表内或不是孔公差带`)
+  else if (hole.kind !== 'hole') reasons.push(`${pair.hole} 是轴公差带，不能放在孔的位置`)
+  if (!shaft) reasons.push(`${pair.shaft} 不在配合表内或不是轴公差带`)
+  else if (shaft.kind !== 'shaft') reasons.push(`${pair.shaft} 是孔公差带，不能放在轴的位置`)
+  return { source, raw: rawClause, hole: pair.hole, shaft: pair.shaft, rawPair: pair.raw, valid: reasons.length === 0, reason: reasons.join('；') }
+}
+
+/** D5 fit anchors: qualified title-block 配合 fields + technical-requirement fit annotations. */
+function deliverFitAnchors(drawing, standards) {
+  const nodes = deliverTextNodes(drawing)
+  const sections = deliverTechnicalRequirementSections(drawing, nodes)
+  const anchors = []
+  const addMalformed = (textLine, pairs, source) => {
+    const tokens = [
+      ...deliverFitDiameterTokens(textLine).map(item => item.token),
+      ...deliverFitSlashTokens(textLine).map(item => item.token),
+    ]
+    for (const rawToken of tokens) {
+      if (!rawToken.includes('/')) continue
+      const compact = rawToken.replace(/\s+/g, '')
+      const covered = pairs.some(pair => pair.raw.replace(/\s+/g, '') === compact)
+      if (covered) continue
+      anchors.push({
+        source, raw: textLine, rawPair: rawToken, pair: '—', valid: false,
+        reason: deliverFitMalformedReason(compact),
+        label: deliverStandardAnchorLabel(`${source} `, textLine),
+      })
+    }
+  }
+  for (const node of nodes) {
+    if (node.kind !== 'attribute' || !node.titleblock || !DELIVER_FIT_TAGS.has(node.tag)) continue
+    const raw = deliverCleanAnchoredValue(node.text)
+    const pairs = deliverParseFitPairs(raw)
+    if (pairs.length === 0) {
+      anchors.push({ source: `标题栏 ${node.tag}`, raw, pair: '—', valid: false, reason: raw ? '拆不出「孔代号/轴代号」两个公差带' : '配合字段为空/缺值', label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw) })
+    } else {
+      for (const pair of pairs) anchors.push({ source: `标题栏 ${node.tag}`, raw, label: deliverStandardAnchorLabel(`标题栏 ${node.tag}=`, raw), ...deliverFitPairAnchor(standards, pair, `标题栏 ${node.tag}`, raw) })
+    }
+  }
+  for (const item of deliverTitleblockTextLines(drawing, nodes)) {
+    const line = item.line
+    const label = /^配合(?:要求|标注|公差)?\s*(?:(?:[:：]|为|采用|选用|使用)\s*|\s+|(?=[φΦØ⌀∅A-Za-z0-9])|$)(.*)$/.exec(line)
+    const pairs = deliverParseFitPairs(line)
+    if (label && pairs.length === 0) {
+      const value = deliverCleanAnchoredValue(label[1] ?? '')
+      anchors.push({ source: '标题栏文本字段', raw: line, pair: '—', valid: false, reason: value ? '配合字段里拆不出「孔代号/轴代号」两个公差带' : '配合字段为空/缺值', label: deliverStandardAnchorLabel('标题栏文本 ', line) })
+      continue
+    }
+    const source = '标题栏文本字段'
+    for (const pair of pairs) anchors.push({ source, raw: line, label: deliverStandardAnchorLabel(`${source} `, line), ...deliverFitPairAnchor(standards, pair, source, line) })
+    addMalformed(line, pairs, source)
+  }
+  for (const clause of deliverRequirementClauses(sections)) {
+    const pairs = deliverParseFitPairs(clause.text)
+    const label = /配合(?:要求|标注|公差)?\s*(?:(?:[:：]|为|采用|选用|使用)\s*|\s+|(?=[φΦØ⌀∅A-Za-z0-9])|$)(.*)$/.exec(clause.text)
+    if (pairs.length === 0 && label) {
+      const value = deliverCleanAnchoredValue(label[1] ?? '')
+      anchors.push({ source: '技术要求', raw: clause.raw, pair: '—', valid: false, reason: value ? '配合条款里拆不出「孔代号/轴代号」两个公差带' : '配合条款缺值/空值', label: deliverStandardAnchorLabel('技术要求 ', clause.raw) })
+      continue
+    }
+    for (const pair of pairs) {
+      anchors.push({ source: '技术要求', raw: clause.raw, label: deliverStandardAnchorLabel('技术要求 ', clause.raw), ...deliverFitPairAnchor(standards, pair, '技术要求', clause.raw) })
+    }
+    // Fit-like slash annotations must resolve to complete pairs: catches
+    // φ40H7/g, φ40H7/, bare H7/g, g6x etc.; GB/T and φ10/20 are not matches.
+    addMalformed(clause.text, pairs, '技术要求')
+  }
+  const seen = new Set()
+  return anchors.filter(anchor => {
+    const key = anchor.valid
+      ? `valid|${anchor.rawPair}|${anchor.hole}|${anchor.shaft}`
+      : `invalid|${anchor.rawPair ?? ''}|${anchor.hole ?? ''}|${anchor.shaft ?? ''}|${anchor.reason}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+function deliverFitResult(drawing, standards) {
+  const anchors = deliverFitAnchors(drawing, standards)
+  if (anchors.length === 0) {
+    return { ok: true, detail: `锚定字段未指定配合标注（标题栏没有 FIT/配合 字段，技术要求没有孔/轴公差带配合写法）；按冻结口径整项未指定不凭空要求，不在图纸任意尺寸文字里扫配合。` }
+  }
+  const invalid = anchors.filter(anchor => !anchor.valid)
+  if (invalid.length > 0) {
+    return {
+      ok: false,
+      detail: `配合标注缺失/拆不出两半或任一半不在 ${standards.fitEntries.length} 条公差带表内：${invalid.slice(0, 4).map(anchor => `${anchor.label}${anchor.rawPair ? ` → ${anchor.rawPair}：${anchor.reason}` : ` → ${anchor.reason}`}`).join('、')}${invalid.length > 4 ? `…（共 ${invalid.length} 处）` : ''}；任一半缺值即 fail。`,
+    }
+  }
+  const verified = anchors.slice(0, 6).map(anchor => `${anchor.rawPair} → ${anchor.hole}（孔）✓ + ${anchor.shaft}（轴）✓`).join('；')
+  return { ok: true, detail: `配合标注 ${anchors.length} 处，孔/轴两半分别查表均通过（共同 ${standards.fitEntries.length} 条表）：${verified}${anchors.length > 6 ? '…' : ''}。` }
+}
+
+/**
+ * Pure D5 standards decision over one complete normalized drawing fact. The
+ * four frozen ids are error-level. Table/structure failure is unknown, never a
+ * guessed pass.
+ */
+function evaluateDeliverStandards(drawing, filePath = '图纸', standardsOverride = undefined) {
+  const label = String(filePath || '图纸')
+  if (!drawing || typeof drawing !== 'object' || drawing.complete !== true) {
+    return DELIVER_STANDARD_CHECK_IDS.map(id => deliverDrawingCheckRow(id, label, { ok: null, detail: '回读事实不完整或不可用，无法判定此项。' }))
+  }
+  const loaded = deliverResolveStandards(standardsOverride)
+  if (!loaded.ok) {
+    return DELIVER_STANDARD_CHECK_IDS.map(id => deliverDrawingCheckRow(id, label, { ok: null, detail: `标准表不可用（${preflightClip(loaded.error || '未知原因', 120)}）；无法判定此项，不采用近似通过。` }))
+  }
+  const standards = loaded.data
+  return [
+    deliverDrawingCheckRow('standard.material', label, deliverMaterialResult(drawing, standards)),
+    deliverDrawingCheckRow('standard.fit', label, deliverFitResult(drawing, standards)),
+    deliverDrawingCheckRow('standard.ra', label, deliverRaResult(drawing, standards)),
+    deliverDrawingCheckRow('standard.heat_treatment', label, deliverHeatResult(drawing, standards)),
+  ]
+}
+
+function deliverStandardChecks(file, options = {}) {
+  const filePath = String(file?.path ?? '图纸')
+  const unavailable = detail => DELIVER_STANDARD_CHECK_IDS.map(id =>
+    deliverDrawingCheckRow(id, filePath, { ok: null, detail: `${detail}；无法判定此项。` }))
+  const problem = deliverDrawingFactProblem(options.fact, options)
+  if (problem) return unavailable(problem)
+  return evaluateDeliverStandards(options.fact.drawing, filePath)
+}
+
+const DELIVER_GEAR_PROCESSES = new Set(['machining', 'cutting', 'additive', 'assembly', 'reference'])
+const DELIVER_GEAR_SOURCES = new Set(['user', 'task', 'default'])
+const DELIVER_GEAR_PROCESS_LABEL = Object.freeze({
+  machining: '机加工 machining',
+  cutting: '切割 cutting',
+  additive: '增材 additive',
+  assembly: '装配/示意 assembly',
+  reference: '测绘/教学 reference',
+})
+const DELIVER_GEAR_FREEFORM_TYPES = new Set(['SPLINE', 'ELLIPSE', 'REGION', '3DSOLID', 'BODY', 'MESH'])
+const DELIVER_GEAR_PARAM_BLOCK_RE = /齿轮参数|齿轮数据|齿轮基本参数|gear[\s_-]*param|gear[\s_-]*data/i
+const DELIVER_GEAR_PARAM_HEADING_RE = /齿轮参数(?:表)?|齿轮数据(?:表)?|齿轮基本参数|圆柱齿轮参数|直齿圆柱齿轮参数|gear\s*(?:parameters?|data|table)/i
+
+function deliverGearEntityIndex(drawing) {
+  const map = new Map()
+  const add = (entity, where) => {
+    const handle = String(entity?.handle ?? '').trim().toUpperCase()
+    if (!handle || map.has(handle)) return
+    map.set(handle, { entity, where })
+  }
+  for (const { layout, entity } of deliverLayoutRows(drawing)) add(entity, deliverContainerLabel(layout))
+  for (const block of Array.isArray(drawing?.blocks) ? drawing.blocks : []) {
+    if (!block || typeof block !== 'object') continue
+    for (const entity of Array.isArray(block.entities) ? block.entities : []) add(entity, deliverContainerLabel(block, true))
+  }
+  return map
+}
+
+function deliverGearPolyline(entity) {
+  return Boolean(entity && (entity.type === 'LWPOLYLINE' || entity.type === 'POLYLINE'))
+}
+
+function deliverGearClosedFlag(entity) {
+  return entity?.closed === true || entity?.closed === 1 || entity?.closed === '1' || entity?.closed === 'true'
+}
+
+function deliverGearPolylinePoints(entity) {
+  if (!Array.isArray(entity?.points)) return null
+  const points = []
+  for (const point of entity.points) {
+    if (!Array.isArray(point) || point.length < 2) return null
+    const x = Number(point[0])
+    const y = Number(point[1])
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    points.push([x, y])
+  }
+  return points
+}
+
+function deliverGearPolylineCenter(points) {
+  if (!Array.isArray(points) || points.length === 0) return null
+  let sumX = 0
+  let sumY = 0
+  for (const [x, y] of points) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    sumX += x
+    sumY += y
+  }
+  // Vertex centroid is robust to a single outlier near the rim (bbox midpoint
+  // would be pulled toward it and could hide an out-of-range radius).
+  return { x: sumX / points.length, y: sumY / points.length }
+}
+
+/**
+ * High-confidence tooth-shaped closed polyline for old/hand-drawn drawings.
+ * Only used as a presence hint for gear.process_unrecorded (warn), never for
+ * blocking gear.params errors: a plain dense circle/polygon has no repeated
+ * radial tooth peaks and is rejected.
+ */
+function deliverGearLooksLikeToothContour(entity) {
+  if (!deliverGearPolyline(entity) || !deliverGearClosedFlag(entity)) return false
+  let points = deliverGearPolylinePoints(entity)
+  if (!points || points.length < 32) return false
+  if (points.length > 1 && points[0][0] === points[points.length - 1][0] && points[0][1] === points[points.length - 1][1]) {
+    points = points.slice(0, -1)
+  }
+  if (points.length < 32) return false
+  const center = deliverGearPolylineCenter(points)
+  if (!center) return false
+  const radii = points.map(([x, y]) => Math.hypot(x - center.x, y - center.y))
+  if (radii.some(radius => !Number.isFinite(radius) || radius <= 0)) return false
+  const minRadius = Math.min(...radii)
+  const maxRadius = Math.max(...radii)
+  const variation = (maxRadius - minRadius) / maxRadius
+  if (variation < 0.03 || variation > 0.45) return false
+  const mean = radii.reduce((sum, radius) => sum + radius, 0) / radii.length
+  const tolerance = mean * 0.003
+  let peaks = 0
+  for (let index = 0; index < radii.length; index += 1) {
+    const previous = radii[(index - 1 + radii.length) % radii.length]
+    const next = radii[(index + 1) % radii.length]
+    if (radii[index] > previous + tolerance && radii[index] > next + tolerance) peaks += 1
+  }
+  return peaks >= 6
+}
+
+/**
+ * Parse module m and tooth count z from declared gear parameter rows. Values
+ * are only read from lines already attributed to a gear parameter table or a
+ * standalone m=… z=… annotation; no drawing-wide numeric scan.
+ */
+function deliverGearParseParameters(lines) {
+  const modules = new Set()
+  const teeth = new Set()
+  for (const line of Array.isArray(lines) ? lines : []) {
+    const text = deliverFoldText(line).replace(/\s+/g, ' ')
+    if (!text) continue
+    const modulePatterns = [
+      /(?:法向模数|端面模数|平均模数|轴向模数|模数|module|modulus|mod)\s*(?:[（(]\s*m[nt]?\s*[）)])?\s*(?:m[nt]?)?\s*[:：=]?\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])/gi,
+      /(?:^|[^A-Za-z0-9_])m[nt]?\s*[:：=]\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])/gi,
+    ]
+    for (const pattern of modulePatterns) {
+      let match
+      while ((match = pattern.exec(text)) !== null) modules.add(Number(match[1]))
+    }
+    const teethPatterns = [
+      /(?:齿数|牙数|teeth|tooth\s*count|number\s*of\s*teeth)\s*(?:[（(]\s*z\s*[）)])?\s*(?:z)?\s*[:：=]?\s*(\d+)(?![0-9.])/gi,
+      /(?:^|[^A-Za-z0-9_])z\s*[:：=]\s*(\d+)(?![0-9.])/gi,
+    ]
+    for (const pattern of teethPatterns) {
+      let match
+      while ((match = pattern.exec(text)) !== null) teeth.add(Number(match[1]))
+    }
+  }
+  const moduleValues = [...modules]
+  const teethValues = [...teeth]
+  const problems = []
+  let m = null
+  let z = null
+  if (moduleValues.length === 0) problems.push('未读出模数 m')
+  else if (moduleValues.length > 1) problems.push(`模数出现多个不同值（${moduleValues.join('、')}）`)
+  else if (!Number.isFinite(moduleValues[0]) || moduleValues[0] <= 0) problems.push('模数不是正数')
+  else m = moduleValues[0]
+  if (teethValues.length === 0) problems.push('未读出齿数 z')
+  else if (teethValues.length > 1) problems.push(`齿数出现多个不同值（${teethValues.join('、')}）`)
+  else if (!Number.isInteger(teethValues[0]) || teethValues[0] <= 0) problems.push('齿数不是正整数')
+  else z = teethValues[0]
+  if (problems.length > 0) return { m: null, z: null, moduleValues, teethValues, problem: problems.join('；') }
+  return { m, z, moduleValues, teethValues, problem: '' }
+}
+
+function deliverGearParameterAnalysis(drawing, nodesInput) {
+  const nodes = Array.isArray(nodesInput) ? nodesInput : deliverTextNodes(drawing)
+  const tables = []
+  const labels = []
+  const paramSets = new Map()
+  const addParams = params => {
+    if (!params || params.problem || !(params.m > 0) || !Number.isInteger(params.z) || params.z <= 0) return
+    paramSets.set(`${params.m}|${params.z}`, { m: params.m, z: params.z })
+  }
+  for (const node of nodes.filter(item => item.kind === 'text')) {
+    const params = deliverGearParseParameters([node.text])
+    if (!params.problem) {
+      labels.push({ handle: node.handle, layout: node.layout, m: params.m, z: params.z, text: node.text })
+      addParams(params)
+    }
+  }
+  // 1) Parameter blocks: gear-parameter block with M/MODULE/模数 and Z/TEETH/齿数 attributes.
+  for (const { layout, entity } of deliverLayoutRows(drawing)) {
+    if (entity?.type !== 'INSERT') continue
+    const names = `${String(entity.effectiveName ?? '')} ${String(entity.blockName ?? '')}`
+    if (!DELIVER_GEAR_PARAM_BLOCK_RE.test(names)) continue
+    const lines = []
+    for (const attr of Array.isArray(entity.attributes) ? entity.attributes : []) {
+      if (!attr) continue
+      const tag = deliverCompactTag(attr.tag)
+      const value = deliverFoldText(attr.value)
+      if (!value) continue
+      if (['M', 'MN', 'MT', 'MODULE', 'MODULUS', 'NORMALMODULE', 'TRANSVERSEMODULE', '模数', '法向模数', '端面模数', '齿轮模数'].includes(tag)) lines.push(`模数 m=${value}`)
+      else if (['Z', 'TEETH', 'TOOTHCOUNT', 'TEETHNUMBER', '齿数', '牙数'].includes(tag)) lines.push(`齿数 z=${value}`)
+    }
+    const params = deliverGearParseParameters(lines)
+    tables.push({
+      source: 'block', layout, layoutName: String(layout?.name ?? ''), handle: String(entity.handle ?? '').trim(),
+      blockName: names.trim(), lines, m: params.m, z: params.z, problem: params.problem, validParams: !params.problem,
+    })
+    addParams(params)
+  }
+  // 2) Text tables: explicit gear-parameter heading, plus contiguous rows below it.
+  const textNodes = nodes.filter(item => item.kind === 'text')
+  for (const node of textNodes) {
+    const folded = deliverFoldText(node.text).replace(/\s+/g, ' ')
+    if (!DELIVER_GEAR_PARAM_HEADING_RE.test(folded)) continue
+    const lines = [node.text]
+    if (Number.isFinite(node.x) && Number.isFinite(node.y)) {
+      const siblings = textNodes
+        .filter(item => item.layoutIndex === node.layoutIndex && item.order !== node.order && Number.isFinite(item.x) && Number.isFinite(item.y))
+        .sort((a, b) => b.y - a.y || a.x - b.x || a.order - b.order)
+      let previousY = node.y
+      const maxGap = Math.max(30, 8 * (node.height || 3.5))
+      for (const row of siblings) {
+        if (row.y > node.y + 0.01) continue
+        if (previousY - row.y > maxGap) break
+        if (DELIVER_GEAR_PARAM_HEADING_RE.test(deliverFoldText(row.text).replace(/\s+/g, ' ')) && row.handle !== node.handle) break
+        lines.push(row.text)
+        previousY = row.y
+      }
+    }
+    const params = deliverGearParseParameters(lines)
+    tables.push({
+      source: 'heading', layout: node.layout, layoutName: String(node.layout?.name ?? ''), handle: node.handle,
+      blockName: '', lines, m: params.m, z: params.z, problem: params.problem, validParams: !params.problem,
+    })
+    addParams(params)
+  }
+  return { tables, labels, paramSets: [...paramSets.values()] }
+}
+
+function deliverGearDeclaredMap(rawText, options = {}) {
+  const text = deliverFoldText(rawText)
+  const explicit = options.explicit === true
+  const values = new Set()
+  const rules = [
+    ['cutting', /线切割|激光切割|水刀切割|等离子切割|火焰切割|电火花线切割|切割(?:加工|成形|工艺|制造)?|(?<![A-Za-z])cutting(?![A-Za-z])/i],
+    ['additive', /3D\s*打印|增材(?:制造|加工|成形|工艺)?|(?<![A-Za-z])(?:additive|fdm|sla|sls)(?![A-Za-z])/i],
+    ['assembly', explicit
+      ? /^(?:装配(?:\s*[\/／、]?\s*示意)?|示意|assembly)(?:[（(，,；;].*)?$/i
+      : /装配(?:示意|用图|画法|处理|图)|仅作?装配|装配体|示意画法|仅作?示意|原理示意|(?<![A-Za-z])assembly(?![A-Za-z])/i],
+    ['reference', explicit
+      ? /^(?:测绘(?:图)?|教学(?:用图|示范|示例)?|参考(?:图|用图)?|reference)(?:[（(，,；;].*)?$/i
+      : /测绘(?:图)?|教学(?:用图|示范|示例)?|参考(?:图|用图)|(?<![A-Za-z])reference(?![A-Za-z])/i],
+    ['machining', /机加工|机械加工|机加工艺|滚齿|插齿|铣齿|磨齿|车削|铣削|磨削|拉齿|刨齿|加工中心|(?<![A-Za-z])machining(?![A-Za-z])/i],
+  ]
+  for (const [value, pattern] of rules) if (pattern.test(text)) values.add(value)
+  return values
+}
+
+/** Process words written in the technical-requirement section only. */
+function deliverGearDeclaredProcesses(drawing) {
+  const sections = deliverTechnicalRequirementSections(drawing)
+  const values = new Set()
+  const unparsed = []
+  for (const clause of deliverRequirementClauses(sections)) {
+    const strong = /^(?:齿轮)?(?:加工工艺|制造工艺|成形工艺|加工方式|制造方式|加工方法|制造方法|工艺要求|process)\s*(?:(?:[:：=]|为|采用|选用|使用)\s*|\s+)(.*)$/i.exec(clause.text)
+    const weak = strong ? null : /^(?:齿轮)?工艺\s*(?:[:：=]|为|采用|选用|使用)\s*(.*)$/i.exec(clause.text)
+    if (strong || weak) {
+      const rest = deliverFoldText((strong ?? weak)[1] ?? '')
+      const found = deliverGearDeclaredMap(rest, { explicit: true })
+      // A bare "工艺：…" may describe a non-gear process (e.g. 调质). Only a
+      // strong process-field label with an unmappable value makes the row unknown.
+      if (found.size === 0 && strong) unparsed.push(clause.text)
+      for (const item of found) values.add(item)
+      continue
+    }
+    for (const item of deliverGearDeclaredMap(clause.text)) values.add(item)
+  }
+  return { values: [...values], unparsed }
+}
+
+/**
+ * Read-only per-drawing record adapter. Only tasks[task].drawings.<key> is used;
+ * task-level `process` defaults are deliberately never consulted here.
+ */
+function deliverGearRecordKeys(file, taskPaths) {
+  const rel = String(file?.path ?? '').replace(/\\/g, '/')
+  const relInside = rel.startsWith('交付/') ? rel.slice('交付/'.length) : rel
+  const base = path.posix.basename(rel)
+  const stem = path.posix.basename(base, path.posix.extname(base))
+  const keys = [relInside, rel, base, stem]
+  if (file?.kind === 'dxf') {
+    keys.push(`${stem}.dwg`, `${stem}.DWG`)
+  }
+  return [...new Set(keys.filter(Boolean))]
+}
+
+function deliverReadGearRecordContexts(taskPaths, files) {
+  const contexts = new Map()
+  const drawings = (Array.isArray(files) ? files : []).filter(file => file?.kind === 'dwg' || file?.kind === 'dxf')
+  if (!taskPaths?.root || !taskPaths?.task) {
+    for (const file of drawings) contexts.set(file.path, { status: 'none' })
+    return contexts
+  }
+  const stateFile = stateFilePath(taskPaths.root)
+  if (!existsSync(stateFile)) {
+    for (const file of drawings) contexts.set(file.path, { status: 'none' })
+    return contexts
+  }
+  let state
+  try {
+    state = JSON.parse(readFileSync(stateFile, 'utf8'))
+  } catch (error) {
+    const message = `任务工作区记录无法读取或 JSON 无效：${deliverErrorText(error)}`
+    for (const file of drawings) contexts.set(file.path, { status: 'corrupt', error: message })
+    return contexts
+  }
+  if (!deliverPlainObject(state)) {
+    const message = '任务工作区记录根节点不是对象'
+    for (const file of drawings) contexts.set(file.path, { status: 'corrupt', error: message })
+    return contexts
+  }
+  const task = deliverPlainObject(state.tasks) ? state.tasks[taskPaths.task] : null
+  if (!deliverPlainObject(task) || task.drawings === undefined) {
+    for (const file of drawings) contexts.set(file.path, { status: 'none' })
+    return contexts
+  }
+  if (!deliverPlainObject(task.drawings)) {
+    const message = `tasks.${taskPaths.task}.drawings 不是对象`
+    for (const file of drawings) contexts.set(file.path, { status: 'corrupt', error: message })
+    return contexts
+  }
+  const byLower = new Map()
+  for (const [key, value] of Object.entries(task.drawings)) byLower.set(key.toLowerCase(), { key, value })
+  for (const file of drawings) {
+    let found = null
+    for (const candidate of deliverGearRecordKeys(file, taskPaths)) {
+      const hit = byLower.get(candidate.toLowerCase())
+      if (hit) { found = hit; break }
+    }
+    if (!found) contexts.set(file.path, { status: 'none' })
+    else if (!deliverPlainObject(found.value)) contexts.set(file.path, { status: 'corrupt', key: found.key, error: `drawings.${found.key} 不是对象` })
+    else contexts.set(file.path, { status: 'ok', key: found.key, drawing: found.value })
+  }
+  return contexts
+}
+
+/**
+ * Pure D5 gear decision over one complete drawing fact and its per-drawing
+ * workspace record. Process is never inferred from task defaults; missing
+ * parts[] on a gear drawing is the warn-level gear.process_unrecorded.
+ */
+function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = null) {
+  const label = String(filePath || '图纸')
+  const row = (id, ok, detail) => deliverDrawingCheckRow(id, label, { ok, detail })
+  if (!drawing || typeof drawing !== 'object' || drawing.complete !== true) {
+    return DELIVER_GEAR_CHECK_IDS.map(id => row(id, null, '回读事实不完整或不可用，无法判定此项。'))
+  }
+  const nodes = deliverTextNodes(drawing)
+  const entityIndex = deliverGearEntityIndex(drawing)
+  const parameterAnalysis = deliverGearParameterAnalysis(drawing, nodes)
+  const recordContext = deliverPlainObject(recordContextInput) ? recordContextInput : { status: 'none' }
+  const rawStatus = String(recordContext.status ?? 'none')
+  const recordErrors = []
+  let drawingRecord = null
+  let drawingProcess = null
+  let partsRaw = undefined
+  if (rawStatus === 'ok') {
+    drawingRecord = deliverPlainObject(recordContext.drawing) ? recordContext.drawing
+      : deliverPlainObject(recordContext.entry) ? recordContext.entry : null
+    if (!drawingRecord) recordErrors.push('图记录不是对象')
+    else {
+      if (drawingRecord.parts !== undefined) {
+        if (Array.isArray(drawingRecord.parts)) partsRaw = drawingRecord.parts
+        else recordErrors.push(`drawings.${String(recordContext.key ?? '<dwg>')}.parts 不是数组`)
+      }
+      if (drawingRecord.process !== undefined) {
+        if (deliverPlainObject(drawingRecord.process)) drawingProcess = drawingRecord.process
+        else recordErrors.push('drawing.process 不是对象')
+      }
+    }
+  } else if (rawStatus === 'corrupt' || rawStatus === 'invalid') {
+    recordErrors.push(String(recordContext.error ?? '图记录不可读'))
+  } else if (rawStatus !== 'none' && rawStatus !== 'missing' && rawStatus !== 'absent') {
+    recordErrors.push(`图记录状态不可用（${rawStatus}）`)
+  }
+  const activeParts = []
+  const staleParts = []
+  if (Array.isArray(partsRaw)) {
+    for (let index = 0; index < partsRaw.length; index += 1) {
+      const part = partsRaw[index]
+      if (!deliverPlainObject(part)) { recordErrors.push(`parts[${index}] 不是对象`); continue }
+      if (String(part.type ?? '').trim().toLowerCase() !== 'gear') continue
+      if (!Array.isArray(part.handles) || part.handles.length === 0
+        || part.handles.some(handle => typeof handle !== 'string' || !handle.trim())) {
+        recordErrors.push(`parts[${index}] 的齿轮记录缺少有效 handles`)
+        continue
+      }
+      const handles = [...new Set(part.handles.map(handle => handle.trim().toUpperCase()))]
+      const found = handles.filter(handle => entityIndex.has(handle))
+      if (found.length === 0) { staleParts.push({ index, part }); continue }
+      activeParts.push({ index, part, handles, missingHandles: handles.filter(handle => !entityIndex.has(handle)) })
+    }
+  }
+  const recordProblem = recordErrors[0] ?? ''
+  const gearEvidence = []
+  if (activeParts.length > 0) gearEvidence.push(`有效 parts[] 记录 ${activeParts.length} 条`)
+  if (parameterAnalysis.tables.length > 0) gearEvidence.push(`齿轮参数表 ${parameterAnalysis.tables.length} 个`)
+  if (parameterAnalysis.labels.length > 0) gearEvidence.push(`m/z 参数标注 ${parameterAnalysis.labels.length} 处`)
+  const toothContourHandles = []
+  for (const { entity } of deliverLayoutRows(drawing)) {
+    if (deliverGearLooksLikeToothContour(entity)) toothContourHandles.push(String(entity?.handle ?? '').trim() || '无句柄')
+  }
+  const gearPresent = gearEvidence.length > 0
+  const noGear = '未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。'
+
+  const effectiveProcess = part => {
+    if (Object.prototype.hasOwnProperty.call(part.part, 'process') && part.part.process !== undefined) {
+      return typeof part.part.process === 'string' ? part.part.process.trim().toLowerCase() : null
+    }
+    if (drawingProcess && Object.prototype.hasOwnProperty.call(drawingProcess, 'value')) {
+      return typeof drawingProcess.value === 'string' ? drawingProcess.value.trim().toLowerCase() : null
+    }
+    return ''
+  }
+  const evaluateProcessMatch = () => {
+    if (!gearPresent) return { ok: true, detail: noGear }
+    if (recordProblem) return { ok: null, detail: `齿轮记录不可读/结构无效（${preflightClip(recordProblem, 180)}），无法判定记录工艺与真齿廓是否冲突。` }
+    if (activeParts.length === 0) {
+      return { ok: true, detail: `发现齿轮迹象（${gearEvidence.join('、')}），但当前没有有效 parts[] 记录；按 D-08 不猜工艺，本项不据此推断，缺失记录由 gear.process_unrecorded 提示。` }
+    }
+    const unknowns = []
+    const violations = []
+    let relevant = 0
+    let passedParts = 0
+    const processes = new Set()
+    for (const part of activeParts) {
+      const process = effectiveProcess(part)
+      if (process === null || !DELIVER_GEAR_PROCESSES.has(process)) {
+        unknowns.push(`parts[${part.index}] 记录工艺「${process === null ? '类型非法' : process || '缺失'}」不是五个合法值之一`)
+        continue
+      }
+      processes.add(process)
+      if (process !== 'machining' && process !== 'assembly') continue
+      relevant += 1
+      if (part.missingHandles.length > 0) {
+        unknowns.push(`parts[${part.index}] 的 handles 有 ${part.missingHandles.length} 个在当前图纸中找不到（${part.missingHandles.slice(0, 4).join('、')}），不能确认完整齿廓`)
+        continue
+      }
+      const entities = part.handles.map(handle => entityIndex.get(handle).entity)
+      const freeform = entities.filter(entity => DELIVER_GEAR_FREEFORM_TYPES.has(String(entity?.type ?? '')))
+      if (freeform.length > 0) {
+        unknowns.push(`parts[${part.index}] 含回读事实不提供顶点/闭合信息的图元（${freeform.slice(0, 3).map(entity => entity.type).join('、')}），无法判定是否真齿廓`)
+        continue
+      }
+      const polylines = entities.filter(deliverGearPolyline)
+      // An exploded tooth profile is a sequence of LINE/ARC primitives, not
+      // one polyline. We cannot reconstruct its ordered vertices from D2 facts.
+      // Check the primitive count independently of any auxiliary polyline: one
+      // unrelated small polyline must not mask a >8z exploded tooth contour.
+      const segments = entities.filter(entity => entity?.type === 'LINE' || entity?.type === 'ARC').length
+      if (parameterAnalysis.paramSets.length === 1 && segments > 8 * parameterAnalysis.paramSets[0].z) {
+        unknowns.push(`parts[${part.index}] 含 ${segments} 条 LINE/ARC（> 8z=${8 * parameterAnalysis.paramSets[0].z}），可能是炸开的真齿廓；当前事实没有可核实的单条顶点序列`)
+        continue
+      }
+      if (parameterAnalysis.paramSets.length !== 1 && segments > 32) {
+        unknowns.push(`parts[${part.index}] 含 ${segments} 条 LINE/ARC，且参数表/标注不能给出唯一 m,z，无法排除炸开的真齿廓`)
+        continue
+      }
+      if (polylines.length === 0) {
+        passedParts += 1
+        continue
+      }
+      if (parameterAnalysis.paramSets.length !== 1) {
+        unknowns.push(`parts[${part.index}] 有 ${polylines.length} 条多段线，但齿轮参数表/标注${parameterAnalysis.paramSets.length === 0 ? '没有可用的 m、z' : '出现多个不同的 m、z'}，无法计算 8z 与 df–da`)
+        continue
+      }
+      const { m, z } = parameterAnalysis.paramSets[0]
+      const df = m * (z - 2.5)
+      const da = m * (z + 2)
+      if (!(df > 0) || !(da > 0)) {
+        unknowns.push(`parts[${part.index}] 的参数 m=${m}、z=${z} 算出的 df=${df}、da=${da} 不是有效半径范围`)
+        continue
+      }
+      const tolerance = 1e-9 * Math.max(1, da)
+      let violation = null
+      let polyUnknown = ''
+      for (const poly of polylines) {
+        const points = deliverGearPolylinePoints(poly)
+        if (!points) { polyUnknown = `parts[${part.index}] 的多段线 ${String(poly.handle ?? '')} 顶点不可读`; break }
+        if (points.length <= 8 * z) continue
+        const center = deliverGearPolylineCenter(points)
+        if (!center) { polyUnknown = `parts[${part.index}] 的多段线 ${String(poly.handle ?? '')} 无法计算中心`; break }
+        let minRadius = Infinity
+        let maxRadius = 0
+        let inside = true
+        for (const [x, y] of points) {
+          const radius = Math.hypot(x - center.x, y - center.y)
+          if (radius < minRadius) minRadius = radius
+          if (radius > maxRadius) maxRadius = radius
+          if (radius < df / 2 - tolerance || radius > da / 2 + tolerance) { inside = false; break }
+        }
+        if (inside) {
+          violation = { handle: String(poly.handle ?? '').trim() || '无句柄', vertices: points.length, minRadius, maxRadius, m, z, df, da }
+          break
+        }
+      }
+      if (polyUnknown) { unknowns.push(polyUnknown); continue }
+      if (violation) {
+        violations.push(`handle ${violation.handle} 有 ${violation.vertices} 个顶点 > 8z=${8 * violation.z}，全部半径位于 df–da 范围（m=${violation.m}, z=${violation.z}, df=${deliverPlainNumber(violation.df)}, da=${deliverPlainNumber(violation.da)}, 实测半径 ${deliverPlainNumber(violation.minRadius)}–${deliverPlainNumber(violation.maxRadius)}）`)
+      } else {
+        passedParts += 1
+      }
+    }
+    if (unknowns.length > 0) {
+      return { ok: null, detail: `${unknowns.slice(0, 3).join('；')}${unknowns.length > 3 ? `…（共 ${unknowns.length} 项）` : ''}${violations.length > 0 ? `；另已发现真齿廓冲突：${violations.join('；')}` : ''}。` }
+    }
+    if (violations.length > 0) {
+      return { ok: false, detail: `记录工艺为 machining/assembly 却出现真齿廓（warn，仅提示，不改成任务默认）：${violations.slice(0, 3).join('；')}${violations.length > 3 ? `…（共 ${violations.length} 处）` : ''}；按 §7.2.8 判 warn。` }
+    }
+    if (relevant === 0) {
+      return { ok: true, detail: `当前有效齿轮记录的工艺为 ${[...processes].map(value => DELIVER_GEAR_PROCESS_LABEL[value] ?? value).join('、')}，不触发 machining/assembly 真齿廓告警。` }
+    }
+    return { ok: true, detail: `已检查 ${relevant} 个 machining/assembly 齿轮零件（${passedParts} 个通过、${violations.length} 个冲突）：未发现满足「顶点数 > 8z 且全部顶点半径在 df–da 之间」的真齿廓多段线。` }
+  }
+
+  const evaluateContourClosed = () => {
+    if (!gearPresent) return { ok: true, detail: noGear }
+    if (recordProblem) return { ok: null, detail: `齿轮记录不可读/结构无效（${preflightClip(recordProblem, 180)}），无法判定切割/打印轮廓是否单条闭合。` }
+    if (activeParts.length === 0) {
+      return { ok: true, detail: `发现齿轮迹象（${gearEvidence.join('、')}），但当前没有有效 parts[] 记录；按 D-08 不猜工艺，本项不据此推断，缺失记录由 gear.process_unrecorded 提示。` }
+    }
+    const unknowns = []
+    const violations = []
+    let relevant = 0
+    let passed = 0
+    for (const part of activeParts) {
+      const process = effectiveProcess(part)
+      if (process === null || !DELIVER_GEAR_PROCESSES.has(process)) {
+        unknowns.push(`parts[${part.index}] 记录工艺「${process === null ? '类型非法' : process || '缺失'}」不是五个合法值之一`)
+        continue
+      }
+      if (process !== 'cutting' && process !== 'additive') continue
+      relevant += 1
+      if (part.missingHandles.length > 0) {
+        unknowns.push(`parts[${part.index}] 的 handles 有 ${part.missingHandles.length} 个在当前图纸中找不到（${part.missingHandles.slice(0, 4).join('、')}），无法确认轮廓完整性`)
+        continue
+      }
+      const entities = part.handles.map(handle => entityIndex.get(handle).entity)
+      const freeform = entities.filter(entity => DELIVER_GEAR_FREEFORM_TYPES.has(String(entity?.type ?? '')))
+      if (freeform.length > 0) {
+        unknowns.push(`parts[${part.index}] 含回读事实不提供顶点/闭合信息的图元（${freeform.slice(0, 3).map(entity => entity.type).join('、')}），无法判定是否单条闭合轮廓`)
+        continue
+      }
+      const polylines = entities.filter(deliverGearPolyline)
+      if (polylines.length === 0) {
+        violations.push(`parts[${part.index}]（工艺 ${process}）的 handles 内没有多段线轮廓（只有 ${[...new Set(entities.map(entity => String(entity?.type ?? '未知')))].join('、') || '空'}），不能证明切割/打印轮廓为单条闭合`)
+        continue
+      }
+      if (polylines.length !== 1) {
+        violations.push(`parts[${part.index}]（工艺 ${process}）找到 ${polylines.length} 条多段线轮廓（handles ${polylines.map(poly => String(poly.handle ?? '')).join('、')}），不是单条闭合轮廓`)
+        continue
+      }
+      const poly = polylines[0]
+      const polyHandle = String(poly.handle ?? '').trim() || '无句柄'
+      if (!deliverGearClosedFlag(poly)) {
+        violations.push(`parts[${part.index}]（工艺 ${process}）的轮廓多段线 handle ${polyHandle} 的 closed=${String(poly.closed ?? '缺失')}，未闭合`)
+        continue
+      }
+      const points = deliverGearPolylinePoints(poly)
+      if (!points) {
+        unknowns.push(`parts[${part.index}] 的轮廓多段线 handle ${polyHandle} 顶点不可读，无法判定闭合有效性`)
+        continue
+      }
+      const distinct = new Set(points.map(([x, y]) => `${Object.is(x, -0) ? 0 : x},${Object.is(y, -0) ? 0 : y}`)).size
+      if (points.length < 3 || distinct < 3) {
+        violations.push(`parts[${part.index}]（工艺 ${process}）的轮廓多段线 handle ${polyHandle} 仅 ${points.length} 个顶点（不同顶点 ${distinct} 个），退化轮廓不能算单条闭合`)
+        continue
+      }
+      passed += 1
+    }
+    if (unknowns.length > 0) {
+      return { ok: null, detail: `${unknowns.slice(0, 3).join('；')}${unknowns.length > 3 ? `…（共 ${unknowns.length} 项）` : ''}${violations.length > 0 ? `；另已发现轮廓不合格：${violations.join('；')}` : ''}。` }
+    }
+    if (violations.length > 0) {
+      return { ok: false, detail: `记录工艺为 cutting/additive 但轮廓不是单条闭合（error）：${violations.slice(0, 3).join('；')}${violations.length > 3 ? `…（共 ${violations.length} 处）` : ''}。` }
+    }
+    if (relevant === 0) return { ok: true, detail: '当前有效齿轮记录中没有 cutting/additive 工艺，本项不适用。' }
+    return { ok: true, detail: `已检查 ${relevant} 个 cutting/additive 齿轮零件：每个恰好 1 条带闭合标志且有效顶点 ≥3 的多段线轮廓（通过 ${passed} 个）。` }
+  }
+
+  const evaluateParams = () => {
+    if (!gearPresent) return { ok: true, detail: noGear }
+    if (parameterAnalysis.tables.length > 0) {
+      const summaries = parameterAnalysis.tables.slice(0, 4).map(table => {
+        const place = table.handle ? `handle ${table.handle}` : (table.blockName || '未命名')
+        return table.validParams
+          ? `${place}：m=${table.m}, z=${table.z}`
+          : `${place}：参数行不完整或冲突（${table.problem}）`
+      }).join('；')
+      return { ok: true, detail: `有齿轮实体/记录，找到 ${parameterAnalysis.tables.length} 个齿轮参数表（显式表头或齿轮参数块）：${summaries}${parameterAnalysis.tables.length > 4 ? '…' : ''}。` }
+    }
+    return {
+      ok: false,
+      detail: `有齿轮实体/记录（${gearEvidence.join('、')}），但没有找到齿轮参数表：需要独立的「齿轮参数表/齿轮参数」表头或齿轮参数块属性；仅有 m=… z=… 标注不算参数表${parameterAnalysis.labels.length > 0 ? `（发现 ${parameterAnalysis.labels.length} 处标注）` : ''}。`,
+    }
+  }
+
+  const evaluateProcessDefault = () => {
+    if (!gearPresent) return { ok: true, detail: noGear }
+    if (recordProblem) return { ok: null, detail: `齿轮记录不可读/结构无效（${preflightClip(recordProblem, 180)}），无法判定工艺来源是否为工具兜底 default。` }
+    if (activeParts.length === 0) {
+      return { ok: true, detail: '有齿轮迹象但当前没有有效 parts[] 记录；按 D-08 不猜工艺来源，本项不适用，由 gear.process_unrecorded 提示。' }
+    }
+    const sources = []
+    let invalid = ''
+    if (drawingProcess && Object.prototype.hasOwnProperty.call(drawingProcess, 'source')) {
+      if (typeof drawingProcess.source === 'string' && drawingProcess.source.trim()) sources.push(drawingProcess.source.trim().toLowerCase())
+      else invalid = 'drawing.process.source 不是非空字符串'
+    }
+    for (const part of activeParts) {
+      if (!Object.prototype.hasOwnProperty.call(part.part, 'source')) continue
+      if (typeof part.part.source === 'string' && part.part.source.trim()) sources.push(part.part.source.trim().toLowerCase())
+      else invalid = `parts[${part.index}].source 不是非空字符串`
+    }
+    const bad = [...new Set(sources.filter(source => !DELIVER_GEAR_SOURCES.has(source)))]
+    if (invalid || bad.length > 0) {
+      return { ok: null, detail: `工艺来源无法判定：${[invalid, bad.length ? `非法 source「${bad.join('、')}」` : ''].filter(Boolean).join('；')}；只接受 user/task/default，不猜测。` }
+    }
+    if (sources.length === 0) {
+      return { ok: null, detail: '齿轮记录没有 source 字段（逐图 process 快照和 parts[] 均缺失），无法判定是否工具兜底 default；不猜测。' }
+    }
+    if (sources.includes('default')) {
+      return { ok: false, detail: `记录工艺来源为 source='default'（工具兜底的默认 machining，warn，不阻断）：仅提示确认工艺是否符合实际。` }
+    }
+    return { ok: true, detail: `记录工艺来源为 ${[...new Set(sources)].join('、')}，不是工具兜底的 source='default'。` }
+  }
+
+  const evaluateProcessDeclared = () => {
+    if (!gearPresent) return { ok: true, detail: noGear }
+    if (recordProblem) return { ok: null, detail: `齿轮记录不可读/结构无效（${preflightClip(recordProblem, 180)}），无法与技术要求对照工艺。` }
+    if (activeParts.length === 0) {
+      return { ok: true, detail: '有齿轮迹象但当前没有有效 parts[] 记录；按 D-08 不猜工艺，也不据技术要求反推记录，本项不适用。' }
+    }
+    const recorded = new Set()
+    const badRecorded = []
+    for (const part of activeParts) {
+      const process = effectiveProcess(part)
+      if (process === null || !DELIVER_GEAR_PROCESSES.has(process)) badRecorded.push(`parts[${part.index}]「${process === null ? '类型非法' : process || '缺失'}」`)
+      else recorded.add(process)
+    }
+    if (badRecorded.length > 0) return { ok: null, detail: `图记录中有无法识别的工艺（${badRecorded.join('、')}），无法与技术要求对照。` }
+    const declared = deliverGearDeclaredProcesses(drawing)
+    if (declared.values.length === 0) {
+      if (declared.unparsed.length > 0) return { ok: null, detail: `技术要求中出现工艺字段但无法映射到五类工艺：${declared.unparsed.slice(0, 2).map(item => `「${preflightClip(item, 48)}」`).join('、')}；不猜测其含义。` }
+      return { ok: true, detail: '技术要求段未写齿轮工艺声明，无可对照项（不从图纸其它文字猜工艺）。' }
+    }
+    if (declared.values.length > 1) return { ok: null, detail: `技术要求段同时出现多个不同工艺声明（${declared.values.map(value => DELIVER_GEAR_PROCESS_LABEL[value] ?? value).join('、')}），无法唯一对照。` }
+    if (declared.unparsed.length > 0) return { ok: null, detail: `技术要求段既有可识别声明也有无法映射的工艺字段：${declared.unparsed.slice(0, 2).map(item => `「${preflightClip(item, 48)}」`).join('、')}。` }
+    const wanted = declared.values[0]
+    const mismatched = [...recorded].filter(value => value !== wanted)
+    if (mismatched.length > 0) {
+      return { ok: false, detail: `技术要求声明工艺「${DELIVER_GEAR_PROCESS_LABEL[wanted]}」与图记录「${mismatched.map(value => DELIVER_GEAR_PROCESS_LABEL[value] ?? value).join('、')}」不一致（warn，不按任务默认改写历史记录）。` }
+    }
+    return { ok: true, detail: `技术要求声明工艺「${DELIVER_GEAR_PROCESS_LABEL[wanted]}」与图记录一致。` }
+  }
+
+  const evaluateProcessUnrecorded = () => {
+    const geometricHint = toothContourHandles.length > 0 ? `高置信齿形多段线 ${toothContourHandles.length} 条（handle ${toothContourHandles.slice(0, 4).join('、')}）` : ''
+    const allEvidence = [...gearEvidence, ...(geometricHint ? [geometricHint] : [])]
+    if (allEvidence.length === 0) return { ok: true, detail: noGear }
+    if (recordProblem) return { ok: null, detail: `检测到齿轮迹象（${allEvidence.join('、')}），但齿轮记录不可读/结构无效（${preflightClip(recordProblem, 180)}），无法确认是否属于无记录；不猜测。` }
+    if (activeParts.length > 0) {
+      return { ok: true, detail: `有齿轮实体/记录，且存在 ${activeParts.length} 条当前有效的 parts[] 齿轮记录${staleParts.length ? `（另有 ${staleParts.length} 条历史记录句柄已不在图纸中，按 append-only 忽略）` : ''}。` }
+    }
+    return { ok: false, detail: `有齿轮实体/参数证据（${allEvidence.join('、')}），但当前没有有效的 parts[] 齿轮记录${staleParts.length ? `（${staleParts.length} 条历史记录句柄已不在图纸中）` : ''}；按 D-08 不猜工艺，本项记 warn，仅提示重画或补记录。` }
+  }
+
+  const results = [
+    ['gear.process_match', evaluateProcessMatch()],
+    ['gear.contour_closed', evaluateContourClosed()],
+    ['gear.params', evaluateParams()],
+    ['gear.process_default', evaluateProcessDefault()],
+    ['gear.process_declared', evaluateProcessDeclared()],
+    ['gear.process_unrecorded', evaluateProcessUnrecorded()],
+  ]
+  return results.map(([id, result]) => row(id, result.ok, result.detail))
+}
+
+function deliverGearChecks(file, options = {}) {
+  const filePath = String(file?.path ?? '图纸')
+  const unavailable = detail => DELIVER_GEAR_CHECK_IDS.map(id =>
+    deliverDrawingCheckRow(id, filePath, { ok: null, detail: `${detail}；无法判定此项。` }))
+  const problem = deliverDrawingFactProblem(options.fact, options)
+  if (problem) return unavailable(problem)
+  return evaluateDeliverGear(options.fact.drawing, filePath, options.gearRecord ?? { status: 'none' })
+}
+
+/**
+ * D5.5 bom.rows: real XLSX facts from bom-tools. A recognized BOM header with
+ * at least one non-empty data row passes; header-only or no recognizable BOM
+ * table is a known error; unreadable/corrupt/incomplete facts stay unknown.
+ */
+function deliverBomRowsResult(fact) {
+  if (!fact || typeof fact !== 'object') return { ok: null, detail: '没有可用的 XLSX 解析事实，无法读取明细表行数（unknown）。' }
+  if (fact.ok !== true) return { ok: null, detail: `XLSX 读取失败：${fact.error || '未知原因'}；无法读取明细表行数（unknown，不判 0 行）。` }
+  if (fact.complete !== true) return { ok: null, detail: 'XLSX 解析事实不完整，无法确认明细表行数（unknown）。' }
+  const sheets = Array.isArray(fact.sheets) ? fact.sheets.filter(sheet => sheet && typeof sheet === 'object') : []
+  if (sheets.length === 0) return { ok: null, detail: 'XLSX 事实缺少逐表摘要，无法确认是否存在明细表及其数据行数（unknown）。' }
+  const readable = sheets.filter(sheet => sheet.ok === true)
+  if (readable.length === 0) return { ok: null, detail: '工作簿中没有可读工作表，无法确认明细表行数（unknown）。' }
+  const unreadable = sheets.filter(sheet => sheet.ok !== true)
+  if (unreadable.length > 0) {
+    const names = unreadable.slice(0, 4).map(sheet => `「${sheet.name ?? '未命名'}」${sheet.error ? `（${preflightClip(sheet.error, 60)}）` : ''}`).join('、')
+    return { ok: null, detail: `工作簿还有 ${unreadable.length} 个工作表不可读：${names}${unreadable.length > 4 ? '…' : ''}；无法排除其中含明细表，行数记 unknown，不判 0 行/无明细表。` }
+  }
+  const nonEmpty = readable.filter(sheet => sheet.headerRow !== null && sheet.headerRow !== undefined || sheet.headerScore > 0)
+  const malformed = nonEmpty.filter(sheet => !Number.isInteger(sheet.headerScore) || !Number.isInteger(sheet.dataRows) || sheet.dataRows < 0)
+  if (malformed.length > 0) return { ok: null, detail: `工作表「${malformed[0].name ?? '?'}」缺少可判定的表头/数据行计数，无法确认明细表行数（unknown）。` }
+  const candidates = readable.filter(sheet => sheet.headerScore > 0 && sheet.headerRow !== null && sheet.headerRow !== undefined)
+  if (candidates.length === 0) {
+    const names = readable.map(sheet => `「${sheet.name ?? '未命名'}」`).slice(0, 6).join('、')
+    return { ok: false, detail: `工作簿 ${readable.length} 个可读工作表（${names}）中没有识别到明细表表头（序号/代号/名称/数量/材料等）；无明细表判 error，不把普通说明表当明细表。` }
+  }
+  const withRows = candidates.filter(sheet => sheet.dataRows > 0)
+  if (withRows.length === 0) {
+    const zero = candidates.slice(0, 4).map(sheet => `「${sheet.name ?? '未命名'}」第 ${sheet.headerRow} 行表头、0 行数据`).join('；')
+    return { ok: false, detail: `识别到明细表表头但数据行为 0：${zero}${candidates.length > 4 ? `…（共 ${candidates.length} 个工作表）` : ''}；空明细表判 error。` }
+  }
+  withRows.sort((a, b) => b.headerScore - a.headerScore || b.dataRows - a.dataRows || String(a.name).localeCompare(String(b.name)))
+  const best = withRows[0]
+  const maybeHeader = fact.selectedSheet === best.name && Array.isArray(fact.rows?.[best.headerRow - 1])
+    ? fact.rows[best.headerRow - 1].map(cell => String(cell ?? '').trim()).filter(Boolean)
+    : []
+  return {
+    ok: true,
+    detail: `经 bom-tools 解析工作簿（共 ${readable.length} 个可读工作表），明细表「${best.name ?? '未命名'}」第 ${best.headerRow} 行表头（表头得分 ${best.headerScore}${maybeHeader.length ? `，列：${maybeHeader.slice(0, 8).join('/')}` : ''}），读到 ${best.dataRows} 行非空数据${withRows.length > 1 ? `；另有 ${withRows.length - 1} 个候选明细表，取表头得分/数据行最多者` : ''}。`,
+  }
+}
+
+function evaluateDeliverBom(fact, filePath = '交付/明细表.xlsx') {
+  const label = String(filePath || '交付/明细表.xlsx')
+  const result = deliverBomRowsResult(fact)
+  return [deliverCheck('bom.rows', result.ok, DELIVER_CHECK_SEVERITY.get('bom.rows') ?? 'error', `${label} [bom.rows] ${result.detail}`)]
+}
+
+function deliverBomChecks(file, options = {}) {
+  return evaluateDeliverBom(options.fact, String(file?.path ?? '交付/明细表.xlsx'))
+}
+
+function deliverIncompleteXlsxNote(filePath, fact) {
+  if (!fact || fact.ok !== true || fact.complete === true) return ''
+  const bad = (Array.isArray(fact.sheets) ? fact.sheets : []).filter(sheet => sheet?.ok !== true)
+  if (bad.length === 0) return ''
+  const names = bad.slice(0, 4).map(sheet => `「${String(sheet?.name ?? '未命名')}」`).join('、')
+  return `${filePath}: XLSX 有 ${bad.length} 个工作表不可读${names ? `（${names}）` : ''}，无法排除其中含明细表；bom.rows 记为 unknown。`
+}
+
+/**
+ * Per-file rows. Drawings: eight D3 drawing.* rows, four D5 standard.* rows,
+ * six D5 gear.* rows, then the two pair.* rows when a same-directory PDF
+ * candidate exists. PDFs: the two D4 rows. XLSX: the D5 bom.rows rule.
+ */
+function deliverFileChecks(file, options = {}) {
+  if (file?.kind === 'dwg' || file?.kind === 'dxf') {
+    const rows = [
+      ...deliverDrawingChecks(file, options),
+      ...deliverStandardChecks(file, options),
+      ...deliverGearChecks(file, options),
+    ]
+    if (options.pairInfo && typeof options.pairInfo === 'object') {
+      rows.push(...deliverPairChecks(file, options))
+    } else if (options.pairExpected === true && options.pairInfo === undefined) {
+      const filePath = String(file?.path ?? '图纸')
+      rows.push(...DELIVER_PAIR_CHECK_IDS.map(id =>
+        deliverCheck(id, null, DELIVER_CHECK_SEVERITY.get(id) ?? 'error', `${filePath} [${id}] 本图存在同目录 PDF 候选但调用方没有提供配对信息，无法对照图幅/图名（不猜配对），本项记为 unknown。`)))
+    }
+    return rows
+  }
+  if (file?.kind === 'pdf') return deliverPdfChecks(file, options)
+  if (file?.kind === 'xlsx') return deliverBomChecks(file, options)
+  return []
+}
+
+/**
+ * Pure aggregation: D-02/D-03 frozen rules. A missing required category forces
+ * fail even though it is listed in `missing` rather than as a synthetic check.
+ */
+function buildDeliverResult(input = {}) {
+  const files = Array.isArray(input.files) ? input.files : []
+  const globalChecks = Array.isArray(input.checks) ? input.checks : []
+  const allChecks = [...globalChecks, ...files.flatMap(file => Array.isArray(file?.checks) ? file.checks : [])]
+  let checked = 0
+  let failures = 0
+  let warnings = 0
+  let unknown = 0
+  for (const row of allChecks) {
+    // Only an explicit boolean is a finished check. Malformed/missing values
+    // cannot silently count as checked (D-03: checked = ok !== null).
+    const ok = row?.ok === true ? true : row?.ok === false ? false : null
+    if (ok === null) {
+      unknown += 1
+    } else {
+      checked += 1
+      if (ok === false) {
+        if (row.severity === 'warn') warnings += 1
+        else failures += 1
+      }
+    }
+  }
+  const missing = Array.isArray(input.missing) ? [...new Set(input.missing.map(String))] : []
+  const verdict = unknown > 0 ? 'unknown' : (failures > 0 || missing.length > 0 ? 'fail' : 'pass')
+  const notChecked = [...new Set((Array.isArray(input.notChecked) ? input.notChecked : [])
+    .map(item => String(item ?? '').trim()).filter(Boolean))]
+  const pairs = Array.isArray(input.pairs) ? input.pairs.map(pair => ({ ...pair })) : []
+  const result = {
+    ok: verdict === 'pass',
+    verdict,
+    counts: { files: files.length, checked, failures, warnings, unknown },
+    files,
+    missing,
+    not_checked: notChecked,
+    checks: globalChecks,
+    pairs,
+  }
+  if (input.process && typeof input.process === 'object' && !Array.isArray(input.process)
+    && Object.keys(input.process).length > 0) result.process = input.process
+  return result
+}
+
+/** D-06 mapping: 0 pass, 1 fail, 2 unknown (invalid/missing verdict is unknown). */
+function deliverExitCode(value) {
+  const verdict = typeof value === 'string' ? value : value?.verdict
+  if (verdict === 'pass') return 0
+  if (verdict === 'fail') return 1
+  return 2
+}
+
+const DELIVER_PROCESS_SNAPSHOT_KEYS = ['value', 'source', 'mode', 'rootStyle']
+const DELIVER_PROCESS_PART_KEYS = ['process', 'source', 'mode', 'rootStyle', 'at']
+
+/**
+ * D6.2: expose only real recorded process snapshots from the per-drawing gear
+ * records already read by D5. The task-level process default is never read.
+ * Returns undefined when no inspected drawing has a real record, so callers
+ * must omit `process` rather than fabricate a placeholder value.
+ *
+ * Shape: { "<drawing relative path>": { ...drawing.process snapshot fields,
+ *          parts?: [{ index, handles?, process?, source?, mode?, rootStyle?, at? }] } }
+ */
+function deliverRecordedProcesses(files, gearRecords, factsByPath = {}) {
+  const out = {}
+  const facts = deliverPlainObject(factsByPath) ? factsByPath : {}
+  for (const file of Array.isArray(files) ? files : []) {
+    if (file?.kind !== 'dwg' && file?.kind !== 'dxf') continue
+    const context = gearRecords?.get?.(file.path)
+    if (!context || context.status !== 'ok' || !deliverPlainObject(context.drawing)) continue
+    // Only a verified, complete readback can tell current active parts from
+    // stale append-only history. Without facts we omit process rather than
+    // present an unverified record as current.
+    const fact = facts[file.path]
+    const factDrawing = fact && fact.ok === true && fact.drawing && fact.drawing.complete === true
+      ? fact.drawing
+      : null
+    if (!deliverPlainObject(factDrawing)) continue
+    const drawing = context.drawing
+    if (drawing.parts !== undefined && !Array.isArray(drawing.parts)) continue
+    if (drawing.process !== undefined && !deliverPlainObject(drawing.process)) continue
+    const entityIndex = deliverGearEntityIndex(factDrawing)
+    const activeParts = []
+    let invalid = false
+    const rawParts = Array.isArray(drawing.parts) ? drawing.parts : []
+    for (let index = 0; index < rawParts.length; index += 1) {
+      const part = rawParts[index]
+      if (!deliverPlainObject(part)) { invalid = true; break }
+      if (String(part.type ?? '').trim().toLowerCase() !== 'gear') continue
+      if (!Array.isArray(part.handles) || part.handles.length === 0
+        || part.handles.some(handle => typeof handle !== 'string' || !handle.trim())) {
+        invalid = true
+        break
+      }
+      const handles = part.handles.map(handle => handle.trim())
+      const lookup = [...new Set(handles.map(handle => handle.toUpperCase()))]
+      if (!lookup.some(handle => entityIndex.has(handle))) continue // stale append-only history
+      activeParts.push({ index, part, handles: [...new Set(handles)] })
+    }
+    if (invalid || activeParts.length === 0) continue
+    const entry = {}
+    if (deliverPlainObject(drawing.process)) {
+      for (const key of DELIVER_PROCESS_SNAPSHOT_KEYS) {
+        const raw = drawing.process[key]
+        if (typeof raw === 'string' && raw.trim()) entry[key] = raw
+      }
+    }
+    const parts = []
+    for (const { index, part, handles } of activeParts) {
+      const item = { index }
+      if (handles.length > 0) item.handles = handles
+      for (const key of DELIVER_PROCESS_PART_KEYS) {
+        const raw = part[key]
+        if (typeof raw === 'string' && raw.trim()) item[key] = raw
+      }
+      if (Object.keys(item).length > 1) parts.push(item)
+    }
+    if (parts.length > 0) entry.parts = parts
+    if (Object.keys(entry).length > 0) out[file.path] = entry
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+// Test-only seam for simulating atomic write failures in cad_deliver's own
+// manifest/out writers. It is always null in production.
+let deliverAtomicWriteHooksForTest = null
+function setDeliverWriteHooksForTest(value) {
+  deliverAtomicWriteHooksForTest = value && typeof value === 'object' ? value : null
+}
+
+/**
+ * Orchestration: parse → discover → fingerprint → D2 facts → D4 pairing hints
+ * → read-only per-drawing gear records → checks. D3/D4/D5 evaluate every
+ * registered per-file row from facts (standards anchors, gear records/geometry,
+ * BOM rows); missing evidence stays unknown rather than being guessed.
+ */
+async function runDeliver(args, exec) {
+  const options = parseDeliverArgs(args)
+  const taskPaths = finalizeTaskPaths(resolveWorkspaceDir(exec), exec)
+  const scan = scanDeliverInputs(taskPaths, { paths: options.paths, pathsExplicit: options.pathsExplicit })
+  const fingerprinted = await fingerprintDeliverInputs(scan)
+  const issues = [...scan.issues, ...fingerprinted.issues]
+  // Absolute source paths stay internal (the frozen public file row has only
+  // path/kind/bytes/sha256/checks); the D2 temp-copy reader needs them.
+  const absoluteByPath = new Map(scan.files.map(item => [item.path, item.absolutePath]))
+  const factsInput = fingerprinted.files.map(file => ({
+    ...file,
+    absolutePath: absoluteByPath.get(file.path),
+  }))
+  const factsResult = await collectDeliverFacts(factsInput, { readback: options.readback }, exec)
+  // D5: read-only per-drawing gear records from the task state. Only
+  // tasks[task].drawings.<dwg> is consulted; task-level process defaults never
+  // override a drawing's recorded process.
+  const gearRecords = deliverReadGearRecordContexts(taskPaths, fingerprinted.files)
+  // D4: real pairing hints. Drawing titles come from D3's title-block result
+  // over complete facts only; bookmark titles come from readable PDF facts.
+  // Unreadable/incomplete facts never contribute a guessed hint.
+  const drawingTitles = {}
+  const pdfBookmarks = {}
+  for (const file of fingerprinted.files) {
+    const fact = factsResult.byPath[file.path]
+    if (file.kind === 'pdf') {
+      if (fact?.ok === true && fact.bookmarksComplete === true && Array.isArray(fact.bookmarks)) pdfBookmarks[file.path] = fact.bookmarks.map(value => String(value ?? '')).filter(Boolean)
+    } else if ((file.kind === 'dwg' || file.kind === 'dxf') && fact?.ok === true && fact.drawing?.complete === true) {
+      const titleInfo = deliverDrawingTitleblockResult(fact.drawing)
+      if (titleInfo.ok === true && titleInfo.title) drawingTitles[file.path] = String(titleInfo.title)
+    }
+  }
+  const pairing = pairDeliverFiles(fingerprinted.files, { drawingTitles, pdfBookmarks })
+  const pairInfoByDrawing = new Map()
+  const fileByPath = new Map(fingerprinted.files.map(file => [file.path, file]))
+  for (const pair of pairing.pairs) {
+    const pdfFile = fileByPath.get(pair.pdf)
+    pairInfoByDrawing.set(pair.drawing, {
+      status: 'paired',
+      basis: pair.basis,
+      pdfPath: pair.pdf,
+      pdfKind: pdfFile?.kind ?? 'pdf',
+      pdfFact: pdfFile ? factsResult.byPath[pdfFile.path] : null,
+    })
+  }
+  for (const item of pairing.ambiguous) pairInfoByDrawing.set(item.drawing, { status: 'ambiguous', candidates: [...item.candidates] })
+  for (const item of pairing.unresolved) pairInfoByDrawing.set(item.drawing, { status: 'unresolved', candidates: [...item.candidates] })
+  const files = fingerprinted.files.map(file => {
+    const drawing = file.kind === 'dwg' || file.kind === 'dxf'
+    return {
+      path: file.path,
+      kind: file.kind,
+      bytes: file.bytes,
+      sha256: file.sha256,
+      checks: deliverFileChecks(file, {
+        readback: options.readback,
+        fact: factsResult.byPath[file.path],
+        pairInfo: drawing ? pairInfoByDrawing.get(file.path) : undefined,
+        gearRecord: drawing ? gearRecords.get(file.path) : undefined,
+      }),
+    }
+  })
+  const presentKinds = new Set(scan.files.map(file => file.kind))
+  const missing = options.require.filter(kind => !(DELIVER_REQUIRE_KINDS[kind] ?? []).some(k => presentKinds.has(k)))
+  const notChecked = []
+  for (const item of scan.unsupported) {
+    notChecked.push(`${item.path}: 不支持的类型「${path.posix.extname(item.path)}」，未做内容回读。`)
+  }
+  for (const issue of issues) notChecked.push(issue.message)
+  for (const message of factsResult.notChecked) notChecked.push(message)
+  for (const item of pairing.ambiguous) {
+    const list = item.candidates.join('、')
+    notChecked.push(item.candidates.length > 1
+      ? `${item.drawing}: 同目录有多个 PDF 候选（${list}），无法唯一配对；pair.* 记为 unknown，不猜配对。`
+      : `${item.drawing}: 同目录 PDF「${list}」同时匹配多个图纸来源（同标题/同名回退竞争），无法唯一确定归属；pair.* 记为 unknown，不猜配对。`)
+  }
+  for (const item of pairing.unresolved) {
+    notChecked.push(`${item.drawing}: 同目录 PDF 候选（${item.candidates.join('、')}）既非同 stem，也未由标题/书签唯一匹配，无法确认配对；pair.* 记为 unknown，不猜配对。`)
+  }
+  for (const file of fingerprinted.files) {
+    if (file.kind !== 'pdf') continue
+    const fact = factsResult.byPath[file.path]
+    if (fact?.ok === true && fact.complete !== true) {
+      notChecked.push(`${file.path}: PDF 页分析未完成（声明 ${deliverPdfCountText(fact.pageCount)} 页、已分析 ${deliverPdfCountText(fact.pagesAnalyzed)} 页、保留 ${Array.isArray(fact.pages) ? fact.pages.length : 0} 页事实）；pdf.sheet / pdf.text 记为 unknown。`)
+    }
+  }
+  for (const file of fingerprinted.files) {
+    if (file.kind !== 'xlsx') continue
+    const fact = factsResult.byPath[file.path]
+    const note = deliverIncompleteXlsxNote(file.path, fact)
+    if (note) notChecked.push(note)
+  }
+  for (const file of fingerprinted.files) {
+    if (file.kind !== 'dwg' && file.kind !== 'dxf') continue
+    const record = gearRecords.get(file.path)
+    const row = files.find(item => item.path === file.path)
+    const usableFacts = factsResult.byPath[file.path]?.ok === true && factsResult.byPath[file.path]?.drawing?.complete === true
+    if (record?.status === 'corrupt' && usableFacts && row?.checks.some(check => check.id.startsWith('gear.') && check.ok === null)) {
+      notChecked.push(`${file.path}: 齿轮记录不可读或结构无效；相关 gear.* 检查记为 unknown（不猜工艺）。`)
+    }
+  }
+  if (options.readback === false) notChecked.push('readback=false：跳过 AutoCAD 图纸回读，相关图纸检查记为 unknown。')
+  const inputCheck = deliverCheck(
+    'input.files',
+    issues.length > 0 ? null : files.length === 0 ? false : true,
+    'error',
+    issues.length > 0
+      ? `输入没有完整扫描：${issues.slice(0, 3).map(issue => issue.message).join('；')}${issues.length > 3 ? `；另 ${issues.length - 3} 项` : ''}`
+      : files.length === 0
+        ? '没有找到可回读的输入文件（支持 .dwg / .dxf / .pdf / .xlsx）。'
+        : `发现 ${files.length} 个可回读输入文件。`,
+  )
+  // D6.2: only real per-drawing process records are exposed. When no drawing
+  // has a record the `process` key is omitted entirely (never fabricated from
+  // the task-level default or a placeholder).
+  const processRecords = deliverRecordedProcesses(files, gearRecords, factsResult.byPath)
+  const result = buildDeliverResult({
+    files,
+    checks: [inputCheck],
+    missing,
+    notChecked,
+    pairs: pairing.pairs,
+    ...(processRecords !== undefined ? { process: processRecords } : {}),
+  })
+  // D6.2/D6.3: explicit `out` writes an independent report (never the task
+  // manifest); otherwise only the default-full invocation updates
+  // 交付/delivery.json. Explicit `paths` without `out` writes nothing.
+  const writeHooks = deliverAtomicWriteHooksForTest ?? {}
+  let receipt = null
+  if (options.out) {
+    try {
+      receipt = writeDeliverOutReport(taskPaths, options.out, result, { hooks: writeHooks })
+    } catch (error) {
+      receipt = { kind: 'out', ok: false, path: options.out, error: deliverManifestErrorText(error) }
+    }
+  } else if (!options.pathsExplicit) {
+    try {
+      const outcome = await writeDeliverManifestRecord(taskPaths, result, { hooks: writeHooks })
+      receipt = outcome.receipt
+    } catch (error) {
+      receipt = { kind: 'manifest', ok: false, path: DELIVERY_JSON_RELATIVE, error: deliverManifestErrorText(error) }
+    }
+  }
+  if (receipt) result.report = receipt
+  return result
+}
+
 const tools = [
   {
     name: 'cad_connect',
@@ -15475,7 +20081,7 @@ const tools = [
   },
   {
     name: 'cad_status',
-        description: '只读查看 AutoCAD 状态与环境自检：版本、当前图纸/布局、图元与命名对象统计、已打开图纸、常用变量、图形范围、GB 模板状态；未连接或未安装时返回 connected=false 与处理建议。排查环境先调它。',
+        description: '只读查看 AutoCAD 状态与环境自检：版本、当前图纸/布局、图元与命名对象统计、已打开图纸、常用变量、图形范围、GB 模板状态；未连接或未安装时返回 connected=false 与处理建议。',
     parameters: {},
     output,
     timeoutMs: 60000,
@@ -15515,7 +20121,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸内容。what=layers/entities/count/text/bbox/blocks/styles/variables/extents；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
+        description: '只读读取图纸内容；what 见参数枚举，entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
     parameters: {
       what: {
         type: 'string',
@@ -15621,7 +20227,7 @@ const tools = [
   },
   {
     name: 'cad_draw',
-        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim（dim 支持 aligned/linear/radial/diametric/angular/arc；arc 的 angleUnit 支持 rad/deg，默认弧度）；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间。',
+        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间；arc 的 angleUnit 支持 rad/deg。',
     parameters: {
       entities: {
         type: 'array',
@@ -15763,7 +20369,7 @@ const tools = [
   },
   {
     name: 'cad_preview',
-        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display，window 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于像素换算图纸坐标。只读。',
+        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display，window 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于换算。只读。',
     parameters: {
       view: {
         type: 'string',
@@ -15951,7 +20557,7 @@ const tools = [
   },
   {
     name: 'cad_edit',
-        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles 或 filter={layer,type,limit}。set 改 layer/color/linetype/lineweight/text/height/rotation。一次调用合并为一个撤销步并自动备份。',
+        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles 或 filter={layer,type,limit}。一次调用合并为一个撤销步并自动备份；set 属性见参数。',
     parameters: {
       action: {
         type: 'string',
@@ -16134,7 +20740,7 @@ const tools = [
   },
   {
     name: 'cad_dim',
-        description: '编辑已有 DIMENSION：list；text 改/清文字覆盖；style 换标注样式；scale 设全局 DIMSCALE；arrow 改箭头；update 重建；associate 设 DIMASSOC=2。翻转箭头（DIMFLIPARROW）需在 AutoCAD 里操作。',
+        description: '编辑已有 DIMENSION：list/text/style/scale/arrow/update/associate（细节见参数）。翻转箭头（DIMFLIPARROW）需在 AutoCAD 里操作。',
     parameters: {
       action: {
         type: 'string',
@@ -17340,7 +21946,7 @@ const tools = [
   },
   {
     name: 'cad_rename',
-    description: '批量重命名：scope=drawing 改图层/块/文字样式/标注样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 或 rule（查找替换/前后缀）；默认 dryRun=true。',
+        description: '批量重命名：scope=drawing 改图层/块/样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 或 rule（替换/前后缀）；默认 dryRun=true。',
     parameters: {
       scope: {
         type: 'string',
@@ -17505,7 +22111,7 @@ const tools = [
   },
   {
     name: 'cad_symbol',
-        description: '插入 GB 简化符号：roughness 粗糙度、datum 基准、viewArrow 向视图箭头、sectionArrow 剖切符号、centerMark 中心标记、tolerance 形位公差框格、centerHole 中心孔标记。',
+        description: '插入 GB 简化符号：roughness、datum、viewArrow、sectionArrow、centerMark、tolerance、centerHole（中文含义见参数）。',
     parameters: {
       type: {
         type: 'string',
@@ -17663,7 +22269,7 @@ const tools = [
   },
   {
     name: 'cad_part',
-        description: '参数化零件（GB 简化画法）：gear 直齿轮、shaft 阶梯轴、bolt/nut/washer/key/pin 标准件、bearing 深沟球轴承、spring 压缩弹簧；params 按类型，position/rotation/scale 定位。',
+        description: '参数化零件（GB 简化画法）：gear、shaft、bolt/nut/washer/key/pin 标准件、bearing、spring；params 按类型，position/rotation/scale 定位。',
     parameters: {
       type: {
         type: 'string',
@@ -17907,7 +22513,7 @@ const tools = [
   },
   {
     name: 'cad_batch_attr',
-        description: '批量修改多张 DWG 的标题栏/明细表块属性：paths/drawings、attributes={tag:值} 支持 {filename}/{stem}/{index}/{date}/{time}/{datetime}/{dir} 占位符；block 可限定；默认 dryRun=true。',
+        description: '批量修改多张 DWG 的标题栏/明细表块属性：paths/drawings、attributes={tag:值}，支持文件名/日期等占位符（见参数）；block 可限定；默认 dryRun=true。',
     parameters: {
       paths: {
         type: 'array',
@@ -18057,7 +22663,7 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；支持书签、水印（Latin-1）、页码、封面目录；输入 path/paths，输出 name（落 交付/）。',
+        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；输入 path/paths，输出 name（落 交付/）；书签/水印/页码等见参数。',
     parameters: {
       action: {
         type: 'string',
@@ -18166,7 +22772,7 @@ const tools = [
   },
   {
     name: 'cad_plot_style',
-        description: '设置打印样式与页面：list 列 CTB/STB，check 查看，apply 套用；批量处理图纸或 DWG 路径，统一 paper/orientation/布局/线宽；媒体被拒用 switchDevice 切 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true。',
+        description: '设置打印样式与页面：list/check/apply；媒体被拒用 switchDevice 切 DWG To PDF，strict 让图幅未生效直接 ok:false。当前图纸默认只改内存，需 save:true。',
     parameters: {
       action: {
         type: 'string',
@@ -18546,7 +23152,7 @@ const tools = [
   },
   {
     name: 'cad_package',
-        description: '一键交付包：DWG 合并出 PDF（默认封面/目录）、另存低版本 DWG（默认 2013）、可选 DXF、字体检查、清单、zip；可加水印/页码；临时副本操作，源 DWG 不变。',
+        description: '一键交付包：DWG 合并出 PDF（封面/目录）、低版本 DWG（2013）、可选 DXF/字体检查/清单/zip、水印/页码；临时副本操作，源 DWG 不变。',
     parameters: {
       paths: {
         type: 'array',
@@ -18671,8 +23277,41 @@ const tools = [
     execute: async (args, exec) => runFinalize(args, exec),
   },
   {
+    name: 'cad_deliver',
+    description: '交付回读：AutoCAD 重读 DWG/DXF，结合 PDF/XLSX 逐文件判定；判不了记 unknown，仅 pass 时 ok:true。',
+    parameters: {
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '文件/目录（相对当前任务）；省略=交付/。',
+      },
+      require: {
+        type: 'array',
+        items: { type: 'string', enum: ['drawing', 'pdf', 'xlsx'] },
+        description: 'drawing/pdf/xlsx；缺项进 missing；重复或未知值→[INVALID_ARGUMENT]。',
+      },
+      profile: {
+        type: 'string',
+        enum: ['delivery'],
+        description: '只收 delivery。',
+      },
+      out: {
+        type: 'string',
+        description: '报告 JSON；省略：全量回读写 交付/delivery.json，显式 paths 不写。',
+      },
+      readback: {
+        type: 'boolean',
+        description: '默认 true；false 跳过 CAD 读图，相关检查记 unknown。',
+      },
+    },
+    output,
+    timeoutMs: 420000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => runDeliver(args, exec),
+  },
+  {
     name: 'cad_file',
-        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 支持布局/纸张/比例/旋转/预览；越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换图幅裁回；save_as/export_dxf 可指定 DWG 版本；close 支持 path/all/discard。',
+        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换图幅裁回；支持预览、DWG 版本与 close 的 path/all/discard。',
     parameters: {
       action: {
         type: 'string',
@@ -19840,11 +24479,16 @@ export const __test = {
   finalizeProbeForTest: () => finalizeProbeOverride,
   // v0.47.0 C3: delivery.json schema 1 helpers (pure/low-level seams so the
   // offline suite can assert fingerprint content, atomic failure and rollback).
-  deliveryJsonEnabled,
   deliveryFileKind,
   isPanelDeliveryManifest,
   deliveryCheck,
   deliveryVerdictFromChecks,
+  combineDeliveryVerdicts,
+  deliverReadbackPayload,
+  readExistingDeliveryManifest,
+  writeDeliverManifestRecord,
+  writeDeliverOutReport,
+  deliverResolveOutTarget,
   collectDeliveryManifestFiles,
   deliveryFingerprintCheck,
   deliveryPackageCheck,
@@ -19859,4 +24503,109 @@ export const __test = {
     limit: DELIVERY_MANIFEST_FILE_LIMIT,
     maxDepth: DELIVERY_MANIFEST_MAX_DEPTH,
   }),
+  // v0.48.0 D1: cad_deliver interface, discovery/fingerprint/pairing and result contract.
+  parseDeliverArgs,
+  deliverCheck,
+  deliverKindForPath,
+  scanDeliverInputs,
+  fingerprintDeliverInputs,
+  pairDeliverFiles,
+  buildDeliverResult,
+  deliverPendingChecks,
+  runDeliver,
+  deliverExitCode,
+  deliverRecordedProcesses,
+  setDeliverWriteHooksForTest,
+  deliverWriteProbeForTest: () => deliverAtomicWriteHooksForTest,
+  // v0.48.0 D2: safe readback foundation (internal facts stay out of the
+  // frozen public result; these seams let the offline suite assert them).
+  normalizeDeliverDrawingFacts,
+  parseDeliverPointsText,
+  readDeliverPdfFacts,
+  readDeliverXlsxFacts,
+  collectDeliverFacts,
+  readOneDeliverDrawing,
+  cleanupDeliverDrawingViaWorker,
+  readDeliverDrawingViaWorker,
+  setDeliverReadbackForTest,
+  deliverReadbackProbeForTest,
+  // v0.48.0 D3: eight drawing.* rules over complete D2 facts (pure seams).
+  deliverDrawingChecks,
+  deliverFileChecks,
+  evaluateDeliverDrawing,
+  deliverDimensionValueParse,
+  deliverDimensionComparison,
+  deliverPlainCadText,
+  deliverDrawingConfig: () => ({
+    dimRelativeTolerance: DELIVER_DIM_REL_TOLERANCE,
+    dimRelativeEpsilon: DELIVER_DIM_REL_EPSILON,
+    supportedDimKinds: [0, 1, 3, 4],
+  }),
+  deliverReadbackConfig: () => ({ ...DELIVER_READBACK, stageCleanupDelaysMs: [...DELIVER_READBACK.stageCleanupDelaysMs] }),
+  // v0.48.0 D4: PDF and drawing↔PDF pairing rules over complete D2/D3 facts.
+  deliverPdfChecks,
+  evaluateDeliverPdf,
+  deliverPdfSheetResult,
+  deliverPdfTextResult,
+  deliverParseMediaSheetMm,
+  deliverDrawingSheetFormats,
+  deliverPairChecks,
+  deliverPairSheetResult,
+  deliverPairTitleResult,
+  deliverPdfConfig: () => ({
+    sheetToleranceMm: DELIVER_PDF_SHEET_TOLERANCE_MM,
+    epsilonMm: DELIVER_PDF_EPSILON_MM,
+    iso216A: DELIVER_ISO216_A_SIZES.map(size => ({ ...size })),
+    iso216B: DELIVER_ISO216_B_SIZES.map(size => ({ ...size })),
+    iso216Label: DELIVER_ISO216_LABEL,
+  }),
+  // v0.48.0 D5: standards tables/anchored parsing, gear record adapter and BOM rows.
+  validateDeliverStandards,
+  deliverPrepareStandards,
+  deliverStandardsState,
+  deliverStandardsInfo: () => {
+    const state = deliverStandardsState()
+    if (!state.ok) return { ok: false, error: state.error }
+    return {
+      ok: true,
+      schema: state.data.schema,
+      materials: state.data.materialEntries.map(entry => entry.value),
+      fits: state.data.fitEntries.map(entry => `${entry.kind}:${entry.code}`),
+      roughness: state.data.roughnessEntries.map(entry => entry.value),
+      heatTreatments: state.data.heatEntries.map(entry => entry.value),
+    }
+  },
+  deliverMaterialKey,
+  deliverHeatKey,
+  deliverTextNodes,
+  deliverTechnicalRequirementSections,
+  deliverRequirementClauses,
+  evaluateDeliverStandards,
+  deliverStandardChecks,
+  deliverGearParseParameters,
+  deliverGearParameterAnalysis,
+  deliverGearDeclaredProcesses,
+  evaluateDeliverGear,
+  deliverGearChecks,
+  deliverGearRecordKeys,
+  deliverReadGearRecordContexts,
+  deliverBomRowsResult,
+  evaluateDeliverBom,
+  deliverBomChecks,
+  deliverIncompleteXlsxNote,
+  deliverContract: () => ({
+    toolName: DELIVER_TOOL_NAME,
+    profile: DELIVER_PROFILE,
+    requireValues: [...DELIVER_REQUIRE_VALUES],
+    supportedExt: [...DELIVER_SUPPORTED_KIND.keys()],
+    scanLimit: DELIVER_SCAN_LIMIT,
+    maxDepth: DELIVER_SCAN_MAX_DEPTH,
+    checkOrder: [...DELIVER_CHECK_SEVERITY.keys()],
+    checkSeverity: Object.fromEntries(DELIVER_CHECK_SEVERITY),
+    fileCheckPlan: Object.fromEntries(Object.entries(DELIVER_FILE_CHECK_PLAN).map(([kind, ids]) => [kind, [...ids]])),
+  }),
 }
+
+// Production entry used by scripts/cad-deliver.mjs: the CLI and the cad_deliver
+// tool both run this exact orchestration/verdict path (no second verdict).
+export { runDeliver as runCadDeliver, deliverExitCode }

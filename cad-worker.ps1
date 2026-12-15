@@ -36,7 +36,8 @@ $script:SecureLoadJournalPath = Join-Path $env:TEMP 'dsh-cad-secureload-default.
 # stale dump behind. Read-only ops keep the cache warm across consecutive reads.
 $script:ReadOnlyOps = @(
     'ping', 'status', 'fingerprint', 'template_dir', 'environment', 'connect', 'recover', 'abort',
-    'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff'
+    'query', 'review', 'bench', 'preview', 'thumb', 'bom', 'layouts', 'title_scan', 'diff',
+    'deliver_readback'
 )
 
 # ------------------------------------------------------- session and lock (K1)
@@ -14935,6 +14936,664 @@ function Op-Thumb {
     }
 }
 
+# ------------------------------------------------------- v0.48.0 D2 readback
+# Read-only delivery readback of a TEMPORARY COPY. The host stages the copy under
+# %TEMP%\dsh-cad-deliver-*; this op refuses any other path so a deliverable can
+# never be opened in place. The copy is opened read-only, read through
+# deliver-readback.lsp (model space + every paper layout + every block
+# definition) plus COM variables / text styles / layout metadata, then closed
+# with Close($false). The user's previously active drawing is restored in every
+# exit path. Nothing here saves, edits, purges or plots any document.
+
+function Get-DeliverOpenDocuments {
+    param($App)
+    # The Documents collection is briefly inconsistent right after Open/Close
+    # (Item can be null for a moment and a null-valued expression then escapes
+    # the COM retry). Take a consistent snapshot with bounded retries instead of
+    # treating such a moment as "the document is not open".
+    $lastError = $null
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        try {
+            $list = New-Object System.Collections.Generic.List[object]
+            $count = [int](Com -TimeoutMs 5000 -Block { $App.Documents.Count }).Value
+            for ($i = 0; $i -lt $count; $i++) {
+                $doc = (Com -TimeoutMs 5000 -Block { $App.Documents.Item($i) }).Value
+                if ($null -eq $doc) { throw ('Documents.Item(' + $i + ') was temporarily null') }
+                $path = ''
+                $name = ''
+                $pathRead = $false
+                $nameRead = $false
+                try { $path = [string](Com -TimeoutMs 3000 -Block { $doc.FullName }).Value; $pathRead = $true } catch { $pathRead = $false }
+                try { $name = [string](Com -TimeoutMs 3000 -Block { $doc.Name }).Value; $nameRead = $true } catch { $nameRead = $false }
+                if (-not $nameRead -and -not $pathRead) { throw ('document ' + $i + ' properties were temporarily unreadable') }
+                $list.Add([pscustomobject]@{ Document = $doc; Path = $path; Name = $name })
+            }
+            return $list.ToArray()
+        } catch {
+            $lastError = $_
+            Start-Sleep -Milliseconds (80 + 40 * $attempt)
+        }
+    }
+    throw ('could not take a consistent AutoCAD document snapshot: ' + [string]$lastError.Exception.Message)
+}
+
+function Convert-DeliverReadbackInt {
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $value = 0
+    if ([int]::TryParse($Text, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { return $value }
+    return $null
+}
+
+function Convert-DeliverReadbackDouble {
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $value = 0.0
+    if ([double]::TryParse($Text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { return $value }
+    return $null
+}
+
+function Convert-DeliverReadbackScalar {
+    param([string]$Text)
+    $number = 0.0
+    if ($Text -and [double]::TryParse($Text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) { return $number }
+    return $Text
+}
+
+function Convert-DeliverReadbackEntity {
+    param([string[]]$Fields)
+    if ($Fields.Count -lt 31) { throw ('malformed ENT row in the deliver readback dump: expected 31 tab-separated fields, got ' + $Fields.Count) }
+    $closedValue = $null
+    if ($Fields[19]) { $closedValue = ($Fields[19] -eq '1') }
+    return [ordered]@{
+        type           = [string]$Fields[1]
+        handle         = [string]$Fields[2]
+        layer          = [string]$Fields[3]
+        color          = (Convert-DeliverReadbackInt $Fields[4])
+        linetype       = [string]$Fields[5]
+        lineweight     = (Convert-DeliverReadbackInt $Fields[6])
+        x1             = (Convert-DeliverReadbackDouble $Fields[7])
+        y1             = (Convert-DeliverReadbackDouble $Fields[8])
+        z1             = (Convert-DeliverReadbackDouble $Fields[9])
+        x2             = (Convert-DeliverReadbackDouble $Fields[10])
+        y2             = (Convert-DeliverReadbackDouble $Fields[11])
+        z2             = (Convert-DeliverReadbackDouble $Fields[12])
+        radius         = (Convert-DeliverReadbackDouble $Fields[13])
+        startAngle     = (Convert-DeliverReadbackDouble $Fields[14])
+        endAngle       = (Convert-DeliverReadbackDouble $Fields[15])
+        text           = [string]$Fields[16]
+        height         = (Convert-DeliverReadbackDouble $Fields[17])
+        rotation       = (Convert-DeliverReadbackDouble $Fields[18])
+        closed         = $closedValue
+        vertexCount    = (Convert-DeliverReadbackInt $Fields[20])
+        area           = (Convert-DeliverReadbackDouble $Fields[21])
+        points         = [string]$Fields[22]
+        blockName      = [string]$Fields[23]
+        dimKind        = (Convert-DeliverReadbackInt $Fields[24])
+        measurement    = (Convert-DeliverReadbackDouble $Fields[25])
+        dimStyleName   = [string]$Fields[26]
+        flags          = (Convert-DeliverReadbackInt $Fields[27])
+        textStyleName  = [string]$Fields[28]
+        effectiveName  = [string]$Fields[29]
+    }
+}
+
+# Parses deliver-readback.lsp's TSV into raw sections; the caller layers COM
+# metadata (dimension variables, styles, layout media) on top.
+function ConvertFrom-DeliverReadbackDump {
+    param([string]$Path)
+    $sections = New-Object System.Collections.Generic.List[object]
+    $layers = New-Object System.Collections.Generic.List[object]
+    $dimStyles = New-Object System.Collections.Generic.List[object]
+    $sectionErrors = New-Object System.Collections.Generic.List[string]
+    $pendingAttributes = @{}
+    $current = $null
+    $summary = $null
+    $entRows = 0
+    $attrRows = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($Path, $script:AnsiEncoding)) {
+        if (-not $line) { continue }
+        $fields = $line.Split([char]9)
+        switch ($fields[0]) {
+            'SPACE' {
+                if ($fields.Count -lt 5) { throw 'malformed SPACE row in the deliver readback dump' }
+                $current = [ordered]@{
+                    kind          = [string]$fields[1]
+                    name          = [string]$fields[2]
+                    handle        = [string]$fields[3]
+                    declaredCount = (Convert-DeliverReadbackInt $fields[4])
+                    rowCount      = 0
+                    entities      = (New-Object System.Collections.Generic.List[object])
+                }
+                $sections.Add($current)
+            }
+            'ENT' {
+                if ($null -eq $current) { throw 'ENT row before any SPACE row in the deliver readback dump' }
+                $entity = Convert-DeliverReadbackEntity -Fields $fields
+                $current.entities.Add($entity)
+                $current.rowCount = [int]$current.rowCount + 1
+                $entRows += 1
+            }
+            'ATTR' {
+                if ($fields.Count -lt 13) { throw 'malformed ATTR row in the deliver readback dump' }
+                $parent = [string]$fields[3]
+                if (-not $pendingAttributes.ContainsKey($parent)) { $pendingAttributes[$parent] = New-Object System.Collections.Generic.List[object] }
+                $pendingAttributes[$parent].Add([ordered]@{
+                    tag           = [string]$fields[1]
+                    handle        = [string]$fields[2]
+                    parentHandle  = $parent
+                    layer         = [string]$fields[4]
+                    value         = [string]$fields[5]
+                    flags         = (Convert-DeliverReadbackInt $fields[6])
+                    height        = (Convert-DeliverReadbackDouble $fields[7])
+                    x             = (Convert-DeliverReadbackDouble $fields[8])
+                    y             = (Convert-DeliverReadbackDouble $fields[9])
+                    rotation      = (Convert-DeliverReadbackDouble $fields[10])
+                    textStyleName = [string]$fields[11]
+                })
+                $attrRows += 1
+            }
+            'LAYER' {
+                if ($fields.Count -lt 7) { throw 'malformed LAYER row in the deliver readback dump' }
+                $layers.Add([ordered]@{
+                    name       = [string]$fields[1]
+                    color      = (Convert-DeliverReadbackInt $fields[2])
+                    linetype   = [string]$fields[3]
+                    lineweight = (Convert-DeliverReadbackInt $fields[4])
+                    flags      = (Convert-DeliverReadbackInt $fields[5])
+                    plot       = (Convert-DeliverReadbackInt $fields[6])
+                })
+            }
+            'DIMSTYLE' {
+                if ($fields.Count -lt 3) { throw 'malformed DIMSTYLE row in the deliver readback dump' }
+                $vars = [ordered]@{}
+                for ($i = 3; $i -lt $fields.Count; $i++) {
+                    $token = [string]$fields[$i]
+                    if (-not $token) { continue }
+                    $eq = $token.IndexOf('=')
+                    if ($eq -le 0) { continue }
+                    $code = $token.Substring(0, $eq)
+                    $rawValue = $token.Substring($eq + 1)
+                    $vars[$code] = (Convert-DeliverReadbackScalar $rawValue)
+                }
+                $dimStyles.Add([ordered]@{
+                    name   = [string]$fields[1]
+                    handle = [string]$fields[2]
+                    vars   = $vars
+                })
+            }
+            'SECTIONERR' {
+                $message = ''
+                if ($fields.Count -gt 2) { $message = [string]$fields[2] }
+                $sectionErrors.Add(([string]$fields[1] + ': ' + $message))
+            }
+            'SUMMARY' {
+                if ($fields.Count -lt 5) { throw 'malformed SUMMARY row in the deliver readback dump' }
+                $summary = [ordered]@{
+                    entCount    = (Convert-DeliverReadbackInt $fields[1])
+                    skipped     = (Convert-DeliverReadbackInt $fields[2])
+                    truncated   = ([string]$fields[3] -eq '1')
+                    attrCount   = (Convert-DeliverReadbackInt $fields[4])
+                }
+            }
+        }
+    }
+    if ($null -eq $summary) { throw 'the deliver readback dump has no SUMMARY row (the LISP dump did not complete)' }
+    # Attach attribute instances to their owning INSERTs (handles are unique in
+    # a drawing database, so one lookup table serves every section).
+    foreach ($section in $sections) {
+        foreach ($entity in $section.entities) {
+            if ($entity.type -eq 'INSERT') {
+                $handle = [string]$entity.handle
+                if ($pendingAttributes.ContainsKey($handle)) {
+                    $entity.attributes = $pendingAttributes[$handle].ToArray()
+                } else {
+                    $entity.attributes = @()
+                }
+            }
+        }
+    }
+    return [ordered]@{
+        sections      = $sections.ToArray()
+        layers        = $layers.ToArray()
+        dimStyles     = $dimStyles.ToArray()
+        sectionErrors = $sectionErrors.ToArray()
+        summary       = $summary
+        entRows       = $entRows
+        attrRows      = $attrRows
+        pendingAttributes = $pendingAttributes
+    }
+}
+
+function Op-DeliverReadback {
+    param($App, $a)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $copyPathRaw = ''
+    if ($null -ne $a.copyPath -and ([string]$a.copyPath).Trim()) { $copyPathRaw = ([string]$a.copyPath).Trim() }
+    if (-not $copyPathRaw) { throw 'copyPath is required: the absolute path of the staged temporary copy' }
+    $copyFull = [System.IO.Path]::GetFullPath($copyPathRaw)
+    $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $copyFull.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ('deliver readback only opens temporary copies under %TEMP%: ' + $copyFull)
+    }
+    $ext = [System.IO.Path]::GetExtension($copyFull).ToLowerInvariant()
+    if ($ext -ne '.dwg' -and $ext -ne '.dxf') { throw ('deliver readback only accepts .dwg or .dxf copies: ' + $copyFull) }
+    $copyDirName = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($copyFull))
+    if (-not $copyDirName.StartsWith('dsh-cad-deliver-', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw ('deliver readback only opens staged copies inside a dsh-cad-deliver-* folder: ' + $copyFull)
+    }
+    if (-not [System.IO.File]::Exists($copyFull)) { throw ('the temporary copy does not exist: ' + $copyFull) }
+    $lispPath = Join-Path $PSScriptRoot 'deliver-readback.lsp'
+    if (-not (Test-Path -LiteralPath $lispPath)) {
+        throw ('deliver-readback.lsp is missing next to cad-worker.ps1: ' + $lispPath + ' (the plugin folder was moved or files were deleted; reinstall dsh-auto-cad)')
+    }
+    $openTimeoutMs = 25000
+    $lispTimeoutMs = 30000
+    if ($null -ne $a.openTimeoutMs) { $openTimeoutMs = [Math]::Max(1000, [Math]::Min(60000, [int]$a.openTimeoutMs)) }
+    if ($null -ne $a.lispTimeoutMs) { $lispTimeoutMs = [Math]::Max(1000, [Math]::Min(60000, [int]$a.lispTimeoutMs)) }
+    $rowLimit = 50000
+    if ($null -ne $a.rowLimit) { $rowLimit = [Math]::Max(100, [Math]::Min(200000, [int]$a.rowLimit)) }
+    # D7 safety: keep the readback dump inside this call's staged copy folder
+    # (dsh-cad-deliver-*) instead of directly in %TEMP%. If the host watchdog
+    # kills this worker mid-LISP, the host's stage-folder cleanup removes the
+    # copy and the dump together; no dsh-cad-deliver-dump-*.txt is orphaned.
+    $dumpPath = Join-Path ([System.IO.Path]::GetDirectoryName($copyFull)) ('dsh-cad-deliver-dump-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+
+    $previous = $null
+    $previousName = ''
+    $previousPath = ''
+    try { $previous = $App.ActiveDocument } catch { $previous = $null }
+    if ($null -ne $previous) {
+        try { $previousName = [string](Com -TimeoutMs 3000 -Block { $previous.Name }).Value } catch { $previousName = '' }
+        try { $previousPath = [string](Com -TimeoutMs 3000 -Block { $previous.FullName }).Value } catch { $previousPath = '' }
+    }
+    $openedDoc = $null
+    $openedByUs = $false
+    $closed = $false
+    $closeError = ''
+    $closeNote = ''
+    $restoreError = ''
+    $activeRestored = $false
+    $activeAfter = ''
+    $data = $null
+    $failure = $null
+    $timing = [ordered]@{}
+    try {
+        $before = @(Get-DeliverOpenDocuments -App $App)
+        foreach ($entry in $before) {
+            if ($entry.Path -and $entry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ('refusing to read a temporary copy that is already open before this call: ' + $copyFull)
+            }
+        }
+        $openClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $openError = ''
+        try {
+            # ReadOnly=true: the staged copy is never writable through this handle.
+            $null = Com -TimeoutMs $openTimeoutMs -Block { $App.Documents.Open($copyFull, $true) }
+        } catch {
+            $openError = [string]$_.Exception.Message
+        }
+        # Find the new document by its exact staged path (never by "whatever is
+        # active"): this is the only document this op may later close.
+        $found = $null
+        while ($true) {
+            $now = @(Get-DeliverOpenDocuments -App $App)
+            foreach ($entry in $now) {
+                if ($entry.Path -and $entry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) { $found = $entry; break }
+            }
+            if ($null -ne $found) { break }
+            if ($openError -and $openClock.ElapsedMilliseconds -ge 1200) { break }
+            if ($openClock.ElapsedMilliseconds -ge $openTimeoutMs -or (-not $openError -and $openClock.ElapsedMilliseconds -ge ($openTimeoutMs + 5000))) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        $timing.openMs = [int]$openClock.ElapsedMilliseconds
+        if ($null -eq $found) {
+            if ($openError) { throw ('AutoCAD could not open the temporary copy: ' + $openError) }
+            throw ('AutoCAD did not open the temporary copy within ' + [int]($openTimeoutMs / 1000) + ' s (the file may be corrupt, locked, or a dialog is open)')
+        }
+        $openedDoc = $found.Document
+        $openedFull = ''
+        try { $openedFull = [string](Com -TimeoutMs 5000 -Block { $openedDoc.FullName }).Value } catch { $openedFull = '' }
+        if (-not $openedFull -or -not $openedFull.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw ('AutoCAD opened an unexpected document instead of the temporary copy (got "' + $openedFull + '")')
+        }
+        $openedByUs = $true
+        $null = Wait-ModelSpace -Document $openedDoc -TimeoutMs 5000
+
+        # Header system variables via the opened document (works whether or not
+        # it is the active document; read only).
+        $variables = [ordered]@{}
+        $variablesMissing = New-Object System.Collections.Generic.List[string]
+        foreach ($name in @('INSUNITS', 'MEASUREMENT', 'DIMSCALE', 'DIMASSOC', 'DIMSTYLE', 'TEXTSTYLE', 'CLAYER', 'CELWEIGHT', 'LTSCALE', 'TEXTSIZE', 'LWDISPLAY', 'PSLTSCALE', 'MSLTSCALE', 'EXTMIN', 'EXTMAX', 'LIMMIN', 'LIMMAX', 'INSBASE', 'DWGCODEPAGE', 'ACADVER', 'LUNITS', 'LUPREC')) {
+            try {
+                $v = (Com -TimeoutMs 5000 -Block { $openedDoc.GetVariable($name) }).Value
+                $variables[$name] = $v
+            } catch {
+                $variablesMissing.Add($name)
+            }
+        }
+        $timing.variablesMs = [int]$clock.ElapsedMilliseconds
+
+        # Read-only entity/tables dump through your own LISP program resolved by
+        # FullName inside the LISP (no global selection set, so it does not
+        # depend on which document is active).
+        $body = [System.IO.File]::ReadAllText($lispPath, [System.Text.Encoding]::ASCII)
+        $safeOut = $dumpPath.Replace('\', '/').Replace('"', '\"')
+        $docName = $openedFull.Replace('\', '/').Replace('"', '\"')
+        $prelude = '(setq dsh-rb-out "' + $safeOut + '" dsh-rb-docname "' + $docName + '" dsh-rb-row-limit ' + [string]$rowLimit + ')' + [string][char]10
+        $invoke = Invoke-LispCode -Document $openedDoc -Code ($prelude + $body) -TimeoutMs $lispTimeoutMs
+        $timing.lispMs = $invoke.elapsedMs
+        if (-not (Test-Path -LiteralPath $dumpPath)) { throw 'deliver-readback.lsp did not write its dump file' }
+
+        $parseClock = [System.Diagnostics.Stopwatch]::StartNew()
+        $dump = ConvertFrom-DeliverReadbackDump -Path $dumpPath
+        $timing.parseMs = [int]$parseClock.ElapsedMilliseconds
+
+        # Text styles: reuse the same font-search helpers cad_fonts uses so the
+        # facts carry the resolved primary/big font facts per style.
+        $fontSearch = Get-FontSearchInfo -Document $openedDoc
+        $textStyles = New-Object System.Collections.Generic.List[object]
+        $styleCollection = (Com -TimeoutMs 5000 -Block { $openedDoc.TextStyles }).Value
+        $styleCount = [int](Com -TimeoutMs 5000 -Block { $styleCollection.Count }).Value
+        for ($i = 0; $i -lt $styleCount; $i++) {
+            $style = (Com -TimeoutMs 5000 -Block { $styleCollection.Item($i) }).Value
+            $styleName = ''
+            $fontFile = ''
+            $bigFontFile = ''
+            $styleHandle = ''
+            $styleFlags = $null
+            try { $styleName = [string](Com -TimeoutMs 3000 -Block { $style.Name }).Value } catch { }
+            try { $fontFile = [string](Com -TimeoutMs 3000 -Block { $style.FontFile }).Value } catch { }
+            try { $bigFontFile = [string](Com -TimeoutMs 3000 -Block { $style.BigFontFile }).Value } catch { }
+            try { $styleHandle = [string](Com -TimeoutMs 3000 -Block { $style.Handle }).Value } catch { }
+            try { $styleFlags = [int](Com -TimeoutMs 3000 -Block { $style.TextGenerationFlag }).Value } catch { }
+            $fontPath = Find-FontPath -FontFile $fontFile -Search $fontSearch
+            $bigPath = ''
+            if ($bigFontFile.Trim()) { $bigPath = Find-FontPath -FontFile $bigFontFile -Search $fontSearch }
+            $missingFiles = New-Object System.Collections.Generic.List[string]
+            if (-not $fontPath) { $missingFiles.Add($fontFile) }
+            if ($bigFontFile.Trim() -and -not $bigPath) { $missingFiles.Add($bigFontFile) }
+            $textStyles.Add([ordered]@{
+                name         = $styleName
+                handle       = $styleHandle
+                fontFile     = $fontFile
+                fontKind     = (Get-FontKind -FontFile $fontFile -ResolvedPath $fontPath)
+                fontPath     = $fontPath
+                bigFontFile  = $bigFontFile
+                bigFontPath  = $bigPath
+                flags        = $styleFlags
+                missing      = ($missingFiles.Count -gt 0)
+                missingFiles = $missingFiles.ToArray()
+            })
+        }
+
+        # Layout metadata (all layouts) and merge with the LISP sections by name.
+        $layoutMetaList = New-Object System.Collections.Generic.List[object]
+        $layoutMetaError = ''
+        try {
+            $layoutCollection = (Com -TimeoutMs 5000 -Block { $openedDoc.Layouts }).Value
+            $layoutCount = [int](Com -TimeoutMs 5000 -Block { $layoutCollection.Count }).Value
+            for ($i = 0; $i -lt $layoutCount; $i++) {
+                $lay = (Com -TimeoutMs 5000 -Block { $layoutCollection.Item($i) }).Value
+                $meta = [ordered]@{ name = ''; tabOrder = $null; blockName = ''; blockHandle = ''; media = ''; configName = ''; paperUnits = $null; plotRotation = $null; plotType = $null; plotWithLineweights = $null; plotWithPlotStyles = $null; styleSheet = ''; scaleLineweights = $null; useStandardScale = $null; standardScale = $null }
+                try { $meta.name = [string](Com -TimeoutMs 3000 -Block { $lay.Name }).Value } catch { }
+                try { $meta.tabOrder = [int](Com -TimeoutMs 3000 -Block { $lay.TabOrder }).Value } catch { }
+                try { $meta.media = [string](Com -TimeoutMs 3000 -Block { $lay.CanonicalMediaName }).Value } catch { }
+                try { $meta.configName = [string](Com -TimeoutMs 3000 -Block { $lay.ConfigName }).Value } catch { }
+                try { $meta.paperUnits = [int](Com -TimeoutMs 3000 -Block { $lay.PaperUnits }).Value } catch { }
+                try { $meta.plotRotation = [int](Com -TimeoutMs 3000 -Block { $lay.PlotRotation }).Value } catch { }
+                try { $meta.plotType = [int](Com -TimeoutMs 3000 -Block { $lay.PlotType }).Value } catch { }
+                try { $meta.plotWithLineweights = [bool](Com -TimeoutMs 3000 -Block { $lay.PlotWithLineweights }).Value } catch { }
+                try { $meta.plotWithPlotStyles = [bool](Com -TimeoutMs 3000 -Block { $lay.PlotWithPlotStyles }).Value } catch { }
+                try { $meta.styleSheet = [string](Com -TimeoutMs 3000 -Block { $lay.StyleSheet }).Value } catch { }
+                try { $meta.scaleLineweights = [bool](Com -TimeoutMs 3000 -Block { $lay.ScaleLineweights }).Value } catch { }
+                try { $meta.useStandardScale = [bool](Com -TimeoutMs 3000 -Block { $lay.UseStandardScale }).Value } catch { }
+                try { $meta.standardScale = [int](Com -TimeoutMs 3000 -Block { $lay.StandardScale }).Value } catch { }
+                try {
+                    $block = (Com -TimeoutMs 3000 -Block { $lay.Block }).Value
+                    $meta.blockName = [string](Com -TimeoutMs 3000 -Block { $block.Name }).Value
+                    $meta.blockHandle = [string](Com -TimeoutMs 3000 -Block { $block.Handle }).Value
+                } catch { }
+                $layoutMetaList.Add($meta)
+            }
+        } catch {
+            $layoutMetaError = [string]$_.Exception.Message
+        }
+        $layoutMetaByName = @{}
+        foreach ($meta in $layoutMetaList) { if ($meta.name) { $layoutMetaByName[$meta.name] = $meta } }
+        $layoutSections = @($dump.sections | Where-Object { $_.kind -eq 'layout' })
+        $modelSections = @($dump.sections | Where-Object { $_.kind -eq 'model' })
+        $blockSections = @($dump.sections | Where-Object { $_.kind -eq 'block' })
+        if ($modelSections.Count -ne 1) { throw ('the deliver readback dump must contain exactly one model space section (got ' + $modelSections.Count + ')') }
+        $comLayoutsOk = ($layoutMetaError -eq '' -and $layoutMetaList.Count -gt 0)
+        $coverageOk = $true
+        $coverageNotes = New-Object System.Collections.Generic.List[string]
+        if ($comLayoutsOk) {
+            $expectedPaper = @($layoutMetaList | Where-Object { $_.name -and $_.name -ne 'Model' })
+            if ($expectedPaper.Count -ne $layoutSections.Count) {
+                $coverageOk = $false
+                $coverageNotes.Add('paper layout count mismatch: COM ' + $expectedPaper.Count + ', dump ' + $layoutSections.Count)
+            }
+            foreach ($meta in $expectedPaper) {
+                $hit = @($layoutSections | Where-Object { $_.name -eq $meta.name })
+                if ($hit.Count -ne 1) { $coverageOk = $false; $coverageNotes.Add('layout not covered by dump: ' + $meta.name) }
+            }
+            $modelMeta = @($layoutMetaList | Where-Object { $_.name -eq 'Model' })
+            if ($modelMeta.Count -ne 1) { $coverageOk = $false; $coverageNotes.Add('model layout metadata missing') }
+        } else {
+            $coverageOk = $false
+            if ($layoutMetaError) { $coverageNotes.Add('layout metadata: ' + $layoutMetaError) } else { $coverageNotes.Add('layout metadata is empty') }
+        }
+
+        $layouts = New-Object System.Collections.Generic.List[object]
+        # Model first, then paper layouts in COM tab order when available;
+        # otherwise use the dump order.
+        $orderedNames = New-Object System.Collections.Generic.List[string]
+        if ($comLayoutsOk) {
+            foreach ($meta in @($layoutMetaList | Sort-Object { if ($null -ne $_.tabOrder) { [int]$_.tabOrder } else { 9999 } })) {
+                if ($meta.name -and -not $orderedNames.Contains($meta.name)) { $orderedNames.Add($meta.name) }
+            }
+        }
+        foreach ($s in @($modelSections + $layoutSections)) {
+            if (-not $orderedNames.Contains([string]$s.name)) { $orderedNames.Add([string]$s.name) }
+        }
+        foreach ($layoutName in $orderedNames) {
+            $section = $null
+            if ($layoutName -eq 'Model') { $section = $modelSections[0] } else { $section = @($layoutSections | Where-Object { $_.name -eq $layoutName })[0] }
+            if ($null -eq $section) { continue }
+            $meta = $layoutMetaByName[$layoutName]
+            $row = [ordered]@{
+                name          = [string]$layoutName
+                isModel       = ($layoutName -eq 'Model')
+                kind          = [string]$section.kind
+                blockHandle   = [string]$section.handle
+                declaredCount = $section.declaredCount
+                rowCount      = [int]$section.rowCount
+                entities      = $section.entities.ToArray()
+            }
+            if ($null -ne $meta) {
+                $row.blockName = $meta.blockName
+                $row.tabOrder = $meta.tabOrder
+                $row.media = $meta.media
+                $row.configName = $meta.configName
+                $row.paperUnits = $meta.paperUnits
+                $row.plotRotation = $meta.plotRotation
+                $row.plotType = $meta.plotType
+                $row.plotWithLineweights = $meta.plotWithLineweights
+                $row.plotWithPlotStyles = $meta.plotWithPlotStyles
+                $row.styleSheet = $meta.styleSheet
+                $row.scaleLineweights = $meta.scaleLineweights
+                $row.useStandardScale = $meta.useStandardScale
+                $row.standardScale = $meta.standardScale
+            }
+            $layouts.Add($row)
+        }
+        $blocks = New-Object System.Collections.Generic.List[object]
+        foreach ($section in $blockSections) {
+            $name = [string]$section.name
+            $blocks.Add([ordered]@{
+                name          = $name
+                handle        = [string]$section.handle
+                isAnonymous   = ($name.StartsWith('*'))
+                declaredCount = $section.declaredCount
+                rowCount      = [int]$section.rowCount
+                entities      = $section.entities.ToArray()
+            })
+        }
+
+        # Completeness: declared Count vs ENT rows written, skipped rows,
+        # truncation, section errors and layout coverage all must be clean.
+        $rowMismatches = New-Object System.Collections.Generic.List[string]
+        foreach ($section in $dump.sections) {
+            if ($null -ne $section.declaredCount) {
+                if ([int]$section.declaredCount -ne [int]$section.rowCount) {
+                    $rowMismatches.Add(([string]$section.kind + ':' + [string]$section.name + ' declared ' + [int]$section.declaredCount + ' rows ' + [int]$section.rowCount))
+                }
+            }
+        }
+        $complete = ($dump.sectionErrors.Count -eq 0) -and ($dump.summary.truncated -ne $true) -and ([int]$dump.summary.skipped -eq 0) -and ($rowMismatches.Count -eq 0) -and $coverageOk
+
+        # Small aggregate counters for the host checks.
+        $counts = [ordered]@{
+            modelEntities  = [int]$modelSections[0].rowCount
+            paperEntities  = 0
+            blockDefinitions = $blockSections.Count
+            blockEntities  = 0
+            attributes     = [int]$dump.summary.attrCount
+            dimensions     = 0
+            modelDimensions = 0
+            paperDimensions = 0
+            blockDimensions = 0
+            texts          = 0
+        }
+        foreach ($section in $dump.sections) {
+            foreach ($entity in $section.entities) {
+                if ($entity.type -eq 'DIMENSION') {
+                    $counts.dimensions = [int]$counts.dimensions + 1
+                    if ($section.kind -eq 'model') { $counts.modelDimensions = [int]$counts.modelDimensions + 1 }
+                    elseif ($section.kind -eq 'layout') { $counts.paperDimensions = [int]$counts.paperDimensions + 1 }
+                    else { $counts.blockDimensions = [int]$counts.blockDimensions + 1 }
+                }
+                if ($entity.type -eq 'TEXT' -or $entity.type -eq 'MTEXT') { $counts.texts = [int]$counts.texts + 1 }
+            }
+            if ($section.kind -eq 'layout') { $counts.paperEntities = [int]$counts.paperEntities + [int]$section.rowCount }
+            if ($section.kind -eq 'block') { $counts.blockEntities = [int]$counts.blockEntities + [int]$section.rowCount }
+        }
+
+        $data = [ordered]@{
+            schema            = 'deliver-readback-1'
+            format            = $ext.TrimStart('.')
+            variables         = $variables
+            variablesMissing  = $variablesMissing.ToArray()
+            layouts           = $layouts.ToArray()
+            blocks            = $blocks.ToArray()
+            layers            = $dump.layers
+            textStyles        = $textStyles.ToArray()
+            dimStyles         = $dump.dimStyles
+            summary           = $dump.summary
+            counts            = $counts
+            complete          = $complete
+            coverageNotes     = $coverageNotes.ToArray()
+            sectionErrors     = $dump.sectionErrors
+            rowMismatches     = $rowMismatches.ToArray()
+            layoutMetaError   = $layoutMetaError
+        }
+    } catch {
+        $failure = $_
+    } finally {
+        # Close ONLY the document opened by this call. It is the one whose
+        # FullName equals the staged copy path (unique random folder). Close(false)
+        # discards any in-memory state: nothing is saved.
+        if ($openedByUs -and $null -ne $openedDoc) {
+            $closeClock = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                $target = $null
+                $now = @(Get-DeliverOpenDocuments -App $App)
+                foreach ($entry in $now) {
+                    if ($entry.Path -and $entry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) { $target = $entry.Document; break }
+                }
+                if ($null -eq $target) {
+                    $closed = $true
+                    $closeNote = 'already-closed'
+                } else {
+                    $null = (Com -TimeoutMs 20000 -Block { $target.Close($false) }).Value
+                    # Verify with bounded retries: the collection can still list
+                    # the closing document for a moment, and a transient read
+                    # failure must not turn a successful Close(false) into an
+                    # unconfirmed cleanup.
+                    $verifyError = ''
+                    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+                        Start-Sleep -Milliseconds (120 + 80 * $attempt)
+                        try {
+                            $afterClose = @(Get-DeliverOpenDocuments -App $App)
+                            $still = $null
+                            foreach ($entry in $afterClose) {
+                                if ($entry.Path -and $entry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) { $still = $entry }
+                            }
+                            if ($null -eq $still) { $closed = $true; $verifyError = ''; break }
+                            $verifyError = 'the temporary drawing is still listed after Close(false)'
+                        } catch {
+                            $verifyError = ('could not verify the close: ' + [string]$_.Exception.Message)
+                        }
+                    }
+                    if (-not $closed -and $verifyError) { $closeError = $verifyError }
+                }
+            } catch {
+                $where = ''
+                try { $where = ' (worker line ' + [string]$_.InvocationInfo.ScriptLineNumber + ': ' + ([string]$_.InvocationInfo.Line).Trim() + ')' } catch { }
+                $closeError = [string]$_.Exception.Message + $where
+            }
+            $timing.closeMs = [int]$closeClock.ElapsedMilliseconds
+        } else {
+            $closed = $true
+            $closeNote = 'not-opened'
+        }
+        # Always put the previously active drawing back (also when no document
+        # was opened, e.g. open failed with a dialog). No other document is
+        # activated or closed here.
+        if ($null -ne $previous) {
+            try {
+                $activeNow = Get-ActiveDrawingName -App $App
+                if ($activeNow -ne $previousName) {
+                    $null = Com -TimeoutMs 5000 -Block { $App.ActiveDocument = $previous }
+                    Start-Sleep -Milliseconds 200
+                }
+                $activeAfter = Get-ActiveDrawingName -App $App
+                if ($activeAfter -and $previousName -and $activeAfter -eq $previousName) { $activeRestored = $true }
+                elseif ($activeAfter -and $previousPath -and $activeAfter -eq $previousPath) { $activeRestored = $true }
+                if (-not $activeRestored) {
+                    Start-Sleep -Milliseconds 300
+                    $activeAfter = Get-ActiveDrawingName -App $App
+                    if ($activeAfter -and $previousName -and $activeAfter -eq $previousName) { $activeRestored = $true }
+                }
+                if (-not $activeRestored) { $restoreError = 'the previously active drawing could not be confirmed as active again (previous=' + $previousName + ', active=' + $activeAfter + ')' }
+            } catch {
+                $restoreError = [string]$_.Exception.Message
+            }
+        } else {
+            $activeRestored = $true
+            $activeAfter = Get-ActiveDrawingName -App $App
+        }
+        if ($closeError) { Warn ('deliver readback could not close the temporary drawing cleanly: ' + $closeError) }
+        if ($restoreError) { Warn ('deliver readback could not restore the previously active drawing: ' + $restoreError) }
+        if (Test-Path -LiteralPath $dumpPath) { Remove-Item -LiteralPath $dumpPath -Force -ErrorAction SilentlyContinue }
+        $timing.totalMs = [int]$clock.ElapsedMilliseconds
+    }
+    if ($null -ne $failure) { throw $failure }
+    $data.cleanup = [ordered]@{
+        openedByUs     = $openedByUs
+        closed         = $closed
+        closeNote      = $closeNote
+        closeError     = $closeError
+        activeRestored = $activeRestored
+        previousActive = $previousName
+        activeAfter    = $activeAfter
+        restoreError   = $restoreError
+    }
+    $data.timings = $timing
+    return $data
+}
+
 # --------------------------------------------------------------------- driver
 function Invoke-CadRequest {
     param($request)
@@ -15286,6 +15945,7 @@ function Invoke-CadRequest {
             'snapshot_capture' { $data = Op-SnapshotCapture $app $a }
             'snapshot_restore' { $data = Op-SnapshotRestore $app $a }
             'bom_apply' { $data = Op-BomApply $app $a }
+            'deliver_readback' { $data = Op-DeliverReadback $app $a }
             default { throw "unknown op: $op" }
         }
         # The op reported back: the pre-op record has done its job.
@@ -15346,13 +16006,18 @@ function Clear-StaleTempFiles {
         # apply output here; a killed worker never deletes them itself.
         $files += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-text-*.txt' -File -ErrorAction SilentlyContinue)
         $files += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-batchattr-*.txt' -File -ErrorAction SilentlyContinue)
+        # v0.48.0 D2: readback dumps and staged copies of a killed worker.
+        $files += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-deliver-dump-*.txt' -File -ErrorAction SilentlyContinue)
         foreach ($file in $files) {
             if ($file.LastWriteTime -ge $staleBefore) { continue }
             try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop; $removed += 1 } catch { }
         }
     } catch { }
     try {
-        foreach ($dir in @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-lisp-*' -Directory -ErrorAction SilentlyContinue)) {
+        $staleDirs = @()
+        $staleDirs += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-lisp-*' -Directory -ErrorAction SilentlyContinue)
+        $staleDirs += @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'dsh-cad-deliver-*' -Directory -ErrorAction SilentlyContinue)
+        foreach ($dir in $staleDirs) {
             if ($dir.LastWriteTime -ge $staleBefore) { continue }
             try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop; $removed += 1 } catch { }
         }

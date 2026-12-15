@@ -13,15 +13,16 @@
 
 | 路径 | 作用 |
 | --- | --- |
-| `index.js` | 插件宿主：38 个 `cad_*` 工具、面板 HTTP 路由、任务 / 备份 / 快照 / 事务 / 缓存 |
+| `index.js` | 插件宿主：39 个 `cad_*` 工具、面板 HTTP 路由、任务 / 备份 / 快照 / 事务 / 缓存 |
 | `client.js` | DSH 插件页面板（无构建步骤，浏览器直接加载） |
 | `cad-worker.ps1` | 常驻 PowerShell worker：通过 COM 驱动 AutoCAD，处理重试、超时和恢复 |
-| `dump.lsp` / `review.lsp` | worker 加载的 AutoLISP：整图 dump 与体检 |
+| `dump.lsp` / `review.lsp` / `deliver-readback.lsp` | worker 加载的 AutoLISP：整图 dump、体检与交付回读（只读模型/纸布局/块内事实） |
 | `gb-templates.js` | GB/T 14689 A1–A4 图框模板的安装与卸载 |
 | `pdf-tools.js` / `png-tools.js` / `bom-tools.js` | PDF、PNG 渲染与 Excel 明细表的纯 JS 实现 |
+| `lib/standards.json` | `cad_deliver` 半交付校验冻结词表（材料 30 / 配合 40 / Ra 14 / 热处理 15，随包发布） |
 | `locale/`、`templates/`、`parts/` | 界面文案、模板和参数化零件 |
 | `docs/` | 使用指南、限制清单、图层配色、架构页 |
-| `scripts/` | 离线测试、集成测试与发版脚本 |
+| `scripts/` | 离线测试、集成测试、发版脚本与 `cad-deliver.mjs`（交付回读 CLI，退出码 0 pass / 1 fail / 2 unknown） |
 
 ## 本地开发
 
@@ -39,6 +40,7 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026
 ```
 
 - 离线测试覆盖工具目录、worker 协议、PDF / PNG / BOM、发版脚本和文档一致性；CI 会在 Node 20 与 22 上各跑一遍。
+- 只跑交付回读 CLI：`node scripts/cad-deliver.mjs --help`（与工具共用 `runCadDeliver`，见 `docs/guide.md` 的「交付回读」节）。
 - 集成测试在**临时图纸**上跑完整链路，不会碰你的图纸；出图步骤可能让系统 PDF 阅读器打开测试文件，无人值守时可加 `DSH_AUTO_CAD_IT_NO_PLOT=1`。
 - 提交前至少跑 `npm test`；改了 worker 或出图逻辑时再跑集成测试。
 

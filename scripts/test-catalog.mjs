@@ -37,7 +37,7 @@ function checkTrue(label, value) {
 // ---------------------------------------------------------------- catalog
 const tools = __test.toolList()
 const toolNames = tools.map(tool => tool.name)
-check('registered tool count', tools.length, 38)
+check('registered tool count', tools.length, 39)
 check('tool names are unique', new Set(toolNames).size, toolNames.length)
 check('every tool is a cad_* name', toolNames.every(name => /^cad_[a-z_]+$/.test(name)), true)
 check('every tool declares a positive timeout', tools.every(tool => Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0), true)
@@ -114,8 +114,510 @@ check('C2: the verdict covers all 13 checklist rows',
 // must stay above 32,000 — a silent shrink would mean a tool lost its description.
 const finalizeFace = String(finalizeEntry?.description ?? '').length + Number(finalizeEntry?.schemaChars ?? 0)
 check('C2: the cad_finalize face fits the 900-char reserve', finalizeFace <= 900, true)
-check('C2: the 38-tool face stays above 32,000 chars', totalDescription + totalSchema >= 32000, true)
+check('C2: the 39-tool face stays above 32,000 chars', totalDescription + totalSchema >= 32000, true)
 
+// ------------------------------------------- v0.48.0 D1: cad_deliver interface
+// D1 registers the 39th tool and its frozen argument/result/check contract.
+// D3 wires drawing.*, D4 wires pdf.*/pair.*, D5 wires standard.*/gear.*/bom.rows
+// (behaviour in test-host). These gates pin the interface and the face budget.
+const deliverTool = __test.findTool('cad_deliver')
+const deliverEntry = tools.find(tool => tool.name === 'cad_deliver')
+checkTrue('D1: cad_deliver is registered in the catalog', Boolean(deliverTool))
+check('D1: cad_deliver keeps the 420 s watchdog timeout', deliverEntry?.timeoutMs, 420000)
+check('D1: cad_deliver declares exactly paths,require,profile,out,readback',
+  Object.keys(deliverTool?.parameters ?? {}).join(','), 'paths,require,profile,out,readback')
+check('D1: every cad_deliver parameter is optional',
+  Object.values(deliverTool?.parameters ?? {}).filter(definition => definition.required === true).length, 0)
+const deliverSchema = __test.toolSchemas().cad_deliver
+check('D1: require schema enumerates drawing/pdf/xlsx',
+  JSON.stringify(deliverSchema?.properties?.require?.items?.enum), JSON.stringify(['drawing', 'pdf', 'xlsx']))
+check('D1: profile schema enumerates delivery only',
+  JSON.stringify(deliverSchema?.properties?.profile?.enum), JSON.stringify(['delivery']))
+check('D1: paths/out are strings-or-array and readback is boolean',
+  `${deliverSchema?.properties?.paths?.type}|${deliverSchema?.properties?.out?.type}|${deliverSchema?.properties?.readback?.type}`,
+  'array|string|boolean')
+checkTrue('D1: description says unknown is not pass and only pass is ok:true',
+  /unknown/.test(String(deliverEntry?.description ?? '')) && /ok:true/.test(String(deliverEntry?.description ?? '')))
+const deliverContract = __test.deliverContract()
+check('D1: contract requires exactly drawing/pdf/xlsx', deliverContract.requireValues.join(','), 'drawing,pdf,xlsx')
+check('D1: contract ships only the delivery profile', deliverContract.profile, 'delivery')
+check('D1: contract supports four readback extensions',
+  deliverContract.supportedExt.join(','), '.dwg,.dxf,.pdf,.xlsx')
+check('D1: contract reuses the 200-file/4-depth scan bounds',
+  `${deliverContract.scanLimit}/${deliverContract.maxDepth}`, '200/4')
+check('D1: contract has all 24 unique check ids',
+  `${deliverContract.checkOrder.length}/${new Set(deliverContract.checkOrder).size}`, '24/24')
+check('D1: check severity map has 15 error + 9 warn rows',
+  Object.values(deliverContract.checkSeverity).filter(value => value === 'error').length
+    + '/' + Object.values(deliverContract.checkSeverity).filter(value => value === 'warn').length,
+  '15/9')
+check('D1: per-kind plans are dwg 18, dxf 18, pdf 2, xlsx 1',
+  Object.entries(deliverContract.fileCheckPlan).map(([kind, ids]) => `${kind}:${ids.length}`).join(','),
+  'dwg:18,dxf:18,pdf:2,xlsx:1')
+const deliverFace = String(deliverEntry?.description ?? '').length + Number(deliverEntry?.schemaChars ?? 0)
+check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
+check('D1: 39-tool face is 33,397 <= 33,500', totalDescription + totalSchema, 33397)
+check('D1: trimmed descriptions still sum to 4,272 chars', totalDescription, 4272)
+checkTrue('D1: trimmed safety/negative descriptions remain present',
+  deliverTool.description.includes('unknown')
+  && finalizeEntry.description.includes('[DELIVERY_BLOCKED]')
+  && __test.findTool('cad_plot_style').description.includes('只改内存')
+  && __test.findTool('cad_draw').description.includes('angleUnit'))
+const workerTextD2 = readFileSync(path.join(root, 'cad-worker.ps1'), 'ascii')
+// ------------------------------------------------- v0.48.0 D2 readback gates
+// Static wiring guards for the safe readback foundation: dedicated LISP file,
+// staged copies only, read-only worker op, path-scoped cleanup, and reuse of
+// the existing PDF/XLSX analyzers. Behavioral assertions live in test-host.
+const deliverReadbackLispPath = path.join(root, 'deliver-readback.lsp')
+const deliverReadbackLispBytes = existsSync(deliverReadbackLispPath) ? readFileSync(deliverReadbackLispPath) : Buffer.alloc(0)
+const deliverReadbackLispText = deliverReadbackLispBytes.toString('ascii')
+checkTrue('D2: deliver-readback.lsp exists next to the worker', existsSync(deliverReadbackLispPath))
+check('D2: deliver-readback.lsp is ASCII-only', deliverReadbackLispBytes.length > 0 && deliverReadbackLispBytes.every(byte => byte < 128), true)
+checkTrue('D2: package ships deliver-readback.lsp', (packageJson.files ?? []).includes('deliver-readback.lsp'))
+checkTrue('D2: worker resolves deliver-readback.lsp next to itself', workerTextD2.includes("Join-Path $PSScriptRoot 'deliver-readback.lsp'"))
+checkTrue('D2: LISP walks model space, every layout Block and every non-layout block definition',
+  deliverReadbackLispText.includes('vla-get-ModelSpace')
+  && deliverReadbackLispText.includes('(vla-get-Block lay)')
+  && deliverReadbackLispText.includes('(vla-get-Blocks doc)')
+  && deliverReadbackLispText.includes("'vla-get-IsLayout")
+  && deliverReadbackLispText.includes('dsh-rb-write-layouts')
+  && deliverReadbackLispText.includes('dsh-rb-write-blocks'))
+checkTrue('D2: LISP reads DIMENSION measurement, override text, flags and style (also in non-active docs)',
+  deliverReadbackLispText.includes('(assoc 42 ed)')
+  && deliverReadbackLispText.includes('(assoc 1 ed)')
+  && deliverReadbackLispText.includes('(assoc 70 ed)')
+  && deliverReadbackLispText.includes('(assoc 3 ed)')
+  && deliverReadbackLispText.includes("'vla-get-Measurement"))
+checkTrue('D2: LISP writes effective INSERT attribute rows (tag/value) for title block and material facts',
+  deliverReadbackLispText.includes('dsh-rb-write-attrs')
+  && deliverReadbackLispText.includes('(assoc 66 ed)')
+  && deliverReadbackLispText.includes('"ATTR"')
+  && deliverReadbackLispText.includes('(assoc 2 ad)'))
+checkTrue('D2: LISP extracts text styles, layers, dimstyles and polyline geometry for later checks',
+  deliverReadbackLispText.includes('dsh-rb-write-tables')
+  && deliverReadbackLispText.includes('tblnext "LAYER"')
+  && deliverReadbackLispText.includes('tblnext "DIMSTYLE"')
+  && deliverReadbackLispText.includes('"LWPOLYLINE"')
+  && deliverReadbackLispText.includes("'vla-get-Area")
+  && deliverReadbackLispText.includes("'vla-get-EffectiveName"))
+checkTrue('D2: worker refuses non-staged paths before opening anything',
+  workerTextD2.includes("$copyDirName.StartsWith('dsh-cad-deliver-'")
+  && workerTextD2.includes('deliver readback only opens staged copies inside a dsh-cad-deliver-* folder'))
+checkTrue('D2: worker opens the staged copy read-only and closes only its own document with Close($false)',
+  workerTextD2.includes('$App.Documents.Open($copyFull, $true)')
+  && workerTextD2.includes('$target.Close($false)')
+  && workerTextD2.includes('if ($openedByUs -and $null -ne $openedDoc)'))
+checkTrue('D2: worker restores the previously active drawing in every exit path',
+  workerTextD2.includes('$App.ActiveDocument = $previous')
+  && workerTextD2.includes('activeRestored')
+  && workerTextD2.includes('activeAfter'))
+checkTrue('D2: worker reads header variables and resolves primary/big fonts per text style',
+  workerTextD2.includes('$openedDoc.GetVariable($name)')
+  && workerTextD2.includes('Get-FontSearchInfo -Document $openedDoc')
+  && workerTextD2.includes('bigFontPath'))
+checkTrue('D2: new worker op is listed in ReadOnlyOps', /'deliver_readback'\s*\r?\n\s*\)/.test(workerTextD2))
+checkTrue('D2: host reuses analyzePdfContent and bom-tools readXlsxSheet (no second parser, no new dependency)',
+  source.includes('function readDeliverPdfFacts')
+  && source.includes('analysis = analyzePdfContent(bytes)')
+  && source.includes('first = readXlsxSheet(bytes, { fillMerged: true })')
+  && source.includes('readDeliverXlsxFacts'))
+checkTrue('D2: host stages copies in temp dsh-cad-deliver-* folders and verifies source hashes before/after',
+  source.includes("mkdtempSync(path.join(tmpdir(), 'dsh-cad-deliver-'))")
+  && source.includes('copyHash !== file.sha256')
+  && source.includes('afterHash !== file.sha256'))
+checkTrue('D2: host cleanup is path-scoped close(discard), never the bare active-document close',
+  source.includes("action: 'close', path: context.copyPath, discard: true")
+  && source.includes('no open drawing matches'))
+// D3 replaced the placeholder-only drawing rows with real rules. Static gates
+// below pin the wiring and the safety-critical boundaries; test-host carries
+// the positive/negative/unknown matrix for every drawing.* id.
+checkTrue('D3: complete drawing facts go through evaluateDeliverDrawing; D5 standard/gear rows are now appended by their own real rule builders',
+  source.includes('function evaluateDeliverDrawing(drawing, filePath') &&
+  source.includes('function deliverFileChecks(file, options') &&
+  source.includes('...deliverDrawingChecks(file, options)') &&
+  source.includes('...deliverStandardChecks(file, options)') &&
+  source.includes('...deliverGearChecks(file, options)') &&
+  source.includes("for (const id of DELIVER_DRAWING_CHECK_IDS)"))
+checkTrue('D3: failed/skipped/readback=false/incomplete drawings stay ok:null before the pure rules',
+  source.includes("if (options.readback === false) return unavailable(") &&
+  source.includes("if (fact.ok !== true || !fact.drawing)") &&
+  source.includes("if (fact.drawing.complete !== true)") &&
+  source.includes("deliverDrawingCheckRow(id, filePath, { ok: null, detail }"))
+checkTrue('D3: dim_values tolerance is 0.2% inclusive with no guessed measurement/composite text',
+  source.includes('const DELIVER_DIM_REL_TOLERANCE = 0.002') &&
+  source.includes('bestRelative <= DELIVER_DIM_REL_TOLERANCE + DELIVER_DIM_REL_EPSILON') &&
+  source.includes("if (rawText === '') return { kind: 'auto'") &&
+  source.includes('非空替代文字仅含空白或格式码') &&
+  source.includes('Measurement 不可得') &&
+  source.includes('不是可比较的单个数值'))
+checkTrue('D3: dim_values resolves DIMLFAC/DIMRND from the effective style and only auto-trusts non-length automatic text',
+  source.includes('function deliverDimensionScale(entity, context)') &&
+  source.includes("hasOwnProperty.call(vars, '144')") &&
+  source.includes('× DIMLFAC') &&
+  source.includes("hasOwnProperty.call(vars, '45')") &&
+  source.includes('取整候选') &&
+  source.includes('if (parsed.kind === \'auto\')') &&
+  source.includes('if (!linear) {'))
+checkTrue('D3: dim_values scans all layouts plus blocks and reports entity handle deviations',
+  source.includes('for (const { layout, entity } of deliverLayoutRows(drawing))') &&
+  source.includes('for (const block of Array.isArray(drawing?.blocks) ? drawing.blocks : [])') &&
+  source.includes('块定义「${name') &&
+  source.includes('deliverRelativePercent(bestDelta, Math.abs(bestTarget))'))
+checkTrue('D3: scale reads ATTRIB/labelled text strictly and rejects malformed anchors instead of masking them',
+  source.includes('function deliverParseScaleLabeledText(raw)') &&
+  source.includes('function deliverParseScaleStandalone(raw)') &&
+  source.includes('deliverIsScaleTag(attr.tag)') &&
+  source.includes('const dedicatedInvalid = []') &&
+  source.includes('if (dedicatedInvalid.length > 0)') &&
+  source.includes('坏锚点不会被其它有效候选掩盖') &&
+  source.includes('(?:约为|约等于|大约是|大约|约|为|是|取|is)'))
+checkTrue('D3: titleblock reads only title-name tags (not DWGNO/MATERIAL/NAME) and text fallback needs structural evidence',
+  source.includes('DELIVER_TITLE_TAG_WEIGHT') &&
+  source.includes('if (base <= 0) continue') &&
+  source.includes('DELIVER_TITLE_BOM_HINTS') &&
+  source.includes('if (!nearLabel && !(hasKeyword && titleLayer)) continue') &&
+  !/'DWGNO'|'图号'|'DWGNAME'/.test(source.slice(source.indexOf('const DELIVER_TITLE_TAG_ORDER'), source.indexOf('const DELIVER_TITLE_BLOCK_HINTS'))))
+checkTrue('D3: fonts verify both primary and big fonts plus a curated Chinese-capable style; levels use the frozen registry',
+  source.includes('deliverStyleMissingFonts') &&
+  source.includes("style?.bigFontPath") &&
+  source.includes('deliverFontLooksChineseCapable') &&
+  source.includes('deliverBigFontLooksChineseCapable') &&
+  source.includes('DELIVER_CJK_SHX_FONT_RE = /^(?:gbcbig|hztxt') &&
+  source.includes('DELIVER_CJK_TRUETYPE_FONT_RE') &&
+  source.includes('DELIVER_CHECK_SEVERITY.get(id)') &&
+  !/DELIVER_CHECK_SEVERITY\.set|drawing\.(titleblock|fonts|lineweights)['"]\s*:\s*['"]error/.test(source))
+checkTrue('D3: lineweights traverse inserted block definitions, resolve ByLayer/ByBlock and exclude plot=0 layers',
+  source.includes('const visitEntity = (entity, inheritedLayer, parentWeight, parentUnresolved, stack)') &&
+  source.includes("if (entity.type === 'INSERT')") &&
+  source.includes('else if (direct === -2)') &&
+  source.includes("const isPlotOff = layer =>") &&
+  source.includes('plot=0 不可打印图层不计数'))
+checkTrue('D3: deliver-readback.lsp and worker readback are not rewritten for drawing checks (rules stay in host)',
+  deliverReadbackLispText.includes('dsh-rb-write-layouts') &&
+  workerTextD2.includes('schema            = \'deliver-readback-1\'') &&
+  source.includes('Pure rules over the normalized D2 facts.'))
+// D4 replaces the PDF/pair placeholders with real rules. Static gates pin the
+// wiring and the "never guessed" boundaries; test-host carries the full
+// positive/negative/unknown matrix for pdf.sheet, pdf.text, pair.sheet_match,
+// pair.title_match and runDeliver end-to-end.
+checkTrue('D4: PDF files go through deliverPdfChecks/evaluateDeliverPdf; the pending builder no longer emits pair rows',
+  source.includes('function evaluateDeliverPdf(fact, filePath') &&
+  source.includes('function deliverPdfChecks(file, options') &&
+  source.includes("if (file?.kind === 'pdf') return deliverPdfChecks(file, options)") &&
+  !source.includes("if (options.pairExpected === true && (kind === 'dwg' || kind === 'dxf')) ids.push(...DELIVER_PAIR_CHECK_IDS)"))
+const pdfToolsSourceD4 = readFileSync(path.join(root, 'pdf-tools.js'), 'utf8')
+checkTrue('D4: pdf.sheet checks every page MediaBox against ISO 216 A/B-series ±2 mm inclusive; missing boxes stay unknown',
+  source.includes('const DELIVER_PDF_SHEET_TOLERANCE_MM = 2') &&
+  source.includes("Object.freeze({ name: 'A10', shortMm: 26, longMm: 37 })") &&
+  source.includes("Object.freeze({ name: 'B10', shortMm: 31, longMm: 44 })") &&
+  source.includes('Math.abs(shortMm - size.shortMm) <= DELIVER_PDF_SHEET_TOLERANCE_MM + DELIVER_PDF_EPSILON_MM') &&
+  source.includes('不能判定全部页面是否落在 ISO 216 ±2 mm 内') &&
+  source.includes('const unmeasured = []'))
+checkTrue('D4: pdf.text inspects every page textCount — zero fails as error, missing count is unknown, never first-page-only',
+  source.includes('function deliverPdfTextResult(fact)') &&
+  source.includes('pages.forEach((page, index) => {') &&
+  source.includes('if (count > 0) {') &&
+  source.includes('withText.push({ page: n, count })') &&
+  source.includes('textCount=0') &&
+  source.includes('缺少可判定的文字层计数') &&
+  source.includes('已检查全部 ${pages.length} 页'))
+checkTrue('D4: pdf.text only fails a zero count when the content stream decoded completely and no Form XObject can hide text; unreadable/unsupported content is unknown',
+  source.includes('function deliverPdfTextReliabilityProblem(page)') &&
+  source.includes('page.contentStreamsReadable !== true || page.contentAnalysisComplete !== true') &&
+  source.includes('page.formXObjectsUnresolved === true') &&
+  source.includes('formXObjects') &&
+  source.includes('不能证明没有文字层') &&
+  pdfToolsSourceD4.includes('function decodeContentStream(object, budget)') &&
+  pdfToolsSourceD4.includes("reason: 'flate-decode-failed'") &&
+  pdfToolsSourceD4.includes('function scanPageFormXObjects(text, pageDict, objects)') &&
+  pdfToolsSourceD4.includes('contentAnalysisComplete: false'))
+checkTrue('D4: outline completeness is explicit — dangling/truncated outlines stay unknown, and pairing hints require a complete walk',
+  pdfToolsSourceD4.includes('export function readPdfOutlinesDetailed(buffer)') &&
+  pdfToolsSourceD4.includes("mark('outline-sibling-limit')") &&
+  pdfToolsSourceD4.includes('mark(`outline-object-missing:${current}`)') &&
+  source.includes('readPdfOutlinesDetailed(bytes)') &&
+  source.includes('bookmarksComplete: bookmarksComplete === true && !bookmarksError') &&
+  source.includes('pdfFact.bookmarksComplete === true') &&
+  source.includes('bookmarksComplete === true && Array.isArray(fact.bookmarks)'))
+checkTrue('D4: corrupt/encrypted/zero-page/incomplete or forged PDF facts are gated before any pass/fail rule',
+  source.includes('function deliverPdfFactsGate(fact)') &&
+  source.includes("if (fact.ok !== true) return `PDF 内容分析失败：") &&
+  source.includes('fact.pagesAnalyzed !== fact.pageCount || pages.length !== fact.pageCount') &&
+  source.includes('至少应有 1 页') &&
+  source.includes('页分析不完整'))
+checkTrue('D4: real D3 title hints + D2 bookmark hints feed pairDeliverFiles; same-stem claims first and title fallback is reciprocal',
+  source.includes('const titleInfo = deliverDrawingTitleblockResult(fact.drawing)') &&
+  source.includes('drawingTitles[file.path] = String(titleInfo.title)') &&
+  source.includes('pdfBookmarks[file.path] = fact.bookmarks') &&
+  source.includes('pairDeliverFiles(fingerprinted.files, { drawingTitles, pdfBookmarks })') &&
+  source.includes('const claimedBySameStem = new Set()') &&
+  source.includes('const pdfCandidateSources = new Map()') &&
+  source.includes('pdfCandidateSources.get(matches[0].path)') &&
+  source.includes('const sourceKey =') &&
+  source.includes('deliverTitleKey(stemOf(pdf)) === title'))
+checkTrue('D4: pair.sheet_match parses non-empty paper-layout page-setup media (Model tab default never trusted), compares every PDF page both ways, never guesses',
+  source.includes('function deliverDrawingSheetFormats(drawing)') &&
+  source.includes('function deliverParseMediaSheetMm(mediaName)') &&
+  source.includes('function deliverSheetSizeMatches(widthMm, heightMm, format)') &&
+  source.includes('const uncoveredFormats = formats.filter') &&
+  source.includes('逐页与图纸图幅双向对应') &&
+  source.includes('不是可解析的毫米/英寸物理图幅') &&
+  source.includes('没有任何包含图元的纸布局') &&
+  source.includes('模型标签的页面设置只是默认值'))
+checkTrue('D4: pair.title_match compares the D3 title with PDF filename/bookmarks; missing title is warn failure, unreadable bookmarks unknown',
+  source.includes('function deliverPairTitleResult(drawingFact, pdfFact, pdfPath, options = {})') &&
+  source.includes('未识别到标题栏图名，没有可匹配的图名来源') &&
+  source.includes('与 PDF 文件名「') &&
+  source.includes('与 PDF 书签「') &&
+  source.includes('bookmarksComplete') &&
+  source.includes('无法确认 PDF 书签是否包含该图名'))
+checkTrue('D4: ambiguous/unresolved pairing yields ok:null rows with candidates; no candidate yields no pair rows; no guessed pairing',
+  source.includes("if (!info || info.status === 'none') return []") &&
+  source.includes("if (info.status === 'ambiguous')") &&
+  source.includes("if (info.status === 'unresolved')") &&
+  source.includes('不猜配对') &&
+  source.includes("status: 'paired',") &&
+  source.includes('pairInfo: drawing ? pairInfoByDrawing.get(file.path) : undefined'))
+checkTrue('D4: readback=false short-circuits pair rows to unknown; incomplete drawing/PDF facts never reach pass/fail',
+  source.includes('function deliverDrawingFactProblem(fact, options = {})') &&
+  source.includes("if (options.readback === false) return 'readback=false：跳过 AutoCAD 图纸回读'") &&
+  source.includes('readback=false：跳过 AutoCAD 图纸回读，无法读取图纸图幅/标题栏图名') &&
+  source.includes('图纸回读覆盖不完整') &&
+  source.includes('const pdfProblem = deliverPdfFactsGate(pdfFact)'))
+checkTrue('D4: PDF/pair diagnostics carry the file path, [check id] and frozen severities',
+  source.includes('function deliverPdfRow(id, filePath, result)') &&
+  source.includes('`${filePath} [${id}] ${result.detail}`') &&
+  source.includes('`${filePath} [pair.sheet_match] ${sheet.detail}`') &&
+  source.includes('`${filePath} [pair.title_match] ${title.detail}`'))
+checkTrue('D2: worker stale-temp hygiene includes readback dumps and staged copies',
+  workerTextD2.includes("'dsh-cad-deliver-dump-*.txt'") && workerTextD2.includes("'dsh-cad-deliver-*'"))
+checkTrue('D7.3: deliver readback writes its dump inside the staged copy folder so host timeout cleanup removes dump + copy together',
+  workerTextD2.includes('$dumpPath = Join-Path ([System.IO.Path]::GetDirectoryName($copyFull))') &&
+  workerTextD2.includes("'dsh-cad-deliver-dump-'"))
+// D5 wires the four anchored standards checks, six gear rows and bom.rows.
+// Behaviour is covered in test-host; these gates pin frozen counts/sources,
+// the read-only per-drawing record path, and the no-guess boundaries.
+const deliverStandardsPath = path.join(root, 'lib', 'standards.json')
+const deliverStandardsRaw = existsSync(deliverStandardsPath) ? JSON.parse(readFileSync(deliverStandardsPath, 'utf8')) : null
+checkTrue('D5.1: lib/standards.json exists and is valid JSON', Boolean(deliverStandardsRaw))
+check('D5.1: standards table counts are frozen at 30/40/14/15',
+  deliverStandardsRaw ? Object.values(deliverStandardsRaw.tables).map(table => table.entries.length).join('/') : 'missing',
+  '30/40/14/15')
+checkTrue('D5.1: every standards entry and table carries a non-empty source basis',
+  Boolean(deliverStandardsRaw) && Object.values(deliverStandardsRaw.tables).every(table =>
+    typeof table.source === 'string' && table.source.trim()
+    && table.entries.every(entry => typeof entry.source === 'string' && entry.source.trim())))
+checkTrue('D5.1: npm package files include lib/standards.json', (packageJson.files ?? []).includes('lib/standards.json'))
+checkTrue('D5.1: host reads the packaged standards file, validates its structure and fails closed to unknown when unusable',
+  source.includes("path.join(packageDir, 'lib', 'standards.json')") &&
+  source.includes('function validateDeliverStandards(raw)') &&
+  source.includes("const DELIVER_STANDARDS_SCHEMA = 'dsh-auto-cad-deliver-standards-1'") &&
+  source.includes("if (!loaded.ok)") &&
+  source.includes('标准表不可用（') &&
+  source.includes('无法判定此项，不采用近似通过'))
+checkTrue('D5.2: four real standard checks are appended to drawings; xlsx goes through bom.rows, not the old pending builder',
+  source.includes('...deliverStandardChecks(file, options)') &&
+  source.includes('...deliverGearChecks(file, options)') &&
+  source.includes("if (file?.kind === 'xlsx') return deliverBomChecks(file, options)") &&
+  source.includes("deliverDrawingCheckRow('standard.material', label") &&
+  source.includes("deliverDrawingCheckRow('standard.fit', label") &&
+  source.includes("deliverDrawingCheckRow('standard.ra', label") &&
+  source.includes("deliverDrawingCheckRow('standard.heat_treatment', label"))
+checkTrue('D5.2: standards checks are anchored — technical requirements paragraphs, qualified title-block fields, explicit Ra/配合/热处理 labels — and query lib lookup maps',
+  source.includes('function deliverTechnicalRequirementSections(drawing, nodesInput)') &&
+  source.includes('function deliverCadTextWithParagraphs(raw)') &&
+  source.includes('function deliverMaterialValueFromText(text)') &&
+  source.includes('function deliverIsTitleblockInsert(entity)') &&
+  source.includes('function deliverTitleblockTextLines(drawing, nodesInput)') &&
+  source.includes('DELIVER_TITLEBLOCK_HARD_LABEL_RE') &&
+  source.includes('deliverTitleblockTextLines(drawing, nodes)') &&
+  source.includes('standards.materialLookup.has(deliverMaterialKey(anchor.value))') &&
+  source.includes('standards.fitLookup.get(pair.hole)') &&
+  source.includes('standards.fitLookup.get(pair.shaft)') &&
+  source.includes('standards.roughnessLookup.get(Number(value))') &&
+  source.includes('standards.heatLookup.get(deliverHeatKey(stripped))'))
+checkTrue('D5.2: fit splits both halves and catches half/malformed diameter callouts; Ra requires an actual number in the 14-value table',
+  source.includes('function deliverParseFitPairs(rawText)') &&
+  source.includes('function deliverFitDiameterTokens(rawText)') &&
+  source.includes('斜杠两侧必须各有一个孔/轴公差带代号') &&
+  source.includes('if (!number || /^\\.\\d/.test(rest.slice(number[0].length)))') &&
+  source.includes('Ra 后没有有效数字') &&
+  source.includes('不把任意浮点数当优先数'))
+checkTrue('D5.2: heat treatment anchors include unlabelled stand-alone heat-treatment clauses and never silently drop an out-of-table wording',
+  source.includes('const DELIVER_HEAT_ROOT_RE = /退火|正火|淬火|回火|调质|渗碳|渗氮|氮化|共渗|时效|固溶|深冷|热处理|冷处理|去应力|稳定化/') &&
+  source.includes("anchors.push({ source: '技术要求', raw: clause.text, entry: null, mode: 'natural', valid: false") &&
+  source.includes('表外/无有效条目'))
+checkTrue('D5.2: standards and gear checks share the drawing-facts gate (readback=false/failed/incomplete never reaches pass/fail)',
+  source.includes('function deliverStandardChecks(file, options = {})') &&
+  source.includes('function deliverGearChecks(file, options = {})') &&
+  source.includes("const problem = deliverDrawingFactProblem(options.fact, options)") &&
+  source.includes('return unavailable(problem)'))
+const deliverReadRecordBody = source.slice(
+  source.indexOf('function deliverReadGearRecordContexts(taskPaths, files)'),
+  source.indexOf('function evaluateDeliverGear(drawing, filePath', source.indexOf('function deliverReadGearRecordContexts(taskPaths, files)')),
+)
+checkTrue('D5.3: per-drawing gear record adapter is strictly read-only and only reads tasks.<task>.drawings.<key>, never task-level process defaults',
+  source.includes('function deliverReadGearRecordContexts(taskPaths, files)') &&
+  source.includes('stateFilePath(taskPaths.root)') &&
+  source.includes('state.tasks[taskPaths.task]') &&
+  source.includes('task.drawings') &&
+  source.includes('deliverReadGearRecordContexts(taskPaths, fingerprinted.files)') &&
+  source.includes('gearRecord: drawing ? gearRecords.get(file.path) : undefined') &&
+  deliverReadRecordBody.length > 0 &&
+  !/writeFileSync|renameSync|rmSync|appendFileSync/.test(deliverReadRecordBody) &&
+  !/task\.process/.test(deliverReadRecordBody))
+checkTrue('D5.3: all six gear rows are wired inside evaluateDeliverGear with frozen severities via the D1 registry, not rewritten',
+  source.includes('function evaluateDeliverGear(drawing, filePath') &&
+  source.includes("['gear.process_match', evaluateProcessMatch()]") &&
+  source.includes("['gear.contour_closed', evaluateContourClosed()]") &&
+  source.includes("['gear.params', evaluateParams()]") &&
+  source.includes("['gear.process_default', evaluateProcessDefault()]") &&
+  source.includes("['gear.process_declared', evaluateProcessDeclared()]") &&
+  source.includes("['gear.process_unrecorded', evaluateProcessUnrecorded()]") &&
+  !/DELIVER_CHECK_SEVERITY\.set/.test(source))
+checkTrue('D5.3: true profile rule is > 8z vertices with all radii inside df–da; machining/assembly conflict is warn-only and missing/invalid evidence is unknown',
+  source.includes('df = m * (z - 2.5)') &&
+  source.includes('da = m * (z + 2)') &&
+  source.includes('if (points.length <= 8 * z) continue') &&
+  source.includes('if (radius < df / 2 - tolerance || radius > da / 2 + tolerance)') &&
+  source.includes('有 ${violation.vertices} 个顶点 > 8z=') &&
+  source.includes("process !== 'machining' && process !== 'assembly'") &&
+  source.includes('不是五个合法值之一'))
+checkTrue('D5.3: cutting/additive contour rule requires exactly one closed polyline with >=3 distinct vertices; unsupported/missing geometry stays unknown',
+  source.includes('if (polylines.length !== 1)') &&
+  source.includes('if (!deliverGearClosedFlag(poly))') &&
+  source.includes('points.length < 3 || distinct < 3') &&
+  source.includes("DELIVER_GEAR_FREEFORM_TYPES = new Set(['SPLINE'") &&
+  source.includes('没有多段线轮廓') &&
+  source.includes('单条闭合'))
+checkTrue('D5.3: exploded LINE/ARC gear contours are treated conservatively as unknown (never confirmed safe) when segment count exceeds 8z',
+  source.includes("entity?.type === 'LINE' || entity?.type === 'ARC'") &&
+  source.includes('segments > 8 * parameterAnalysis.paramSets[0].z') &&
+  source.includes('可能是炸开的真齿廓'))
+checkTrue('D5.4: missing parts[] on a gear drawing is the warn-level gear.process_unrecorded; record-dependent rows do not guess a process',
+  source.includes('if (activeParts.length === 0)') &&
+  source.includes('本项不据此推断，缺失记录由 gear.process_unrecorded 提示') &&
+  source.includes('按 D-08 不猜工艺，本项记 warn') &&
+  source.includes('另有 ${staleParts.length} 条历史记录句柄已不在图纸中'))
+checkTrue('D5.3: task-level process defaults and cad_finalize are not modified by D5; no new worker/LISP/tool surface',
+  source.includes('task-level process defaults never') &&
+  !source.slice(source.indexOf('function runFinalize('), source.indexOf('// ------------------------------------------------------- v0.48.0 D1 cad_deliver')).includes('gear.process') &&
+  packageJson.files.includes('lib/standards.json'))
+checkTrue('D5.3: bom.rows uses real XLSX sheet facts — zero data rows/no BOM fail, corrupt/partial/incomplete stay unknown',
+  source.includes('function deliverBomRowsResult(fact)') &&
+  source.includes('function deliverBomChecks(file, options = {})') &&
+  source.includes('没有识别到明细表表头') &&
+  source.includes('空明细表判 error') &&
+  source.includes('XLSX 读取失败：') &&
+  source.includes('工作簿还有 ${unreadable.length} 个工作表不可读') &&
+  source.includes('function deliverIncompleteXlsxNote(filePath, fact)') &&
+  source.includes('const note = deliverIncompleteXlsxNote(file.path, fact)'))
+
+// ------------------------------------------- v0.48.0 D6 aggregate/manifest/CLI
+// Behaviour is covered in test-host; these gates pin the single verdict path,
+// schema 2 compatibility, atomic writes and the three CLI exit codes.
+const deliverCliPath = path.join(root, 'scripts', 'cad-deliver.mjs')
+const deliverCliSource = existsSync(deliverCliPath) ? readFileSync(deliverCliPath, 'utf8') : ''
+checkTrue('D6.4: scripts/cad-deliver.mjs exists and is shipped in package files',
+  existsSync(deliverCliPath) && (packageJson.files ?? []).includes('scripts'))
+checkTrue('D6.4: CLI imports the same exported runCadDeliver orchestration and shared deliverExitCode (no second verdict)',
+  deliverCliSource.includes("import { runCadDeliver, deliverExitCode } from '../index.js'")
+  && deliverCliSource.includes('const runner = typeof options.runDeliver') && deliverCliSource.includes(': runCadDeliver')
+  && deliverCliSource.includes('return deliverExitCode(result.verdict)')
+  && !deliverCliSource.includes('function buildDeliverResult'))
+checkTrue('D6.4: CLI emits machine-readable JSON on stdout, diagnostics on stderr, and maps every failure to exit 2',
+  deliverCliSource.includes('stdout.write(`${JSON.stringify(')
+  && deliverCliSource.includes("stderr.write(`[cad-deliver]")
+  && deliverCliSource.includes('return 2')
+  && deliverCliSource.includes("process.exitCode = code")
+  && deliverCliSource.includes('deliverExitCode')
+  && deliverCliSource.includes('function deliveryCliEntryKey(value)')
+  && deliverCliSource.includes('realpathSync.native(absolute)')
+  && deliverCliSource.includes("deliveryCliEntryKey(process.argv[1]) === deliveryCliEntryKey(fileURLToPath(import.meta.url))"))
+checkTrue('D7.2: direct CLI flushes stdout/stderr and exits explicitly after real readback (persistent worker cannot keep it alive)',
+  deliverCliSource.includes('function exitCliAfterFlush(code)')
+  && deliverCliSource.includes('stream.write(\'\', done)')
+  && deliverCliSource.includes('process.exit(code)')
+  && deliverCliSource.includes('.then(code => { exitCliAfterFlush(code) })')
+  && deliverCliSource.includes('exitCliAfterFlush(2)'))
+checkTrue('D6.4: index.js exports runCadDeliver and deliverExitCode for the CLI; exit mapping is pass 0 / fail 1 / else 2',
+  source.includes('export { runDeliver as runCadDeliver, deliverExitCode }')
+  && source.includes("if (verdict === 'pass') return 0")
+  && source.includes("if (verdict === 'fail') return 1")
+  && source.includes('function deliverExitCode(value)'))
+checkTrue('D6.3: delivery.json schema constant is 2 and schema 1 remains an accepted legacy input',
+  source.includes('const DELIVERY_JSON_SCHEMA = 2')
+  && source.includes('const DELIVERY_JSON_LEGACY_SCHEMAS = new Set([1, 2])')
+  && source.includes('function readExistingDeliveryManifest(taskPaths)')
+  && source.includes('旧交付清单 checks 不是有效的清单级检查数组')
+  && source.includes('旧交付清单 verdict 与 checks/readback 不一致')
+  && source.includes('旧交付清单 readback.verdict 不是 pass/fail/unknown'))
+checkTrue('D6.3: top-level manifest verdict combines stricter manifest-level and readback verdicts (unknown > blocked/fail > pass)',
+  source.includes('function combineDeliveryVerdicts(manifestVerdict, readbackVerdict)')
+  && source.includes("if (manifestVerdict === 'unknown' || readbackVerdict === 'unknown') return 'unknown'")
+  && source.includes("if (manifestVerdict === 'blocked' || readbackVerdict === 'fail') return 'blocked'")
+  && source.includes('verdict: readback ? combineDeliveryVerdicts(manifestVerdict, readbackVerdict) : manifestVerdict')
+  && source.includes('if (readback) manifest.readback = readback'))
+checkTrue('D6.3: schema 2 keeps the v0.47 manifest fields and the optional real process; readback is appended by buildDeliveryManifest',
+  source.includes('generated: when.toISOString(),') && source.includes('...(process ? { process } : {}),')
+  && source.includes('not_checked: notChecked,') && source.includes('if (readback) manifest.readback = readback'))
+checkTrue('D6.3: cad_deliver manifest writer refreshes fingerprints, preserves prior manifest-level checks, and writes atomically',
+  source.includes('async function writeDeliverManifestRecord(taskPaths, result, options = {})')
+  && source.includes('await collectDeliveryManifestFiles(taskPaths)')
+  && source.includes('deliveryFingerprintCheck(fingerprint)')
+  && source.includes('readExistingDeliveryManifest(taskPaths)')
+  && source.includes('deliverEnsureExistingDirInsideTask(taskPaths, deliverableDir, \'交付目录\')')
+  && source.includes("checks.push(deliveryCheck('manifest.previous', 'unknown', detail))")
+  && source.includes('const readback = deliverReadbackPayload(result)')
+  && source.includes('...(result?.process !== undefined ? { process: result.process } : {}),')
+  && source.includes('writeDeliveryJsonAtomic(target, manifest, options.hooks ?? {})'))
+checkTrue('D6.3: package/export plain manifest writer still builds fresh schema 2 with no readback (old content verdict discarded)',
+  (() => {
+    const body = source.slice(
+      source.indexOf('async function writeDeliveryManifest(input = {})'),
+      source.indexOf('// ------------------------------------------- v0.48.0 D6 readback manifest'),
+    )
+    return body.includes('buildDeliveryManifest({') && !/readback/i.test(body)
+  })())
+checkTrue('D6.2: readback payload is a fixed whitelist that strips the transient report receipt and stray keys',
+  source.includes('function deliverReadbackPayload(result)')
+  && source.includes('const payload = {') && source.includes('ok: source.ok === true,')
+  && !source.slice(source.indexOf('function deliverReadbackPayload(result)'), source.indexOf('/** Pure manifest assembly:')).includes('report:'))
+checkTrue('D6.2: standalone out report is written atomically via the deliver payload; task manifest is only written when out is absent',
+  source.includes('function writeDeliverOutReport(taskPaths, out, result, options = {})')
+  && source.includes('const payload = deliverReadbackPayload(result)')
+  && source.includes('writeDeliveryJsonAtomic(target, payload, options.hooks ?? {})')
+  && source.includes('if (options.out) {')
+  && source.includes('} else if (!options.pathsExplicit) {')
+  && !source.includes('D6 接入；本次 D1 只校验路径'))
+checkTrue('D6.2: out target guard refuses symlinks/directories/outside paths before writes; failures return an explicit report receipt',
+  source.includes('function deliverResolveOutTarget(taskPaths, out)')
+  && source.includes('existing?.isSymbolicLink()') && source.includes('existing?.isDirectory()')
+  && source.includes('报告目录的真实路径越出当前任务目录')
+  && source.includes('function deliverFsPathKey(value)')
+  && source.includes('resolvedTargetReal = realpathSync(target)')
+  && source.includes('canonicalManifestReal = realpathSync(path.join(canonicalDeliver, DELIVERY_JSON_NAME))')
+  && source.includes('out 不能经路径别名指向任务清单 交付/delivery.json')
+  && source.includes("receipt = { kind: 'out', ok: false, path: options.out, error: deliverManifestErrorText(error) }")
+  && source.includes("receipt = { kind: 'manifest', ok: false, path: DELIVERY_JSON_RELATIVE, error: deliverManifestErrorText(error) }"))
+checkTrue('D6.2: process output comes only from the D5 per-drawing gear record contexts, never the task-level process default',
+  source.includes('function deliverRecordedProcesses(files, gearRecords, factsByPath = {})')
+  && source.includes('const context = gearRecords?.get?.(file.path)')
+  && source.includes("if (!context || context.status !== 'ok'")
+  && source.includes('if (!deliverPlainObject(factDrawing)) continue')
+  && source.includes('const entityIndex = deliverGearEntityIndex(factDrawing)')
+  && source.includes('if (!lookup.some(handle => entityIndex.has(handle))) continue')
+  && source.includes('if (invalid || activeParts.length === 0) continue')
+  && source.includes('const processRecords = deliverRecordedProcesses(files, gearRecords, factsResult.byPath)')
+  && source.includes('...(processRecords !== undefined ? { process: processRecords } : {}),')
+  && !/task\.process|tasks\?\.\[|state\.tasks/.test(source.slice(source.indexOf('function deliverRecordedProcesses(files, gearRecords, factsByPath = {})'), source.indexOf('// Test-only seam for simulating atomic write failures'))))
+checkTrue('D6.1: aggregation counts only explicit boolean ok rows; checked + unknown covers every check; unknown still outranks',
+  source.includes('const ok = row?.ok === true ? true : row?.ok === false ? false : null')
+  && source.includes("const verdict = unknown > 0 ? 'unknown' : (failures > 0 || missing.length > 0 ? 'fail' : 'pass')")
+  && source.includes('if (input.process && typeof input.process === \'object\' && !Array.isArray(input.process)'))
+checkTrue('D6: no new tool/route/worker-op surface — cad_deliver.execute still calls runDeliver directly',
+  source.includes('execute: async (args, exec) => runDeliver(args, exec),')
+  && __test.toolList().length === 39 && __test.panelRoutePaths().length === 16)
 // ------------------------------------------------------------- docs layout
 const readmeLines = readme.split('\n').length
 // 180 was the monolingual limit; the language switcher added a couple of lines.
@@ -941,6 +1443,43 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
     onCopy: () => {},
     ...overrides,
   })
+  // React error #300 regression (2026-12-14 live panel report): the section has
+  // early `return null` paths (missing preflight slice, or no task and no rows).
+  // Hooks called after those returns change the hook count between renders, so
+  // React throws when the panel payload transitions (e.g. the current task is
+  // cleared while the panel is open). Count the hook calls directly for both
+  // shown and hidden renders; the order/count must be identical.
+  {
+    const preflightHookKinds = []
+    const countingReact = {
+      createElement: fakeCreateElement,
+      Fragment: 'fragment',
+      Component: FakeComponent,
+      useState(initial) { return [typeof initial === 'function' ? initial() : initial, () => {}] },
+      useRef(initial) { preflightHookKinds.push('ref'); return { current: initial ?? null } },
+      useEffect() { preflightHookKinds.push('effect') },
+      useMemo: compute => compute(),
+      useCallback: fn => fn,
+    }
+    const countingModule = factory(() => countingReact)
+    const hookSequence = overrides => {
+      preflightHookKinds.length = 0
+      const rendered = countingModule.__test.PreflightSection({
+        preflight: samplePreflight,
+        result: samplePreflightResult,
+        running: false,
+        progress: null,
+        lockReason: '',
+        onRun: () => {},
+        onCopy: () => {},
+        ...overrides,
+      })
+      return `${rendered === null ? 'hidden' : 'shown'}:${preflightHookKinds.join('+')}`
+    }
+    check('the preflight section calls the same hooks in the same order whether shown or hidden (React #300)',
+      `${hookSequence({})}|${hookSequence({ preflight: null })}|${hookSequence({ preflight: { ...samplePreflight, task: '' }, result: null })}|${hookSequence({ result: null })}`,
+      'shown:ref+effect|hidden:ref+effect|hidden:ref+effect|shown:ref+effect')
+  }
   const preflightButtonOf = tree => collectByType(tree, node => node.type === 'button' && String(node.props?.className ?? '').includes('cadp-btn-accent'))[0]
   const preflightTree = renderPreflightSection({})
   check('the preflight section renders its title', treeText(preflightTree).includes('交付体检'), true)
@@ -2006,34 +2545,62 @@ checkTrue('guide documents the call statistics window', guideSource.includes('�
       const changelogSource = readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8')
       const verificationSource = readFileSync(path.join(root, 'docs/verification/v0451-safety-state.md'), 'utf8')
       // v0.47.0 C1: the four-state change is only done when the docs carry it.
-      checkTrue('C1 四态: guide documents the unknown state, priority and rollback',
+      // v0.48.0 D8.2: the one-version rollback is due and removed; guide/limits
+      // must no longer describe either old switch as available.
+      checkTrue('C1 四态: guide documents the unknown state and priority without the closed rollback',
         guideSource.includes('没查完，不能作为交付依据')
         && guideSource.includes('`unknown` > `fail` > `warn` > `ready`')
-        && guideSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy')
-        && guideSource.includes('会记 `unknown`'))
+        && guideSource.includes('会记 `unknown`')
+        && !guideSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN'))
       checkTrue('C1 四态: guide carries the nine-row unknown mapping table',
         guideSource.includes('| 体检项 | 会记 `unknown`（没查成）的情况 |') && guideSource.includes('| 6 外部参照 |'))
-      checkTrue('C1 四态: limits documents the unknown priority and rollback',
+      checkTrue('C1 四态: limits documents the unknown priority without the closed rollback',
         limitsSource.includes('v0.47.0 C1 起增加 `unknown`')
         && limitsSource.includes('判定优先级 `unknown` > `fail` > `warn` > `ready`')
-        && limitsSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy'))
+        && !limitsSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN'))
       checkTrue('C1 四态: README advertises the fourth state',
         readme.includes('可以交付 / 有建议 / 没查完 / 还不能交付'))
       checkTrue('C1 四态: English README advertises the fourth state', readmeEn.includes('not finished'))
-      checkTrue('C3 清单: guide documents the schema, fingerprint boundary, ZIP inclusion and rollback',
+      checkTrue('C3 清单: guide documents the schema, fingerprint boundary and ZIP inclusion without the closed rollback',
         guideSource.includes('### 交付清单 `delivery.json` 与文件指纹')
         && guideSource.includes('`unknown` > `blocked` > `pass`')
         && guideSource.includes('`process` 字段为可选')
-        && guideSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0')
+        && !guideSource.includes('DSH_AUTO_CAD_DELIVERY_JSON')
         && guideSource.includes('ZIP 顶层包含这份 `delivery.json`'))
-      checkTrue('C3 清单: limits documents the manifest boundaries and rollback',
+      checkTrue('C3 清单: limits documents the manifest boundaries without the closed rollback',
         limitsSource.includes('## v0.47.0 C3 `delivery.json` 与文件指纹（行为变化）')
         && limitsSource.includes('不证明图纸/PDF 内容正确')
-        && limitsSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0')
+        && !limitsSource.includes('DSH_AUTO_CAD_DELIVERY_JSON')
         && limitsSource.includes('`process` 在 v0.47.0 缺失'))
       checkTrue('C3 清单: CHANGELOG carries the C3 section',
-        changelogSource.includes('### C3 `delivery.json` + 文件指纹')
-        && changelogSource.includes('DSH_AUTO_CAD_DELIVERY_JSON=0'))
+        changelogSource.includes('### C3 `delivery.json` + 文件指纹'))
+      // v0.48.0 D8.2: guide/limits must drop both old switches completely, and the
+      // v0.48.0 CHANGELOG section must carry the breaking removal note naming both
+      // variables. Older CHANGELOG sections remain historical records.
+      checkTrue('D8.2 到期回退: guide and limits no longer mention either removed switch',
+        !guideSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN')
+        && !guideSource.includes('DSH_AUTO_CAD_DELIVERY_JSON')
+        && !limitsSource.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN')
+        && !limitsSource.includes('DSH_AUTO_CAD_DELIVERY_JSON'))
+      const v048ChangelogMatch = /^## v0\.48\.0[^\n]*/m.exec(changelogSource)
+      const v048ChangelogRest = v048ChangelogMatch
+        ? changelogSource.slice(v048ChangelogMatch.index + v048ChangelogMatch[0].length)
+        : ''
+      const v048ChangelogEnd = v048ChangelogRest.search(/^## /m)
+      const v048Changelog = v048ChangelogMatch
+        ? (v048ChangelogEnd >= 0 ? v048ChangelogRest.slice(0, v048ChangelogEnd) : v048ChangelogRest)
+        : ''
+      checkTrue('D8.2 到期回退: CHANGELOG v0.48.0 carries the breaking removal note for both switches',
+        v048Changelog.length > 0
+        && /breaking/i.test(v048Changelog)
+        && /移除|删除/.test(v048Changelog)
+        && v048Changelog.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN')
+        && v048Changelog.includes('DSH_AUTO_CAD_DELIVERY_JSON'))
+      checkTrue('D8.2 到期回退: index.js no longer implements or exports either removed switch',
+        !source.includes('DSH_AUTO_CAD_PREFLIGHT_UNKNOWN')
+        && !source.includes('DSH_AUTO_CAD_DELIVERY_JSON')
+        && !source.includes('preflightUnknownLegacy')
+        && !source.includes('deliveryJsonEnabled'))
       checkTrue('B5: guide documents the boundary + empty states',
         guideSource.includes('面板错误边界与空状态（v0.45.1 B5）')
         && guideSource.includes('还没有开始画图')
@@ -2202,6 +2769,8 @@ check('the worker dispatch table has unique ops', new Set(workerOpNames).size, w
 const missingHandlers = workerOpHandlers.filter(handler => !workerText.includes(`function ${handler}`))
 check('every dispatched worker op has a handler function', missingHandlers.join(','), '')
 check('every architecture worker op count matches the dispatch table', opClaims.length >= 2 && opClaims.every(value => value === workerOpNames.length), true)
+check('D2: cad_deliver adds exactly one internal readback worker op', workerOpNames.length, 42)
+check('D2: the new worker op is the read-only deliver_readback', workerOpNames.includes('deliver_readback'), true)
 // Every source file the page names must still exist: a renamed or removed file
 // in the map is exactly the "appendix drifted" failure this gate targets.
 // The page writes file names in several ways (`<code>`, `<span>`, `<b>` or plain
@@ -3198,7 +3767,7 @@ function scanLispSource(text) {
   // No new tool/parameter/op for B6: the check is a rule change only. The count
   // is 38 since v0.47.0 C2 registered cad_finalize; this gate only pins the
   // number so a later B6-style change cannot sneak another tool in.
-  check('B6: tool count is unchanged', tools.length, 38)
+check('B6: tool count is unchanged', tools.length, 39)
   check('B6: cad_inspect still advertises overlapChecks', /overlapChecks: \{\s*type: 'boolean'/.test(source), true)
 }
 

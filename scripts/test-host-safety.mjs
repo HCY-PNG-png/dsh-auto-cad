@@ -1287,7 +1287,7 @@ try {
   const c3PkgManifest = JSON.parse(c3PkgManifestRaw)
   const c3Digest = value => createHash('sha256').update(value).digest('hex')
   check('C3: the zip embeds the exact on-disk manifest bytes', packageZip.get('delivery.json').toString('utf8'), c3PkgManifestRaw)
-  check('C3: package manifest schema/verdict', `${c3PkgManifest.schema}|${c3PkgManifest.verdict}`, '1|pass')
+  check('C3/D6: package manifest schema/verdict (rewrite drops stale readback)', `${c3PkgManifest.schema}|${c3PkgManifest.verdict}|${Object.hasOwn(c3PkgManifest, 'readback')}`, '2|pass|false')
   check('C3: package manifest excludes itself and its target zip from files[]',
     c3PkgManifest.files.some(file => file.path === '交付/delivery.json' || file.path === '交付/p2-zip-package.zip'), false)
   const c3PackageDwgEntry = c3PkgManifest.files.find(file => file.path === '交付/p2-zip-package/DWG-2013/zip-a-2013.dwg')
@@ -1296,8 +1296,7 @@ try {
   checkTrue('C3: cad_package reports the manifest receipt', zipped.deliveryManifest?.ok === true && zipped.deliveryManifest?.path === '交付/delivery.json')
 
   // C3: cad_file export_pdf writes the same task manifest, while exports to
-  // 中间/ or an absolute path outside the current task do not touch it. The
-  // rollback switch skips the write instead of failing the export.
+  // 中间/ or an absolute path outside the current task do not touch it.
   const c3TaskNow = await internals.currentTask(tempDir, {})
   const c3TaskDeliver = c3TaskNow.deliverableDir
   const c3TaskRoot = c3TaskNow.taskDir
@@ -1305,8 +1304,8 @@ try {
   const c3Export = await runTool('cad_file', { action: 'export_pdf', path: 'c3-export.pdf' })
   const c3ExportRaw = readFileSync(c3ManifestPath, 'utf8')
   const c3ExportManifest = JSON.parse(c3ExportRaw)
-  check('C3: export_pdf writes and reports the manifest',
-    `${c3Export.deliveryManifest?.ok}|${c3Export.deliveryManifest?.verdict}|${c3ExportManifest.schema}`, 'true|pass|1')
+  check('C3/D6: export_pdf writes and reports the schema 2 manifest without readback',
+    `${c3Export.deliveryManifest?.ok}|${c3Export.deliveryManifest?.verdict}|${c3ExportManifest.schema}|${Object.hasOwn(c3ExportManifest, 'readback')}`, 'true|pass|2|false')
   const c3ExportedFile = c3ExportManifest.files.find(file => file.path === '交付/c3-export.pdf')
   check('C3: export manifest fingerprints the real exported PDF',
     `${c3ExportedFile?.bytes}|${c3ExportedFile?.sha256}`, `${readFileSync(path.join(c3TaskRoot, '交付', 'c3-export.pdf')).length}|${c3Digest(readFileSync(path.join(c3TaskRoot, '交付', 'c3-export.pdf')))}`)
@@ -1321,16 +1320,60 @@ try {
   const c3OutsideExport = await runTool('cad_file', { action: 'export_pdf', path: c3OutsidePdf })
   check('C3: an absolute export outside 交付 leaves delivery.json untouched', readFileSync(c3ManifestPath, 'utf8'), c3ManifestBeforeStray)
   check('C3: an export outside 交付 gets no manifest receipt', Object.hasOwn(c3OutsideExport, 'deliveryManifest'), false)
+  // v0.48.0 D8.2: the env=0 rollback is due and removed. With the old value set,
+  // export_pdf must still rewrite delivery.json and report a normal receipt.
+  const c3ExpiredEnvBefore = process.env.DSH_AUTO_CAD_DELIVERY_JSON
   process.env.DSH_AUTO_CAD_DELIVERY_JSON = '0'
-  let c3RollbackExport = null
+  let c3ExpiredExport = null
+  let c3ExpiredExportRaw = ''
   try {
-    c3RollbackExport = await runTool('cad_file', { action: 'export_pdf', path: 'c3-rollback.pdf' })
+    c3ExpiredExport = await runTool('cad_file', { action: 'export_pdf', path: 'c3-rollback.pdf' })
+    c3ExpiredExportRaw = readFileSync(c3ManifestPath, 'utf8')
   } finally {
-    delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+    if (c3ExpiredEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+    else process.env.DSH_AUTO_CAD_DELIVERY_JSON = c3ExpiredEnvBefore
   }
-  check('C3: DSH_AUTO_CAD_DELIVERY_JSON=0 skips the write and still exports',
-    `${c3RollbackExport?.deliveryManifest?.skipped}|${readFileSync(c3ManifestPath, 'utf8') === c3ManifestBeforeStray}`, 'true|true')
-  checkTrue('C3: the rollback export file exists', existsSync(path.join(c3TaskRoot, '交付', 'c3-rollback.pdf')))
+  const c3ExpiredExportManifest = JSON.parse(c3ExpiredExportRaw)
+  check('C3 到期: env=0 no longer disables the export manifest',
+    `${c3ExpiredExport?.deliveryManifest?.ok}|${c3ExpiredExport?.deliveryManifest?.verdict}|${c3ExpiredExport?.deliveryManifest?.skipped}`,
+    'true|pass|undefined')
+  check('C3 到期: env=0 export rewrites delivery.json with the new PDF fingerprint',
+    c3ExpiredExportRaw !== c3ManifestBeforeStray
+      && c3ExpiredExportManifest.files.some(file => file.path === '交付/c3-rollback.pdf'
+        && file.sha256 === c3Digest(readFileSync(path.join(c3TaskRoot, '交付', 'c3-rollback.pdf')))), true)
+  check('C3 到期: env=0 export receipt sha256 matches the rewritten manifest',
+    c3ExpiredExport?.deliveryManifest?.sha256, c3Digest(Buffer.from(c3ExpiredExportRaw, 'utf8')))
+  checkTrue('C3 到期: the env=0 export file exists', existsSync(path.join(c3TaskRoot, '交付', 'c3-rollback.pdf')))
+  // cad_package must also keep writing and embedding the manifest under the old env=0.
+  process.env.DSH_AUTO_CAD_DELIVERY_JSON = '0'
+  let c3ExpiredPackage = null
+  let c3ExpiredPackageRaw = ''
+  let c3ExpiredPackageZip = null
+  try {
+    c3ExpiredPackage = await runTool('cad_package', {
+      name: 'c3-env0-package',
+      paths: [zipDwgA, zipDwgB],
+      pdf: false,
+      dxf: false,
+      fontsCheck: false,
+    })
+    c3ExpiredPackageRaw = readFileSync(c3ManifestPath, 'utf8')
+    c3ExpiredPackageZip = readLocalZip(readFileSync(c3ExpiredPackage.zip.path))
+  } finally {
+    if (c3ExpiredEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
+    else process.env.DSH_AUTO_CAD_DELIVERY_JSON = c3ExpiredEnvBefore
+  }
+  const c3ExpiredPackageManifest = JSON.parse(c3ExpiredPackageRaw)
+  check('C3 到期: env=0 no longer disables the cad_package manifest',
+    `${c3ExpiredPackage?.deliveryManifest?.ok}|${c3ExpiredPackage?.deliveryManifest?.verdict}|${c3ExpiredPackage?.deliveryManifest?.skipped}|${c3ExpiredPackage?.deliveryManifest?.path}`,
+    'true|pass|undefined|交付/delivery.json')
+  check('C3 到期: env=0 package embeds the exact rewritten manifest bytes',
+    `${c3ExpiredPackageZip?.has('delivery.json')}|${c3ExpiredPackageZip?.get('delivery.json')?.toString('utf8') === c3ExpiredPackageRaw}`,
+    'true|true')
+  check('C3 到期: env=0 package manifest lists the packaged DWG',
+    c3ExpiredPackageManifest.files.some(file => file.path === '交付/c3-env0-package/DWG-2013/zip-a-2013.dwg'), true)
+  check('C3 到期: env=0 package receipt sha256 matches the manifest',
+    c3ExpiredPackage?.deliveryManifest?.sha256, c3Digest(Buffer.from(c3ExpiredPackageRaw, 'utf8')))
   // Re-running a package with the same name overwrites its old zip; the new
   // manifest must exclude that zip (its hash would become stale immediately)
   // and the rewritten zip must carry the newest manifest.

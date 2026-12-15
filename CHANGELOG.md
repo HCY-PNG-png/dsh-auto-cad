@@ -2,6 +2,41 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.48.0 交付回读（未发布，待发版）
+
+> 状态（2026-12-15）：D0–D8 的代码、文档、到期回退清理、复验与独立复审已完成；**尚未发版**，`package.json` 仍为已发布版本 **0.47.0**，未创建 tag、未上传 Release、未发布 npm。发版步骤与结果待实际发版后回填。
+
+**breaking**：本版**移除两项 v0.47.0 的一版回退**，体检始终保持四态，打包/出图始终尝试写交付清单。新增第 39 个工具 **`cad_deliver`** 交付回读和 `delivery.json` **schema 2** 兼容扩展；工具 39 / 面板路由 16 / worker op 42 / 工具面 **33,397 ≤ 33,500**（余 103）。
+
+### 到期回退清理（breaking）
+
+- **移除 `DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy`**：删除 `preflightUnknownLegacy()` 折回实现与 `preflightItem`/`preflightVerdict` 中的分支；设置该变量为 `legacy`（或任意值）不再把 `unknown` 折成 `warn`，清单行/清单 verdict 始终四态、`unknown > fail > warn > ready`。运行级拒绝（`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC` 等）仍显式带 `verdict:"unknown"`。
+- **移除 `DSH_AUTO_CAD_DELIVERY_JSON=0`**：删除 `deliveryJsonEnabled()`、打包/单文件出图的环境变量禁用分支与 `deliveryManifest.skipped` 旧形状；`cad_package` 与 `cad_file {action:"export_pdf"}`（输出在当前任务 `交付/`）始终尝试原子写 `交付/delivery.json`，ZIP 仍夹带同一份清单。设置该变量为 `0` 不再关闭清单；写盘失败仍只给 warning/`deliveryManifest.ok:false`，不把已成功的出图/打包判失败。
+- **迁移**：升级前删除/取消上述旧环境变量；依赖旧三态或「ZIP 不含清单」的调用方改用 `verdict`/`ok`、`deliveryManifest` 与 `交付/delivery.json`（schema 2）并处理 `unknown`。本版**没有替代关闭开关**；暂不能迁移时留在 v0.47.0，勿升级后期望旧开关回退。历史 v0.47.0 小节保留旧开关的当时行为，仅作版本记录。
+
+### 新增第 39 个工具 `cad_deliver`（D1–D5）
+
+- **参数**：`paths`（相对当前任务的文件/目录，省略=`交付/`；≤200 项，扫描 ≤200 条目/深度 4；拒绝绝对/`..`/重复/越界/符号链接）、`require`（`drawing`/`pdf`/`xlsx`；缺项进 `missing`）、`profile`（只收 `delivery`）、`out`（任务内 `.json` 独立报告）、`readback`（默认 `true`；`false` 只跳过 CAD 读图，PDF/XLSX 静态照查）。所有参数先校验，非法抛 `[INVALID_ARGUMENT]`、不做文件/worker 操作。
+- **返回**：`{ok,verdict,counts,files,missing,not_checked,checks,pairs,process?,report?}`；`ok:true` 仅当 `verdict:"pass"`；`checks[].ok` 为 `true/false/null`，`severity` 为固定 `error/warn`；优先级 `unknown > fail > pass`，warn 不阻断。`counts={files,checked,failures,warnings,unknown}`，`checked+unknown` 等于全局+逐文件检查总数；`input.files` 无受支持文件 `false`，不可读/截断/显式缺失 `null`。
+- **24 项检查**：`drawing.dimensions/units/sheets/scale/titleblock/fonts/lineweights/dim_values`（8）；`pdf.sheet/pdf.text`（2）；`pair.sheet_match/pair.title_match`（2）；`gear.process_match/contour_closed/params/process_default/process_declared/process_unrecorded`（6）；`standard.material/fit/ra/heat_treatment`（4）；`bom.rows` 与入口 `input.files`（2）。共 **15 error / 9 warn**，每项均有通过、已知不合格与未查成证据。
+- **图纸/PDF 真实规则**：D3 在完整安全 facts 上覆盖 Model+全部纸布局，并逐块读取 Blocks 表中每个非布局块定义各自的直接图元（含匿名/未引用块；不沿 INSERT 递归块中块）；`dim_values` 0.2% 含等号、解析有效样式 DIMLFAC/DIMRND，纸空间/块内标注可定位到句柄。D4 的 `pdf.sheet` 逐页 ISO 216 A/B（22 图幅）±2 mm；`pdf.text` 逐页查真实文字算子，Form XObject/不支持过滤器/坏流归 `unknown`；`pair.*` 只对同目录同 stem 优先/双向唯一标题书签匹配，多候选不猜。
+- **半交付与齿轮只读**：新增 `lib/standards.json`（材料 30 / 配合 40 / Ra 14 / 热处理 15，逐条来源并随包发布），四项 `standard.*` 只从合格标题栏与技术要求锚点取值，整项未指定不凭空要求、出现即严格查表、表不可用 `unknown`；`bom.rows` 用真实 XLSX 工作簿事实（0 行/无表 `false`，损坏/不完整 `unknown`）。六项 `gear.*` 只读 `drawings.<图>.parts[]/process` 快照，不读任务默认、不猜工艺；本版只做读取侧，不生成齿形、不改 `cad_finalize`，写侧合同与真实齿轮生成后复验归 v0.49.0；`process?` 仅在完整回读且有当前活动真实记录时输出。
+- **安全回读**：DWG/DXF 复制到 `%TEMP%/dsh-cad-deliver-*` 随机副本，worker 只接受 stage 内路径、只读打开、仅关闭自有副本且不保存，并恢复先前活动图；源文件回读前后 bytes/SHA-256/mtime 复核，指纹变化作废事实。未连接/忙/损坏/超时/取消/清理不净 → 相关检查 `ok:null`、顶层 `unknown`；D7 真实 5 s 看门狗超时无副本/dump/锁残留，同一 AutoCAD 随即恢复 pass。
+
+### 聚合、`delivery.json` schema 2 与 CLI（D6）
+
+- **聚合**：`buildDeliverResult` 只把显式布尔 `ok` 计入 `checked`，畸形/缺失按 unknown；`missing` 去重并单独强制 fail（有 unknown 时仍 unknown）；`warn:false` 只进 warnings；`ok===（verdict==="pass"）`；`deliverExitCode` 只由 verdict 映射。
+- **`delivery.json` schema 2**：保留 v0.47 清单字段并新增 `readback`；仅 `cad_deliver` 默认全量（无显式 `paths`）且省略 `out` 才原子更新任务清单，显式 `paths` 或带 `out` 的形态不误写；顶层 verdict 取清单级与 readback 的更严者（任一方 unknown→unknown；清单 blocked 或 readback fail→blocked；否则 pass）。旧 schema 1 可读升级；损坏/无效旧清单不沿用旧结论，写清单级 `manifest.previous:unknown`（顶层 unknown）。`cad_package`/`export_pdf` 重建无 `readback` 的 schema 2 清单（旧内容结论失效），需重跑 `cad_deliver`；ZIP 内嵌同一份清单、面板 manifest 不计数口径保持。
+- **`out` / `report`**：`out` 只写独立核心 JSON，不写 `report` 自指；同目录临时文件+rename 原子替换，拒绝越界/符号链接/目录/junction/大小写别名指向根清单。`report` 是工具结果/CLI stdout 的写盘回执（成功带 path/bytes/sha256，清单另带 schema/verdict/readbackVerdict/generated；失败 `{kind,ok:false,path,error}`），不改变内容 verdict；写盘失败旧文件保留、stderr 诊断，调用方要同时看 `report.ok`；CLI 退出码仍严格按内容 verdict。
+- **CLI `scripts/cad-deliver.mjs`**：支持 `--workspace/--paths/--require/--profile/--out/--readback [true|false]|--no-readback/--args <JSON>|位置 JSON/--help`；与工具共享 `runCadDeliver`/`deliverExitCode`，stdout 单一机器 JSON、诊断走 stderr，退出码 **0 pass / 1 fail / 2 unknown 或参数/运行错误**；入口用真实路径判断，junction/subst 别名不再静默空输出。D7 真机默认真回读修复了持久 worker 导致 CLI 不退出（先 flush 再显式 exit）。
+
+### 测试、验收、文档与复审（D7–D8）
+
+- **D7 最终真机矩阵**：AutoCAD 2026 最终整轮 **666 ok / 0 FAIL**（`retries=0`），G1–G5 全 `pass`、B1–B8 全 `fail` 且命中 id 正确；B3 空图仅 DWG 主验收 fail，同 stem PDF 边界探针如实 unknown（唯一 `pair.sheet_match`）；关闭 AutoCAD 后工具/真实 CLI 均 unknown（20 个 CAD 依赖行 null、PDF 静态两行 true），无 AutoCAD 21/0；真实 CLI 默认开启真回读 exit 0/1/2 通过；用户批准的 12 条替代 O 用例 12/12、68/68 子断言、覆盖 24/24 id（**非原对手素材**）。安全回归覆盖未保存脏图、损坏 DWG、外会话占用锁、真实 5 s 看门狗超时、源指纹与临时项清理。
+- **D7 两处真机缺陷已修**：worker 超时 dump 从 `%TEMP%` 根移入 staged copy 目录随 stage 清理；真实回读 CLI 改为 stdout/stderr flush 后显式退出。`test-catalog` 加静态防回归门禁。D7 仍保留非阻断观察：既有 `cad_file export_pdf/export_dxf` 在快速连续夹具生成中偶发瞬态/错页，D7 夹具独立校验并重试规避，最终成功轮零重试，归后续专项。
+- **D5.5 边界**：13 条合成合同夹具 13/13，但脚本在 `中间/`、未纳入 `npm run test:offline`（非阻断）；G5/B8 为真实图实体+合同写入的齿轮记录，不是 v0.49.0 真实齿轮生成。
+- **D8 文档/回退/复验**：guide 新增 `cad_deliver` 参数表、返回 schema、24 项检查、半交付锚定、齿轮只读记录与 CLI 退出码；limits 写入回读/标准/配对/unknown 边界与 D3/D4/D5/D6/D7 已接受 Low；README/README.en、architecture、locale、CONTRIBUTING 计数与 `cad_deliver` 说明同步；新增 `docs/verification/v0480-delivery-readback.md` 汇总基线→复验、夹具矩阵与发布状态。两项到期开关的实现/旧行为测试/指南与限制说明已删除，改为反向断言与 breaking 迁移说明。D8 复验与独立复审结果见验收记录。
+
 ## v0.47.0 判决定稿（C1 四态 + C2 闸门 + C3 清单 + C4 负能力矩阵）
 
 v0.47.0 的主题是「判不了 ≠ 通过」。**C1 把交付体检从三态扩展为四态**：新增 `unknown`（检查没跑成/没查完）；只要有一项没查完，结论就是「没查完，不能作为交付依据」，不再被算作 `warn`/「可以交付」。**这是默认行为变化（breaking）**，提供一版回退开关。C2 已补 `cad_finalize` 硬闸门，C3 已补 `交付/delivery.json` 与流式文件指纹；C4 已补 40 条负能力断言、同源 `/panel` 浏览器灰条证据与真机 6 场景复验；发版（C5）随后补。

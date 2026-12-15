@@ -12,9 +12,11 @@ import { closeSync, existsSync, ftruncateSync, mkdirSync, mkdtempSync, openSync,
 import { EventEmitter } from 'node:events'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { inflateRawSync } from 'node:zlib'
 import { createTextPdfPage } from '../pdf-tools.js'
 import { __test } from '../index.js'
+import { parseCadDeliverCliArgs, cadDeliverCliMain } from './cad-deliver.mjs'
 
 let failures = 0
 function check(label, actual, expected) {
@@ -2750,8 +2752,8 @@ try {
   const toolSchemas = __test.toolSchemas()
   const schemaNames = Object.keys(toolSchemas)
   // v0.47.0 C2 adds the 38th tool (cad_finalize).
-  check('A1: every tool exposes a schema', schemaNames.length, 38)
-  check('A1: root additionalProperties:false on all 38 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 38)
+check('A1: every tool exposes a schema', schemaNames.length, 39)
+check('A1: root additionalProperties:false on all 39 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 39)
   check('A1: cad_status keeps an empty properties map', JSON.stringify(toolSchemas.cad_status.properties), '{}')
   check('A1: schema properties stay under a root object', schemaNames.every(name => toolSchemas[name].type === 'object' && toolSchemas[name].properties), true)
   // required: semantic must-haves are declared, not just enforced in execute.
@@ -4864,16 +4866,27 @@ try {
     check('C1 四态: an unanswered check outranks a suggestion', __test.preflightVerdict([{ status: 'unknown' }, { status: 'warn' }]).verdict, 'unknown')
     check('C1 四态: the counts carry unknown', JSON.stringify(__test.preflightVerdict([{ status: 'ok' }, { status: 'warn' }, { status: 'fail' }, { status: 'unknown' }])), JSON.stringify({ total: 4, ok: 1, warn: 1, fail: 1, unknown: 1, verdict: 'unknown' }))
     check('C1 四态: an illegal row counts as unknown', JSON.stringify(__test.preflightVerdict([{ status: 'weird' }])), JSON.stringify({ total: 1, ok: 0, warn: 0, fail: 0, unknown: 1, verdict: 'unknown' }))
-    // One-version rollback switch: unknown folds back to warn, verdict back to three states.
+    // v0.48.0 D8.2: the one-version rollback is due and removed. Setting the old
+    // env var must no longer fold unknown to warn anywhere (row, verdict, skipped
+    // row), and the helper itself is gone from the test seam.
+    const pfLegacyEnvBefore = process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN
     process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN = 'legacy'
     try {
-      check('C1 回退: legacy folds an unknown row to warn', __test.preflightItem('x', 'y', 'unknown', '').status, 'warn')
-      check('C1 回退: legacy keeps the three-state verdict', __test.preflightVerdict([{ status: 'unknown' }, { status: 'fail' }]).verdict, 'blocked')
-      check('C1 回退: legacy folds a skipped row to warn', __test.preflightSkippedItem('fonts', '字体').status, 'warn')
+      check('C1 到期: legacy env no longer folds an unknown row to warn', __test.preflightItem('x', 'y', 'unknown', '').status, 'unknown')
+      const pfLegacyVerdict = __test.preflightVerdict([{ status: 'unknown' }, { status: 'fail' }])
+      check('C1 到期: legacy env keeps the four-state verdict and counts',
+        `${pfLegacyVerdict.verdict}|${pfLegacyVerdict.unknown}|${pfLegacyVerdict.warn}|${pfLegacyVerdict.fail}`,
+        'unknown|1|0|1')
+      check('C1 到期: legacy env no longer folds a skipped row to warn', __test.preflightSkippedItem('fonts', '字体').status, 'unknown')
+      check('C1 到期: legacy env keeps the skipped row detail', __test.preflightSkippedItem('fonts', '字体').detail.includes('已跳过'), true)
+      check('C1 到期: legacy env keeps an actual warn row as warn', __test.preflightItem('x', 'y', 'warn', '').status, 'warn')
+      check('C1 到期: legacy env still normalizes an illegal status to unknown', __test.preflightItem('x', 'y', 'weird', '').status, 'unknown')
     } finally {
-      delete process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN
+      if (pfLegacyEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN
+      else process.env.DSH_AUTO_CAD_PREFLIGHT_UNKNOWN = pfLegacyEnvBefore
     }
-    check('C1 回退: removing the switch restores the four states', __test.preflightItem('x', 'y', 'unknown', '').status, 'unknown')
+    check('C1 到期: the closed preflight rollback helper is no longer exported', Object.hasOwn(__test, 'preflightUnknownLegacy'), false)
+    check('C1 四态: removing the env restores the four states', __test.preflightItem('x', 'y', 'unknown', '').status, 'unknown')
     check('B2 交付体检: the rules version is advertised', __test.panelPreflightRulesVersion(), 1)
     check('B2 交付体检: nine checks are advertised', __test.panelPreflightSteps().length, 9)
     check('B2 交付体检: the run has an overall budget', __test.panelPreflightBudgetMs(), 180000)
@@ -6044,7 +6057,7 @@ try {
     checkTrue('A3: the cad_pdf description names render and info facts',
       pdfTool.description.includes('render') && pdfTool.description.includes('info'))
     // C2 (v0.47.0) raised the catalog to 38 tools (cad_finalize); A3 adds none.
-    check('A3: the tool count is unchanged', __test.selectedTools().length, 38)
+check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
 
     const renderExec = { workspaceDir: a3Dir }
     __test.ensureTask(a3Dir, 'A3任务')
@@ -6674,7 +6687,6 @@ try {
 // scripts/test-host-safety.mjs.
 {
   const c3Ws = mkdtempSync(path.join(os.tmpdir(), 'dsh-delivery-json-host-'))
-  const c3OldEnv = process.env.DSH_AUTO_CAD_DELIVERY_JSON
   try {
     const c3Task = __test.ensureTask(c3Ws, 'C3任务')
     const c3Pdf = path.join(c3Task.deliverableDir, '图纸.pdf')
@@ -6750,7 +6762,9 @@ try {
       notChecked: c3Fp.notChecked,
       generated: c3Generated,
     })
-    check('C3: schema is 1', c3Built.schema, 1)
+    // v0.48.0 D6: the v0.47 manifest-level fields are kept and schema becomes 2
+    // when readback is added; the plain writer (package/export) omits readback.
+    check('C3/D6: schema is 2', c3Built.schema, 2)
     check('C3: generated is an ISO timestamp', c3Built.generated, '2026-12-14T01:02:03.000Z')
     check('C3: pass when every check answered', c3Built.verdict, 'pass')
     check('C3: top-level keys follow the frozen schema', Object.keys(c3Built).join(','), 'schema,generated,verdict,files,checks,not_checked')
@@ -6776,7 +6790,7 @@ try {
     checkTrue('C3: delivery.json exists on disk', existsSync(c3Manifest))
     const c3Raw = readFileSync(c3Manifest, 'utf8')
     const c3Parsed = JSON.parse(c3Raw)
-    check('C3: written manifest parses with schema 1', c3Parsed.schema, 1)
+    check('C3/D6: written manifest parses with schema 2', c3Parsed.schema, 2)
     check('C3: written manifest verdict is pass', c3Parsed.verdict, 'pass')
     check('C3: written manifest has no fabricated process field', Object.hasOwn(c3Parsed, 'process'), false)
     check('C3: files[] excludes the manifest and excluded zip',
@@ -6801,7 +6815,7 @@ try {
     })
     const c3SecondParsed = JSON.parse(readFileSync(c3Manifest, 'utf8'))
     check('C3: re-running overwrites (not appends) the manifest',
-      `${(readFileSync(c3Manifest, 'utf8').match(/"schema": 1/g) ?? []).length}|${c3SecondParsed.generated}`,
+      `${(readFileSync(c3Manifest, 'utf8').match(/"schema": 2/g) ?? []).length}|${c3SecondParsed.generated}`,
       '1|2026-12-14T01:02:04.000Z')
     check('C3: second run has the new file and still excludes delivery.json', `${c3SecondParsed.files.length}|${c3SecondParsed.files.some(file => file.path === '交付/补充.txt')}`, '5|true')
 
@@ -6906,16 +6920,13 @@ try {
     })
     check('C3: a legacy task without a manifest behaves as before', `${c3OldPayload.manifestCount}|${c3OldPayload.deliverableCount}|${c3OldPayload.count}`, '0|1|1')
 
-    // ----- one-version rollback switch
-    delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
-    check('C3: manifest writing is enabled by default', __test.deliveryJsonEnabled(), true)
-    process.env.DSH_AUTO_CAD_DELIVERY_JSON = '0'
-    check('C3: DSH_AUTO_CAD_DELIVERY_JSON=0 disables writes', __test.deliveryJsonEnabled(), false)
-    process.env.DSH_AUTO_CAD_DELIVERY_JSON = '1'
-    check('C3: any value other than 0 keeps manifest writes on', __test.deliveryJsonEnabled(), true)
+    // ----- v0.48.0 D8.2: the one-version rollback switch is due and removed.
+    // The manifest writer is unconditional; the closed env helper is gone from
+    // the test seam, and the real package/export wiring is asserted with the old
+    // env value in scripts/test-host-safety.mjs.
+    check('C3 到期: the closed manifest disable helper is no longer exported', Object.hasOwn(__test, 'deliveryJsonEnabled'), false)
+    check('C3 到期: deliveryManifestSummary still answers null for no outcome', __test.deliveryManifestSummary(null), null)
   } finally {
-    if (c3OldEnv === undefined) delete process.env.DSH_AUTO_CAD_DELIVERY_JSON
-    else process.env.DSH_AUTO_CAD_DELIVERY_JSON = c3OldEnv
     try { rmSync(c3Ws, { recursive: true, force: true }) } catch { /* best effort */ }
   }
 }
@@ -7011,6 +7022,4151 @@ try {
   } finally {
     try { rmSync(c5Ws, { recursive: true, force: true }) } catch { /* best effort */ }
   }
+}
+
+// ------------------------------------------------- v0.48.0 D1 cad_deliver contract
+{
+  const d1Tool = __test.findTool('cad_deliver')
+  checkTrue('D1: cad_deliver is registered', Boolean(d1Tool))
+  check('D1: cad_deliver declares exactly the five optional parameters',
+    Object.keys(d1Tool?.parameters ?? {}).join(','), 'paths,require,profile,out,readback')
+  check('D1: every cad_deliver parameter is optional',
+    Object.values(d1Tool?.parameters ?? {}).filter(definition => definition.required === true).length, 0)
+  check('D1: cad_deliver stays out of the core subset',
+    __test.coreToolNames().includes('cad_deliver'), false)
+  check('D1: cad_deliver is present in the default toolset',
+    __test.selectedTools().includes('cad_deliver'), true)
+
+  const d1Contract = __test.deliverContract()
+  check('D1: require accepts exactly drawing/pdf/xlsx', d1Contract.requireValues.join(','), 'drawing,pdf,xlsx')
+  check('D1: profile is delivery only', d1Contract.profile, 'delivery')
+  check('D1: supported extensions are exact', d1Contract.supportedExt.join(','), '.dwg,.dxf,.pdf,.xlsx')
+  check('D1: scan limit/depth reuse the manifest bounds',
+    `${d1Contract.scanLimit}/${d1Contract.maxDepth}`,
+    `${__test.deliveryManifestSchema().limit}/${__test.deliveryManifestSchema().maxDepth}`)
+  check('D1: check registry is 24 unique ids',
+    `${d1Contract.checkOrder.length}/${new Set(d1Contract.checkOrder).size}`, '24/24')
+  const d1SeverityCounts = d1Contract.checkOrder.reduce((counts, id) => {
+    const key = d1Contract.checkSeverity[id]
+    counts[key] = (counts[key] ?? 0) + 1
+    return counts
+  }, {})
+  check('D1: registry has 15 error + 9 warn checks',
+    JSON.stringify(d1SeverityCounts), JSON.stringify({ error: 15, warn: 9 }))
+  check('D1: per-kind check plans cover the registered ids',
+    Object.entries(d1Contract.fileCheckPlan).map(([kind, ids]) => `${kind}:${ids.length}`).join(','),
+    'dwg:18,dxf:18,pdf:2,xlsx:1')
+  checkTrue('D1: every planned per-file id exists in the registry',
+    Object.values(d1Contract.fileCheckPlan).flat().every(id => d1Contract.checkOrder.includes(id)))
+
+  check('D1: [INVALID_ARGUMENT] rejects a .. path', (() => {
+    try { __test.parseDeliverArgs({ paths: ['交付\\子\\图纸.DWG', '../outside.pdf'] }); return false }
+    catch (error) { return error.code === 'INVALID_ARGUMENT' && /cad_deliver/.test(error.message) }
+  })(), true)
+  const d1NormalizedGood = __test.parseDeliverArgs({
+    paths: ['交付\\子\\图纸.DWG'], require: ['PDF', 'drawing'], profile: 'Delivery', out: '中间\\回读.json', readback: false,
+  })
+  check('D1: accepted args normalize slashes/case and defaults',
+    JSON.stringify(d1NormalizedGood),
+    JSON.stringify({ paths: ['交付/子/图纸.DWG'], pathsExplicit: true, require: ['pdf', 'drawing'], profile: 'delivery', out: '中间/回读.json', readback: false }))
+  check('D1: empty args use frozen defaults',
+    JSON.stringify(__test.parseDeliverArgs({})),
+    JSON.stringify({ paths: [], pathsExplicit: false, require: [], profile: 'delivery', out: null, readback: true }))
+  const d1Rejected = [
+    ['paths non-array', { paths: '交付' }],
+    ['paths empty', { paths: [] }],
+    ['paths absolute', { paths: ['C:/outside/a.dwg'] }],
+    ['paths dot', { paths: ['.'] }],
+    ['paths duplicate', { paths: ['交付/a.dwg', '交付/a.dwg'] }],
+    ['require non-array', { require: 'pdf' }],
+    ['require empty', { require: [] }],
+    ['require unknown', { require: ['bom'] }],
+    ['require duplicate', { require: ['pdf', 'PDF'] }],
+    ['profile unknown', { profile: 'review' }],
+    ['out non-json', { out: '中间/report.txt' }],
+    ['out absolute', { out: 'C:/report.json' }],
+    ['out reserved manifest', { out: '交付/delivery.json' }],
+    ['readback string', { readback: 'true' }],
+  ]
+  for (const [label, args] of d1Rejected) {
+    let code = ''
+    try { __test.parseDeliverArgs(args) } catch (error) { code = error.code }
+    check(`D1: rejected ${label}`, code, 'INVALID_ARGUMENT')
+  }
+  let d1ValidateCode = ''
+  try { __test.validateToolArgs('cad_deliver', { require: ['drawing', 'drawing'] }) }
+  catch (error) { d1ValidateCode = error.code }
+  check('D1: validateToolArgs applies the deliver contract before dispatch', d1ValidateCode, 'INVALID_ARGUMENT')
+
+  const d1Pass = __test.buildDeliverResult({
+    files: [{
+      path: '交付/a.pdf', kind: 'pdf', bytes: 1, sha256: 'x',
+      checks: [
+        { id: 'drawing.titleblock', ok: false, severity: 'warn', detail: '缺图名' },
+        { id: 'drawing.dimensions', ok: true, severity: 'error', detail: '有标注' },
+      ],
+    }],
+    checks: [{ id: 'input.files', ok: true, severity: 'error', detail: '发现文件' }],
+    notChecked: ['x', ' x ', '', 'x'],
+  })
+  check('D1 contract: warn does not block pass', `${d1Pass.ok}|${d1Pass.verdict}`, 'true|pass')
+  check('D1 contract: pass counts include global checks and warnings',
+    JSON.stringify(d1Pass.counts), JSON.stringify({ files: 1, checked: 3, failures: 0, warnings: 1, unknown: 0 }))
+  check('D1 contract: not_checked is trimmed and deduplicated', JSON.stringify(d1Pass.not_checked), '["x"]')
+  check('D1 contract: process is omitted when not supplied', Object.hasOwn(d1Pass, 'process'), false)
+  check('D1 contract: pairs is always an array', Array.isArray(d1Pass.pairs), true)
+  check('D1 contract: error fails', (() => {
+    const value = __test.buildDeliverResult({
+      files: [{ path: '交付/a.dwg', kind: 'dwg', checks: [{ id: 'drawing.units', ok: false, severity: 'error', detail: 'x' }] }],
+      checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'x' }],
+    })
+    return `${value.ok}|${value.verdict}|${JSON.stringify(value.counts)}`
+  })(), 'false|fail|{"files":1,"checked":2,"failures":1,"warnings":0,"unknown":0}')
+  check('D1 contract: unknown outranks fail', (() => {
+    const value = __test.buildDeliverResult({
+      files: [{ path: '交付/a.dwg', kind: 'dwg', checks: [
+        { id: 'drawing.units', ok: false, severity: 'error', detail: 'x' },
+        { id: 'drawing.dim_values', ok: null, severity: 'error', detail: 'x' },
+      ] }],
+      checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'x' }],
+    })
+    return `${value.ok}|${value.verdict}|${value.counts.checked}|${value.counts.failures}|${value.counts.unknown}`
+  })(), 'false|unknown|2|1|1')
+  check('D1 contract: missing forces fail even with no failed check row', (() => {
+    const value = __test.buildDeliverResult({
+      files: [], checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'x' }], missing: ['drawing'],
+    })
+    return `${value.ok}|${value.verdict}|${value.counts.failures}|${JSON.stringify(value.missing)}`
+  })(), 'false|fail|0|["drawing"]')
+  check('D1 contract: supplied process is preserved', (() => {
+    const process = { value: 'machining', source: 'user', mode: 'simplified', rootStyle: 'none' }
+    const value = __test.buildDeliverResult({ files: [], checks: [], process })
+    return JSON.stringify(value.process)
+  })(), '{"value":"machining","source":"user","mode":"simplified","rootStyle":"none"}')
+
+  const d1Root = mkdtempSync(path.join(os.tmpdir(), 'dsh-d1-deliver-'))
+  try {
+    const d1Task = __test.ensureTask(d1Root, 'D1契约')
+    const d1Payloads = {
+      '交付/a.dwg': Buffer.from('dwg-a'),
+      '交付/a.pdf': Buffer.from('%PDF-a'),
+      '交付/list.xlsx': Buffer.from('xlsx-list'),
+      '交付/sub/d.dxf': Buffer.from('dxf-d'),
+      '交付/sub/d.pdf': Buffer.from('%PDF-d'),
+      '交付/note.txt': Buffer.from('unsupported text'),
+      '交付/package.zip': Buffer.from('PK-zip'),
+    }
+    for (const [relative, content] of Object.entries(d1Payloads)) {
+      const absolute = path.join(d1Task.taskDir, ...relative.split('/'))
+      mkdirSync(path.dirname(absolute), { recursive: true })
+      writeFileSync(absolute, content)
+    }
+    writeFileSync(path.join(d1Task.deliverableDir, 'delivery.json'), '{}', 'utf8')
+
+    const d1TreeBeforeInvalid = readdirSync(d1Task.taskDir).sort().join('|')
+    let d1InvalidRunCode = ''
+    try { await __test.runDeliver({ paths: ['../escape.dwg'] }, { workspaceDir: d1Root }) }
+    catch (error) { d1InvalidRunCode = error.code }
+    check('D1: runDeliver rejects an escaping path before any work', d1InvalidRunCode, 'INVALID_ARGUMENT')
+    check('D1: invalid runDeliver leaves the task folder untouched',
+      readdirSync(d1Task.taskDir).sort().join('|'), d1TreeBeforeInvalid)
+
+    const d1Scan = __test.scanDeliverInputs(d1Task, { paths: [], pathsExplicit: false })
+    check('D1 discovery: supported files are stable and sorted',
+      d1Scan.files.map(file => file.path).join(','),
+      '交付/a.dwg,交付/a.pdf,交付/list.xlsx,交付/sub/d.dxf,交付/sub/d.pdf')
+    check('D1 discovery: unsupported files are recorded, root manifest excluded',
+      d1Scan.unsupported.map(file => file.path).join(','), '交付/note.txt,交付/package.zip')
+    check('D1 discovery: ordinary scan has no issues', d1Scan.issues.length, 0)
+    const d1Fingerprinted = await __test.fingerprintDeliverInputs(d1Scan)
+    check('D1 fingerprint: every supported file is present', d1Fingerprinted.files.length, 5)
+    const d1Hashes = Object.fromEntries(d1Fingerprinted.files.map(file => [file.path, file.sha256]))
+    checkTrue('D1 fingerprint: SHA-256 matches Node for every file',
+      Object.entries(d1Payloads).filter(([relative]) => d1Hashes[relative]).every(([relative, content]) =>
+        d1Hashes[relative] === createHash('sha256').update(content).digest('hex')))
+    check('D1 fingerprint: bytes match real file sizes',
+      d1Fingerprinted.files.every(file => file.bytes === Buffer.byteLength(d1Payloads[file.path])), true)
+
+    const d1Pairing = __test.pairDeliverFiles(d1Fingerprinted.files)
+    check('D1 pairing: same-stem pairs are deterministic',
+      JSON.stringify(d1Pairing.pairs),
+      JSON.stringify([
+        { drawing: '交付/a.dwg', pdf: '交付/a.pdf', basis: 'same-stem' },
+        { drawing: '交付/sub/d.dxf', pdf: '交付/sub/d.pdf', basis: 'same-stem' },
+      ]))
+    const d1HintFiles = [
+      { path: '交付/甲-装配.dwg', kind: 'dwg' }, { path: '交付/甲.pdf', kind: 'pdf' }, { path: '交付/乙.pdf', kind: 'pdf' },
+    ]
+    const d1Ambiguous = __test.pairDeliverFiles(d1HintFiles)
+    check('D1 pairing: multiple PDF candidates are ambiguous, never guessed',
+      `${d1Ambiguous.pairs.length}|${d1Ambiguous.ambiguous.length}|${d1Ambiguous.ambiguous[0]?.candidates.length}`, '0|1|2')
+    const d1Unresolved = __test.pairDeliverFiles([
+      { path: '交付/part.dwg', kind: 'dwg' }, { path: '交付/other.pdf', kind: 'pdf' },
+    ])
+    check('D1 pairing: a different-stem candidate without title evidence stays unresolved',
+      `${d1Unresolved.pairs.length}|${d1Unresolved.ambiguous.length}|${d1Unresolved.unresolved.length}`, '0|0|1')
+    const d1TitlePair = __test.pairDeliverFiles(d1HintFiles, { drawingTitles: { '交付/甲-装配.dwg': '甲' } })
+    check('D1 pairing: a unique title/bookmark hint resolves the PDF',
+      JSON.stringify(d1TitlePair.pairs), JSON.stringify([{ drawing: '交付/甲-装配.dwg', pdf: '交付/甲.pdf', basis: 'title' }]))
+    const d1MarkPair = __test.pairDeliverFiles(d1HintFiles, {
+      drawingTitles: { '交付/甲-装配.dwg': '总装图' }, pdfBookmarks: { '交付/乙.pdf': ['总装图'] },
+    })
+    check('D1 pairing: PDF bookmark hint is honored',
+      JSON.stringify(d1MarkPair.pairs), JSON.stringify([{ drawing: '交付/甲-装配.dwg', pdf: '交付/乙.pdf', basis: 'title' }]))
+
+    // v0.48.0 D2: runDeliver now reads drawings through AutoCAD. The D1 fixtures
+    // are placeholder bytes ("dwg-a"), so inject a structural readback result to
+    // keep the D1 contract assertions deterministic and AutoCAD-independent; the
+    // real readback is covered by the D2 block below and by the real-machine run.
+    const d1FakeDrawingFacts = {
+      schema: 'deliver-readback-1',
+      format: 'dwg',
+      variables: { INSUNITS: 4 },
+      variablesMissing: [],
+      layouts: [{ name: 'Model', isModel: true, kind: 'model', entities: [], declaredCount: 0, rowCount: 0 }],
+      blocks: [], layers: [], textStyles: [], dimStyles: [],
+      summary: { entCount: 0, skipped: 0, truncated: false, attrCount: 0 },
+      counts: { modelEntities: 0, paperEntities: 0, blockDefinitions: 0, blockEntities: 0, attributes: 0, dimensions: 0, modelDimensions: 0, paperDimensions: 0, blockDimensions: 0, texts: 0 },
+      complete: true, coverageNotes: [], sectionErrors: [], rowMismatches: [], layoutMetaError: '',
+      cleanup: { openedByUs: true, closed: true, activeRestored: true, previousActive: 'd1-fake.dwg', activeAfter: 'd1-fake.dwg', closeError: '', restoreError: '' },
+      timings: {},
+    }
+    __test.setDeliverReadbackForTest(async context => ({ ...d1FakeDrawingFacts, format: context.file.kind }))
+    let d1Result
+    try {
+      d1Result = await __test.runDeliver({}, { workspaceDir: d1Root })
+    } finally {
+      __test.setDeliverReadbackForTest(null)
+    }
+    check('D1/D6 result: top-level shape is the frozen contract plus the optional report receipt',
+      Object.keys(d1Result).sort().join(','), 'checks,counts,files,missing,not_checked,ok,pairs,report,verdict')
+    check('D1 result: valid call still returns unknown because corrupt PDFs / unreadable BOM remain unknown', `${d1Result.ok}|${d1Result.verdict}`, 'false|unknown')
+    // D3 wired the eight drawing.* rows; D4 now evaluates the two pdf.* rows per
+    // PDF and the two pair.* rows per same-directory candidate. The deliberately
+    // empty synthetic drawing (no annotations/layout content/styles) still yields
+    // real drawing/standard/gear/bom.rows verdicts (D5 wired); corrupt PDFs and
+    // their pair rows still keep the overall verdict unknown, never a false pass.
+    check('D1 result: counts reflect D3/D4/D5 real verdicts plus global check; only corrupt inputs/pairs remain unknown',
+      JSON.stringify(d1Result.counts), JSON.stringify({ files: 5, checked: 37, failures: 6, warnings: 6, unknown: 9 }))
+    check('D1 result: pairs are exposed for reproducibility', d1Result.pairs.length, 2)
+    checkTrue('D1 result: unsupported files are in not_checked',
+      d1Result.not_checked.includes('交付/note.txt: 不支持的类型「.txt」，未做内容回读。')
+      && d1Result.not_checked.includes('交付/package.zip: 不支持的类型「.zip」，未做内容回读。'))
+    // D2: the two placeholder PDFs and the placeholder XLSX are really parsed and
+    // their unreadable outcomes are reported (never silently treated as pass).
+    check('D1+D2 result: unreadable PDF/XLSX fixtures add explicit not_checked reasons',
+      d1Result.not_checked.filter(item => /PDF 内容分析失败|XLSX 读取失败/.test(item)).length, 3)
+    checkTrue('D1+D2 result: not_checked still stays deduplicated',
+      new Set(d1Result.not_checked).size === d1Result.not_checked.length)
+    check('D1 result: file row keys are frozen',
+      Object.keys(d1Result.files[0]).sort().join(','), 'bytes,checks,kind,path,sha256')
+    check('D1 result: check row keys are frozen',
+      Object.keys(d1Result.files[0].checks[0]).sort().join(','), 'detail,id,ok,severity')
+    const d1DrawingIdSet = new Set(d1Result.files.find(file => file.kind === 'dwg').checks
+      .filter(row => row.id.startsWith('drawing.')).map(row => row.id))
+    check('D1 result: D3 evaluates exactly the eight drawing.* rows for each drawing',
+      `${d1DrawingIdSet.size}|${d1Result.files.filter(file => file.kind === 'dwg' || file.kind === 'dxf').every(file =>
+        file.checks.filter(row => row.id.startsWith('drawing.')).length === 8)}`, '8|true')
+    check('D1 result: D5 standard/gear rows resolve on the empty synthetic drawing (unspecified/not applicable) and corrupt PDFs stay unknown under their own ids',
+      `${d1Result.files.flatMap(file => file.checks).filter(row => /^(standard\.|gear\.)/.test(row.id)).every(row => row.ok === true && row.detail.includes(`[${row.id}]`) && /未指定|未发现齿轮/.test(row.detail))}|${d1Result.files.filter(file => file.kind === 'pdf').every(file => file.checks.length === 2 && file.checks.every(row => row.ok === null && /PDF 内容分析失败/.test(row.detail) && row.detail.includes(`[${row.id}]`)))}|${d1Result.files.filter(file => file.kind === 'dwg' || file.kind === 'dxf').every(file => file.checks.length === 20)}|${d1Result.files.find(file => file.kind === 'xlsx').checks[0].ok}|${d1Result.files.find(file => file.kind === 'xlsx').checks[0].detail.includes('[bom.rows]')}`,
+      'true|true|true|null|true')
+    check('D1 result: the synthetic empty drawing is visibly non-compliant in D3/D4, not a placeholder pass',
+      d1Result.files.find(file => file.path === '交付/a.dwg').checks
+        .filter(row => row.ok === false).map(row => `${row.id}:${row.severity}`).join(','),
+      'drawing.dimensions:error,drawing.sheets:error,drawing.scale:error,drawing.titleblock:warn,drawing.lineweights:warn,pair.title_match:warn')
+    const d1PairRows = d1Result.files.find(file => file.path === '交付/a.dwg').checks.filter(row => row.id.startsWith('pair.'))
+    check('D1 result: a paired drawing carries both D4 pair rows — corrupt paired PDF is unknown for sheet match, missing title is a warn failure',
+      `${d1PairRows.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${d1PairRows.every(row => row.detail.includes(`交付/a.dwg [${row.id}]`))}|${/\/MediaBox/.test(d1PairRows[0].detail) && /PDF 内容分析失败/.test(d1PairRows[0].detail)}|${/未识别到标题栏图名/.test(d1PairRows[1].detail)}`,
+      'pair.sheet_match:null:error,pair.title_match:false:warn|true|true|true')
+    check('D1 result: input.files remains the only global row and is checked',
+      `${d1Result.checks.map(row => row.id).join(',')}|${d1Result.checks[0].ok}`, 'input.files|true')
+
+    const d1Explicit = __test.scanDeliverInputs(d1Task, {
+      paths: ['交付/sub/d.dxf', '交付/a.pdf'], pathsExplicit: true,
+    })
+    check('D1 discovery: explicit paths are still sorted',
+      d1Explicit.files.map(file => file.path).join(','), '交付/a.pdf,交付/sub/d.dxf')
+    const d1Missing = __test.scanDeliverInputs(d1Task, { paths: ['交付/missing.pdf'], pathsExplicit: true })
+    check('D1 discovery: missing explicit path is an issue, not silently empty',
+      d1Missing.issues.map(issue => issue.code).join(','), 'missing')
+    const d1MissingRun = await __test.runDeliver({ paths: ['交付/missing.pdf'] }, { workspaceDir: d1Root })
+    check('D1 result: missing explicit path is unknown, never pass',
+      `${d1MissingRun.ok}|${d1MissingRun.verdict}|${d1MissingRun.checks[0].ok}`, 'false|unknown|null')
+    const d1One = await __test.runDeliver({ paths: ['交付/a.dwg'], require: ['xlsx'], readback: false }, { workspaceDir: d1Root })
+    check('D1 result: explicit subset does not pair with an unselected PDF', d1One.pairs.length, 0)
+    check('D1 result: missing required category is reported from present kinds',
+      JSON.stringify(d1One.missing), '["xlsx"]')
+    check('D1 result: readback=false is explicit in checks and not_checked',
+      d1One.files[0].checks.every(row => /readback=false/.test(row.detail))
+      && d1One.not_checked.some(item => /readback=false/.test(item)), true)
+    const d1Out = await __test.runDeliver({ paths: ['交付/a.pdf'], out: '中间/单独报告.json' }, { workspaceDir: d1Root })
+    checkTrue('D6 result: out now writes the independent report (the D1 deferral placeholder is gone)',
+      d1Out.report?.ok === true && d1Out.report?.kind === 'out'
+      && d1Out.report?.path === '中间/单独报告.json'
+      && existsSync(path.join(d1Task.taskDir, '中间', '单独报告.json'))
+      && !d1Out.not_checked.some(item => /D6|只校验路径/.test(item)))
+
+    const d1OneSupported = __test.scanDeliverInputs(d1Task, { paths: ['交付/list.xlsx'], pathsExplicit: true })
+    check('D1 discovery: single xlsx file is recognized',
+      d1OneSupported.files.map(file => `${file.path}|${file.kind}`).join(','), '交付/list.xlsx|xlsx')
+  } finally {
+    try { rmSync(d1Root, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d1DeepRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d1-deep-'))
+  try {
+    const d1DeepTask = __test.ensureTask(d1DeepRoot, 'D1深目录')
+    const deepFile = path.join(d1DeepTask.deliverableDir, 'l1', 'l2', 'l3', 'l4', 'l5', 'deep.pdf')
+    mkdirSync(path.dirname(deepFile), { recursive: true })
+    writeFileSync(deepFile, '%PDF-deep')
+    const deepScan = __test.scanDeliverInputs(d1DeepTask, { paths: [], pathsExplicit: false })
+    check('D1 discovery: depth > 4 flags truncation', deepScan.truncated, true)
+    check('D1 discovery: truncation is an input issue', deepScan.issues.some(issue => issue.code === 'truncated'), true)
+    const deepRun = await __test.runDeliver({}, { workspaceDir: d1DeepRoot })
+    check('D1 result: truncated scan is unknown', `${deepRun.ok}|${deepRun.verdict}`, 'false|unknown')
+    check('D1 result: truncated scan input check is null', deepRun.checks[0].ok, null)
+  } finally {
+    try { rmSync(d1DeepRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d1LimitRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d1-limit-'))
+  try {
+    const d1LimitTask = __test.ensureTask(d1LimitRoot, 'D1条目上限')
+    for (let index = 0; index < 201; index += 1) {
+      writeFileSync(path.join(d1LimitTask.deliverableDir, `f${String(index).padStart(3, '0')}.pdf`), '%PDF')
+    }
+    const limitScan = __test.scanDeliverInputs(d1LimitTask, { paths: [], pathsExplicit: false })
+    check('D1 discovery: file count over 200 is capped', limitScan.files.length, 200)
+    check('D1 discovery: the cap sets truncated', limitScan.truncated, true)
+    check('D1 discovery: the cap is an input issue', limitScan.issues.some(issue => issue.code === 'truncated'), true)
+  } finally {
+    try { rmSync(d1LimitRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d1EmptyRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d1-empty-'))
+  try {
+    const d1EmptyTask = __test.ensureTask(d1EmptyRoot, 'D1空交付')
+    const emptyRun = await __test.runDeliver({}, { workspaceDir: d1EmptyRoot })
+    check('D1 result: empty delivery is fail, not unknown',
+      `${emptyRun.ok}|${emptyRun.verdict}|${JSON.stringify(emptyRun.counts)}`,
+      'false|fail|{"files":0,"checked":1,"failures":1,"warnings":0,"unknown":0}')
+    writeFileSync(path.join(d1EmptyTask.deliverableDir, 'only.png'), 'png')
+    const onlyUnsupported = await __test.runDeliver({}, { workspaceDir: d1EmptyRoot })
+    check('D1 result: only unsupported files is still fail with a reason',
+      `${onlyUnsupported.verdict}|${onlyUnsupported.not_checked.some(item => /only\.png/.test(item))}`, 'fail|true')
+  } finally {
+    try { rmSync(d1EmptyRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d1NoTaskRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d1-notask-'))
+  try {
+    const noTaskRun = await __test.runDeliver({}, { workspaceDir: d1NoTaskRoot })
+    check('D1 result: no current task is unknown with no task directory created',
+      `${noTaskRun.ok}|${noTaskRun.verdict}|${noTaskRun.checks[0].ok}|${existsSync(path.join(d1NoTaskRoot, 'CAD输出'))}`,
+      'false|unknown|null|false')
+  } finally {
+    try { rmSync(d1NoTaskRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------ v0.48.0 D2 safe readback base
+{
+  const d2Cfg = __test.deliverReadbackConfig()
+  check('D2: readback contract numbers are frozen',
+    `${d2Cfg.schema}|${d2Cfg.perFileTimeoutMs}|${d2Cfg.totalBudgetMs}|${d2Cfg.openTimeoutMs}|${d2Cfg.lispTimeoutMs}|${d2Cfg.rowLimit}`,
+    'deliver-readback-1|65000|270000|25000|30000|50000')
+  check('D2: per-file watchdog is longer than the worker open+LISP budget',
+    d2Cfg.perFileTimeoutMs > d2Cfg.openTimeoutMs + d2Cfg.lispTimeoutMs, true)
+
+  // ---- point parsing / facts normalisation (pure)
+  check('D2 points: 2D LWPOLYLINE coordinates parse into pairs',
+    JSON.stringify(__test.parseDeliverPointsText('0,0,10,0,10,5', 2)), '[[0,0],[10,0],[10,5]]')
+  check('D2 points: 3D legacy POLYLINE coordinates parse into triples',
+    JSON.stringify(__test.parseDeliverPointsText('0,0,0,1,2,3', 3)), '[[0,0,0],[1,2,3]]')
+  check('D2 points: empty/malformed text yields no partial points',
+    `${JSON.stringify(__test.parseDeliverPointsText('', 2))}|${JSON.stringify(__test.parseDeliverPointsText('1,2,3', 2))}|${JSON.stringify(__test.parseDeliverPointsText('1,x,3,4', 2))}`,
+    '[]|[]|[]')
+
+  const d2RawEntity = (overrides = {}) => ({
+    type: 'TEXT', handle: '20', layer: '0', color: null, linetype: '', lineweight: null,
+    x1: 0, y1: 0, z1: 0, x2: null, y2: null, z2: null, radius: null, startAngle: null, endAngle: null,
+    text: '技术要求', height: 5, rotation: 0, closed: null, vertexCount: null, area: null, points: '',
+    blockName: '', dimKind: null, measurement: null, dimStyleName: '', flags: null, textStyleName: 'Standard',
+    effectiveName: '', attributes: [], ...overrides,
+  })
+  const d2RawFacts = (overrides = {}) => ({
+    schema: 'deliver-readback-1', format: 'dwg', variables: { INSUNITS: 4 }, variablesMissing: [],
+    layouts: [{
+      name: 'Model', isModel: true, kind: 'model', blockHandle: '1F', declaredCount: 1, rowCount: 1,
+      entities: [d2RawEntity()],
+    }],
+    blocks: [], layers: [], textStyles: [], dimStyles: [],
+    summary: { entCount: 1, skipped: 0, truncated: false, attrCount: 0 },
+    counts: { modelEntities: 1, paperEntities: 0, blockDefinitions: 0, blockEntities: 0, attributes: 0, dimensions: 0, modelDimensions: 0, paperDimensions: 0, blockDimensions: 0, texts: 1 },
+    complete: true, coverageNotes: [], sectionErrors: [], rowMismatches: [], layoutMetaError: '',
+    cleanup: { openedByUs: true, closed: true, activeRestored: true, previousActive: 'user.dwg', activeAfter: 'user.dwg', closeError: '', restoreError: '' },
+    timings: {}, ...overrides,
+  })
+  const d2Normalized = __test.normalizeDeliverDrawingFacts(d2RawFacts({
+    layouts: [{
+      name: 'Model', isModel: true, kind: 'model', blockHandle: '1F', declaredCount: 3, rowCount: 3,
+      entities: [
+        d2RawEntity({ type: 'LWPOLYLINE', handle: '21', text: '', vertexCount: 3, closed: true, points: '0,0,10,0,10,5' }),
+        d2RawEntity({ type: 'POLYLINE', handle: '22', text: '', vertexCount: 2, flags: 8, points: '0,0,1,2,3,4' }),
+        d2RawEntity({ type: 'INSERT', handle: '23', text: '', blockName: 'TITLE', attributes: [{ tag: '材料', value: '45钢', parentHandle: '23' }] }),
+      ],
+    }],
+  }))
+  check('D2 normalize: LWPOLYLINE points become numeric pairs',
+    JSON.stringify(d2Normalized.layouts[0].entities[0].points), '[[0,0],[10,0],[10,5]]')
+  check('D2 normalize: legacy 3D POLYLINE points become triples',
+    JSON.stringify(d2Normalized.layouts[0].entities[1].points), '[[0,0,1],[2,3,4]]')
+  check('D2 normalize: attributes are preserved for title-block/material facts',
+    JSON.stringify(d2Normalized.layouts[0].entities[2].attributes), '[{"tag":"材料","value":"45钢","parentHandle":"23"}]')
+  check('D2 normalize: entity without attributes gets an empty array',
+    Array.isArray(d2Normalized.layouts[0].entities[0].attributes), true)
+  let d2SchemaError = ''
+  try { __test.normalizeDeliverDrawingFacts(d2RawFacts({ schema: 'other' })) } catch (error) { d2SchemaError = /schema/.test(error.message) ? 'schema' : error.message }
+  check('D2 normalize: unknown schema is rejected', d2SchemaError, 'schema')
+  let d2ModelError = ''
+  try { __test.normalizeDeliverDrawingFacts(d2RawFacts({ layouts: [{ name: '布局1', isModel: false, entities: [] }] })) } catch (error) { d2ModelError = /模型空间/.test(error.message) ? 'model' : error.message }
+  check('D2 normalize: missing model space is rejected', d2ModelError, 'model')
+
+  // ---- PDF facts: real analyzePdfContent on generated PDFs
+  const d2PdfTools = await import('../pdf-tools.js')
+  const d2PdfOne = createTextPdfPage([{ text: 'D2 READBACK PAGE', size: 20, x: 100, y: 420 }])
+  const d2PdfSingle = __test.readDeliverPdfFacts(d2PdfOne)
+  check('D2 pdf: a one-page text PDF is analyzed through analyzePdfContent',
+    `${d2PdfSingle.ok}|${d2PdfSingle.pageCount}|${d2PdfSingle.pagesAnalyzed}|${d2PdfSingle.complete}`,
+    'true|1|1|true')
+  check('D2 pdf: page text layer count is kept', d2PdfSingle.pages[0].textCount >= 1, true)
+  check('D2 pdf: MediaBox mm is kept for D4 pdf.sheet', Math.round(d2PdfSingle.pages[0].mediaBoxMm.widthMm), 210)
+  check('D2 pdf: MediaBox height mm is kept too', Math.round(d2PdfSingle.pages[0].mediaBoxMm.heightMm), 297)
+  const d2PdfTwo = d2PdfTools.mergePdfs([
+    createTextPdfPage([{ text: 'PAGE ONE TEXT', size: 20, x: 100, y: 420 }]),
+    createTextPdfPage([{ type: 'rule', x1: 0, y1: 0, x2: 50, y2: 50, width: 1 }]),
+  ], { titles: ['封面页', '零件图'] })
+  const d2PdfMulti = __test.readDeliverPdfFacts(d2PdfTwo)
+  check('D2 pdf: every page of a multi-page PDF is analyzed',
+    `${d2PdfMulti.ok}|${d2PdfMulti.pageCount}|${d2PdfMulti.pagesAnalyzed}|${d2PdfMulti.complete}`,
+    'true|2|2|true')
+  check('D2 pdf: per-page text counts are not collapsed to the first page',
+    `${d2PdfMulti.pages[0].textCount >= 1}|${d2PdfMulti.pages[1].textCount}`, 'true|0')
+  check('D2 pdf: bookmark titles are extracted for D4 title pairing',
+    JSON.stringify(d2PdfMulti.bookmarks), JSON.stringify(['封面页', '零件图']))
+  const d2PdfBad = __test.readDeliverPdfFacts(Buffer.from('%PDF-not-really'))
+  check('D2 pdf: a corrupt PDF becomes an explicit failed fact, never a throw',
+    `${d2PdfBad.ok}|${d2PdfBad.complete}|${d2PdfBad.pages.length}|${d2PdfBad.error.length > 0}`, 'false|false|0|true')
+
+  // ---- XLSX facts: real bom-tools reader on generated workbooks
+  const d2XlsxDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-d2-xlsx-'))
+  try {
+    const d2GoodXlsx = path.join(d2XlsxDir, 'good.xlsx')
+    __test.writeXlsxFile(d2GoodXlsx, [
+      { name: '说明', rows: [['本工作簿记录标准件与自制件']] },
+      { name: '明细表', rows: [['序号', '代号', '名称', '数量', '材料'], ['1', 'A-01', '螺栓', '4', '45钢'], ['2', 'A-02', '螺母', '4', '45钢']] },
+    ])
+    const d2XlsxFacts = __test.readDeliverXlsxFacts(readFileSync(d2GoodXlsx))
+    check('D2 xlsx: workbook is read through bom-tools', `${d2XlsxFacts.ok}|${d2XlsxFacts.sheetNames.length}|${d2XlsxFacts.selectedSheet}`, 'true|2|明细表')
+    check('D2 xlsx: BOM sheet header row and data rows are reported',
+      `${d2XlsxFacts.selectedHeaderRow}|${d2XlsxFacts.selectedDataRows}|${d2XlsxFacts.rows.length}`, '1|2|3')
+    check('D2 xlsx: selected rows keep their cell text',
+      JSON.stringify(d2XlsxFacts.rows[1]), JSON.stringify(['1', 'A-01', '螺栓', '4', '45钢']))
+    const d2HeaderOnlyXlsx = path.join(d2XlsxDir, 'header-only.xlsx')
+    __test.writeXlsxFile(d2HeaderOnlyXlsx, [{ name: '明细表', rows: [['序号', '代号', '名称', '数量']] }])
+    const d2HeaderOnly = __test.readDeliverXlsxFacts(readFileSync(d2HeaderOnlyXlsx))
+    check('D2 xlsx: header-only sheet reports zero data rows (D5 will decide fail)',
+      `${d2HeaderOnly.ok}|${d2HeaderOnly.selectedHeaderRow}|${d2HeaderOnly.selectedDataRows}`, 'true|1|0')
+    const d2XlsxBad = __test.readDeliverXlsxFacts(Buffer.from('not a zip workbook'))
+    check('D2 xlsx: a corrupt workbook becomes an explicit failed fact, never a throw',
+      `${d2XlsxBad.ok}|${d2XlsxBad.complete}|${d2XlsxBad.rows.length}|${d2XlsxBad.error.length > 0}`, 'false|false|0|true')
+    const d2XlsxFactsBytes = readFileSync(d2GoodXlsx)
+    const d2XlsxFactsHash = createHash('sha256').update(d2XlsxFactsBytes).digest('hex')
+
+    // ---- collectDeliverFacts / readOneDeliverDrawing orchestration (temp copies, hash guard, cleanup)
+    const d2Root = mkdtempSync(path.join(os.tmpdir(), 'dsh-d2-readback-'))
+    try {
+      const d2Deliver = path.join(d2Root, '交付')
+      mkdirSync(d2Deliver, { recursive: true })
+      const d2DwgPath = path.join(d2Deliver, 'part.dwg')
+      const d2DwgBytes = Buffer.from('D2 placeholder drawing bytes')
+      writeFileSync(d2DwgPath, d2DwgBytes)
+      const d2GoodPath = path.join(d2Deliver, 'good.pdf')
+      writeFileSync(d2GoodPath, d2PdfOne)
+      const d2MultiPath = path.join(d2Deliver, 'multi.pdf')
+      writeFileSync(d2MultiPath, d2PdfTwo)
+      const d2BadPdfPath = path.join(d2Deliver, 'bad.pdf')
+      writeFileSync(d2BadPdfPath, '%PDF-broken')
+      const d2GoodXPath = path.join(d2Deliver, 'good.xlsx')
+      writeFileSync(d2GoodXPath, d2XlsxFactsBytes)
+      const d2BadXPath = path.join(d2Deliver, 'bad.xlsx')
+      writeFileSync(d2BadXPath, 'broken workbook')
+      const d2Descriptor = (absolutePath, rel, kind) => {
+        const content = readFileSync(absolutePath)
+        return { path: rel, kind, absolutePath, bytes: content.length, sha256: createHash('sha256').update(content).digest('hex') }
+      }
+      const d2DwgFile = d2Descriptor(d2DwgPath, '交付/part.dwg', 'dwg')
+      check('D2 facts: fixture descriptor has the real sha256/bytes',
+        `${d2DwgFile.bytes}|${d2DwgFile.sha256 === createHash('sha256').update(d2DwgBytes).digest('hex')}`, `${d2DwgBytes.length}|true`)
+
+      const d2HookLog = []
+      const d2ReadHook = async ctx => {
+        d2HookLog.push(ctx)
+        if (!existsSync(ctx.copyPath)) throw new Error('staged copy missing')
+        if (path.basename(ctx.stageDir).indexOf('dsh-cad-deliver-') !== 0) throw new Error('stage folder is not a d2 stage')
+        if (ctx.copyPath === ctx.absolutePath) throw new Error('worker would open the source in place')
+        if (!readFileSync(ctx.copyPath).equals(d2DwgBytes)) throw new Error('staged copy bytes differ')
+        return d2RawFacts({ format: ctx.file.kind, counts: { ...d2RawFacts().counts, modelEntities: 3 }, summary: { entCount: 3, skipped: 0, truncated: false, attrCount: 0 } })
+      }
+      const d2Ok = await __test.collectDeliverFacts([d2DwgFile], { readback: true }, { workspaceDir: d2Root }, { read: d2ReadHook, cleanup: async () => { throw new Error('cleanup must not be called on success') } })
+      const d2OkFact = d2Ok.byPath[d2DwgFile.path]
+      check('D2 collect: successful readback yields ok + complete drawing facts',
+        `${d2OkFact.ok}|${d2OkFact.complete}|${d2OkFact.drawing.counts.modelEntities}|${d2Ok.notChecked.length}`,
+        'true|true|3|0')
+      check('D2 collect: hook received one staged-copy read with the bounded timeout',
+        `${d2HookLog.length}|${d2HookLog[0].action}|${d2HookLog[0].timeoutMs}|${d2HookLog[0].copyPath !== d2DwgPath}`,
+        '1|read|65000|true')
+      check('D2 collect: staged copy is removed and the source hash/bytes are unchanged',
+        `${!existsSync(d2HookLog[0].stageDir)}|${statSync(d2DwgPath).size}|${createHash('sha256').update(readFileSync(d2DwgPath)).digest('hex') === d2DwgFile.sha256}`,
+        `true|${d2DwgBytes.length}|true`)
+      check('D2 collect: the worker only ever sees a copy path inside %TEMP%',
+        `${path.resolve(d2HookLog[0].copyPath).startsWith(path.resolve(os.tmpdir()))}|${path.basename(d2HookLog[0].copyPath)}`,
+        'true|input.dwg')
+
+      // Failure: worker/protocol error → unknown facts + explicit not_checked + path-scoped cleanup.
+      let d2FailCleanup = null
+      const d2Fail = await __test.collectDeliverFacts([d2DwgFile], { readback: true }, { workspaceDir: d2Root }, {
+        read: async () => { throw new Error('simulated corrupt drawing') },
+        cleanup: async ctx => { d2FailCleanup = ctx; return { closed: true, error: '', note: 'fake cleanup' } },
+      })
+      const d2FailFact = d2Fail.byPath[d2DwgFile.path]
+      check('D2 failure: failed readback never returns drawing facts',
+        `${d2FailFact.ok}|${d2FailFact.complete}|${d2FailFact.drawing}|${d2FailFact.error.includes('simulated corrupt drawing')}`,
+        'false|false|null|true')
+      check('D2 failure: cleanup is called with the exact copy path and failure action',
+        `${d2FailCleanup?.action}|${d2FailCleanup?.timeout}|${d2FailCleanup?.copyPath === d2HookLog[0].copyPath || path.basename(d2FailCleanup?.copyPath ?? '')}|${d2FailCleanup?.copyPath !== d2DwgPath}`,
+        'failure-cleanup|false|input.dwg|true')
+      check('D2 failure: not_checked explains the failure and says unknown',
+        `${d2Fail.notChecked.length}|${/^交付\/part\.dwg: 图纸回读失败/.test(d2Fail.notChecked[0])}|${/unknown/.test(d2Fail.notChecked[0])}|${/simulated corrupt drawing/.test(d2Fail.notChecked[0])}`,
+        '1|true|true|true')
+      check('D2 failure: staged folder removed and source unchanged',
+        `${!existsSync(d2FailCleanup.stageDir)}|${createHash('sha256').update(readFileSync(d2DwgPath)).digest('hex') === d2DwgFile.sha256}`, 'true|true')
+
+      // Timeout: cleanup receives timeout=true so the worker abort primitive runs before path-scoped close.
+      let d2TimeoutCleanup = null
+      const d2Timeout = await __test.collectDeliverFacts([d2DwgFile], { readback: true }, { workspaceDir: d2Root }, {
+        read: async () => { const error = new Error('AutoCAD 桥接在 65 秒内没有返回，已中止本次调用。'); error.code = 'TIMEOUT'; throw error },
+        cleanup: async ctx => { d2TimeoutCleanup = ctx; return { closed: true, error: '', note: 'fake timeout cleanup' } },
+      })
+      const d2TimeoutFact = d2Timeout.byPath[d2DwgFile.path]
+      check('D2 timeout: fact is failed/unknown with timeout flagged',
+        `${d2TimeoutFact.ok}|${d2TimeoutFact.timeout}|${d2TimeoutFact.drawing}|${d2TimeoutFact.complete}`, 'false|true|null|false')
+      check('D2 timeout: cleanup is told to abort the parked AutoCAD first',
+        `${d2TimeoutCleanup?.timeout}|${d2TimeoutCleanup?.action}`, 'true|failure-cleanup')
+      check('D2 timeout: not_checked records the timeout and still removes the stage',
+        `${d2Timeout.notChecked.length}|${/65 秒内没有返回/.test(d2Timeout.notChecked[0])}|${!existsSync(d2TimeoutCleanup.stageDir)}`, '1|true|true')
+
+      // Not connected / busy: every worker failure becomes unknown facts (never pass / never throw).
+      for (const [d2Label, d2Code, d2Message] of [
+        ['not-connected', 'AUTOCAD_NOT_RUNNING', 'AutoCAD is installed but not running: call cad_connect with start=true to launch it'],
+        ['busy', 'AUTOCAD_BUSY', 'AutoCAD is not accepting automation calls right now (RPC_E_CALL_REJECTED / CMDACTIVE)'],
+      ]) {
+        const d2Down = await __test.collectDeliverFacts([d2DwgFile], { readback: true }, { workspaceDir: d2Root }, {
+          read: async () => { const error = new Error(d2Message); error.code = d2Code; throw error },
+          cleanup: async () => ({ closed: true, error: '', note: 'fake' }),
+        })
+        const d2DownFact = d2Down.byPath[d2DwgFile.path]
+        check(`D2 ${d2Label}: worker failure becomes unknown facts, never pass or throw`,
+          `${d2DownFact.ok}|${d2DownFact.complete}|${d2DownFact.drawing}|${d2Down.notChecked.length}|${/^交付\/part\.dwg: 图纸回读失败/.test(d2Down.notChecked[0])}|${/unknown/.test(d2Down.notChecked[0])}|${new RegExp(d2Label === 'busy' ? 'RPC_E_CALL_REJECTED' : 'not running').test(d2Down.notChecked[0])}`,
+          'false|false|null|1|true|true|true')
+      }
+
+      // A worker result whose cleanup receipt is not clean must not be trusted.
+      const d2UnsafeActions = []
+      const d2Unsafe = await __test.collectDeliverFacts([d2DwgFile], { readback: true }, { workspaceDir: d2Root }, {
+        read: async () => d2RawFacts({ cleanup: { openedByUs: true, closed: false, activeRestored: true, closeError: 'still open', restoreError: '' } }),
+        cleanup: async ctx => { d2UnsafeActions.push(ctx.action); return { closed: true, error: '', note: 'closed by cleanup' } },
+      })
+      const d2UnsafeFact = d2Unsafe.byPath[d2DwgFile.path]
+      check('D2 cleanup receipt: unclosed temp drawing invalidates the facts',
+        `${d2UnsafeFact.ok}|${d2UnsafeFact.complete}|${d2UnsafeFact.drawing}|${/清理未确认/.test(d2UnsafeFact.error)}`, 'false|false|null|true')
+      check('D2 cleanup receipt: host runs a safety cleanup and reports it',
+        `${d2UnsafeActions.includes('safety-cleanup')}|${d2UnsafeActions.includes('failure-cleanup')}|${d2Unsafe.notChecked.length}`, 'true|true|1')
+
+      // Source mutation during readback is detected by the post-read hash check.
+      const d2MutPath = path.join(d2Deliver, 'mutating.dwg')
+      writeFileSync(d2MutPath, 'original bytes')
+      const d2MutFile = d2Descriptor(d2MutPath, '交付/mutating.dwg', 'dwg')
+      const d2Mut = await __test.collectDeliverFacts([d2MutFile], { readback: true }, { workspaceDir: d2Root }, {
+        read: async ctx => { writeFileSync(ctx.absolutePath, 'mutated bytes!'); return d2RawFacts() },
+        cleanup: async ctx => { d2HookLog.push(ctx); return { closed: true, error: '', note: 'n/a' } },
+      })
+      const d2MutFact = d2Mut.byPath[d2MutFile.path]
+      check('D2 hash guard: source changed during readback invalidates facts and sourceIntact',
+        `${d2MutFact.ok}|${d2MutFact.sourceIntact}|${d2MutFact.drawing}|${/源文件在回读前后/.test(d2MutFact.error)}|${!existsSync(d2HookLog.at(-1).stageDir)}`,
+        'false|false|null|true|true')
+      check('D2 hash guard: the mutation is surfaced in not_checked',
+        `${d2Mut.notChecked.length}|${/源文件在回读前后/.test(d2Mut.notChecked[0])}`, '1|true')
+
+      // Budget: tiny injected total shows the remaining files are skipped, never guessed.
+      const d2BudgetFiles = []
+      for (const name of ['b1.dwg', 'b2.dwg', 'b3.dwg']) {
+        const p = path.join(d2Deliver, name)
+        writeFileSync(p, d2DwgBytes)
+        d2BudgetFiles.push(d2Descriptor(p, `交付/${name}`, 'dwg'))
+      }
+      const d2BudgetRead = async () => { await new Promise(resolve => setTimeout(resolve, 220)); return d2RawFacts() }
+      const d2Budget = await __test.collectDeliverFacts(d2BudgetFiles, { readback: true }, { workspaceDir: d2Root }, {
+        read: d2BudgetRead, cleanup: async () => ({ closed: true, error: '', note: 'n/a' }),
+        totalBudgetMs: 5100, perFileTimeoutMs: 65000,
+      })
+      check('D2 budget: first drawing is read, remaining drawings are skipped after the injected budget',
+        `${d2Budget.byPath['交付/b1.dwg'].ok}|${d2Budget.byPath['交付/b2.dwg'].skipped}|${d2Budget.byPath['交付/b3.dwg'].skipped}|${d2Budget.stats.budgetExhausted}|${d2Budget.notChecked.length}`,
+        'true|true|true|true|2')
+      checkTrue('D2 budget: skipped drawings say why and are unknown',
+        d2Budget.notChecked.every(item => /回读总预算已用尽/.test(item) && /unknown/.test(item)))
+
+      // PDF/XLSX through collectDeliverFacts: valid facts, corrupt files reported, never thrown.
+      const d2Mixed = await __test.collectDeliverFacts([
+        d2Descriptor(d2GoodPath, '交付/good.pdf', 'pdf'),
+        d2Descriptor(d2MultiPath, '交付/multi.pdf', 'pdf'),
+        d2Descriptor(d2BadPdfPath, '交付/bad.pdf', 'pdf'),
+        d2Descriptor(d2GoodXPath, '交付/good.xlsx', 'xlsx'),
+        d2Descriptor(d2BadXPath, '交付/bad.xlsx', 'xlsx'),
+        { path: '交付/gone.pdf', kind: 'pdf', absolutePath: path.join(d2Deliver, 'gone.pdf'), bytes: 4, sha256: '0'.repeat(64) },
+      ], { readback: false }, { workspaceDir: d2Root })
+      check('D2 collect: valid PDF/XLSX facts are collected even when readback=false',
+        `${d2Mixed.byPath['交付/good.pdf'].ok}|${d2Mixed.byPath['交付/multi.pdf'].pagesAnalyzed}|${d2Mixed.byPath['交付/good.xlsx'].ok}|${d2Mixed.byPath['交付/good.xlsx'].selectedDataRows}`,
+        'true|2|true|2')
+      check('D2 collect: corrupt PDF/XLSX and unreadable files become failed facts + not_checked',
+        `${d2Mixed.byPath['交付/bad.pdf'].ok}|${d2Mixed.byPath['交付/bad.xlsx'].ok}|${d2Mixed.byPath['交付/gone.pdf'].ok}|${d2Mixed.notChecked.length}`,
+        'false|false|false|3')
+      checkTrue('D2 collect: failed PDF/XLSX messages identify the file and unknown status',
+        d2Mixed.notChecked.some(item => /^交付\/bad\.pdf: PDF 内容分析失败/.test(item) && /unknown/.test(item))
+        && d2Mixed.notChecked.some(item => /^交付\/bad\.xlsx: XLSX 读取失败/.test(item) && /unknown/.test(item))
+        && d2Mixed.notChecked.some(item => /^交付\/gone\.pdf: PDF 内容分析失败/.test(item)))
+
+      // runDeliver end-to-end: real PDF/XLSX facts + injected drawing readback, frozen public shape.
+      const d2WsRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d2-ws-'))
+      try {
+        const d2Task = __test.ensureTask(d2WsRoot, 'D2安全回读')
+        writeFileSync(path.join(d2Task.deliverableDir, 'part.dwg'), d2DwgBytes)
+        writeFileSync(path.join(d2Task.deliverableDir, 'part.pdf'), d2PdfOne)
+        writeFileSync(path.join(d2Task.deliverableDir, 'list.xlsx'), d2XlsxFactsBytes)
+        const d2RunHook = async ctx => ({
+          ...d2RawFacts({ format: ctx.file.kind }),
+          cleanup: { ...d2RawFacts().cleanup },
+        })
+        __test.setDeliverReadbackForTest(d2RunHook)
+        let d2Run
+        try { d2Run = await __test.runDeliver({}, { workspaceDir: d2WsRoot }) }
+        finally { __test.setDeliverReadbackForTest(null) }
+        check('D2/D6 runDeliver: public top-level shape stays frozen plus the report receipt from the default-full manifest write',
+          Object.keys(d2Run).sort().join(','), 'checks,counts,files,missing,not_checked,ok,pairs,report,verdict')
+        check('D2 runDeliver: valid call stays unknown because the drawing has unknown drawing fonts/lineweights and missing page setup, never pass',
+          `${d2Run.ok}|${d2Run.verdict}|${JSON.stringify(d2Run.counts)}|${JSON.stringify(d2Run.missing)}|${d2Run.not_checked.length}`,
+          'false|unknown|{"files":3,"checked":21,"failures":2,"warnings":2,"unknown":3}|[]|0')
+        check('D2 runDeliver: every per-file row keeps only the frozen keys',
+          d2Run.files.every(file => Object.keys(file).sort().join(',') === 'bytes,checks,kind,path,sha256'), true)
+        check('D2 runDeliver: every check row keeps only the frozen keys',
+          d2Run.files.every(file => file.checks.every(row => Object.keys(row).sort().join(',') === 'detail,id,ok,severity')), true)
+        const d2RunDwg = d2Run.files.find(file => file.path === '交付/part.dwg')
+        const d2RunPdf = d2Run.files.find(file => file.path === '交付/part.pdf')
+        const d2RunXlsx = d2Run.files.find(file => file.path === '交付/list.xlsx')
+        const d2RunDrawingRows = d2RunDwg.checks.filter(row => row.id.startsWith('drawing.'))
+        const d2RunD5Rows = d2RunDwg.checks.filter(row => /^(standard\.|gear\.)/.test(row.id))
+        const d2RunPairRows = d2RunDwg.checks.filter(row => row.id.startsWith('pair.'))
+        check('D3 on D2 run: the eight drawing.* rows are evaluated from the complete facts, correct ids/levels/results',
+          d2RunDrawingRows.map(row => `${row.id}:${row.ok}:${row.severity}`).join(','),
+          'drawing.dimensions:false:error,drawing.units:true:error,drawing.sheets:true:error,drawing.scale:false:error,drawing.titleblock:false:warn,drawing.fonts:null:warn,drawing.lineweights:null:warn,drawing.dim_values:true:error')
+        check('D3 on D2 run: drawing details locate file + id instead of a shared pending sentence',
+          `${d2RunDrawingRows.length}|${d2RunDrawingRows.every(row => row.detail.includes(`交付/part.dwg [${row.id}]`))}|${d2RunDrawingRows.some(row => /待 D3–D5/.test(row.detail))}`,
+          '8|true|false')
+        check('D5 on D2 run: ten real standard/gear rows resolve as unspecified/not-applicable on the minimal safe-readback facts; the two pair rows keep missing page setup unknown and missing title warn',
+          `${d2RunDwg.checks.length}|${d2RunD5Rows.length}|${d2RunD5Rows.every(row => row.ok === true && row.detail.includes('交付/part.dwg [' + row.id + ']') && !/保持 unknown/.test(row.detail))}|${d2RunPairRows.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}`,
+          '20|10|true|pair.sheet_match:null:error,pair.title_match:false:warn')
+        check('D2 runDeliver: D4 evaluates the real PDF from its facts (ISO page + text layer on every page)',
+          `${d2RunPdf.checks.length}|${d2RunPdf.checks.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${d2RunPdf.checks.every(row => row.detail.includes(`交付/part.pdf [${row.id}]`))}|${/ISO 216/.test(d2RunPdf.checks[0].detail)}|${/已检查全部 1 页/.test(d2RunPdf.checks[1].detail)}`,
+          '2|pdf.sheet:true:warn,pdf.text:true:error|true|true|true')
+        check('D2+D5 runDeliver: XLSX bom.rows reads the real 2-row BOM through bom-tools and records its sheet/header/row count',
+          `${d2RunXlsx.checks.length}|${d2RunXlsx.checks[0].id}|${d2RunXlsx.checks[0].ok}|${/bom-tools/.test(d2RunXlsx.checks[0].detail)}|${/明细表/.test(d2RunXlsx.checks[0].detail)}|${/2 行非空数据/.test(d2RunXlsx.checks[0].detail)}`, '1|bom.rows|true|true|true|true')
+        check('D2 runDeliver: file sha256/bytes match the real files',
+          `${d2RunDwg.sha256 === d2DwgFile.sha256}|${d2RunPdf.sha256 === createHash('sha256').update(d2PdfOne).digest('hex')}|${d2RunXlsx.sha256 === d2XlsxFactsHash}|${d2RunDwg.bytes === d2DwgBytes.length}`,
+          'true|true|true|true')
+
+        let d2SkipHookCalls = 0
+        __test.setDeliverReadbackForTest(async () => { d2SkipHookCalls += 1; throw new Error('must not be called with readback=false') })
+        let d2Skip
+        try { d2Skip = await __test.runDeliver({ readback: false }, { workspaceDir: d2WsRoot }) }
+        finally { __test.setDeliverReadbackForTest(null) }
+        const d2SkipDwg = d2Skip.files.find(file => file.path === '交付/part.dwg')
+        const d2SkipPdf = d2Skip.files.find(file => file.path === '交付/part.pdf')
+        const d2SkipXlsx = d2Skip.files.find(file => file.path === '交付/list.xlsx')
+        check('D2 runDeliver readback=false: CAD read is skipped entirely, PDF/XLSX facts still read',
+          `${d2SkipHookCalls}|${d2Skip.verdict}|${d2SkipDwg.checks.every(row => /readback=false/.test(row.detail))}|${d2SkipPdf.checks.map(row => `${row.id}:${row.ok}`).join(',')}|${/bom-tools/.test(d2SkipXlsx.checks[0].detail)}|${d2Skip.not_checked.some(item => /readback=false/.test(item))}`,
+          '0|unknown|true|pdf.sheet:true,pdf.text:true|true|true')
+
+        let d2RunFailureCleanup = 0
+        __test.setDeliverReadbackForTest({
+          read: async () => { throw new Error('simulated real readback failure') },
+          cleanup: async () => { d2RunFailureCleanup += 1; return { closed: true, error: '', note: 'fake' } },
+        })
+        let d2RunFailed
+        try { d2RunFailed = await __test.runDeliver({}, { workspaceDir: d2WsRoot }) }
+        finally { __test.setDeliverReadbackForTest(null) }
+        const d2RunFailedDwg = d2RunFailed.files.find(file => file.path === '交付/part.dwg')
+        check('D2 runDeliver failure: drawing checks stay unknown with the failure reason, cleanup ran',
+          `${d2RunFailed.ok}|${d2RunFailed.verdict}|${d2RunFailureCleanup}|${d2RunFailedDwg.checks.every(row => row.ok === null && /图纸回读失败/.test(row.detail) && /simulated real readback failure/.test(row.detail))}|${d2RunFailed.not_checked.some(item => /^交付\/part\.dwg: 图纸回读失败/.test(item) && /unknown/.test(item))}`,
+          'false|unknown|1|true|true')
+        check('D2 runDeliver failure: PDF and XLSX static checks still resolve while the drawing stays unknown, source files untouched',
+          `${d2RunFailed.files.find(file => file.kind === 'pdf').checks.map(row => `${row.id}:${row.ok}`).join(',')}|${d2RunFailed.files.find(file => file.kind === 'xlsx').checks.map(row => `${row.id}:${row.ok}`).join(',')}|${createHash('sha256').update(readFileSync(path.join(d2Task.deliverableDir, 'part.dwg'))).digest('hex') === d2DwgFile.sha256}|${JSON.stringify(d2RunFailed.missing)}`,
+          'pdf.sheet:true,pdf.text:true|bom.rows:true|true|[]')
+      } finally {
+        try { rmSync(d2WsRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+      }
+    } finally {
+      try { rmSync(d2Root, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  } finally {
+    try { rmSync(d2XlsxDir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------- v0.48.0 D3 drawing checks
+{
+  const d3Cfg = __test.deliverDrawingConfig()
+  check('D3 contract: relative tolerance is frozen at 0.2% and only length-like dim kinds compare numerically',
+    `${d3Cfg.dimRelativeTolerance}|${d3Cfg.dimRelativeEpsilon}|${d3Cfg.supportedDimKinds.join(',')}`,
+    '0.002|1e-12|0,1,3,4')
+
+  const d3Entity = (type, extra = {}) => ({
+    type, handle: '', layer: '0', color: null, linetype: '', lineweight: null,
+    x1: 0, y1: 0, z1: 0, text: '', height: null, rotation: 0,
+    closed: null, vertexCount: null, area: null, points: [],
+    blockName: '', effectiveName: '', dimKind: null, measurement: null, dimStyleName: 'ISO-25',
+    flags: null, textStyleName: 'Standard', attributes: [], ...extra,
+  })
+  const d3Attr = (tag, value, parentHandle = 'T1') => ({ tag, value, parentHandle })
+  const d3Style = (extra = {}) => ({
+    name: 'D3CN', handle: '30', fontFile: 'txt.shx', fontKind: 'shx', fontPath: 'D:/CAD/fonts/txt.shx',
+    bigFontFile: 'gbcbig.shx', bigFontPath: 'D:/CAD/fonts/gbcbig.shx', flags: 0,
+    missing: false, missingFiles: [], ...extra,
+  })
+  const d3Base = () => ({
+    schema: 'deliver-readback-1', format: 'dwg', complete: true,
+    variables: { INSUNITS: 4, MEASUREMENT: 1, DIMSTYLE: 'ISO-25' }, variablesMissing: [],
+    layers: [
+      { name: '0', color: 7, linetype: 'Continuous', lineweight: -3, flags: 0, plot: 1 },
+      { name: 'D3-LW50', color: 7, linetype: 'Continuous', lineweight: 50, flags: 0, plot: 1 },
+      { name: 'D3-LW25', color: 7, linetype: 'Continuous', lineweight: 25, flags: 0, plot: 1 },
+    ],
+    textStyles: [
+      d3Style({ name: 'Standard', handle: '2F', bigFontFile: '', bigFontPath: '' }),
+      d3Style(),
+    ],
+    dimStyles: [{ name: 'ISO-25', handle: '38', vars: { 271: 2, 272: 2 } }],
+    layouts: [
+      {
+        name: 'Model', isModel: true, kind: 'model', entities: [
+          d3Entity('DIMENSION', { handle: 'M1', layer: 'D3-LW50', dimKind: 0, flags: 32, measurement: 100, text: '100.2' }),
+          d3Entity('DIMENSION', { handle: 'M2', layer: 'D3-LW25', dimKind: 1, flags: 33, measurement: 60, text: '' }),
+          d3Entity('DIMENSION', { handle: 'M3', layer: 'D3-LW50', dimKind: 0, flags: 32, measurement: 42, text: '<>' }),
+          d3Entity('INSERT', {
+            handle: 'T1', layer: '0', blockName: 'D3TITLE', effectiveName: 'D3TITLE',
+            attributes: [d3Attr('TITLE', 'D3验收装配图'), d3Attr('MATERIAL', '45钢'), d3Attr('SCALE', '1:1')],
+          }),
+          d3Entity('LINE', { handle: 'L1', layer: 'D3-LW50', x1: 0, y1: 0, x2: 100, y2: 0 }),
+        ],
+      },
+      {
+        name: '布局1', isModel: false, kind: 'layout', entities: [
+          d3Entity('DIMENSION', { handle: 'P1', layer: 'D3-LW25', dimKind: 0, flags: 32, measurement: 50, text: '50.1' }),
+          d3Entity('TEXT', { handle: 'TX1', layer: 'D3-LW25', height: 4, x1: 10, y1: 10, text: '比例 1:1', textStyleName: 'D3CN' }),
+          d3Entity('LINE', { handle: 'PL1', layer: 'D3-LW50', x1: 0, y1: 0, x2: 100, y2: 0 }),
+        ],
+      },
+    ],
+    blocks: [
+      {
+        name: 'D3DIMBLK', handle: '40', isAnonymous: false, entities: [
+          d3Entity('DIMENSION', { handle: 'B1', layer: '0', dimKind: 0, flags: 32, measurement: 80, text: '80.16' }),
+        ],
+      },
+      { name: 'D3TITLE', handle: '41', isAnonymous: false, entities: [] },
+    ],
+    summary: { entCount: 10, skipped: 0, truncated: false, attrCount: 3 },
+    counts: { modelEntities: 5, paperEntities: 3, blockDefinitions: 1, blockEntities: 1, attributes: 3, dimensions: 5, modelDimensions: 3, paperDimensions: 1, blockDimensions: 1, texts: 1 },
+    sectionErrors: [], rowMismatches: [], coverageNotes: [], layoutMetaError: '',
+    cleanup: { openedByUs: true, closed: true, activeRestored: true, previousActive: 'user.dwg', activeAfter: 'user.dwg', closeError: '', restoreError: '' },
+  })
+  const d3Rows = (facts, filePath = '交付/d3-pass.dwg') => __test.evaluateDeliverDrawing(facts, filePath)
+  const d3Map = (facts, filePath = '交付/d3-pass.dwg') => Object.fromEntries(d3Rows(facts, filePath).map(row => [row.id, row]))
+  const d3Mutate = mutate => { const facts = d3Base(); mutate(facts); return facts }
+  const d3InputCheck = { id: 'input.files', ok: true, severity: 'error', detail: '测试输入' }
+  const d3Aggregate = rows => __test.buildDeliverResult({
+    files: [{ path: '交付/d3-pass.dwg', kind: 'dwg', bytes: 1, sha256: 'x', checks: rows }],
+    checks: [d3InputCheck],
+  })
+  const d3Model = facts => facts.layouts.find(layout => layout.isModel === true)
+  const d3Paper = facts => facts.layouts.find(layout => layout.isModel !== true)
+  const d3Insert = facts => d3Model(facts).entities.find(entity => entity.type === 'INSERT')
+  const d3DimById = (facts, handle) => {
+    for (const layout of facts.layouts) {
+      const hit = layout.entities.find(entity => entity.type === 'DIMENSION' && entity.handle === handle)
+      if (hit) return hit
+    }
+    return facts.blocks.flatMap(block => block.entities).find(entity => entity.type === 'DIMENSION' && entity.handle === handle)
+  }
+
+  // ---- whole-drawing contract, severity and aggregation boundaries
+  const d3BaseRows = d3Rows(d3Base())
+  const d3BaseMap = Object.fromEntries(d3BaseRows.map(row => [row.id, row]))
+  check('D3 base: exactly eight drawing.* rows in the frozen order',
+    d3BaseRows.map(row => row.id).join(','),
+    'drawing.dimensions,drawing.units,drawing.sheets,drawing.scale,drawing.titleblock,drawing.fonts,drawing.lineweights,drawing.dim_values')
+  check('D3 base: severities follow the original contract (three warn, five error)',
+    d3BaseRows.map(row => `${row.id}:${row.severity}`).join(','),
+    'drawing.dimensions:error,drawing.units:error,drawing.sheets:error,drawing.scale:error,drawing.titleblock:warn,drawing.fonts:warn,drawing.lineweights:warn,drawing.dim_values:error')
+  check('D3 base: a fully compliant fixture passes all eight rows',
+    d3BaseRows.map(row => `${row.ok}`).join(','), 'true,true,true,true,true,true,true,true')
+  check('D3 diagnostics: every detail locates the file and includes its own check id',
+    `${d3BaseRows.every(row => row.detail.startsWith(`交付/d3-pass.dwg [${row.id}] `))}|${d3BaseRows.every(row => Object.keys(row).sort().join(',') === 'detail,id,ok,severity')}`,
+    'true|true')
+  const d3PassAggregate = d3Aggregate(d3BaseRows)
+  check('D3 aggregate: eight compliant drawing rows plus input yield pass',
+    `${d3PassAggregate.ok}|${d3PassAggregate.verdict}|${JSON.stringify(d3PassAggregate.counts)}`, 'true|pass|{"files":1,"checked":9,"failures":0,"warnings":0,"unknown":0}')
+  const d3WarnFacts = d3Mutate(facts => { facts.layers.find(layer => layer.name === 'D3-LW25').lineweight = -3 })
+  const d3WarnRows = d3Rows(d3WarnFacts)
+  const d3WarnAggregate = d3Aggregate(d3WarnRows)
+  check('D3 aggregate: a warn-level failure (one explicit lineweight) does not block pass',
+    `${d3WarnRows.find(row => row.id === 'drawing.lineweights').ok}|${d3WarnRows.find(row => row.id === 'drawing.lineweights').severity}|${d3WarnAggregate.ok}|${d3WarnAggregate.verdict}|${JSON.stringify(d3WarnAggregate.counts)}`,
+    'false|warn|true|pass|{"files":1,"checked":9,"failures":0,"warnings":1,"unknown":0}')
+  const d3ErrorFacts = d3Mutate(facts => { facts.variables.INSUNITS = 0 })
+  const d3ErrorRows = d3Rows(d3ErrorFacts)
+  const d3ErrorAggregate = d3Aggregate(d3ErrorRows)
+  check('D3 aggregate: an error-level failure (INSUNITS=0) fails and names drawing.units',
+    `${d3ErrorRows.find(row => row.id === 'drawing.units').ok}|${d3ErrorRows.find(row => row.id === 'drawing.units').severity}|${d3ErrorAggregate.ok}|${d3ErrorAggregate.verdict}|${d3ErrorAggregate.counts.failures}`,
+    'false|error|false|fail|1')
+  const d3UnknownFacts = d3Mutate(facts => {
+    d3Model(facts).entities.push(d3Entity('DIMENSION', { handle: 'N1', dimKind: 0, flags: 32, measurement: 100, text: '见附表' }))
+  })
+  const d3UnknownRows = d3Rows(d3UnknownFacts)
+  const d3UnknownAggregate = d3Aggregate(d3UnknownRows)
+  check('D3 aggregate: an unjudgeable dimension keeps drawing.dim_values ok:null and the verdict unknown (not warn)',
+    `${d3UnknownRows.find(row => row.id === 'drawing.dim_values').ok}|${d3UnknownRows.find(row => row.id === 'drawing.dim_values').severity}|${d3UnknownAggregate.verdict}|${d3UnknownAggregate.counts.warnings}|${d3UnknownAggregate.counts.unknown}`,
+    'null|error|unknown|0|1')
+
+  // ---- drawing.dimensions: model space + every paper layout (block defs do not replace layouts)
+  check('D3 dimensions: model and paper-space dimensions are both counted',
+    `${d3BaseMap['drawing.dimensions'].ok}|${/模型空间 3/.test(d3BaseMap['drawing.dimensions'].detail)}|${/纸空间 1 个（布局1 1）/.test(d3BaseMap['drawing.dimensions'].detail)}`,
+    'true|true|true')
+  const d3OnlyPaper = d3Mutate(facts => { facts.layouts[0].entities = facts.layouts[0].entities.filter(entity => entity.type !== 'DIMENSION') })
+  check('D3 dimensions: paper-space-only dimensions still pass (not a model-only check)',
+    `${d3Map(d3OnlyPaper)['drawing.dimensions'].ok}|${/模型空间 0 个；纸空间 1 个（布局1 1）/.test(d3Map(d3OnlyPaper)['drawing.dimensions'].detail)}`, 'true|true')
+  const d3OnlyModelFacts = d3Mutate(facts => { facts.layouts[1].entities = facts.layouts[1].entities.filter(entity => entity.type !== 'DIMENSION') })
+  check('D3 dimensions: model-only dimensions pass when all paper layouts were also scanned',
+    `${d3Map(d3OnlyModelFacts)['drawing.dimensions'].ok}|${/已扫描|模型空间 3/.test(d3Map(d3OnlyModelFacts)['drawing.dimensions'].detail)}`, 'true|true')
+  const d3NoLayoutDims = d3Mutate(facts => {
+    for (const layout of facts.layouts) layout.entities = layout.entities.filter(entity => entity.type !== 'DIMENSION')
+  })
+  check('D3 dimensions: block-definition dimensions alone do not satisfy the layout requirement',
+    `${d3Map(d3NoLayoutDims)['drawing.dimensions'].ok}|${/模型空间和全部纸空间均没有 DIMENSION/.test(d3Map(d3NoLayoutDims)['drawing.dimensions'].detail)}|${/块定义内 1 个不计作布局标注/.test(d3Map(d3NoLayoutDims)['drawing.dimensions'].detail)}`,
+    'false|true|true')
+  const d3NoDims = d3Mutate(facts => {
+    for (const layout of facts.layouts) layout.entities = layout.entities.filter(entity => entity.type !== 'DIMENSION')
+    facts.blocks[0].entities = []
+  })
+  check('D3 dimensions: no annotations anywhere is a known failure of drawing.dimensions',
+    `${d3Map(d3NoDims)['drawing.dimensions'].ok}|${d3Map(d3NoDims)['drawing.dimensions'].severity}`, 'false|error')
+  check('D3 dimensions: empty-drawing dim_values is vacuously pass while dimensions fails (no missing failure hidden)',
+    `${d3Map(d3NoDims)['drawing.dim_values'].ok}|${d3Map(d3NoDims)['drawing.dimensions'].ok}|${/未发现 DIMENSION/.test(d3Map(d3NoDims)['drawing.dim_values'].detail)}`, 'true|false|true')
+
+  // ---- drawing.units: $INSUNITS != 0; unavailable/invalid stays unknown
+  check('D3 units: INSUNITS=4 passes with measured value and expectation in detail',
+    `${d3BaseMap['drawing.units'].ok}|${/\$INSUNITS=4/.test(d3BaseMap['drawing.units'].detail)}|${/期望非 0/.test(d3BaseMap['drawing.units'].detail)}`, 'true|true|true')
+  check('D3 units: any declared nonzero INSUNITS code passes the frozen rule',
+    d3Map(d3Mutate(facts => { facts.variables.INSUNITS = 1 }))['drawing.units'].ok, true)
+  const d3UnitsZero = d3Map(d3Mutate(facts => { facts.variables.INSUNITS = 0 }))['drawing.units']
+  check('D3 units: INSUNITS=0 fails with measured value and expected nonzero',
+    `${d3UnitsZero.ok}|${/INSUNITS=0/.test(d3UnitsZero.detail)}|${/期望非 0/.test(d3UnitsZero.detail)}`, 'false|true|true')
+  check('D3 units: missing variable is unknown, not fail/pass',
+    d3Map(d3Mutate(facts => { delete facts.variables.INSUNITS }))['drawing.units'].ok, null)
+  check('D3 units: variablesMissing INSUNITS is unknown',
+    d3Map(d3Mutate(facts => { facts.variablesMissing = ['INSUNITS'] }))['drawing.units'].ok, null)
+  check('D3 units: non-integer/string garbage is unknown, not guessed zero',
+    `${d3Map(d3Mutate(facts => { facts.variables.INSUNITS = 'mm' }))['drawing.units'].ok}|${d3Map(d3Mutate(facts => { facts.variables.INSUNITS = 4.5 }))['drawing.units'].ok}`, 'null|null')
+
+  // ---- drawing.sheets: at least one layout (model or paper) has entities
+  check('D3 sheets: a non-empty layout passes and the per-layout counts are visible',
+    `${d3BaseMap['drawing.sheets'].ok}|${/2\/2 个布局有实体/.test(d3BaseMap['drawing.sheets'].detail)}|${/模型空间 5 图元/.test(d3BaseMap['drawing.sheets'].detail)}|${/纸空间「布局1」 3 图元/.test(d3BaseMap['drawing.sheets'].detail)}`, 'true|true|true|true')
+  const d3PaperOnly = d3Mutate(facts => { facts.layouts[0].entities = [] })
+  check('D3 sheets: an empty Model with a non-empty paper layout passes',
+    `${d3Map(d3PaperOnly)['drawing.sheets'].ok}|${/1\/2 个布局有实体/.test(d3Map(d3PaperOnly)['drawing.sheets'].detail)}`, 'true|true')
+  const d3AllEmpty = d3Mutate(facts => { for (const layout of facts.layouts) layout.entities = [] })
+  check('D3 sheets: all layouts empty fails with expected at-least-one reason',
+    `${d3Map(d3AllEmpty)['drawing.sheets'].ok}|${/全部 2 个布局/.test(d3Map(d3AllEmpty)['drawing.sheets'].detail)}|${/期望至少一个布局有实体/.test(d3Map(d3AllEmpty)['drawing.sheets'].detail)}`, 'false|true|true')
+  check('D3 sheets: no layouts at all is unknown, not a guessed empty-sheet verdict',
+    d3Map(d3Mutate(facts => { facts.layouts = [] }))['drawing.sheets'].ok, null)
+
+  // ---- drawing.scale: trimmed TEXT/MTEXT and INSERT ATTRIB, never arbitrary substrings
+  check('D3 scale: base detects the valid ATTRIB and reports source/expectation',
+    `${d3BaseMap['drawing.scale'].ok}|${/块属性 D3TITLE\.SCALE=1:1/.test(d3BaseMap['drawing.scale'].detail)}|${/TEXT\/MTEXT 与 ATTRIB/.test(d3BaseMap['drawing.scale'].detail)}`, 'true|true|true')
+  const d3AttrOnly = d3Mutate(facts => {
+    d3Insert(facts).attributes.find(attr => attr.tag === 'SCALE').value = '1:2'
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  const d3AttrOnlyRow = d3Map(d3AttrOnly)['drawing.scale']
+  check('D3 scale: ratio only in INSERT ATTRIB is read (block-attribute gap closed)',
+    `${d3AttrOnlyRow.ok}|${/可解析比例 1:2/.test(d3AttrOnlyRow.detail)}|${/块属性 D3TITLE\.SCALE=1:2/.test(d3AttrOnlyRow.detail)}`, 'true|true|true')
+  const d3ChineseTag = d3Mutate(facts => {
+    const attr = d3Insert(facts).attributes.find(item => item.tag === 'SCALE')
+    attr.tag = '比例'
+    attr.value = '2：1'
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  check('D3 scale: Chinese tag and full-width colon normalize to 2:1',
+    `${d3Map(d3ChineseTag)['drawing.scale'].ok}|${/可解析比例 2:1/.test(d3Map(d3ChineseTag)['drawing.scale'].detail)}`, 'true|true')
+  const d3TextOnly = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'SCALE')
+    const text = d3Paper(facts).entities.find(entity => entity.handle === 'TX1')
+    text.type = 'MTEXT'
+    text.text = '{\\fSimSun|b0;比例尺 2：1}'
+  })
+  const d3TextOnlyRow = d3Map(d3TextOnly)['drawing.scale']
+  check('D3 scale: formatted MTEXT with label parses after stripping formatting codes',
+    `${d3TextOnlyRow.ok}|${/可解析比例 2:1/.test(d3TextOnlyRow.detail)}|${/纸空间「布局1」 文字/.test(d3TextOnlyRow.detail)}`, 'true|true|true')
+  const d3Standalone = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'SCALE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Paper(facts).entities.push(d3Entity('TEXT', { handle: 'TX2', text: '1:2', height: 3 }))
+  })
+  check('D3 scale: a standalone TEXT containing only N:M is accepted as weaker textual evidence',
+    `${d3Map(d3Standalone)['drawing.scale'].ok}|${/独立比例文字「1:2」/.test(d3Map(d3Standalone)['drawing.scale'].detail)}`, 'true|true')
+  const d3ScaleAttrOnly = value => d3Mutate(facts => {
+    d3Insert(facts).attributes.find(attr => attr.tag === 'SCALE').value = value
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  const d3ScaleBadAttr = d3Map(d3ScaleAttrOnly('abc'))['drawing.scale']
+  check('D3 scale: unparseable ATTRIB value fails with source and expectation',
+    `${d3ScaleBadAttr.ok}|${d3ScaleBadAttr.severity}|${/无法解析为有效的 N:M/.test(d3ScaleBadAttr.detail)}|${/SCALE=abc/.test(d3ScaleBadAttr.detail)}|${/期望例如 1:1/.test(d3ScaleBadAttr.detail)}`, 'false|error|true|true|true')
+  check('D3 scale: zero on either side of N:M is rejected (1:0)',
+    d3Map(d3ScaleAttrOnly('1:0'))['drawing.scale'].ok, false)
+  check('D3 scale: empty scale field is a known failure, not skipped',
+    `${d3Map(d3ScaleAttrOnly(''))['drawing.scale'].ok}|${/SCALE=（空）/.test(d3Map(d3ScaleAttrOnly(''))['drawing.scale'].detail)}`, 'false|true')
+  const d3NoScale = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'SCALE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  check('D3 scale: no scale field/text fails with expected N:M and both sources named',
+    `${d3Map(d3NoScale)['drawing.scale'].ok}|${/未找到可解析的比例字段/.test(d3Map(d3NoScale)['drawing.scale'].detail)}|${/ATTRIB/.test(d3Map(d3NoScale)['drawing.scale'].detail)}`, 'false|true|true')
+  const d3IncidentalRatio = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'SCALE')
+    d3Paper(facts).entities.find(entity => entity.handle === 'TX1').text = '说明：参考 1:2 页'
+  })
+  check('D3 scale: an incidental unlabelled 1:2 substring is not accepted as a scale field',
+    d3Map(d3IncidentalRatio)['drawing.scale'].ok, false)
+  const d3BadAnchoredPlusStandalone = d3Mutate(facts => {
+    d3Insert(facts).attributes.find(attr => attr.tag === 'SCALE').value = 'abc'
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Paper(facts).entities.push(d3Entity('TEXT', { handle: 'TX2', text: '1:1', height: 3 }))
+  })
+  check('D3 scale: a malformed anchored field is not rescued by an unrelated standalone ratio',
+    d3Map(d3BadAnchoredPlusStandalone)['drawing.scale'].ok, false)
+  const d3BadAttrGoodText = d3Mutate(facts => {
+    d3Insert(facts).attributes.find(attr => attr.tag === 'SCALE').value = 'abc'
+    d3Paper(facts).entities.find(entity => entity.handle === 'TX1').text = '说明：比例 1:1'
+  })
+  const d3BadAttrGoodTextRow = d3Map(d3BadAttrGoodText)['drawing.scale']
+  check('D3 scale: a malformed scale-tagged ATTRIB cannot be masked by a valid labelled TEXT elsewhere',
+    `${d3BadAttrGoodTextRow.ok}|${/坏锚点不会被其它有效候选掩盖/.test(d3BadAttrGoodTextRow.detail)}|${/SCALE=abc/.test(d3BadAttrGoodTextRow.detail)}`, 'false|true|true')
+  for (const [label, badText] of [
+    ['triple-colon ratio 1:1:1', '比例 1:1:1'],
+    ['letters glued after ratio 1:1abc', '比例 1:1abc'],
+    ['negated note 未按比例 1:1', '未按比例 1:1'],
+  ]) {
+    const facts = d3Mutate(clone => {
+      d3Insert(clone).attributes = d3Insert(clone).attributes.filter(attr => attr.tag !== 'SCALE')
+      d3Paper(clone).entities.find(entity => entity.handle === 'TX1').text = badText
+    })
+    check(`D3 scale: malformed/negated labelled text is rejected (${label})`, d3Map(facts)['drawing.scale'].ok, false)
+  }
+  const d3NegatedNoteWithValidAttr = d3Mutate(facts => {
+    d3Paper(facts).entities.find(entity => entity.handle === 'TX1').text = '未按比例 1:1'
+  })
+  check('D3 scale: a negated note (未按比例) is not an invalid anchor that poisons a valid ATTRIB',
+    `${d3Map(d3NegatedNoteWithValidAttr)['drawing.scale'].ok}|${/块属性 D3TITLE\.SCALE=1:1/.test(d3Map(d3NegatedNoteWithValidAttr)['drawing.scale'].detail)}`, 'true|true')
+  for (const prose of ['图中比例仅供参考', '比例见标题栏', '比例：见标题栏']) {
+    const facts = d3Mutate(clone => {
+      d3Paper(clone).entities.find(entity => entity.handle === 'TX1').text = prose
+    })
+    const row = d3Map(facts)['drawing.scale']
+    check(`D3 scale: explanatory text 「${prose}」 does not poison a valid SCALE=1:1 ATTRIB`,
+      `${row.ok}|${/块属性 D3TITLE\.SCALE=1:1/.test(row.detail)}`, 'true|true')
+  }
+  for (const [label, natural] of [['比例为1:2', '1:2'], ['比例尺是1:2', '1:2'], ['绘图比例为 1:2', '1:2'], ['比例约为 1:2', '1:2'], ['比例：1:2（未按比例打印）', '1:2'], ['未按比例打印；比例 1:2', '1:2']]) {
+    const facts = d3Mutate(clone => {
+      d3Insert(clone).attributes = d3Insert(clone).attributes.filter(attr => attr.tag !== 'SCALE')
+      d3Paper(clone).entities.find(entity => entity.handle === 'TX1').text = natural
+    })
+    const row = d3Map(facts)['drawing.scale']
+    check(`D3 scale: natural Chinese label/connector/disclaimer is parsed (${label})`,
+      `${row.ok}|${new RegExp(`可解析比例 ${natural.replace('.', '\\.')}`).test(row.detail)}`, 'true|true')
+  }
+  const d3TrailingDotText = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'SCALE')
+    d3Paper(facts).entities.find(entity => entity.handle === 'TX1').text = '比例 1:100.'
+  })
+  check('D3 scale: sentence-final period after ratio is punctuation (比例 1:100. -> 1:100)',
+    `${d3Map(d3TrailingDotText)['drawing.scale'].ok}|${/可解析比例 1:100/.test(d3Map(d3TrailingDotText)['drawing.scale'].detail)}`, 'true|true')
+  check('D3 scale: ATTRIB value SCALE=1:1. also accepts sentence-final punctuation',
+    d3Map(d3ScaleAttrOnly('1:1.'))['drawing.scale'].ok, true)
+  const d3StandaloneAttr = d3Mutate(facts => {
+    const insert = d3Insert(facts)
+    insert.attributes = insert.attributes.filter(attr => attr.tag !== 'SCALE' && attr.tag !== 'MATERIAL')
+    insert.attributes.push(d3Attr('BL', '1:2'))
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  const d3StandaloneAttrRow = d3Map(d3StandaloneAttr)['drawing.scale']
+  check('D3 scale: a generic ATTRIB whose whole value is N:M is accepted symmetrically as standalone evidence',
+    `${d3StandaloneAttrRow.ok}|${/可解析比例 1:2/.test(d3StandaloneAttrRow.detail)}|${/独立比例属性 D3TITLE\.BL=1:2/.test(d3StandaloneAttrRow.detail)}`, 'true|true|true')
+
+  // ---- drawing.titleblock: title-like ATTRIB first, careful text fallback, any INSERT is not enough
+  check('D3 titleblock: TITLE ATTRIB wins over text and names tag/block',
+    `${d3BaseMap['drawing.titleblock'].ok}|${d3BaseMap['drawing.titleblock'].severity}|${/图名「D3验收装配图」/.test(d3BaseMap['drawing.titleblock'].detail)}|${/块属性 TITLE @ D3TITLE/.test(d3BaseMap['drawing.titleblock'].detail)}`, 'true|warn|true|true')
+  const d3TitleTextFacts = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'TT1', text: '图名：文字装配图', height: 5, x1: 0, y1: 50 }))
+  })
+  const d3TitleTextRow = d3Map(d3TitleTextFacts)['drawing.titleblock']
+  check('D3 titleblock: inline labelled TEXT falls back to text heuristic',
+    `${d3TitleTextRow.ok}|${/图名「文字装配图」/.test(d3TitleTextRow.detail)}|${/文字启发式/.test(d3TitleTextRow.detail)}|${/handle TT1/.test(d3TitleTextRow.detail)}`, 'true|true|true|true')
+  const d3TitleNearFacts = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'TL1', text: '图名', height: 4, x1: 0, y1: 80, layer: '0' }))
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'TV1', text: '减速器装配图', height: 5, x1: 50, y1: 80, layer: 'TEXT' }))
+  })
+  const d3TitleNearRow = d3Map(d3TitleNearFacts)['drawing.titleblock']
+  check('D3 titleblock: text near a separate 图名 label is recognized with locator and reason',
+    `${d3TitleNearRow.ok}|${/图名「减速器装配图」/.test(d3TitleNearRow.detail)}|${/邻近「图名」标签/.test(d3TitleNearRow.detail)}|${/handle TV1/.test(d3TitleNearRow.detail)}`, 'true|true|true|true')
+  const d3TitleKeywordFacts = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'TK1', text: '齿轮装配图', height: 5, layer: 'TITLE' }))
+  })
+  check('D3 titleblock: a title-shaped keyword on a TITLE layer is structural evidence; keyword alone is not used',
+    `${d3Map(d3TitleKeywordFacts)['drawing.titleblock'].ok}|${/标题关键词/.test(d3Map(d3TitleKeywordFacts)['drawing.titleblock'].detail)}`, 'true|true')
+  const d3OrdinaryNote = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'NOTE1', text: '本机构装配后应转动灵活', height: 5, layer: '0' }))
+  })
+  const d3OrdinaryNoteRow = d3Map(d3OrdinaryNote)['drawing.titleblock']
+  check('D3 titleblock: an ordinary technical note containing 机构/装配 is not promoted to a drawing title',
+    `${d3OrdinaryNoteRow.ok}|${d3OrdinaryNoteRow.severity}|${/未识别到标题栏图名/.test(d3OrdinaryNoteRow.detail)}`, 'false|warn|true')
+  const d3NumberedPartBlock = d3Mutate(facts => {
+    const insert = d3Insert(facts)
+    insert.blockName = 'PARTINFO'
+    insert.effectiveName = 'PARTINFO'
+    insert.attributes = [d3Attr('DWGNO', 'ABC-001'), d3Attr('图号', 'ABC-001'), d3Attr('NAME', '轴'), d3Attr('名称', '轴')]
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  const d3NumberedPartRow = d3Map(d3NumberedPartBlock)['drawing.titleblock']
+  check('D3 titleblock: DWGNO/图号/DWGNAME/NAME attributes in an arbitrary PARTINFO block are not a drawing title',
+    `${d3NumberedPartRow.ok}|${d3NumberedPartRow.severity}|${!/ABC-001/.test(d3NumberedPartRow.detail)}`, 'false|warn|true')
+  const d3GenericTextLayerNote = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'NOTE2', text: '齿轮装配图说明文字', height: 5, layer: 'TEXT' }))
+  })
+  check('D3 titleblock: keyword text on a generic TEXT note layer without a label is not structural title evidence',
+    d3Map(d3GenericTextLayerNote)['drawing.titleblock'].ok, false)
+  const d3AnyInsertFacts = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'N1', text: '45钢', height: 5, layer: 'TITLE' }))
+  })
+  const d3AnyInsertRow = d3Map(d3AnyInsertFacts)['drawing.titleblock']
+  check('D3 titleblock: MATERIAL/SCALE attributes in an arbitrary INSERT are not a title block',
+    `${d3AnyInsertRow.ok}|${d3AnyInsertRow.severity}|${/未识别到标题栏图名/.test(d3AnyInsertRow.detail)}|${/任意 INSERT/.test(d3AnyInsertRow.detail)}`, 'false|warn|true|true')
+  const d3BomTitleFacts = d3Mutate(facts => {
+    d3Insert(facts).blockName = '明细表标题块'
+    d3Insert(facts).effectiveName = '明细表标题块'
+  })
+  check('D3 titleblock: title-like ATTRIB inside a BOM/table block is ignored',
+    d3Map(d3BomTitleFacts)['drawing.titleblock'].ok, false)
+  const d3NoTitleFacts = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+  })
+  check('D3 titleblock: missing title is a warn-level known issue, not an error or unknown',
+    `${d3Map(d3NoTitleFacts)['drawing.titleblock'].ok}|${d3Map(d3NoTitleFacts)['drawing.titleblock'].severity}`, 'false|warn')
+  const d3EmptyInlineTitle = d3Mutate(facts => {
+    d3Insert(facts).attributes = d3Insert(facts).attributes.filter(attr => attr.tag !== 'TITLE')
+    d3Paper(facts).entities = d3Paper(facts).entities.filter(entity => entity.handle !== 'TX1')
+    d3Model(facts).entities.push(d3Entity('TEXT', { handle: 'TE1', text: '图名：', height: 5, x1: 0, y1: 80 }))
+  })
+  check('D3 titleblock: an empty inline label is not accepted as a title',
+    d3Map(d3EmptyInlineTitle)['drawing.titleblock'].ok, false)
+
+  // ---- drawing.fonts: all primary + big fonts resolved, plus a usable Chinese style
+  check('D3 fonts: resolved primary+big font and a Chinese style pass at warn severity',
+    `${d3BaseMap['drawing.fonts'].ok}|${d3BaseMap['drawing.fonts'].severity}|${/主字体与大字体均已解析/.test(d3BaseMap['drawing.fonts'].detail)}|${/D3CN/.test(d3BaseMap['drawing.fonts'].detail)}`, 'true|warn|true|true')
+  const d3MissingPrimary = d3Mutate(facts => {
+    Object.assign(facts.textStyles[0], { missing: true, missingFiles: ['txt.shx'], fontPath: '' })
+  })
+  const d3MissingPrimaryRow = d3Map(d3MissingPrimary)['drawing.fonts']
+  check('D3 fonts: missing primary font fails with style and file names (warn, never error)',
+    `${d3MissingPrimaryRow.ok}|${d3MissingPrimaryRow.severity}|${/Standard（缺 txt\.shx）/.test(d3MissingPrimaryRow.detail)}`, 'false|warn|true')
+  const d3MissingBig = d3Mutate(facts => {
+    Object.assign(facts.textStyles[1], { missing: false, missingFiles: [], bigFontPath: '' })
+  })
+  const d3MissingBigRow = d3Map(d3MissingBig)['drawing.fonts']
+  check('D3 fonts: unresolved big font fails even when the cached missing flag/files falsely say clean',
+    `${d3MissingBigRow.ok}|${d3MissingBigRow.severity}|${/D3CN（缺 gbcbig\.shx）/.test(d3MissingBigRow.detail)}|${/大字体/.test(d3MissingBigRow.detail)}`, 'false|warn|true|true')
+  const d3MissingPrimaryPath = d3Mutate(facts => { facts.textStyles[0].fontPath = '' })
+  check('D3 fonts: unresolved primary path fails even when missing flag/files are clean',
+    d3Map(d3MissingPrimaryPath)['drawing.fonts'].ok, false)
+  const d3NoChinese = d3Mutate(facts => {
+    facts.textStyles = [
+      d3Style({ name: 'Standard', fontFile: 'txt.shx', bigFontFile: '', bigFontPath: '' }),
+      d3Style({ name: 'ArialOnly', fontFile: 'arial.ttf', fontKind: 'ttf', fontPath: 'C:/Windows/Fonts/arial.ttf', bigFontFile: '', bigFontPath: '' }),
+    ]
+  })
+  const d3NoChineseRow = d3Map(d3NoChinese)['drawing.fonts']
+  check('D3 fonts: no Chinese-capable style is a warn-level finding even when all Latin fonts exist',
+    `${d3NoChineseRow.ok}|${d3NoChineseRow.severity}|${/没有可用的中文样式/.test(d3NoChineseRow.detail)}`, 'false|warn|true')
+  const d3TtfChinese = d3Mutate(facts => {
+    facts.textStyles = [d3Style({ name: '仿宋', fontFile: 'simfang.ttf', fontKind: 'ttf', fontPath: 'C:/Windows/Fonts/simfang.ttf', bigFontFile: '', bigFontPath: '' })]
+  })
+  check('D3 fonts: a resolved Chinese TrueType font (simfang) is accepted without a big font',
+    `${d3Map(d3TtfChinese)['drawing.fonts'].ok}|${/仿宋/.test(d3Map(d3TtfChinese)['drawing.fonts'].detail)}`, 'true|true')
+  const d3LatinGbenorOnly = d3Mutate(facts => {
+    facts.textStyles = [d3Style({ name: 'GB拉丁', fontFile: 'gbenor.shx', fontKind: 'shx', fontPath: 'D:/CAD/fonts/gbenor.shx', bigFontFile: '', bigFontPath: '' })]
+  })
+  check('D3 fonts: gbenor.shx alone is a Latin SHX font and does not prove Chinese capability',
+    `${d3Map(d3LatinGbenorOnly)['drawing.fonts'].ok}|${/没有可用的中文样式/.test(d3Map(d3LatinGbenorOnly)['drawing.fonts'].detail)}`, 'false|true')
+  const d3GbenorWithGbcbig = d3Mutate(facts => {
+    facts.textStyles = [d3Style({ name: 'GB中文', fontFile: 'gbenor.shx', fontKind: 'shx', fontPath: 'D:/CAD/fonts/gbenor.shx', bigFontFile: 'gbcbig.shx', bigFontPath: 'D:/CAD/fonts/gbcbig.shx' })]
+  })
+  check('D3 fonts: the real GB pairing gbenor.shx + gbcbig.shx counts as Chinese-capable via the curated big font',
+    `${d3Map(d3GbenorWithGbcbig)['drawing.fonts'].ok}|${/GB中文/.test(d3Map(d3GbenorWithGbcbig)['drawing.fonts'].detail)}`, 'true|true')
+  const d3UnknownBigFont = d3Mutate(facts => {
+    facts.textStyles = [d3Style({ name: '自定义大字库', fontFile: 'gbenor.shx', fontKind: 'shx', fontPath: 'D:/CAD/fonts/gbenor.shx', bigFontFile: 'custombig.shx', bigFontPath: 'D:/CAD/fonts/custombig.shx' })]
+  })
+  check('D3 fonts: an arbitrary resolved bigFontFile (custombig.shx) is not accepted as proven Chinese without a known mapping',
+    `${d3Map(d3UnknownBigFont)['drawing.fonts'].ok}|${/没有可用的中文样式/.test(d3Map(d3UnknownBigFont)['drawing.fonts'].detail)}`, 'false|true')
+  for (const [label, fontFile] of [['Deng.ttf 等线', 'Deng.ttf'], ['msjh.ttc 微软正黑体', 'msjh.ttc']]) {
+    const facts = d3Mutate(clone => {
+      clone.textStyles = [d3Style({ name: label, fontFile, fontKind: 'ttf', fontPath: `C:/Windows/Fonts/${fontFile}`, bigFontFile: '', bigFontPath: '' })]
+    })
+    check(`D3 fonts: curated Chinese TrueType face is recognized (${label})`, d3Map(facts)['drawing.fonts'].ok, true)
+  }
+  const d3FontsUnknown = d3Map(d3Mutate(facts => { facts.textStyles = [] }))['drawing.fonts']
+  check('D3 fonts: missing style table is unknown (ok:null) while severity remains warn',
+    `${d3FontsUnknown.ok}|${d3FontsUnknown.severity}|${/无法验证中文样式与主\/大字体/.test(d3FontsUnknown.detail)}`, 'null|warn|true')
+  const d3MissingFlagLie = d3Mutate(facts => { Object.assign(facts.textStyles[1], { missing: true, missingFiles: [] }) })
+  check('D3 fonts: an explicit missing=true flag is honored even when file/path fields look complete',
+    d3Map(d3MissingFlagLie)['drawing.fonts'].ok, false)
+
+  // ---- drawing.lineweights: at least two distinct positive effective explicit lineweights
+  check('D3 lineweights: two layer-provided explicit weights used by layout entities pass at warn severity',
+    `${d3BaseMap['drawing.lineweights'].ok}|${d3BaseMap['drawing.lineweights'].severity}|${/2 种显式线宽：0\.25 mm、0\.50 mm/.test(d3BaseMap['drawing.lineweights'].detail)}`, 'true|warn|true')
+  const d3DirectWeights = d3Mutate(facts => {
+    facts.layers = []
+    for (const layout of facts.layouts) {
+      layout.entities.forEach((entity, index) => { entity.lineweight = index % 2 === 0 ? 50 : 25 })
+    }
+  })
+  check('D3 lineweights: direct entity lineweights (50/25) count even without a layer table',
+    `${d3Map(d3DirectWeights)['drawing.lineweights'].ok}|${/0\.25 mm、0\.50 mm/.test(d3Map(d3DirectWeights)['drawing.lineweights'].detail)}`, 'true|true')
+  const d3OneWeight = d3Mutate(facts => { facts.layers.find(layer => layer.name === 'D3-LW25').lineweight = -3 })
+  const d3OneWeightRow = d3Map(d3OneWeight)['drawing.lineweights']
+  check('D3 lineweights: only one effective explicit weight is a warn-level failure with measured value',
+    `${d3OneWeightRow.ok}|${d3OneWeightRow.severity}|${/仅 1 种有效显式线宽（0\.50 mm）/.test(d3OneWeightRow.detail)}|${/期望至少 2 种/.test(d3OneWeightRow.detail)}`, 'false|warn|true|true')
+  const d3AllDefaultWeights = d3Mutate(facts => {
+    for (const layer of facts.layers) layer.lineweight = -3
+    for (const layout of facts.layouts) layout.entities.forEach((entity, index) => { entity.lineweight = index % 3 === 0 ? -3 : (index % 3 === 1 ? 0 : null) })
+  })
+  check('D3 lineweights: default/zero lineweights yield a known warn finding, not a pass',
+    `${d3Map(d3AllDefaultWeights)['drawing.lineweights'].ok}|${d3Map(d3AllDefaultWeights)['drawing.lineweights'].severity}|${/没有解析到有效显式线宽/.test(d3Map(d3AllDefaultWeights)['drawing.lineweights'].detail)}`, 'false|warn|true')
+  const d3UnusedWeights = d3Mutate(facts => {
+    for (const layout of facts.layouts) layout.entities.forEach(entity => { entity.layer = '0'; entity.lineweight = null })
+  })
+  check('D3 lineweights: explicit weights on unused layers do not count',
+    `${d3Map(d3UnusedWeights)['drawing.lineweights'].ok}|${/没有解析到有效显式线宽/.test(d3Map(d3UnusedWeights)['drawing.lineweights'].detail)}`, 'false|true')
+  const d3NoLayersByLayer = d3Mutate(facts => { facts.layers = [] })
+  const d3NoLayersRow = d3Map(d3NoLayersByLayer)['drawing.lineweights']
+  check('D3 lineweights: ByLayer entities without a layer table are unknown, not a false failure',
+    `${d3NoLayersRow.ok}|${d3NoLayersRow.severity}|${/无法解析有效线宽/.test(d3NoLayersRow.detail)}|${/无法判定是否达到 2 种/.test(d3NoLayersRow.detail)}`, 'null|warn|true|true')
+  const d3OnePlusUnresolved = d3Mutate(facts => { facts.layers = facts.layers.filter(layer => layer.name === 'D3-LW50') })
+  check('D3 lineweights: one confirmed weight plus unresolved ByLayer entities is unknown, not a guessed one-weight finding',
+    `${d3Map(d3OnePlusUnresolved)['drawing.lineweights'].ok}|${/目前仅确认 1 种显式线宽（0\.50 mm）/.test(d3Map(d3OnePlusUnresolved)['drawing.lineweights'].detail)}`, 'null|true')
+  const d3BlockWeightFacts = d3Mutate(facts => {
+    facts.layers.push({ name: 'BLK50', color: 7, linetype: 'Continuous', lineweight: 50, flags: 0, plot: 1 })
+    facts.layouts[0].entities = [
+      d3Entity('LINE', { handle: 'TLW1', layer: 'D3-LW25' }),
+      d3Entity('INSERT', { handle: 'BI1', layer: '0', blockName: 'BLOCKLW', effectiveName: 'BLOCKLW' }),
+    ]
+    facts.layouts[1].entities = []
+    facts.blocks = [{
+      name: 'BLOCKLW', handle: '50', entities: [
+        d3Entity('LINE', { handle: 'BLW1', layer: 'BLK50' }),
+        d3Entity('LINE', { handle: 'BLW2', layer: '0', lineweight: -2 }),
+        d3Entity('LINE', { handle: 'BLW3', layer: '0' }),
+      ],
+    }]
+  })
+  const d3BlockWeightRow = d3Map(d3BlockWeightFacts)['drawing.lineweights']
+  check('D3 lineweights: inserted block contents contribute their effective explicit weight (BLK50=0.50 mm + top-level 0.25 mm)',
+    `${d3BlockWeightRow.ok}|${/0\.25 mm、0\.50 mm/.test(d3BlockWeightRow.detail)}|${/已插入块内/.test(d3BlockWeightRow.detail)}`, 'true|true|true')
+  const d3ByBlockFacts = d3Mutate(facts => {
+    facts.layouts[0].entities = [
+      d3Entity('LINE', { handle: 'TLW1', layer: 'D3-LW25' }),
+      d3Entity('INSERT', { handle: 'BI2', layer: 'D3-LW50', blockName: 'BLOCKBYBLOCK', effectiveName: 'BLOCKBYBLOCK' }),
+    ]
+    facts.layouts[1].entities = []
+    facts.blocks = [{
+      name: 'BLOCKBYBLOCK', handle: '51', entities: [
+        d3Entity('LINE', { handle: 'BLW4', layer: '0', lineweight: -2 }),
+      ],
+    }]
+  })
+  check('D3 lineweights: -2 ByBlock geometry in an inserted block inherits the INSERT effective explicit weight',
+    d3Map(d3ByBlockFacts)['drawing.lineweights'].ok, true)
+  const d3NonPlotLayerFacts = d3Mutate(facts => {
+    facts.layers.push({ name: 'DEFPOINTS', color: 7, linetype: 'Continuous', lineweight: 100, flags: 0, plot: 0 })
+    facts.layouts[0].entities = [
+      d3Entity('LINE', { handle: 'NP1', layer: 'DEFPOINTS', lineweight: null }),
+      d3Entity('LINE', { handle: 'NP2', layer: 'DEFPOINTS', lineweight: 50 }),
+      d3Entity('LINE', { handle: 'PV1', layer: 'D3-LW25', lineweight: null }),
+    ]
+    facts.layouts[1].entities = []
+    facts.blocks = []
+  })
+  const d3NonPlotRow = d3Map(d3NonPlotLayerFacts)['drawing.lineweights']
+  check('D3 lineweights: plot=0 layers (DEFPOINTS) contribute neither layer nor direct entity weights; only 0.25 mm remains -> warn fail',
+    `${d3NonPlotRow.ok}|${d3NonPlotRow.severity}|${/仅 1 种有效显式线宽（0\.25 mm）/.test(d3NonPlotRow.detail)}|${/plot=0/.test(d3NonPlotRow.detail)}`, 'false|warn|true|true')
+  const d3MissingBlockRef = d3Mutate(facts => {
+    facts.layouts[0].entities = [
+      d3Entity('LINE', { handle: 'TLW1', layer: 'D3-LW25' }),
+      d3Entity('INSERT', { handle: 'MISSINGREF', layer: '0', blockName: 'NO_SUCH_BLOCK', effectiveName: 'NO_SUCH_BLOCK' }),
+    ]
+    facts.layouts[1].entities = []
+    facts.blocks = []
+  })
+  check('D3 lineweights: an INSERT whose block definition is missing is unresolved (unknown), not a guessed one-weight failure',
+    `${d3Map(d3MissingBlockRef)['drawing.lineweights'].ok}|${/无法解析有效线宽/.test(d3Map(d3MissingBlockRef)['drawing.lineweights'].detail)}`, 'null|true')
+  const d3DepthChain = d3Mutate(facts => {
+    facts.layers.push({ name: 'BLK50', color: 7, linetype: 'Continuous', lineweight: 50, flags: 0, plot: 1 })
+    facts.layouts[0].entities = [
+      d3Entity('LINE', { handle: 'TOP25', layer: 'D3-LW25' }),
+      d3Entity('INSERT', { handle: 'ROOT', layer: '0', blockName: 'CHAIN0', effectiveName: 'CHAIN0' }),
+    ]
+    facts.layouts[1].entities = []
+    facts.blocks = []
+    for (let index = 0; index < 13; index += 1) {
+      facts.blocks.push({
+        name: `CHAIN${index}`, handle: `C${index}`, entities: index === 12
+          ? [d3Entity('LINE', { handle: 'DEEP', layer: 'BLK50' })]
+          : [d3Entity('INSERT', { handle: `CI${index}`, layer: '0', blockName: `CHAIN${index + 1}`, effectiveName: `CHAIN${index + 1}` })],
+      })
+    }
+  })
+  check('D3 lineweights: exceeding the nested-block depth guard becomes unknown instead of silently dropping deeper weights',
+    `${d3Map(d3DepthChain)['drawing.lineweights'].ok}|${/嵌套块上下文不可用/.test(d3Map(d3DepthChain)['drawing.lineweights'].detail)}`, 'null|true')
+
+  // ---- drawing.dim_values: display-text parsing primitives
+  const d3Parse = raw => __test.deliverDimensionValueParse(raw)
+  for (const [label, raw] of [
+    ['truly empty raw override is default display', ''],
+    ['<> placeholder is auto value', '<>'],
+    ['<> with mm decoration is auto value', '<> mm'],
+    ['diameter prefix with auto placeholder', 'Ø<>'],
+    ['%%c diameter code with auto placeholder', '%%c<>'],
+    ['degree decoration with auto placeholder', '<>°'],
+  ]) {
+    check(`D3 dim parse: ${label}`, d3Parse(raw).kind, 'auto')
+  }
+  for (const [label, raw, expected] of [
+    ['plain integer', '100', 100],
+    ['plain decimal', '100.2', 100.2],
+    ['Unicode diameter prefix', 'Ø100', 100],
+    ['radius prefix', 'R50', 50],
+    ['AutoCAD %%c diameter code', '%%c100', 100],
+    ['\\A1; formatting prefix is stripped', '\\A1;123.45', 123.45],
+    ['MTEXT font formatting codes are stripped', '{\\fArial|b0;100.2}', 100.2],
+    ['mm suffix is accepted as unit decoration', '100 mm', 100],
+  ]) {
+    const parsed = d3Parse(raw)
+    check(`D3 dim parse: ${label} -> numeric ${expected}`, `${parsed.kind}|${Number.isFinite(parsed.value) ? parsed.value : ''}`, `number|${expected}`)
+  }
+  for (const [label, raw] of [
+    ['whitespace-only override is suppression/empty, not default auto', '   '],
+    ['single-space override is AutoCAD text suppression, not default auto', ' '],
+    ['formatting-code-only override renders empty, not default auto', '\\A1;'],
+    ['arbitrary words are non-numeric', 'abc'],
+    ['approximation marker is not guessed', '约100'],
+    ['suppression text M is not numeric', 'M'],
+    ['tolerance stack is composite, not a single value', '100±0.1'],
+    ['arithmetic prefix with placeholder is not guessed', '2×<>'],
+    ['thousands separator is not parsed as a decimal', '1,000'],
+    ['degree suffix is not a linear value', '100°'],
+  ]) {
+    const parsed = d3Parse(raw)
+    check(`D3 dim parse: ${label} -> unknown`, `${parsed.kind}|${typeof parsed.reason === 'string' && parsed.reason.length > 0}`, 'unknown|true')
+  }
+
+  // ---- drawing.dim_values: 0.2% boundary, overrides, missing measurement/type, non-numeric
+  const d3Cmp = (extra = {}) => __test.deliverDimensionComparison({ dimKind: 0, flags: 32, measurement: 100, text: '', ...extra })
+  check('D3 dim 0.2%: exact upper boundary (100.2 vs 100) passes inclusively', `${d3Cmp({ text: '100.2' }).status}|${d3Cmp({ text: '100.2' }).mode}`, 'pass|number')
+  check('D3 dim 0.2%: exact lower boundary (99.8 vs 100) passes despite floating-point representation', d3Cmp({ text: '99.8' }).status, 'pass')
+  const d3JustOver = d3Cmp({ text: '100.201' })
+  check('D3 dim 0.2%: 100.201 vs 100 just over threshold fails with measured deviation 0.201%',
+    `${d3JustOver.status}|${/0\.201% > 0\.2%/.test(d3JustOver.detail)}`, 'fail|true')
+  const d3JustUnder = d3Cmp({ text: '99.799' })
+  check('D3 dim 0.2%: 99.799 vs 100 just outside lower boundary fails with measured deviation 0.201%',
+    `${d3JustUnder.status}|${/0\.201% > 0\.2%/.test(d3JustUnder.detail)}`, 'fail|true')
+  check('D3 dim 0.2%: boundary scales with Measurement (1002 vs 1000 passes, 1002.01 fails)',
+    `${d3Cmp({ measurement: 1000, text: '1002' }).status}|${d3Cmp({ measurement: 1000, text: '1002.01' }).status}`, 'pass|fail')
+  check('D3 dim 0.2%: paper-style measured value 50 with 50.1 passes exactly, 50.101 fails',
+    `${d3Cmp({ measurement: 50, text: '50.1' }).status}|${d3Cmp({ measurement: 50, text: '50.101' }).status}`, 'pass|fail')
+  check('D3 dim: default empty override and <> placeholder rely on AutoCAD-generated Measurement and pass',
+    `${d3Cmp({ text: '' }).status}|${d3Cmp({ text: '<>' }).status}|${d3Cmp({ text: '<> mm', measurement: 12.345 }).status}`, 'pass|pass|pass')
+  check('D3 dim: numeric diameter/radius overrides compare with their length Measurement',
+    `${d3Cmp({ dimKind: 3, measurement: 100, text: '%%c100.2' }).status}|${d3Cmp({ dimKind: 4, measurement: 50, text: 'R50' }).status}|${d3Cmp({ dimKind: 3, measurement: 100, text: 'Ø100.201' }).status}`, 'pass|pass|fail')
+  check('D3 dim: non-numeric override is unknown, never a fabricated fail/pass',
+    `${d3Cmp({ text: '见附表' }).status}|${/不是可比较的单个数值/.test(d3Cmp({ text: '见附表' }).reason)}`, 'unknown|true')
+  check('D3 dim: composite placeholder arithmetic is unknown rather than guessed',
+    `${d3Cmp({ text: '2×<>' }).status}|${/复合文字/.test(d3Cmp({ text: '2×<>' }).reason)}`, 'unknown|true')
+  for (const [label, raw] of [['null measurement', null], ['undefined measurement', undefined], ['empty measurement', ''], ['non-numeric measurement', 'not-a-number'], ['NaN measurement', Number.NaN]]) {
+    const result = d3Cmp({ measurement: raw, text: '100' })
+    check(`D3 dim: ${label} is unknown (Measurement unavailable)`, `${result.status}|${/Measurement 不可得/.test(result.reason)}`, 'unknown|true')
+  }
+  check('D3 dim: auto text with unavailable Measurement is still unknown, not assumed pass',
+    d3Cmp({ measurement: null, text: '<>' }).status, 'unknown')
+  check('D3 dim: missing dimKind/flags is unknown for both numeric override and automatic display',
+    `${d3Cmp({ dimKind: null, flags: null, text: '100' }).status}|${d3Cmp({ dimKind: null, flags: null, text: '' }).status}`, 'unknown|unknown')
+  for (const kind of [2, 5, 6]) {
+    const auto = d3Cmp({ dimKind: kind, flags: kind, measurement: kind === 6 ? 100 : 1.5708, text: '' })
+    check(`D3 dim: automatic empty/<> non-length dimKind=${kind} passes as CAD-generated display (no false unknown)`,
+      `${auto.status}|${auto.mode}`, 'pass|auto')
+    const numeric = d3Cmp({ dimKind: kind, flags: kind, measurement: kind === 6 ? 100 : 45, text: kind === 6 ? '100' : '45' })
+    check(`D3 dim: explicit numeric override on non-length dimKind=${kind} is still unknown, not guessed`,
+      `${numeric.status}|${/非长度类标注/.test(numeric.reason)}`, 'unknown|true')
+  }
+  check('D3 dim: both zero is an exact pass; nonzero display against zero Measurement fails',
+    `${d3Cmp({ measurement: 0, text: '0' }).status}|${d3Cmp({ measurement: 0, text: '1' }).status}`, 'pass|fail')
+  const d3ScaleCtx = (vars = {}, extra = {}) => ({
+    dimStyles: [{ name: 'ISO-25', vars }],
+    defaultDimStyleName: 'ISO-25',
+    space: 'model',
+    ...extra,
+  })
+  const d3CmpIn = (entityExtra, vars, ctxExtra = {}) => __test.deliverDimensionComparison(
+    { dimKind: 0, flags: 32, measurement: 100, text: '', dimStyleName: 'ISO-25', ...entityExtra }, d3ScaleCtx(vars, ctxExtra))
+  check('D3 DIMLFAC: numeric override 200 vs Measurement 100 × scale factor 2 passes (no false 100% deviation)',
+    `${d3CmpIn({ text: '200' }, { 144: 2 }).status}|${d3CmpIn({ text: '200' }, { 144: 2 }).scaled}`, 'pass|true')
+  const d3ScaleWrong = d3CmpIn({ text: '100' }, { 144: 2 })
+  check('D3 DIMLFAC: numeric override 100 against scaled expected 200 fails with both factors in diagnostics',
+    `${d3ScaleWrong.status}|${/× DIMLFAC 2 = 200/.test(d3ScaleWrong.detail)}|${/50% > 0\.2%/.test(d3ScaleWrong.detail)}`, 'fail|true|true')
+  check('D3 DIMLFAC: automatic display is consistent with scaled expectations and missing DIMLFAC defaults to 1',
+    `${d3CmpIn({ text: '' }, { 144: 2 }).status}|${d3CmpIn({ text: '100.2' }, {}).status}`, 'pass|pass')
+  const d3NoStyleTableCtx = { dimStyles: [], defaultDimStyleName: 'ISO-25', space: 'model' }
+  check('D3 DIMLFAC: missing style table makes a linear dimension unknown (auto and numeric alike)',
+    `${__test.deliverDimensionComparison({ dimKind: 0, flags: 32, measurement: 100, text: '', dimStyleName: 'ISO-25' }, d3NoStyleTableCtx).status}|${__test.deliverDimensionComparison({ dimKind: 0, flags: 32, measurement: 100, text: '100.2', dimStyleName: 'ISO-25' }, d3NoStyleTableCtx).status}`,
+    'unknown|unknown')
+  check('D3 DIMLFAC: unknown named style is unknown with style name in reason',
+    `${d3CmpIn({ text: '100.2', dimStyleName: 'MISSING-STYLE' }, { 144: 2 }).status}|${/MISSING-STYLE/.test(d3CmpIn({ text: '100.2', dimStyleName: 'MISSING-STYLE' }, { 144: 2 }).reason)}`, 'unknown|true')
+  check('D3 DIMLFAC: empty dimStyleName falls back to variables.DIMSTYLE default style (ISO-25, factor 2)',
+    `${__test.deliverDimensionComparison({ dimKind: 0, flags: 32, measurement: 100, text: '200', dimStyleName: '' }, d3ScaleCtx({ 144: 2 })).status}|${__test.deliverDimensionComparison({ dimKind: 0, flags: 32, measurement: 100, text: '200', dimStyleName: '' }, d3ScaleCtx({ 144: 2 }, { defaultDimStyleName: '' })).status}`,
+    'pass|unknown')
+  check('D3 DIMLFAC: zero/non-numeric factor is unknown; negative factor applies only to paper space, ignored in model and unknown in blocks',
+    `${d3CmpIn({ text: '200' }, { 144: 0 }).status}|${d3CmpIn({ text: '200' }, { 144: 'abc' }).status}|${d3CmpIn({ text: '100' }, { 144: -2 }).status}|${d3CmpIn({ text: '200' }, { 144: -2 }, { space: 'paper' }).status}|${d3CmpIn({ text: '200' }, { 144: -2 }, { space: 'block' }).status}`,
+    'unknown|unknown|pass|pass|unknown')
+  check('D3 DIMRND: style rounding 1 accepts both rounded display 101 and raw scaled 100.6, rejects 102',
+    `${d3CmpIn({ measurement: 100.6, text: '101' }, { 45: 1 }).status}|${d3CmpIn({ measurement: 100.6, text: '100.6' }, { 45: 1 }).status}|${d3CmpIn({ measurement: 100.6, text: '102' }, { 45: 1 }).status}`,
+    'pass|pass|fail')
+  check('D3 DIMRND: invalid negative rounding is unknown, not silently ignored',
+    `${d3CmpIn({ measurement: 100, text: '100' }, { 45: -1 }).status}|${/DIMRND\(45\)/.test(d3CmpIn({ measurement: 100, text: '100' }, { 45: 'x' }).reason)}`, 'unknown|true')
+
+  // ---- drawing.dim_values: model, paper layout and block-definition coverage
+  check('D3 dim coverage: complete pass reports model 3 / paper 1 / block 1 and auto+numeric counts',
+    `${d3BaseMap['drawing.dim_values'].ok}|${/共 5 个 DIMENSION（模型 3、纸空间 1、块定义 1）/.test(d3BaseMap['drawing.dim_values'].detail)}|${/自动显示 2、数值替代 3/.test(d3BaseMap['drawing.dim_values'].detail)}`, 'true|true|true')
+  const d3ScaledFacts = d3Mutate(facts => {
+    facts.dimStyles = [{ name: 'ISO-25', vars: { 144: 2 } }]
+    d3DimById(facts, 'M1').text = '200.4'
+    d3DimById(facts, 'P1').text = '100.2'
+    d3DimById(facts, 'B1').text = '160.32'
+  })
+  const d3ScaledRow = d3Map(d3ScaledFacts)['drawing.dim_values']
+  check('D3 DIMLFAC integration: aggregate passes scaled numeric overrides and auto displays, reporting 3 scaled checks',
+    `${d3ScaledRow.ok}|${/含 DIMLFAC 缩放 3 个/.test(d3ScaledRow.detail)}|${/均 ≤ 0\.2%/.test(d3ScaledRow.detail)}`, 'true|true|true')
+  const d3ScaledBadFacts = d3Mutate(facts => {
+    facts.dimStyles = [{ name: 'ISO-25', vars: { 144: 2 } }]
+    d3DimById(facts, 'M1').text = '100'
+  })
+  check('D3 DIMLFAC integration: an unscaled numeric override 100 under factor 2 is reported under dim_values',
+    `${d3Map(d3ScaledBadFacts)['drawing.dim_values'].ok}|${/× DIMLFAC 2 = 200/.test(d3Map(d3ScaledBadFacts)['drawing.dim_values'].detail)}`, 'false|true')
+  const d3BlockEmptyStyle = d3Mutate(facts => { d3DimById(facts, 'B1').dimStyleName = '' })
+  check('D3 dim coverage: block DIMENSION with empty dimStyleName is not rejected when the numeric override needs no style lookup',
+    d3Map(d3BlockEmptyStyle)['drawing.dim_values'].ok, true)
+  const d3BlockEmptyStyleAuto = d3Mutate(facts => { const dim = d3DimById(facts, 'B1'); dim.dimStyleName = ''; dim.text = '<>' })
+  check('D3 dim coverage: empty dimStyleName with an automatic <> placeholder passes without inventing a default style',
+    d3Map(d3BlockEmptyStyleAuto)['drawing.dim_values'].ok, true)
+  const d3PaperTamper = d3Mutate(facts => { d3DimById(facts, 'P1').text = '51' })
+  const d3PaperTamperRow = d3Map(d3PaperTamper)['drawing.dim_values']
+  check('D3 dim coverage: a forged paper-space override fails with layout/handle/deviation',
+    `${d3PaperTamperRow.ok}|${d3PaperTamperRow.severity}|${/纸空间「布局1」 handle P1/.test(d3PaperTamperRow.detail)}|${/2% > 0\.2%/.test(d3PaperTamperRow.detail)}|${/发现 1 处/.test(d3PaperTamperRow.detail)}`, 'false|error|true|true|true')
+  const d3BlockTamper = d3Mutate(facts => { d3DimById(facts, 'B1').text = '79' })
+  const d3BlockTamperRow = d3Map(d3BlockTamper)['drawing.dim_values']
+  check('D3 dim coverage: a forged override inside a block definition fails with block name/handle/deviation',
+    `${d3BlockTamperRow.ok}|${d3BlockTamperRow.severity}|${/块定义「D3DIMBLK」 handle B1/.test(d3BlockTamperRow.detail)}|${/1\.25% > 0\.2%/.test(d3BlockTamperRow.detail)}`, 'false|error|true|true')
+  const d3ModelTamper = d3Mutate(facts => { d3DimById(facts, 'M1').text = '123.45' })
+  const d3ModelTamperRow = d3Map(d3ModelTamper)['drawing.dim_values']
+  check('D3 dim coverage: a forged model override fails with model handle and 23.45% deviation',
+    `${d3ModelTamperRow.ok}|${/模型空间 handle M1/.test(d3ModelTamperRow.detail)}|${/23\.45% > 0\.2%/.test(d3ModelTamperRow.detail)}`, 'false|true|true')
+  const d3PaperUnknown = d3Mutate(facts => { d3DimById(facts, 'P1').text = 'M' })
+  const d3PaperUnknownRow = d3Map(d3PaperUnknown)['drawing.dim_values']
+  check('D3 dim coverage: a non-numeric override in paper space keeps the whole row unknown, not warn',
+    `${d3PaperUnknownRow.ok}|${d3PaperUnknownRow.severity}|${/纸空间「布局1」 handle P1/.test(d3PaperUnknownRow.detail)}|${/无法判定/.test(d3PaperUnknownRow.detail)}`, 'null|error|true|true')
+  const d3BlockMeasurementMissing = d3Mutate(facts => { d3DimById(facts, 'B1').measurement = null })
+  const d3BlockMeasurementRow = d3Map(d3BlockMeasurementMissing)['drawing.dim_values']
+  check('D3 dim coverage: missing Measurement inside a block is unknown with block handle',
+    `${d3BlockMeasurementRow.ok}|${/块定义「D3DIMBLK」 handle B1/.test(d3BlockMeasurementRow.detail)}|${/Measurement 不可得/.test(d3BlockMeasurementRow.detail)}`, 'null|true|true')
+  const d3MixedDim = d3Mutate(facts => {
+    d3DimById(facts, 'P1').text = '51'
+    d3DimById(facts, 'B1').text = '非数字'
+  })
+  const d3MixedDimRow = d3Map(d3MixedDim)['drawing.dim_values']
+  check('D3 dim coverage: any unjudgeable entity makes dim_values unknown (priority over a known failure) while listing both',
+    `${d3MixedDimRow.ok}|${d3MixedDimRow.severity}|${/1 个无法判定/.test(d3MixedDimRow.detail)}|${/另有 1 处已知偏差/.test(d3MixedDimRow.detail)}|${/纸空间「布局1」 handle P1/.test(d3MixedDimRow.detail)}`, 'null|error|true|true|true')
+
+  // ---- gating: missing reading/facts never reach the pure pass/fail rules
+  const d3PassFile = { path: '交付/d3-pass.dwg', kind: 'dwg' }
+  const d3SkippedRows = __test.deliverDrawingChecks(d3PassFile, { readback: false })
+  check('D3 gating: readback=false yields eight ok:null rows with correct severity and locatable ids',
+    `${d3SkippedRows.length}|${d3SkippedRows.every(row => row.ok === null && row.detail.includes(`交付/d3-pass.dwg [${row.id}]`) && /readback=false/.test(row.detail))}|${d3SkippedRows.every(row => row.severity === d3BaseMap[row.id].severity)}`,
+    '8|true|true')
+  const d3FailedRows = __test.deliverDrawingChecks(d3PassFile, { fact: { kind: 'drawing', ok: false, complete: false, drawing: null, error: 'simulated corrupt copy' } })
+  check('D3 gating: failed readback yields eight ok:null rows with failure reason',
+    `${d3FailedRows.every(row => row.ok === null && /图纸回读失败/.test(row.detail) && /simulated corrupt copy/.test(row.detail) && /无法判定/.test(row.detail))}`, 'true')
+  const d3BudgetRows = __test.deliverDrawingChecks(d3PassFile, { fact: { kind: 'drawing', skipped: true, ok: null, complete: false, drawing: null, error: 'CAD 回读总预算已用尽，未回读该图纸' } })
+  check('D3 gating: budget-skipped drawing yields eight ok:null rows, never pass',
+    `${d3BudgetRows.every(row => row.ok === null && /预算已用尽/.test(row.detail) && /无法判定/.test(row.detail))}`, 'true')
+  const d3Incomplete = d3Mutate(facts => { facts.complete = false; facts.summary.truncated = true })
+  const d3IncompleteRows = __test.deliverDrawingChecks(d3PassFile, { fact: { kind: 'drawing', ok: true, complete: false, drawing: d3Incomplete } })
+  check('D3 gating: ok-but-incomplete facts yield eight ok:null rows and name the truncation reason',
+    `${d3IncompleteRows.every(row => row.ok === null && /覆盖不完整/.test(row.detail) && /图元超过回读行数上限被截断/.test(row.detail))}|${d3Rows(d3Incomplete).every(row => row.ok === null)}`, 'true|true')
+
+  const d3PlannedIds = ['standard.material', 'standard.fit', 'standard.ra', 'standard.heat_treatment',
+    'gear.process_match', 'gear.contour_closed', 'gear.params', 'gear.process_default', 'gear.process_declared', 'gear.process_unrecorded', 'pair.sheet_match', 'pair.title_match']
+  const d3FileChecks = __test.deliverFileChecks(d3PassFile, { fact: { kind: 'drawing', ok: true, complete: true, drawing: d3Base() }, pairExpected: true })
+  check('D3+D4+D5 wiring: complete drawing returns eight drawing rows, ten resolved standard/gear rows and two legacy pair rows',
+    `${d3FileChecks.length}|${d3FileChecks.slice(0, 8).every(row => row.ok !== null)}|${d3FileChecks.slice(8).map(row => row.id).join(',')}`,
+    `20|true|${d3PlannedIds.join(',')}`)
+  check('D3+D4+D5 wiring: the ten D5 rows resolve (declared 45钢 valid; unspecified standards and gear fields are not invented) while legacy pairExpected stays unknown, all with frozen severities',
+    `${d3FileChecks.slice(8).every(row => row.severity === __test.deliverContract().checkSeverity[row.id])}|${d3FileChecks.slice(8, 18).every(row => row.ok === true && !/保持 unknown/.test(row.detail))}|${d3FileChecks.slice(8, 12).every(row => /锚定|未指定/.test(row.detail))}|${d3FileChecks.slice(12, 18).every(row => /未发现齿轮/.test(row.detail))}|${d3FileChecks.slice(18).every(row => /没有提供配对信息/.test(row.detail) && /unknown/.test(row.detail))}`, 'true|true|true|true|true')
+  const d3NoPairChecks = __test.deliverFileChecks(d3PassFile, { fact: { kind: 'drawing', ok: true, complete: true, drawing: d3Base() }, pairExpected: false })
+  check('D3+D5 wiring: an unpaired drawing has 18 planned rows (8 drawing + 4 standard + 6 gear)',
+    `${d3NoPairChecks.length}|${d3NoPairChecks.slice(8).map(row => row.id).join(',')}|${d3NoPairChecks.some(row => row.id.startsWith('pair.'))}`,
+    `18|${d3PlannedIds.slice(0, 10).join(',')}|false`)
+
+  // ---- end-to-end runDeliver through the real D2 staging/fingerprint path with a test readback seam
+  const d3WsRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d3-ws-'))
+  try {
+    const d3Task = __test.ensureTask(d3WsRoot, 'D3图纸检查')
+    writeFileSync(path.join(d3Task.deliverableDir, 'pass.dwg'), Buffer.from('D3 placeholder drawing bytes'))
+    __test.setDeliverReadbackForTest(async ctx => ({ ...d3Base(), format: ctx.file.kind }))
+    let d3Run
+    try { d3Run = await __test.runDeliver({ paths: ['交付/pass.dwg'] }, { workspaceDir: d3WsRoot }) }
+    finally { __test.setDeliverReadbackForTest(null) }
+    const d3RunFile = d3Run.files[0]
+    const d3RunDrawing = d3RunFile.checks.filter(row => row.id.startsWith('drawing.'))
+    const d3RunPending = d3RunFile.checks.filter(row => !row.id.startsWith('drawing.'))
+    check('D3 runDeliver: complete safe-readback facts yield eight true drawing rows end-to-end',
+      `${d3RunDrawing.length}|${d3RunDrawing.every(row => row.ok === true && row.detail.startsWith('交付/pass.dwg ['))}|${d3RunDrawing.map(row => row.id).join(',')}`,
+      `8|true|${d3BaseRows.map(row => row.id).join(',')}`)
+    check('D3+D5 runDeliver: complete facts resolve all ten D5 rows as unspecified/not-applicable, so this compliant fixture now reaches pass with 19 checked rows',
+      `${d3Run.ok}|${d3Run.verdict}|${d3RunPending.length}|${d3RunPending.every(row => row.ok === null)}|${JSON.stringify(d3Run.counts)}|${d3Run.not_checked.length}`,
+      'true|pass|10|false|{"files":1,"checked":19,"failures":0,"warnings":0,"unknown":0}|0')
+    check('D3 runDeliver: every run row keeps the frozen public shape',
+      `${Object.keys(d3Run).sort().join(',')}|${Object.keys(d3RunFile).sort().join(',')}|${d3RunFile.checks.every(row => Object.keys(row).sort().join(',') === 'detail,id,ok,severity')}`,
+      'checks,counts,files,missing,not_checked,ok,pairs,verdict|bytes,checks,kind,path,sha256|true')
+
+    __test.setDeliverReadbackForTest(async ctx => {
+      const facts = d3Base()
+      d3DimById(facts, 'P1').text = '51'
+      return { ...facts, format: ctx.file.kind }
+    })
+    let d3TamperRun
+    try { d3TamperRun = await __test.runDeliver({ paths: ['交付/pass.dwg'] }, { workspaceDir: d3WsRoot }) }
+    finally { __test.setDeliverReadbackForTest(null) }
+    const d3TamperRows = d3TamperRun.files[0].checks.filter(row => row.id.startsWith('drawing.'))
+    const d3TamperDim = d3TamperRows.find(row => row.id === 'drawing.dim_values')
+    check('D3 runDeliver: a tampered paper-space override is reported under the correct id with measured entity/deviation',
+      `${d3TamperRun.files[0].checks.length}|${d3TamperDim.ok}|${d3TamperDim.severity}|${/纸空间「布局1」 handle P1/.test(d3TamperDim.detail)}|${/2% > 0\.2%/.test(d3TamperDim.detail)}|${d3TamperRows.filter(row => row.id !== 'drawing.dim_values').every(row => row.ok === true)}`,
+      '18|false|error|true|true|true')
+  } finally {
+    try { rmSync(d3WsRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------ v0.48.0 D4 PDF & pairing
+{
+  const d4Cfg = __test.deliverPdfConfig()
+  check('D4 contract: PDF sheet tolerance is 2 mm with the full ISO 216 A0–A10 table',
+    `${d4Cfg.sheetToleranceMm}|${d4Cfg.epsilonMm}|${d4Cfg.iso216A.map(size => size.name).join(',')}`,
+    '2|1e-9|A0,A1,A2,A3,A4,A5,A6,A7,A8,A9,A10')
+  check('D4 contract: ISO 216 A-series short/long edges are the standard millimetres',
+    d4Cfg.iso216A.map(size => `${size.name}:${size.shortMm}x${size.longMm}`).join(' '),
+    'A0:841x1189 A1:594x841 A2:420x594 A3:297x420 A4:210x297 A5:148x210 A6:105x148 A7:74x105 A8:52x74 A9:37x52 A10:26x37')
+  check('D4 contract: ISO 216 B-series sizes are registered too (B0–B10)',
+    `${d4Cfg.iso216B.map(size => `${size.name}:${size.shortMm}x${size.longMm}`).join(' ')}|${d4Cfg.iso216Label}`,
+    'B0:1000x1414 B1:707x1000 B2:500x707 B3:353x500 B4:250x353 B5:176x250 B6:125x176 B7:88x125 B8:62x88 B9:44x62 B10:31x44|ISO 216 A/B 系列（A0–A10、B0–B10）')
+  const d4Severity = __test.deliverContract().checkSeverity
+  check('D4 contract: frozen severities — pdf.sheet warn, pdf.text error, pair.sheet_match error, pair.title_match warn',
+    `${d4Severity['pdf.sheet']}|${d4Severity['pdf.text']}|${d4Severity['pair.sheet_match']}|${d4Severity['pair.title_match']}`,
+    'warn|error|error|warn')
+
+  // ---- media names -> physical sheet formats (DWG page setup)
+  const d4Round = (value, digits = 3) => Math.round(value * (10 ** digits)) / (10 ** digits)
+  const d4MediaSummary = input => {
+    const parsed = __test.deliverParseMediaSheetMm(input)
+    return parsed ? `${d4Round(parsed.widthMm)}x${d4Round(parsed.heightMm)}|${parsed.unit}` : 'null'
+  }
+  const d4MediaCases = [
+    ['ISO_A3_(420.00_x_297.00_MM)', '420x297|mm'],
+    ['ISO_A4_(297.00_x_210.00_MM)', '297x210|mm'],
+    ['ISO_A1_(594.00_x_841.00_MM)', '594x841|mm'],
+    ['ISO_A2_(420.00_x_594.00_MM)', '420x594|mm'],
+    ['ISO A3 (420.00 x 297.00 MM)', '420x297|mm'],
+    ['ANSI_A_(11.00_x_8.50_Inches)', '279.4x215.9|inches'],
+    ['', 'null'],
+    ['DWG To PDF.pc3', 'null'],
+    ['FHD_(1920.00_x_1080.00_Pixels)', 'null'],
+    ['Bad_(0.00_x_297.00_MM)', 'null'],
+    ['Bad_(420_x_abc_MM)', 'null'],
+  ]
+  for (const [input, expected] of d4MediaCases) {
+    check(`D4 media: parse ${JSON.stringify(input)} -> ${expected}`, d4MediaSummary(input), expected)
+  }
+  check('D4 media: undefined/null are rejected without throwing', `${d4MediaSummary(undefined)}|${d4MediaSummary(null)}`, 'null|null')
+
+  // ---- synthetic PDF facts for exact tolerance/boundary matrices
+  const d4Page = (widthMm, heightMm, textCount = 1, extra = {}) => ({
+    page: 1,
+    mediaBoxMm: widthMm === null || widthMm === undefined ? null : { x0: 0, y0: 0, x1: widthMm, y1: heightMm, widthMm, heightMm },
+    textCount,
+    contentStreamsReadable: true,
+    contentAnalysisComplete: true,
+    formXObjects: 0,
+    formXObjectsUnresolved: false,
+    ...extra,
+  })
+  const d4Pdf = (pages, overrides = {}) => ({
+    kind: 'pdf', ok: true, complete: true, pages, pageCount: pages.length, pagesAnalyzed: pages.length, summary: {}, bookmarks: [], ...overrides,
+  })
+  const d4PdfRows = (fact, file = '交付/样品.pdf') => Object.fromEntries(__test.evaluateDeliverPdf(fact, file).map(row => [row.id, row]))
+  const d4SheetOf = (pages, overrides = {}) => d4PdfRows(d4Pdf(pages, overrides))['pdf.sheet']
+  const d4TextOf = (pages, overrides = {}) => d4PdfRows(d4Pdf(pages, overrides))['pdf.text']
+
+  /** Minimal classic-xref PDF builder for analyzer edge fixtures (raw content streams). */
+  const d4BuildPdf = (objects) => {
+    let out = '%PDF-1.4\n'
+    const offsets = new Map()
+    let maxId = 0
+    for (const object of objects) {
+      const stream = object.stream === undefined || object.stream === null ? null : Buffer.from(object.stream)
+      offsets.set(object.id, Buffer.byteLength(out, 'latin1'))
+      if (object.id > maxId) maxId = object.id
+      const dict = stream ? object.dict.replace(/\/Length\s+\d+/, `/Length ${stream.length}`) : object.dict
+      out += `${object.id} 0 obj\n${dict}\n`
+      if (stream) {
+        out += 'stream\n'
+        out += stream.toString('latin1')
+        out += '\nendstream\n'
+      }
+      out += 'endobj\n'
+    }
+    const xref = Buffer.byteLength(out, 'latin1')
+    out += `xref\n0 ${maxId + 1}\n0000000000 65535 f \n`
+    for (let id = 1; id <= maxId; id += 1) {
+      const offset = offsets.get(id)
+      out += offset === undefined ? '0000000000 65535 f \n' : `${String(offset).padStart(10, '0')} 00000 n \n`
+    }
+    out += `trailer\n<< /Size ${maxId + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+    return Buffer.from(out, 'latin1')
+  }
+  const d4RawPdf = ({ content, contentDict = '<< /Length 0 >>', resources = '<< >>', extraObjects = [], catalogExtra = '' }) => d4BuildPdf([
+    { id: 1, dict: `<< /Type /Catalog /Pages 2 0 R ${catalogExtra} >>` },
+    { id: 2, dict: '<< /Type /Pages /Kids [3 0 R] /Count 1 >>' },
+    { id: 3, dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1190.55 841.89] /Resources ${resources} /Contents 4 0 R >>` },
+    { id: 4, dict: contentDict, stream: content },
+    ...extraObjects,
+  ])
+
+  // ---- pdf.sheet: ISO 216 A/B series ±2 mm, every page
+  const d4AllIso = d4Cfg.iso216A.flatMap(size => [[size.shortMm, size.longMm], [size.longMm, size.shortMm]])
+  const d4AllIsoRow = d4SheetOf(d4AllIso.map(([w, h]) => d4Page(w, h)))
+  check('D4 pdf.sheet: every ISO 216 A0–A10 size in both orientations passes (22 pages)',
+    `${d4AllIsoRow.ok}|${d4AllIsoRow.severity}|${/共 22 页/.test(d4AllIsoRow.detail)}|${/ISO 216/.test(d4AllIsoRow.detail)}`,
+    'true|warn|true|true')
+  const d4AllB = d4Cfg.iso216B.flatMap(size => [[size.shortMm, size.longMm], [size.longMm, size.shortMm]])
+  const d4AllBRow = d4SheetOf(d4AllB.map(([w, h]) => d4Page(w, h)))
+  const d4B4Row = d4SheetOf([d4Page(250, 353)])
+  check('D4 pdf.sheet: ISO 216 B-series pages pass too (22 B pages; B4 250×353 portrait named)',
+    `${d4AllBRow.ok}|${/共 22 页/.test(d4AllBRow.detail)}|${d4B4Row.ok}|${/第 1 页 250×353 mm（B4，纵向）/.test(d4B4Row.detail)}`,
+    'true|true|true|true')
+  const d4A3Row = d4SheetOf([d4Page(420, 297)])
+  check('D4 pdf.sheet: landscape A3 passes and reports measured size/orientation',
+    `${d4A3Row.ok}|${/第 1 页 420×297 mm（A3，横向）/.test(d4A3Row.detail)}|${/±2 mm/.test(d4A3Row.detail)}`, 'true|true|true')
+  const d4A4Portrait = d4SheetOf([d4Page(210, 297)])
+  check('D4 pdf.sheet: portrait A4 passes and reports orientation',
+    `${d4A4Portrait.ok}|${/第 1 页 210×297 mm（A4，纵向）/.test(d4A4Portrait.detail)}`, 'true|true')
+  check('D4 pdf.sheet: ±2 mm boundary is inclusive on both edges (422×299, 418×295, 421.99×297.01 are still A3)',
+    `${d4SheetOf([d4Page(422, 299)]).ok}|${d4SheetOf([d4Page(418, 295)]).ok}|${d4SheetOf([d4Page(421.99, 297.01)]).ok}`,
+    'true|true|true')
+  const d4JustLong = d4SheetOf([d4Page(422.01, 297)])
+  const d4JustShort = d4SheetOf([d4Page(299.01, 420)])
+  check('D4 pdf.sheet: just over +2 mm on either edge fails with measured deltas',
+    `${d4JustLong.ok}|${/短边差 0 mm、长边差 \+2.01 mm/.test(d4JustLong.detail)}|${/最接近 A3/.test(d4JustLong.detail)}|${d4JustShort.ok}|${/短边差 \+2.01 mm、长边差 0 mm/.test(d4JustShort.detail)}`,
+    'false|true|true|false|true')
+  const d4NonIso = d4SheetOf([d4Page(500, 400)])
+  check('D4 pdf.sheet: a non-ISO page is a warn-level known failure naming the nearest ISO size',
+    `${d4NonIso.ok}|${d4NonIso.severity}|${/未全部落在 ISO 216 A\/B 系列（A0–A10、B0–B10） ±2 mm 内/.test(d4NonIso.detail)}|${/第 1 页 500×400 mm/.test(d4NonIso.detail)}|${/最接近 B3 353×500 mm：短边差 \+47 mm、长边差 0 mm/.test(d4NonIso.detail)}`,
+    'false|warn|true|true|true')
+  const d4NearA4 = d4SheetOf([d4Page(200, 300)])
+  check('D4 pdf.sheet: 200×300 is not accidentally rounded into ISO; nearest A4 deltas are reported',
+    `${d4NearA4.ok}|${/最接近 A4 210×297 mm：短边差 -10 mm、长边差 \+3 mm/.test(d4NearA4.detail)}`, 'false|true')
+  const d4MultiGood = d4SheetOf([d4Page(210, 297), d4Page(420, 297)])
+  check('D4 pdf.sheet: multi-page mixed A4 + A3 passes and reports every page',
+    `${d4MultiGood.ok}|${/共 2 页/.test(d4MultiGood.detail)}|${/第 1 页 210×297 mm（A4，纵向）/.test(d4MultiGood.detail)}|${/第 2 页 420×297 mm（A3，横向）/.test(d4MultiGood.detail)}`,
+    'true|true|true|true')
+  const d4MultiBad = d4SheetOf([d4Page(420, 297), d4Page(500, 400)])
+  check('D4 pdf.sheet: any non-ISO page fails the row even when page 1 is fine',
+    `${d4MultiBad.ok}|${d4MultiBad.severity}|${/第 2 页/.test(d4MultiBad.detail)}|${/另有 1 页符合/.test(d4MultiBad.detail)}`, 'false|warn|true|true')
+  const d4ZeroSize = d4SheetOf([d4Page(0, 297)])
+  check('D4 pdf.sheet: a present but non-positive MediaBox is a known failure, not a positive size',
+    `${d4ZeroSize.ok}|${d4ZeroSize.severity}|${/不是正尺寸/.test(d4ZeroSize.detail)}`, 'false|warn|true')
+  const d4MissingBoxRow = d4SheetOf([d4Page(210, 297, 1, { mediaBoxMm: null })])
+  check('D4 pdf.sheet: a page without a readable MediaBox is unknown (not silently passed or failed)',
+    `${d4MissingBoxRow.ok}|${/MediaBox 缺失或不可读/.test(d4MissingBoxRow.detail)}|${/不能判定/.test(d4MissingBoxRow.detail)}`, 'null|true|true')
+  const d4NonFiniteBox = d4SheetOf([d4Page(210, 297, 1, { mediaBoxMm: { widthMm: Number.NaN, heightMm: 297 } })])
+  check('D4 pdf.sheet: non-finite MediaBox width is unknown',
+    `${d4NonFiniteBox.ok}|${/不是有限数值/.test(d4NonFiniteBox.detail)}`, 'null|true')
+  const d4MissingPlusBad = d4SheetOf([d4Page(420, 297), d4Page(500, 400), d4Page(210, 297, 1, { mediaBoxMm: null })])
+  check('D4 pdf.sheet: an unreadable page makes the whole row unknown even when another page is known non-ISO; both are reported',
+    `${d4MissingPlusBad.ok}|${/MediaBox 缺失或不可读/.test(d4MissingPlusBad.detail)}|${/另有 1 页已知不符合/.test(d4MissingPlusBad.detail)}|${/最接近 B3/.test(d4MissingPlusBad.detail)}`,
+    'null|true|true|true')
+
+  // ---- PDF gating (corrupt / encrypted / empty / inconsistent page counts)
+  const d4CorruptFact = __test.readDeliverPdfFacts(Buffer.from('%PDF-not-really'))
+  const d4CorruptRows = d4PdfRows(d4CorruptFact)
+  check('D4 PDF gating: a corrupt PDF yields two ok:null rows with frozen severities and the failure reason',
+    `${d4CorruptFact.ok}|${d4CorruptRows['pdf.sheet'].ok}|${d4CorruptRows['pdf.sheet'].severity}|${d4CorruptRows['pdf.text'].ok}|${d4CorruptRows['pdf.text'].severity}|${/PDF 内容分析失败/.test(d4CorruptRows['pdf.sheet'].detail)}|${/PDF 内容分析失败/.test(d4CorruptRows['pdf.text'].detail)}|${/无法判定/.test(d4CorruptRows['pdf.sheet'].detail)}|${/无法确认每一页/.test(d4CorruptRows['pdf.text'].detail)}`,
+    'false|null|warn|null|error|true|true|true|true')
+  const d4MmPt = mm => mm * 72 / 25.4
+  const d4TextPage = (text, widthMm = 420, heightMm = 297) => createTextPdfPage([{ text, size: 20, x: 100, y: 400 }], { widthPt: d4MmPt(widthMm), heightPt: d4MmPt(heightMm) })
+  const d4RulePage = (widthMm = 420, heightMm = 297) => createTextPdfPage([{ type: 'rule', x1: 0, y1: 0, x2: 50, y2: 50, width: 1 }], { widthPt: d4MmPt(widthMm), heightPt: d4MmPt(heightMm) })
+  const d4A3Pdf = d4TextPage('D4 REAL A3 TEXT PAGE')
+  const d4Encrypted = Buffer.from(d4A3Pdf.toString('latin1').replace('/Root 1 0 R', '/Encrypt 99 0 R /Root 1 0 R'), 'latin1')
+  const d4EncFact = __test.readDeliverPdfFacts(d4Encrypted)
+  const d4EncRows = d4PdfRows(d4EncFact)
+  check('D4 PDF gating: an encrypted PDF stays unknown with the encryption reason under both ids',
+    `${d4EncFact.ok}|${d4EncRows['pdf.sheet'].ok}|${d4EncRows['pdf.text'].ok}|${/加密/.test(d4EncRows['pdf.sheet'].detail)}|${/加密/.test(d4EncRows['pdf.text'].detail)}`,
+    'false|null|null|true|true')
+  const d4TruncRows = d4PdfRows(d4Pdf([d4Page(210, 297)], { complete: false, pageCount: 3, pagesAnalyzed: 2 }))
+  check('D4 PDF gating: pagesAnalyzed < pageCount (analysed-page cap / page count anomaly) keeps both rows unknown',
+    `${d4TruncRows['pdf.sheet'].ok}|${d4TruncRows['pdf.text'].ok}|${/页分析不完整/.test(d4TruncRows['pdf.sheet'].detail)}|${/声明 3 页、已分析 2 页、保留 1 页事实/.test(d4TruncRows['pdf.text'].detail)}`,
+    'null|null|true|true')
+  const d4ZeroPageRows = d4PdfRows(d4Pdf([], { complete: false, pageCount: 0, pagesAnalyzed: 0 }))
+  check('D4 PDF gating: a zero-page PDF is unknown (页数异常), never pass or fail',
+    `${d4ZeroPageRows['pdf.sheet'].ok}|${d4ZeroPageRows['pdf.text'].ok}|${/页数异常/.test(d4ZeroPageRows['pdf.sheet'].detail)}|${/至少应有 1 页/.test(d4ZeroPageRows['pdf.text'].detail)}`,
+    'null|null|true|true')
+  const d4ForgedA = d4PdfRows(d4Pdf([d4Page(210, 297)], { complete: true, pageCount: 2, pagesAnalyzed: 2 }))
+  const d4ForgedB = d4PdfRows(d4Pdf([d4Page(210, 297)], { complete: true, pageCount: 2, pagesAnalyzed: 1 }))
+  const d4ForgedC = d4PdfRows(d4Pdf([d4Page(210, 297)], { complete: true, pageCount: '1', pagesAnalyzed: 1 }))
+  check('D4 PDF gating: a forged complete flag / page summary cannot turn inconsistent page facts into a verdict',
+    `${d4ForgedA['pdf.sheet'].ok},${d4ForgedA['pdf.text'].ok}|${d4ForgedB['pdf.sheet'].ok},${d4ForgedB['pdf.text'].ok}|${d4ForgedC['pdf.sheet'].ok},${d4ForgedC['pdf.text'].ok}|${/保留 1 页事实/.test(d4ForgedA['pdf.sheet'].detail)}|${/页数异常/.test(d4ForgedC['pdf.sheet'].detail)}`,
+    'null,null|null,null|null,null|true|true')
+  const d4NoFactRows = d4PdfRows(undefined)
+  check('D4 PDF gating: missing facts stay unknown for both rows',
+    `${d4NoFactRows['pdf.sheet'].ok}|${d4NoFactRows['pdf.text'].ok}|${/没有可用的 PDF 分析事实/.test(d4NoFactRows['pdf.sheet'].detail)}`, 'null|null|true')
+
+  // ---- pdf.text: every page must have a real text layer
+  const d4TextSingle = d4TextOf([d4Page(210, 297, 1)])
+  check('D4 pdf.text: one page with text passes with error severity and reports the operator count',
+    `${d4TextSingle.ok}|${d4TextSingle.severity}|${/已检查全部 1 页/.test(d4TextSingle.detail)}|${/第 1 页 1/.test(d4TextSingle.detail)}`, 'true|error|true|true')
+  const d4TextMulti = d4TextOf([d4Page(210, 297, 2), d4Page(210, 297, 1), d4Page(210, 297, 3)])
+  check('D4 pdf.text: every page is counted, not just the first',
+    `${d4TextMulti.ok}|${/已检查全部 3 页/.test(d4TextMulti.detail)}|${/第 1 页 2、第 2 页 1、第 3 页 3/.test(d4TextMulti.detail)}`, 'true|true|true')
+  const d4TextPage2Missing = d4TextOf([d4Page(210, 297, 1), d4Page(210, 297, 0)])
+  check('D4 pdf.text: page 1 text + page 2 no text fails (the “only checked page 1” counterexample)',
+    `${d4TextPage2Missing.ok}|${d4TextPage2Missing.severity}|${/已检查全部 2 页/.test(d4TextPage2Missing.detail)}|${/第 2 页/.test(d4TextPage2Missing.detail)}|${/textCount=0/.test(d4TextPage2Missing.detail)}`,
+    'false|error|true|true|true')
+  const d4TextPage1Missing = d4TextOf([d4Page(210, 297, 0), d4Page(210, 297, 1)])
+  check('D4 pdf.text: a textless first page is not masked by a text page later',
+    `${d4TextPage1Missing.ok}|${/第 1 页/.test(d4TextPage1Missing.detail)}|${!/第 2 页/.test(d4TextPage1Missing.detail)}`, 'false|true|true')
+  const d4TextAllMissing = d4TextOf([d4Page(210, 297, 0), d4Page(210, 297, 0)])
+  check('D4 pdf.text: blank/textless pages fail with every page listed',
+    `${d4TextAllMissing.ok}|${d4TextAllMissing.severity}|${/其中 2 页没有真实文字层/.test(d4TextAllMissing.detail)}|${/第 1、2 页/.test(d4TextAllMissing.detail)}`, 'false|error|true|true')
+  const d4BadCountPages = [
+    { textCount: undefined }, { textCount: null }, { textCount: Number.NaN },
+    { textCount: -1 }, { textCount: 1.5 }, { textCount: '1' },
+  ].map(extra => d4Page(210, 297, 1, extra))
+  const d4BadCountRows = d4BadCountPages.map(page => d4TextOf([page]))
+  check('D4 pdf.text: missing/non-numeric/negative/fractional textCount is unknown, never a guessed pass or fail',
+    `${d4BadCountRows.map(row => String(row.ok)).join(',')}|${d4BadCountRows.every(row => /缺少可判定的文字层计数/.test(row.detail))}|${d4BadCountRows[0].severity}`,
+    'null,null,null,null,null,null|true|error')
+  const d4MixedCount = d4TextOf([d4Page(210, 297, 1, { textCount: undefined }), d4Page(210, 297, 0)])
+  check('D4 pdf.text: an unjudgeable page keeps the row unknown even when another page is known textless; both are reported',
+    `${d4MixedCount.ok}|${/缺少可判定的文字层计数/.test(d4MixedCount.detail)}|${/另有 1 页已知没有文字层/.test(d4MixedCount.detail)}|${/第 2 页/.test(d4MixedCount.detail)}`,
+    'null|true|true|true')
+
+  // ---- real analyzer output through readDeliverPdfFacts (createTextPdfPage / mergePdfs)
+  const d4PdfTools = await import('../pdf-tools.js')
+  const d4RealA3Fact = __test.readDeliverPdfFacts(d4A3Pdf)
+  const d4RealA3Rows = d4PdfRows(d4RealA3Fact)
+  check('D4 real PDF: analyzePdfContent facts give a passing A3 text page under both ids',
+    `${d4RealA3Fact.ok}|${d4RealA3Fact.complete}|${d4RealA3Rows['pdf.sheet'].ok}|${d4RealA3Rows['pdf.text'].ok}|${/A3，横向/.test(d4RealA3Rows['pdf.sheet'].detail)}|${/已检查全部 1 页/.test(d4RealA3Rows['pdf.text'].detail)}`,
+    'true|true|true|true|true|true')
+  const d4RuleOnlyPdf = d4RulePage()
+  const d4RuleRows = d4PdfRows(__test.readDeliverPdfFacts(d4RuleOnlyPdf))
+  check('D4 real PDF: a vector-only (image-like) page has MediaBox A3 but zero text operators → pdf.text fails, pdf.sheet passes',
+    `${d4RuleRows['pdf.sheet'].ok}|${d4RuleRows['pdf.text'].ok}|${d4RuleRows['pdf.text'].severity}|${/textCount=0/.test(d4RuleRows['pdf.text'].detail)}`, 'true|false|error|true')
+  const d4BlankPdf = createTextPdfPage([], { widthPt: d4MmPt(420), heightPt: d4MmPt(297) })
+  const d4BlankRows = d4PdfRows(__test.readDeliverPdfFacts(d4BlankPdf))
+  check('D4 real PDF: an empty page fails pdf.text while pdf.sheet still reads its ISO MediaBox',
+    `${d4BlankRows['pdf.sheet'].ok}|${d4BlankRows['pdf.text'].ok}|${d4BlankRows['pdf.text'].severity}`, 'true|false|error')
+  const d4RealBigRows = d4PdfRows(__test.readDeliverPdfFacts(d4TextPage('D4 NON ISO PAGE', 500, 400)))
+  check('D4 real PDF: a generated 500×400 mm text page fails only the warn-level pdf.sheet row',
+    `${d4RealBigRows['pdf.sheet'].ok}|${d4RealBigRows['pdf.sheet'].severity}|${d4RealBigRows['pdf.text'].ok}|${/最接近 B3/.test(d4RealBigRows['pdf.sheet'].detail)}`,
+    'false|warn|true|true')
+  const d4RealMultiNoText = d4PdfTools.mergePdfs([d4TextPage('D4 PAGE ONE'), d4RulePage()], { titles: ['封面', '零件图'] })
+  const d4RealMultiFact = __test.readDeliverPdfFacts(d4RealMultiNoText)
+  const d4RealMultiRows = d4PdfRows(d4RealMultiFact)
+  check('D4 real PDF: multi-page PDF with page 2 lacking text is caught on page 2 (all pages analysed, bookmarks kept)',
+    `${d4RealMultiFact.pagesAnalyzed}|${JSON.stringify(d4RealMultiFact.bookmarks)}|${d4RealMultiRows['pdf.sheet'].ok}|${d4RealMultiRows['pdf.text'].ok}|${/已检查全部 2 页/.test(d4RealMultiRows['pdf.text'].detail)}|${/第 2 页/.test(d4RealMultiRows['pdf.text'].detail)}`,
+    '2|["封面","零件图"]|true|false|true|true')
+
+  // ---- pdf.text robustness: unreadable/unsupported content and unexpanded Form XObjects are unknown, not a false error
+  const d4FormObject = {
+    id: 5, dict: '<< /Type /XObject /Subtype /Form /BBox [0 0 400 600] /Resources << >> /Length 0 >>',
+    stream: 'BT /F1 12 Tf 50 500 Td (FORM TEXT) Tj ET',
+  }
+  const d4FormPdf = d4RawPdf({ content: 'q 1 0 0 1 0 0 cm /Fm1 Do Q', resources: '<< /XObject << /Fm1 5 0 R >> >>', extraObjects: [d4FormObject] })
+  const d4FormFact = __test.readDeliverPdfFacts(d4FormPdf)
+  const d4FormRows = d4PdfRows(d4FormFact)
+  check('D4 pdf.text robustness: text inside a Form XObject (not expanded by the v0.45 analyzer) is unknown, never a false error',
+    `${d4FormFact.ok}|${d4FormFact.complete}|${d4FormFact.pages[0]?.textCount}|${d4FormFact.pages[0]?.formXObjects}|${d4FormRows['pdf.sheet'].ok}|${d4FormRows['pdf.text'].ok}|${d4FormRows['pdf.text'].severity}|${/Form XObject/.test(d4FormRows['pdf.text'].detail)}|${/无法确认真实文字层/.test(d4FormRows['pdf.text'].detail)}`,
+    'true|true|0|1|true|null|error|true|true')
+  const d4FormPositivePdf = d4RawPdf({ content: 'BT /F1 12 Tf (PAGE TEXT) Tj ET q /Fm1 Do Q', resources: '<< /XObject << /Fm1 5 0 R >> >>', extraObjects: [d4FormObject] })
+  const d4FormPositiveRows = d4PdfRows(__test.readDeliverPdfFacts(d4FormPositivePdf))
+  check('D4 pdf.text robustness: a page that itself shows text passes even when a Form XObject is also invoked (positive text evidence)',
+    `${d4FormPositiveRows['pdf.text'].ok}|${/第 1 页 1/.test(d4FormPositiveRows['pdf.text'].detail)}`, 'true|true')
+  const d4HexContent = `${Buffer.from('BT /F1 12 Tf 50 500 Td (HEX TEXT) Tj ET', 'latin1').toString('hex')}>`
+  const d4HexPdf = d4RawPdf({ content: d4HexContent, contentDict: '<< /Filter /ASCIIHexDecode /Length 0 >>' })
+  const d4HexFact = __test.readDeliverPdfFacts(d4HexPdf)
+  const d4HexRows = d4PdfRows(d4HexFact)
+  check('D4 pdf.text robustness: a valid content stream using a filter the analyzer does not decode (ASCIIHexDecode) is unknown, never a false error',
+    `${d4HexFact.ok}|${d4HexFact.pagesAnalyzed}|${d4HexFact.pages[0]?.contentStreamsReadable}|${d4HexFact.pages[0]?.contentAnalysisComplete}|${d4HexRows['pdf.sheet'].ok}|${d4HexRows['pdf.text'].ok}|${/unsupported-filter:ASCIIHexDecode/.test(d4HexRows['pdf.text'].detail)}|${/不能证明没有文字层/.test(d4HexRows['pdf.text'].detail)}`,
+    'true|1|false|false|true|null|true|true')
+  const d4BadFlatePdf = d4RawPdf({ content: 'this is not valid zlib data', contentDict: '<< /Filter /FlateDecode /Length 0 >>' })
+  const d4BadFlateFact = __test.readDeliverPdfFacts(d4BadFlatePdf)
+  const d4BadFlateRows = d4PdfRows(d4BadFlateFact)
+  check('D4 pdf.text robustness: a damaged Flate content stream is unknown (could not read), while pdf.sheet still reads the MediaBox',
+    `${d4BadFlateFact.ok}|${d4BadFlateFact.pages[0]?.contentStreamsReadable}|${d4BadFlateRows['pdf.sheet'].ok}|${d4BadFlateRows['pdf.text'].ok}|${/flate-decode-failed/.test(d4BadFlateRows['pdf.text'].detail)}`,
+    'true|false|true|null|true')
+  const d4ImagePdf = d4RawPdf({
+    content: 'q 10 0 0 10 0 0 cm /Im1 Do Q',
+    resources: '<< /XObject << /Im1 5 0 R >> >>',
+    extraObjects: [{ id: 5, dict: '<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 0 >>', stream: Buffer.from([0]) }],
+  })
+  const d4ImageFact = __test.readDeliverPdfFacts(d4ImagePdf)
+  const d4ImageRows = d4PdfRows(d4ImageFact)
+  check('D4 pdf.text robustness: an image-only XObject page is still a known zero-text failure (B6), not hidden by Form handling',
+    `${d4ImageFact.pages[0]?.formXObjects}|${d4ImageFact.pages[0]?.formXObjectsUnresolved}|${d4ImageFact.pages[0]?.contentAnalysisComplete}|${d4ImageRows['pdf.text'].ok}|${d4ImageRows['pdf.text'].severity}|${/textCount=0/.test(d4ImageRows['pdf.text'].detail)}`,
+    '0|false|true|false|error|true')
+  const d4UnresolvedXobjRows = d4PdfRows(__test.readDeliverPdfFacts(d4RawPdf({ content: '/Missing Do', resources: '<< >>' })))
+  check('D4 pdf.text robustness: an invoked but unresolved XObject makes the text judgement unknown',
+    `${d4UnresolvedXobjRows['pdf.sheet'].ok}|${d4UnresolvedXobjRows['pdf.text'].ok}|${/XObject 无法解析/.test(d4UnresolvedXobjRows['pdf.text'].detail)}|${/无法确认真实文字层/.test(d4UnresolvedXobjRows['pdf.text'].detail)}`,
+    'true|null|true|true')
+
+  // ---- outline walk completeness: a dangling/truncated outline tree is not "no bookmarks"
+  const d4PlainOutlineInfo = d4PdfTools.readPdfOutlinesDetailed ? d4PdfTools.readPdfOutlinesDetailed(d4A3Pdf) : null
+  const d4RawPdfTools = await import('../pdf-tools.js')
+  const d4OutlineApi = d4RawPdfTools.readPdfOutlinesDetailed ?? d4PlainOutlineInfo
+  check('D4 outline API: pdf-tools exposes readPdfOutlinesDetailed and a PDF without outlines is complete with zero entries',
+    `${typeof d4RawPdfTools.readPdfOutlinesDetailed}|${d4OutlineApi ? d4OutlineApi(d4A3Pdf).complete : 'missing'}|${d4OutlineApi ? d4OutlineApi(d4A3Pdf).entries.length : 'missing'}`,
+    'function|true|0')
+  const d4BrokenOutlinePdf = d4RawPdf({
+    content: Buffer.from('BT (BROKEN OUTLINE PDF TEXT) Tj ET', 'latin1'),
+    catalogExtra: '/Outlines 9 0 R',
+  })
+  const d4BrokenOutlineInfo = d4RawPdfTools.readPdfOutlinesDetailed ? d4RawPdfTools.readPdfOutlinesDetailed(d4BrokenOutlinePdf) : { complete: null, entries: [], notes: [] }
+  const d4BrokenOutlineFact = __test.readDeliverPdfFacts(d4BrokenOutlinePdf)
+  check('D4 outline completeness: a dangling /Outlines object reference is incomplete, not "no bookmarks"; PDF facts carry the flag and note',
+    `${d4BrokenOutlineInfo.complete}|${d4BrokenOutlineInfo.entries.length}|${d4BrokenOutlineInfo.notes.join(',')}|${d4BrokenOutlineFact.bookmarksComplete}|${JSON.stringify(d4BrokenOutlineFact.bookmarksNotes)}|${d4PdfRows(d4BrokenOutlineFact)['pdf.text'].ok}`,
+    'false|0|outline-object-missing:9|false|["outline-object-missing:9"]|true')
+  const d4OutlineObjects = []
+  const d4SiblingCount = 501
+  for (let i = 0; i < d4SiblingCount; i += 1) {
+    const id = 5 + i
+    const next = i + 1 < d4SiblingCount ? ` /Next ${id + 1} 0 R` : ''
+    d4OutlineObjects.push({ id, dict: `<< /Title (Sibling ${i + 1})${next} >>` })
+  }
+  const d4SiblingOverflowPdf = d4RawPdf({
+    content: Buffer.from('BT (SIBLING OVERFLOW PDF TEXT) Tj ET', 'latin1'),
+    catalogExtra: '/Outlines 5 0 R',
+    extraObjects: d4OutlineObjects,
+  })
+  const d4SiblingOverflowInfo = d4RawPdfTools.readPdfOutlinesDetailed ? d4RawPdfTools.readPdfOutlinesDetailed(d4SiblingOverflowPdf) : { complete: null, entries: [], notes: [] }
+  const d4SiblingOverflowFact = __test.readDeliverPdfFacts(d4SiblingOverflowPdf)
+  check('D4 outline completeness: a 501-sibling outline chain is capped at 500 and marked incomplete (never silently complete)',
+    `${d4SiblingOverflowInfo.entries.length}|${d4SiblingOverflowInfo.complete}|${d4SiblingOverflowInfo.notes.join(',')}|${d4SiblingOverflowFact.bookmarks.length}|${d4SiblingOverflowFact.bookmarksComplete}`,
+    '500|false|outline-sibling-limit|500|false')
+
+  // ---- deliverFileChecks for PDF files: exactly the two D4 rows, frozen shape
+  const d4PdfFileChecks = __test.deliverFileChecks({ path: '交付/图纸.pdf', kind: 'pdf' }, { fact: d4RealA3Fact })
+  check('D4 wiring: a PDF file returns exactly pdf.sheet then pdf.text with path/id diagnostics and frozen keys',
+    `${d4PdfFileChecks.length}|${d4PdfFileChecks.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${d4PdfFileChecks.every(row => row.detail.startsWith(`交付/图纸.pdf [${row.id}] `))}|${d4PdfFileChecks.every(row => Object.keys(row).sort().join(',') === 'detail,id,ok,severity')}`,
+    '2|pdf.sheet:true:warn,pdf.text:true:error|true|true')
+
+  // ---- complete drawing facts helper (same baseline as D3's compliant fixture, plus page setup)
+  const d4Attr = (tag, value, parentHandle = 'T1') => ({ tag, value, parentHandle })
+  const d4Style = (extra = {}) => ({
+    name: 'D4CN', handle: '30', fontFile: 'txt.shx', fontKind: 'shx', fontPath: 'D:/CAD/fonts/txt.shx',
+    bigFontFile: 'gbcbig.shx', bigFontPath: 'D:/CAD/fonts/gbcbig.shx', flags: 0, missing: false, missingFiles: [], ...extra,
+  })
+  const d4Entity = (type, extra = {}) => ({
+    type, handle: '', layer: '0', color: null, linetype: '', lineweight: null,
+    x1: 0, y1: 0, z1: 0, text: '', height: null, rotation: 0, closed: null, vertexCount: null, area: null, points: [],
+    blockName: '', effectiveName: '', dimKind: null, measurement: null, dimStyleName: 'ISO-25', flags: null,
+    textStyleName: 'Standard', attributes: [], ...extra,
+  })
+  const d4CompliantDrawing = ({ title = 'D4-Assembly', media = 'ISO_A3_(420.00_x_297.00_MM)', extraLayouts = [] } = {}) => ({
+    schema: 'deliver-readback-1', format: 'dwg', complete: true,
+    variables: { INSUNITS: 4, MEASUREMENT: 1, DIMSTYLE: 'ISO-25' }, variablesMissing: [],
+    layers: [
+      { name: '0', color: 7, linetype: 'Continuous', lineweight: -3, flags: 0, plot: 1 },
+      { name: 'D4-LW50', color: 7, linetype: 'Continuous', lineweight: 50, flags: 0, plot: 1 },
+      { name: 'D4-LW25', color: 7, linetype: 'Continuous', lineweight: 25, flags: 0, plot: 1 },
+    ],
+    textStyles: [
+      d4Style({ name: 'Standard', handle: '2F', bigFontFile: '', bigFontPath: '' }),
+      d4Style(),
+    ],
+    dimStyles: [{ name: 'ISO-25', handle: '38', vars: { 271: 2, 272: 2 } }],
+    layouts: [
+      {
+        name: 'Model', isModel: true, kind: 'model', media: '', entities: [
+          d4Entity('DIMENSION', { handle: 'M1', layer: 'D4-LW50', dimKind: 0, flags: 32, measurement: 100, text: '100.2' }),
+          d4Entity('DIMENSION', { handle: 'M2', layer: 'D4-LW25', dimKind: 1, flags: 33, measurement: 60, text: '' }),
+          d4Entity('DIMENSION', { handle: 'M3', layer: 'D4-LW50', dimKind: 0, flags: 32, measurement: 42, text: '<>' }),
+          d4Entity('INSERT', {
+            handle: 'T1', layer: '0', blockName: 'D4TITLE', effectiveName: 'D4TITLE',
+            attributes: [d4Attr('TITLE', title), d4Attr('MATERIAL', '45钢'), d4Attr('SCALE', '1:1')],
+          }),
+          d4Entity('LINE', { handle: 'L1', layer: 'D4-LW50', x1: 0, y1: 0, x2: 100, y2: 0 }),
+        ],
+      },
+      {
+        name: '布局1', isModel: false, kind: 'layout', media, entities: [
+          d4Entity('DIMENSION', { handle: 'P1', layer: 'D4-LW25', dimKind: 0, flags: 32, measurement: 50, text: '50.1' }),
+          d4Entity('TEXT', { handle: 'TX1', layer: 'D4-LW25', height: 4, x1: 10, y1: 10, text: '比例 1:1', textStyleName: 'D4CN' }),
+          d4Entity('LINE', { handle: 'PL1', layer: 'D4-LW50', x1: 0, y1: 0, x2: 100, y2: 0 }),
+        ],
+      },
+      ...extraLayouts,
+    ],
+    blocks: [
+      { name: 'D4DIMBLK', handle: '40', isAnonymous: false, entities: [d4Entity('DIMENSION', { handle: 'B1', layer: '0', dimKind: 0, flags: 32, measurement: 80, text: '80.16' })] },
+      { name: 'D4TITLE', handle: '41', isAnonymous: false, entities: [] },
+    ],
+    summary: { entCount: 10, skipped: 0, truncated: false, attrCount: 3 },
+    counts: { modelEntities: 5, paperEntities: 3, blockDefinitions: 1, blockEntities: 1, attributes: 3, dimensions: 5, modelDimensions: 3, paperDimensions: 1, blockDimensions: 1, texts: 1 },
+    sectionErrors: [], rowMismatches: [], coverageNotes: [], layoutMetaError: '',
+    cleanup: { openedByUs: true, closed: true, activeRestored: true, previousActive: 'user.dwg', activeAfter: 'user.dwg', closeError: '', restoreError: '' },
+  })
+  const d4DrawingFact = (drawing = d4CompliantDrawing(), extra = {}) => ({ kind: 'drawing', ok: true, complete: true, drawing, cleanup: { ...drawing.cleanup }, sourceIntact: true, stageCleaned: true, ...extra })
+  const d4CompliantRows = __test.evaluateDeliverDrawing(d4CompliantDrawing(), '交付/基线.dwg')
+  check('D4 fixture sanity: the compliant drawing still passes all eight D3 drawing.* rows',
+    d4CompliantRows.map(row => `${row.id}:${row.ok}`).join(','),
+    'drawing.dimensions:true,drawing.units:true,drawing.sheets:true,drawing.scale:true,drawing.titleblock:true,drawing.fonts:true,drawing.lineweights:true,drawing.dim_values:true')
+
+  // ---- DWG sheet format extraction from layout page setup
+  const d4EmptyA4 = { name: '布局2', isModel: false, kind: 'layout', media: 'ISO_A4_(297.00_x_210.00_MM)', entities: [] }
+  const d4Sheets = __test.deliverDrawingSheetFormats(d4CompliantDrawing({ extraLayouts: [d4EmptyA4] }))
+  check('D4 sheet facts: non-empty paper layout media is parsed; an empty layout (even with media) and the model title block are ignored',
+    `${d4Sheets.ok}|${d4Sheets.formats.map(format => `${format.layout}:${format.widthMm}x${format.heightMm}`).join(',')}|${d4Sheets.scope}`,
+    'true|布局1:420x297|纸布局')
+  const d4ModelMediaDrawing = d4CompliantDrawing()
+  d4ModelMediaDrawing.layouts[0].media = 'ISO_A4_(297.00_x_210.00_MM)'
+  const d4PaperPreferred = __test.deliverDrawingSheetFormats(d4ModelMediaDrawing)
+  check('D4 sheet facts: when a non-empty paper layout exists its media wins over the Model page setup',
+    `${d4PaperPreferred.ok}|${d4PaperPreferred.formats.map(format => `${format.layout}:${format.widthMm}x${format.heightMm}`).join(',')}`, 'true|布局1:420x297')
+  const d4ModelOnlyDrawing = d4CompliantDrawing()
+  d4ModelOnlyDrawing.layouts = [{ ...d4ModelOnlyDrawing.layouts[0], media: 'ISO_A4_(297.00_x_210.00_MM)' }]
+  const d4ModelOnlySheets = __test.deliverDrawingSheetFormats(d4ModelOnlyDrawing)
+  check('D4 sheet facts: a model-only drawing does not treat the Model tab default page setup as a deliverable DWG sheet format',
+    `${d4ModelOnlySheets.ok}|${/只在模型空间有图元/.test(d4ModelOnlySheets.detail)}|${/没有任何包含图元的纸布局/.test(d4ModelOnlySheets.detail)}|${/模型标签的页面设置只是默认值/.test(d4ModelOnlySheets.detail)}|${/不能作为确定的 DWG 图幅/.test(d4ModelOnlySheets.detail)}`,
+    'false|true|true|true|true')
+  const d4EmptyPaperDrawing = d4CompliantDrawing({ extraLayouts: [d4EmptyA4] })
+  d4EmptyPaperDrawing.layouts[1].entities = []
+  d4EmptyPaperDrawing.layouts[0].media = 'ISO_A4_(297.00_x_210.00_MM)'
+  const d4EmptyPaperSheets = __test.deliverDrawingSheetFormats(d4EmptyPaperDrawing)
+  check('D4 sheet facts: a drawing whose paper layouts are all empty cannot confirm a sheet format from the Model tab default',
+    `${d4EmptyPaperSheets.ok}|${/只在模型空间有图元/.test(d4EmptyPaperSheets.detail)}|${/不能作为确定的 DWG 图幅/.test(d4EmptyPaperSheets.detail)}`,
+    'false|true|true')
+  const d4TwoSheets = __test.deliverDrawingSheetFormats(d4CompliantDrawing({
+    extraLayouts: [{ name: '布局2', isModel: false, kind: 'layout', media: 'ISO_A4_(297.00_x_210.00_MM)', entities: [d4Entity('LINE', { handle: 'L2' })] }],
+  }))
+  check('D4 sheet facts: two non-empty paper layouts with different media yield both formats',
+    `${d4TwoSheets.ok}|${d4TwoSheets.formats.map(format => `${format.layout}:${format.widthMm}x${format.heightMm}`).join(',')}`,
+    'true|布局1:420x297,布局2:297x210')
+  const d4AnsiSheets = __test.deliverDrawingSheetFormats(d4CompliantDrawing({ media: 'ANSI_A_(11.00_x_8.50_Inches)' }))
+  check('D4 sheet facts: inch-based canonical media is converted to millimetres',
+    `${d4AnsiSheets.ok}|${d4AnsiSheets.formats.map(format => `${d4Round(format.widthMm)}x${d4Round(format.heightMm)}`).join(',')}`, 'true|279.4x215.9')
+  const d4NoMediaDrawing = d4CompliantDrawing()
+  d4NoMediaDrawing.layouts[1].media = ''
+  const d4NoMediaSheets = __test.deliverDrawingSheetFormats(d4NoMediaDrawing)
+  check('D4 sheet facts: a non-empty paper layout without page-setup media cannot be guessed (unknown reason names the layout)',
+    `${d4NoMediaSheets.ok}|${/布局1/.test(d4NoMediaSheets.detail)}|${/没有页面设置媒体/.test(d4NoMediaSheets.detail)}|${/无法确定 DWG 图幅/.test(d4NoMediaSheets.detail)}`, 'false|true|true|true')
+  const d4PixelDrawing = d4CompliantDrawing({ media: 'FHD_(1920.00_x_1080.00_Pixels)' })
+  const d4PixelSheets = __test.deliverDrawingSheetFormats(d4PixelDrawing)
+  check('D4 sheet facts: pixel/raster media is not a physical millimetre sheet and stays unknown',
+    `${d4PixelSheets.ok}|${/不是可解析的毫米\/英寸物理图幅/.test(d4PixelSheets.detail)}|${/FHD_/.test(d4PixelSheets.detail)}`, 'false|true|true')
+  const d4OneMissingMedia = d4CompliantDrawing({
+    extraLayouts: [{ name: '布局2', isModel: false, kind: 'layout', media: '', entities: [d4Entity('LINE', { handle: 'L2' })] }],
+  })
+  const d4OneMissingSheets = __test.deliverDrawingSheetFormats(d4OneMissingMedia)
+  check('D4 sheet facts: one bad/missing active layout is not masked by another valid layout',
+    `${d4OneMissingSheets.ok}|${/布局2/.test(d4OneMissingSheets.detail)}|${/没有页面设置媒体/.test(d4OneMissingSheets.detail)}`, 'false|true|true')
+  const d4AllEmptyDrawing = d4CompliantDrawing()
+  for (const layout of d4AllEmptyDrawing.layouts) layout.entities = []
+  const d4AllEmptySheets = __test.deliverDrawingSheetFormats(d4AllEmptyDrawing)
+  check('D4 sheet facts: no paper layout with entities means no determinable sheet',
+    `${d4AllEmptySheets.ok}|${/没有任何包含图元的纸布局/.test(d4AllEmptySheets.detail)}`, 'false|true')
+
+  // ---- pair.sheet_match: drawing sheet format(s) vs every PDF page MediaBox
+  const d4SheetPair = (drawing, pdfFact) => {
+    const fact = drawing && drawing.kind === 'drawing' ? drawing : d4DrawingFact(drawing)
+    return __test.deliverPairSheetResult(fact, pdfFact, '交付/配对.pdf')
+  }
+  const d4SheetPairRows = (drawingFact, pdfFact, pdfPath = '交付/配对.pdf', options = {}) => {
+    const rows = __test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, {
+      fact: drawingFact, readback: options.readback, pairInfo: { status: 'paired', pdfPath, pdfFact },
+    })
+    return Object.fromEntries(rows.map(row => [row.id, row]))
+  }
+  const d4SheetPass = d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(420, 297)]))
+  check('D4 pair.sheet_match: A3 drawing page setup vs A3 PDF MediaBox passes with both directions reported',
+    `${d4SheetPass.ok}|${/布局「布局1」420×297 mm/.test(d4SheetPass.detail)}|${/PDF「交付\/配对\.pdf」共 1 页/.test(d4SheetPass.detail)}|${/双向对应/.test(d4SheetPass.detail)}|${/±2 mm/.test(d4SheetPass.detail)}`,
+    'true|true|true|true|true')
+  check('D4 pair.sheet_match: orientation does not matter (portrait PDF 297×420 still matches landscape A3 layout)',
+    `${d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(297, 420)])).ok}`, 'true')
+  const d4SheetMismatchRows = d4SheetPairRows(d4DrawingFact(), d4Pdf([d4Page(594, 420)]), '交付/D4-Mismatch.pdf')
+  check('D4 pair.sheet_match: A3 drawing vs A2 PDF fails with error severity and names both actual and expected sizes',
+    `${d4SheetMismatchRows['pair.sheet_match'].ok}|${d4SheetMismatchRows['pair.sheet_match'].severity}|${/420×297 mm/.test(d4SheetMismatchRows['pair.sheet_match'].detail)}|${/594×420 mm（A2）/.test(d4SheetMismatchRows['pair.sheet_match'].detail)}|${/不一致/.test(d4SheetMismatchRows['pair.sheet_match'].detail)}|${/容差 ±2 mm/.test(d4SheetMismatchRows['pair.sheet_match'].detail)}`,
+    'false|error|true|true|true|true')
+  const d4TwoSheetDrawing = d4CompliantDrawing({
+    extraLayouts: [{ name: '布局2', isModel: false, kind: 'layout', media: 'ISO_A4_(297.00_x_210.00_MM)', entities: [d4Entity('LINE', { handle: 'L2' })] }],
+  })
+  const d4TwoSheetPass = d4SheetPair(d4TwoSheetDrawing, d4Pdf([d4Page(420, 297), d4Page(210, 297)]))
+  check('D4 pair.sheet_match: two layouts A3+A4 vs two PDF pages A3+A4 passes (each format has a page)',
+    `${d4TwoSheetPass.ok}|${/布局「布局1」420×297/.test(d4TwoSheetPass.detail)}|${/布局「布局2」297×210/.test(d4TwoSheetPass.detail)}|${/共 2 页/.test(d4TwoSheetPass.detail)}`,
+    'true|true|true|true')
+  const d4Uncovered = d4SheetPair(d4TwoSheetDrawing, d4Pdf([d4Page(420, 297)]))
+  check('D4 pair.sheet_match: a PDF covering only one of two layout formats fails and names the uncovered layout',
+    `${d4Uncovered.ok}|${/没有任何页面覆盖图纸布局「布局2」的图幅 297×210 mm/.test(d4Uncovered.detail)}`, 'false|true')
+  const d4ExtraWrong = d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(420, 297), d4Page(594, 420)]))
+  check('D4 pair.sheet_match: every PDF page is checked — an extra A2 page in an otherwise matching PDF fails on page 2',
+    `${d4ExtraWrong.ok}|${/PDF 第 2 页 MediaBox 594×420 mm（A2）/.test(d4ExtraWrong.detail)}|${/不一致/.test(d4ExtraWrong.detail)}`, 'false|true|true')
+  check('D4 pair.sheet_match: ±2 mm tolerance is inclusive for matching (422×299 pass; 422.01×297 and 299.01×420 fail)',
+    `${d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(422, 299)])).ok}|${d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(297, 422)])).ok}|${d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(422.01, 297)])).ok}|${d4SheetPair(d4CompliantDrawing(), d4Pdf([d4Page(299.01, 420)])).ok}`,
+    'true|true|false|false')
+  check('D4 pair.sheet_match: an inch-based ANSI A drawing matches a 279.4×215.9 mm PDF but not an A4 PDF',
+    `${d4SheetPair(d4CompliantDrawing({ media: 'ANSI_A_(11.00_x_8.50_Inches)' }), d4Pdf([d4Page(279.4, 215.9)])).ok}|${d4SheetPair(d4CompliantDrawing({ media: 'ANSI_A_(11.00_x_8.50_Inches)' }), d4Pdf([d4Page(297, 210)])).ok}`,
+    'true|false')
+  const d4ModelPairA4 = d4SheetPair(d4ModelOnlyDrawing, d4Pdf([d4Page(210, 297)]))
+  const d4ModelPairA3 = d4SheetPair(d4ModelOnlyDrawing, d4Pdf([d4Page(420, 297)]))
+  check('D4 pair.sheet_match: a model-only drawing stays unknown (never a false error) even when the Model tab default differs from the PDF page',
+    `${d4ModelPairA4.ok}|${d4ModelPairA3.ok}|${/无法确定 DWG 图幅/.test(d4ModelPairA4.detail)}|${/模型标签的页面设置只是默认值/.test(d4ModelPairA4.detail)}|${/不能确认/.test(d4ModelPairA4.detail)}`,
+    'null|null|true|true|true')
+  const d4NoMediaPair = d4SheetPair(d4NoMediaDrawing, d4Pdf([d4Page(420, 297)]))
+  check('D4 pair.sheet_match: missing page-setup media on a non-empty layout is unknown, never a guessed pass or a definite mismatch',
+    `${d4NoMediaPair.ok}|${/无法确定 DWG 图幅/.test(d4NoMediaPair.detail)}|${/没有页面设置媒体/.test(d4NoMediaPair.detail)}|${/不能确认/.test(d4NoMediaPair.detail)}`, 'null|true|true|true')
+  const d4PixelPair = d4SheetPair(d4PixelDrawing, d4Pdf([d4Page(420, 297)]))
+  check('D4 pair.sheet_match: pixel media sheet cannot be compared → unknown',
+    `${d4PixelPair.ok}|${/不是可解析的毫米\/英寸物理图幅/.test(d4PixelPair.detail)}`, 'null|true')
+  const d4SheetDrawingDown = __test.deliverPairSheetResult({ kind: 'drawing', ok: false, complete: false, drawing: null, error: 'simulated CAD down' }, d4Pdf([d4Page(420, 297)]), '交付/x.pdf')
+  check('D4 pair.sheet_match: unavailable drawing facts (no AutoCAD / corrupt DWG) stay unknown with the reason',
+    `${d4SheetDrawingDown.ok}|${/图纸回读失败/.test(d4SheetDrawingDown.detail)}|${/simulated CAD down/.test(d4SheetDrawingDown.detail)}|${/不能与 PDF/.test(d4SheetDrawingDown.detail)}`, 'null|true|true|true')
+  const d4SheetIncomplete = __test.deliverPairSheetResult(d4DrawingFact({ ...d4CompliantDrawing(), complete: false }), d4Pdf([d4Page(420, 297)]), '交付/x.pdf')
+  check('D4 pair.sheet_match: incomplete drawing facts stay unknown',
+    `${d4SheetIncomplete.ok}|${/覆盖不完整/.test(d4SheetIncomplete.detail)}`, 'null|true')
+  const d4SheetReadbackFalse = d4SheetPairRows(d4DrawingFact(), d4Pdf([d4Page(420, 297)]), '交付/x.pdf', { readback: false })
+  check('D4 pair.sheet_match: readback=false keeps the row unknown with the skip reason',
+    `${d4SheetReadbackFalse['pair.sheet_match'].ok}|${d4SheetReadbackFalse['pair.sheet_match'].severity}|${/readback=false/.test(d4SheetReadbackFalse['pair.sheet_match'].detail)}`, 'null|error|true')
+  const d4SheetPdfBad = __test.deliverPairSheetResult(d4DrawingFact(), { kind: 'pdf', ok: false, error: 'bad pdf bytes', complete: false, pages: [], bookmarks: [] }, '交付/x.pdf')
+  check('D4 pair.sheet_match: a corrupt paired PDF makes the sheet comparison unknown with the PDF reason',
+    `${d4SheetPdfBad.ok}|${/PDF 内容分析失败/.test(d4SheetPdfBad.detail)}|${/bad pdf bytes/.test(d4SheetPdfBad.detail)}|${/\/MediaBox/.test(d4SheetPdfBad.detail)}`, 'null|true|true|true')
+  const d4SheetPdfIncomplete = __test.deliverPairSheetResult(d4DrawingFact(), d4Pdf([d4Page(420, 297)], { complete: false, pageCount: 2, pagesAnalyzed: 1 }), '交付/x.pdf')
+  check('D4 pair.sheet_match: incomplete PDF page facts stay unknown',
+    `${d4SheetPdfIncomplete.ok}|${/页分析不完整/.test(d4SheetPdfIncomplete.detail)}`, 'null|true')
+  const d4SheetMissingPage = __test.deliverPairSheetResult(d4DrawingFact(), d4Pdf([d4Page(420, 297), d4Page(210, 297, 1, { mediaBoxMm: null })]), '交付/x.pdf')
+  check('D4 pair.sheet_match: any PDF page without a readable MediaBox keeps the row unknown',
+    `${d4SheetMissingPage.ok}|${/第 2 页/.test(d4SheetMissingPage.detail)}|${/无法确认是否与图纸图幅/.test(d4SheetMissingPage.detail)}`, 'null|true|true')
+  const d4SheetMixedUnknown = __test.deliverPairSheetResult(d4DrawingFact(), d4Pdf([d4Page(594, 420), d4Page(210, 297, 1, { mediaBoxMm: null })]), '交付/x.pdf')
+  check('D4 pair.sheet_match: unknown outranks a known page mismatch inside the row and lists both',
+    `${d4SheetMixedUnknown.ok}|${/另有已知不一致/.test(d4SheetMixedUnknown.detail)}|${/PDF 第 1 页 MediaBox 594×420 mm（A2）/.test(d4SheetMixedUnknown.detail)}`, 'null|true|true')
+  const d4SheetZero = __test.deliverPairSheetResult(d4DrawingFact(), d4Pdf([d4Page(0, 297)]), '交付/x.pdf')
+  check('D4 pair.sheet_match: a non-positive PDF MediaBox is a known mismatch, not a match',
+    `${d4SheetZero.ok}|${/不是正尺寸/.test(d4SheetZero.detail)}`, 'false|true')
+  const d4RealPairSheet = __test.deliverPairSheetResult(d4DrawingFact(), d4RealA3Fact, '交付/D4总装图.pdf')
+  check('D4 pair.sheet_match: real analyzePdfContent facts of a generated A3 PDF match the A3 layout',
+    `${d4RealPairSheet.ok}|${/PDF「交付\/D4总装图\.pdf」共 1 页/.test(d4RealPairSheet.detail)}`, 'true|true')
+
+  // ---- pair.title_match: title-block title vs PDF filename/bookmarks
+  const d4TitleFact = (bookmarks = [], extra = {}) => d4Pdf([d4Page(420, 297)], { bookmarks, bookmarksComplete: true, ...extra })
+  const d4TitlePair = (drawing, pdfFact, pdfPath = '交付/other.pdf') => __test.deliverPairTitleResult(d4DrawingFact(drawing), pdfFact, pdfPath)
+  const d4TitleFilename = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact([]), '交付/D4总装图.pdf')
+  check('D4 pair.title_match: drawing title equal to the PDF filename stem passes (warn severity, filename source named)',
+    `${d4TitleFilename.ok}|${/标题栏图名「D4总装图」/.test(d4TitleFilename.detail)}|${/与 PDF 文件名「D4总装图」一致/.test(d4TitleFilename.detail)}`, 'true|true|true')
+  const d4TitleNormalize = d4TitlePair(d4CompliantDrawing({ title: 'D4  Assembly   A3' }), d4TitleFact([]), '交付/d4 assembly a3.pdf')
+  check('D4 pair.title_match: filename comparison is case-insensitive and collapses repeated whitespace',
+    `${d4TitleNormalize.ok}|${/忽略大小写与多余空白/.test(d4TitleNormalize.detail)}`, 'true|true')
+  const d4TitleBookmark = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact(['封面', 'D4总装图', '其他']), '交付/other.pdf')
+  check('D4 pair.title_match: drawing title found in PDF bookmarks passes even when the filename differs',
+    `${d4TitleBookmark.ok}|${/与 PDF 书签「D4总装图」一致/.test(d4TitleBookmark.detail)}|${/文件名「other」不相同/.test(d4TitleBookmark.detail)}`, 'true|true|true')
+  const d4TitleBoth = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact(['D4总装图']), '交付/D4总装图.pdf')
+  check('D4 pair.title_match: both filename and bookmark matching are named',
+    `${d4TitleBoth.ok}|${/同时匹配 PDF 文件名「D4总装图」与书签「D4总装图」/.test(d4TitleBoth.detail)}`, 'true|true')
+  const d4TitleMismatchNoMarks = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact([]), '交付/other.pdf')
+  check('D4 pair.title_match: title not equal to filename and no bookmarks is a known warn-level mismatch (not a silent pass)',
+    `${d4TitleMismatchNoMarks.ok}|${/标题栏图名「D4总装图」与 PDF 文件名「other」不一致/.test(d4TitleMismatchNoMarks.detail)}|${/也不在 PDF 的任何书签中/.test(d4TitleMismatchNoMarks.detail)}|${/该 PDF 没有书签/.test(d4TitleMismatchNoMarks.detail)}`, 'false|true|true|true')
+  const d4TitleMismatchMarks = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact(['封面', '零件图']), '交付/other.pdf')
+  check('D4 pair.title_match: non-matching bookmarks are listed as evidence of the mismatch',
+    `${d4TitleMismatchMarks.ok}|${/共 2 个书签/.test(d4TitleMismatchMarks.detail)}|${/「封面」/.test(d4TitleMismatchMarks.detail)}|${/「零件图」/.test(d4TitleMismatchMarks.detail)}`, 'false|true|true|true')
+  const d4NoTitleDrawing = d4CompliantDrawing({ title: 'D4总装图' })
+  d4NoTitleDrawing.layouts[0].entities.find(entity => entity.type === 'INSERT').attributes = [d4Attr('MATERIAL', '45钢'), d4Attr('SCALE', '1:1')]
+  const d4NoTitleRow = d4TitlePair(d4NoTitleDrawing, d4TitleFact([]), '交付/other.pdf')
+  check('D4 pair.title_match: complete drawing facts without a recognizable title block yield a warn-level failure (no matching title source), not unknown',
+    `${d4NoTitleRow.ok}|${/未识别到标题栏图名/.test(d4NoTitleRow.detail)}|${/没有可匹配的图名来源/.test(d4NoTitleRow.detail)}|${/drawing\.titleblock 同时记为 warn 不合格/.test(d4NoTitleRow.detail)}`, 'false|true|true|true')
+  const d4NoTitleRows = d4SheetPairRows(d4DrawingFact(d4NoTitleDrawing), d4TitleFact([]), '交付/other.pdf')
+  check('D4 pair rows: missing title keeps pair.title_match warn:false while sheet_match is still independently judged',
+    `${d4NoTitleRows['pair.title_match'].ok}|${d4NoTitleRows['pair.title_match'].severity}|${d4NoTitleRows['pair.sheet_match'].ok}|${d4NoTitleRows['pair.sheet_match'].severity}`,
+    'false|warn|true|error')
+  const d4TextTitleDrawing = d4CompliantDrawing({ title: 'D4总装图' })
+  d4TextTitleDrawing.layouts[0].entities.find(entity => entity.type === 'INSERT').attributes = [d4Attr('MATERIAL', '45钢'), d4Attr('SCALE', '1:1')]
+  d4TextTitleDrawing.layouts[0].entities.push(d4Entity('TEXT', { handle: 'TT', layer: 'D4-LW25', height: 5, x1: 0, y1: 0, text: '图名：D4文字图名', textStyleName: 'D4CN' }))
+  const d4TextTitleRow = d4TitlePair(d4TextTitleDrawing, d4TitleFact([]), '交付/D4文字图名.pdf')
+  check('D4 pair.title_match: the hint comes from D3 title parsing including the labelled-TEXT fallback',
+    `${d4TextTitleRow.ok}|${/标题栏图名「D4文字图名」/.test(d4TextTitleRow.detail)}`, 'true|true')
+  const d4TitlePdfCorrupt = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), { kind: 'pdf', ok: false, error: 'bad pdf', complete: false, bookmarks: [], pages: [] }, '交付/other.pdf')
+  check('D4 pair.title_match: filename mismatch + unreadable PDF bookmarks is unknown (cannot confirm the bookmark set)',
+    `${d4TitlePdfCorrupt.ok}|${/与 PDF 文件名「other」不一致/.test(d4TitlePdfCorrupt.detail)}|${/PDF 内容分析失败/.test(d4TitlePdfCorrupt.detail)}|${/无法确认 PDF 书签是否包含该图名/.test(d4TitlePdfCorrupt.detail)}`, 'null|true|true|true')
+  const d4TitleCorruptButFilename = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), { kind: 'pdf', ok: false, error: 'bad pdf', complete: false, bookmarks: [], pages: [] }, '交付/D4总装图.pdf')
+  check('D4 pair.title_match: an exact filename match is positive evidence even when the PDF body is corrupt (other checks stay unknown)',
+    `${d4TitleCorruptButFilename.ok}|${/与 PDF 文件名「D4总装图」一致/.test(d4TitleCorruptButFilename.detail)}`, 'true|true')
+  const d4TitlePdfIncomplete = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact([], { complete: false, pageCount: 2, pagesAnalyzed: 1, pages: [d4Page(420, 297)] }), '交付/other.pdf')
+  check('D4 pair.title_match: filename mismatch + incomplete PDF facts (bookmark list not conclusive) is unknown',
+    `${d4TitlePdfIncomplete.ok}|${/PDF 页分析不完整/.test(d4TitlePdfIncomplete.detail)}|${/无法确认 PDF 书签是否包含该图名/.test(d4TitlePdfIncomplete.detail)}`, 'null|true|true')
+  const d4TitleBookmarkIncomplete = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact(['D4总装图'], { complete: false, pageCount: 2, pagesAnalyzed: 1, pages: [d4Page(420, 297)] }), '交付/other.pdf')
+  check('D4 pair.title_match: a positive bookmark hit is evidence even when page analysis was capped elsewhere',
+    `${d4TitleBookmarkIncomplete.ok}|${/与 PDF 书签「D4总装图」一致/.test(d4TitleBookmarkIncomplete.detail)}`, 'true|true')
+  const d4TitleBookmarkError = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact([], { bookmarksError: 'corrupt outline tree' }), '交付/other.pdf')
+  check('D4 pair.title_match: a bookmark extraction error makes a negative title conclusion unknown, with the cause',
+    `${d4TitleBookmarkError.ok}|${/书签提取失败/.test(d4TitleBookmarkError.detail)}|${/corrupt outline tree/.test(d4TitleBookmarkError.detail)}|${/无法确认/.test(d4TitleBookmarkError.detail)}`, 'null|true|true|true')
+  const d4TitleNoBookmarkField = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), { ok: true, complete: true, pages: [d4Page(420, 297)] }, '交付/other.pdf')
+  check('D4 pair.title_match: facts without a bookmark list cannot support a negative conclusion',
+    `${d4TitleNoBookmarkField.ok}|${/没有提供书签列表/.test(d4TitleNoBookmarkField.detail)}`, 'null|true')
+  const d4TitleNoPdfFact = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), undefined, '交付/other.pdf')
+  check('D4 pair.title_match: missing PDF facts with a differing filename stay unknown',
+    `${d4TitleNoPdfFact.ok}|${/PDF 分析事实不可用/.test(d4TitleNoPdfFact.detail)}`, 'null|true')
+  const d4TitleOutlineIncomplete = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact([], { bookmarksComplete: false, bookmarksNotes: ['outline-sibling-limit'] }), '交付/other.pdf')
+  check('D4 pair.title_match: an incomplete outline walk (truncated/dangling bookmarks) makes a negative title conclusion unknown with the reason',
+    `${d4TitleOutlineIncomplete.ok}|${/PDF 书签读取不完整/.test(d4TitleOutlineIncomplete.detail)}|${/outline-sibling-limit/.test(d4TitleOutlineIncomplete.detail)}|${/无法确认 PDF 书签是否包含该图名/.test(d4TitleOutlineIncomplete.detail)}`, 'null|true|true|true')
+  const d4TitleOutlineIncompleteHit = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4TitleFact(['D4总装图'], { bookmarksComplete: false, bookmarksNotes: ['outline-sibling-limit'] }), '交付/other.pdf')
+  check('D4 pair.title_match: a bookmark title actually found in an incomplete walk is still positive evidence (found entries remain valid)',
+    `${d4TitleOutlineIncompleteHit.ok}|${/与 PDF 书签「D4总装图」一致/.test(d4TitleOutlineIncompleteHit.detail)}`, 'true|true')
+  const d4TitleBrokenOutlineFact = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4BrokenOutlineFact, '交付/other.pdf')
+  check('D4 pair.title_match: real readDeliverPdfFacts of a dangling-outline PDF gives unknown (not “no matching bookmarks” warn)',
+    `${d4TitleBrokenOutlineFact.ok}|${/PDF 书签读取不完整/.test(d4TitleBrokenOutlineFact.detail)}|${/outline-object-missing:9/.test(d4TitleBrokenOutlineFact.detail)}`, 'null|true|true')
+  const d4TitleSiblingOverflow = d4TitlePair(d4CompliantDrawing({ title: 'D4总装图' }), d4SiblingOverflowFact, '交付/other.pdf')
+  check('D4 pair.title_match: real facts from a 501-sibling outline PDF give unknown instead of a false mismatch warning',
+    `${d4TitleSiblingOverflow.ok}|${/PDF 书签读取不完整/.test(d4TitleSiblingOverflow.detail)}|${/outline-sibling-limit/.test(d4TitleSiblingOverflow.detail)}`, 'null|true|true')
+  const d4TitleDrawingDown = __test.deliverPairTitleResult({ kind: 'drawing', ok: false, complete: false, drawing: null, error: 'simulated CAD down' }, d4TitleFact([]), '交付/other.pdf')
+  check('D4 pair.title_match: unavailable drawing facts stay unknown (never a warn-level false verdict without facts)',
+    `${d4TitleDrawingDown.ok}|${/图纸回读失败/.test(d4TitleDrawingDown.detail)}|${/simulated CAD down/.test(d4TitleDrawingDown.detail)}`, 'null|true|true')
+  const d4TitleReadbackFalse = __test.deliverPairTitleResult(d4DrawingFact(), d4TitleFact([]), '交付/other.pdf', { readback: false })
+  check('D4 pair.title_match: readback=false stays unknown',
+    `${d4TitleReadbackFalse.ok}|${/readback=false/.test(d4TitleReadbackFalse.detail)}`, 'null|true')
+  const d4TitleRowsPaired = d4SheetPairRows(d4DrawingFact(d4CompliantDrawing({ title: 'D4总装图' })), d4TitleFact(['D4总装图']), '交付/other.pdf')
+  check('D4 pair rows: both ids keep frozen severities (sheet error / title warn), path+id diagnostics and frozen keys',
+    `${d4TitleRowsPaired['pair.sheet_match'].ok}:${d4TitleRowsPaired['pair.sheet_match'].severity}|${d4TitleRowsPaired['pair.title_match'].ok}:${d4TitleRowsPaired['pair.title_match'].severity}|${d4TitleRowsPaired['pair.title_match'].detail.startsWith('交付/图.dwg [pair.title_match] ')}|${Object.values(d4TitleRowsPaired).every(row => Object.keys(row).sort().join(',') === 'detail,id,ok,severity')}`,
+    'true:error|true:warn|true|true')
+
+  // ---- ambiguous / unresolved / no candidate
+  const d4AmbiguousRows = __test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, {
+    fact: d4DrawingFact(), readback: true, pairInfo: { status: 'ambiguous', candidates: ['交付/a.pdf', '交付/b.pdf'] },
+  })
+  check('D4 pair rows: ambiguous candidates produce two ok:null rows with frozen severities, candidates listed, never guessed',
+    `${d4AmbiguousRows.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${d4AmbiguousRows.every(row => /交付\/a\.pdf、交付\/b\.pdf/.test(row.detail) && /不猜配对/.test(row.detail) && /unknown/.test(row.detail))}|${d4AmbiguousRows.every(row => row.detail.startsWith(`交付/图.dwg [${row.id}] `))}`,
+    'pair.sheet_match:null:error,pair.title_match:null:warn|true|true')
+  const d4UnresolvedRows = __test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, {
+    fact: d4DrawingFact(), readback: true, pairInfo: { status: 'unresolved', candidates: ['交付/x.pdf'] },
+  })
+  check('D4 pair rows: an unresolved different-stem candidate produces two ok:null rows and explains why',
+    `${d4UnresolvedRows.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${d4UnresolvedRows.every(row => /既不是同 stem/.test(row.detail) && /没有唯一的标题\/书签匹配/.test(row.detail) && /unknown/.test(row.detail))}`,
+    'pair.sheet_match:null:error,pair.title_match:null:warn|true')
+  check('D4 pair rows: no same-directory PDF candidate means pair.* is not applicable (no rows at all)',
+    `${__test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, { fact: d4DrawingFact(), readback: true }).length}|${__test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, { fact: d4DrawingFact(), readback: true, pairInfo: { status: 'none' } }).length}`,
+    '0|0')
+  const d4UnknownStatusRows = __test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, {
+    fact: d4DrawingFact(), readback: true, pairInfo: { status: 'weird' },
+  })
+  check('D4 pair rows: an unexpected pairing status stays unknown rather than passing',
+    `${d4UnknownStatusRows.every(row => row.ok === null && /配对状态不可用/.test(row.detail))}`, 'true')
+  const d4SingleCandidateAmbiguous = __test.deliverPairChecks({ path: '交付/图.dwg', kind: 'dwg' }, {
+    fact: d4DrawingFact(), readback: true, pairInfo: { status: 'ambiguous', candidates: ['交付/only.pdf'] },
+  })
+  check('D4 pair rows: a single PDF matched by multiple drawing sources is described as a source conflict, not as “multiple PDF candidates”',
+    `${d4SingleCandidateAmbiguous.every(row => row.ok === null && /同目录 PDF「交付\/only\.pdf」同时匹配多个图纸来源/.test(row.detail) && !/多个 PDF 候选/.test(row.detail))}`, 'true')
+
+  // ---- pairDeliverFiles with real-hint semantics (D-04)
+  const d4File = (filePath, kind) => ({ path: filePath, kind })
+  const d4Claim = __test.pairDeliverFiles([
+    d4File('交付/甲.dwg', 'dwg'), d4File('交付/乙.dwg', 'dwg'), d4File('交付/乙.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/甲.dwg': '乙' } })
+  check('D4 pairing: same-stem claims its PDF first; a different-stem drawing whose title matches that PDF cannot steal it',
+    `${JSON.stringify(d4Claim.pairs)}|${JSON.stringify(d4Claim.ambiguous)}|${JSON.stringify(d4Claim.unresolved)}`,
+    `${JSON.stringify([{ drawing: '交付/乙.dwg', pdf: '交付/乙.pdf', basis: 'same-stem' }])}|[]|${JSON.stringify([{ drawing: '交付/甲.dwg', candidates: ['交付/乙.pdf'] }])}`)
+  const d4SameTitle = __test.pairDeliverFiles([
+    d4File('交付/A.dwg', 'dwg'), d4File('交付/B.dwg', 'dwg'), d4File('交付/总装图.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/A.dwg': '总装图', '交付/B.dwg': '总装图' } })
+  check('D4 pairing: two drawings with the same title neither get to guess the single matching PDF (reciprocal uniqueness)',
+    `${d4SameTitle.pairs.length}|${d4SameTitle.ambiguous.map(item => `${item.drawing}:${item.candidates.join(',')}`).join(';')}|${d4SameTitle.unresolved.length}`,
+    '0|交付/A.dwg:交付/总装图.pdf;交付/B.dwg:交付/总装图.pdf|0')
+  const d4ManyPdf = __test.pairDeliverFiles([
+    d4File('交付/图.dwg', 'dwg'), d4File('交付/a.pdf', 'pdf'), d4File('交付/b.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/图.dwg': '总装图' }, pdfBookmarks: { '交付/a.pdf': ['总装图'], '交付/b.pdf': ['总装图'] } })
+  check('D4 pairing: one drawing and two bookmark-matching PDFs is ambiguous (candidates listed, no pair)',
+    `${d4ManyPdf.pairs.length}|${d4ManyPdf.ambiguous.length}|${JSON.stringify(d4ManyPdf.ambiguous[0]?.candidates)}`, '0|1|["交付/a.pdf","交付/b.pdf"]')
+  const d4DualTitle = __test.pairDeliverFiles([
+    d4File('交付/总装-A.dwg', 'dwg'), d4File('交付/总装-A.dxf', 'dxf'), d4File('交付/装配图.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/总装-A.dwg': '总装图', '交付/总装-A.dxf': '总装图' }, pdfBookmarks: { '交付/装配图.pdf': ['总装图'] } })
+  check('D4 pairing: same-stem DWG+DXF count as one drawing source in title/bookmark fallback, so both pair with the uniquely matching PDF',
+    `${JSON.stringify(d4DualTitle.pairs)}|${d4DualTitle.ambiguous.length}|${d4DualTitle.unresolved.length}`,
+    `${JSON.stringify([{ drawing: '交付/总装-A.dwg', pdf: '交付/装配图.pdf', basis: 'title' }, { drawing: '交付/总装-A.dxf', pdf: '交付/装配图.pdf', basis: 'title' }])}|0|0`)
+  const d4DualTitleDiff = __test.pairDeliverFiles([
+    d4File('交付/总装-A.dwg', 'dwg'), d4File('交付/总装-B.dxf', 'dxf'), d4File('交付/装配图.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/总装-A.dwg': '总装图', '交付/总装-B.dxf': '总装图' }, pdfBookmarks: { '交付/装配图.pdf': ['总装图'] } })
+  check('D4 pairing: different-stem DWG and DXF with the same title still conflict (two sources, one PDF → ambiguous)',
+    `${d4DualTitleDiff.pairs.length}|${d4DualTitleDiff.ambiguous.length}|${d4DualTitleDiff.ambiguous.every(item => item.candidates.length === 1 && item.candidates[0] === '交付/装配图.pdf')}`,
+    '0|2|true')
+  const d4NormPair = __test.pairDeliverFiles([
+    d4File('交付/甲-装配.dwg', 'dwg'), d4File('交付/gear assembly.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/甲-装配.dwg': 'Gear  Assembly' } })
+  check('D4 pairing: title ↔ PDF filename fallback normalizes case and repeated whitespace',
+    `${JSON.stringify(d4NormPair.pairs)}|${d4NormPair.ambiguous.length}|${d4NormPair.unresolved.length}`,
+    `${JSON.stringify([{ drawing: '交付/甲-装配.dwg', pdf: '交付/gear assembly.pdf', basis: 'title' }])}|0|0`)
+  const d4NormFilePair = __test.pairDeliverFiles([
+    d4File('交付/甲-装配.dwg', 'dwg'), d4File('交付/Gear  Assembly.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/甲-装配.dwg': 'Gear Assembly' } })
+  check('D4 pairing: filename fallback applies the same whitespace normalization as pair.title_match (double-space PDF filename still pairs)',
+    `${JSON.stringify(d4NormFilePair.pairs)}|${d4NormFilePair.ambiguous.length}|${d4NormFilePair.unresolved.length}`,
+    `${JSON.stringify([{ drawing: '交付/甲-装配.dwg', pdf: '交付/Gear  Assembly.pdf', basis: 'title' }])}|0|0`)
+  const d4MarkNormPair = __test.pairDeliverFiles([
+    d4File('交付/甲-装配.dwg', 'dwg'), d4File('交付/x.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/甲-装配.dwg': 'Gear Assembly' }, pdfBookmarks: { '交付/x.pdf': ['  GEAR   assembly '] } })
+  check('D4 pairing: title ↔ PDF bookmark fallback is normalized and yields basis "title"',
+    `${JSON.stringify(d4MarkNormPair.pairs)}`, JSON.stringify([{ drawing: '交付/甲-装配.dwg', pdf: '交付/x.pdf', basis: 'title' }]))
+  const d4Dual = __test.pairDeliverFiles([
+    d4File('交付/p.dwg', 'dwg'), d4File('交付/p.dxf', 'dxf'), d4File('交付/p.pdf', 'pdf'),
+  ])
+  check('D4 pairing: DWG + DXF with the same stem both follow the same rule and point at the same PDF',
+    `${JSON.stringify(d4Dual.pairs)}`,
+    JSON.stringify([
+      { drawing: '交付/p.dwg', pdf: '交付/p.pdf', basis: 'same-stem' },
+      { drawing: '交付/p.dxf', pdf: '交付/p.pdf', basis: 'same-stem' },
+    ]))
+  const d4CasePair = __test.pairDeliverFiles([d4File('交付/Part.DWG', 'dwg'), d4File('交付/part.PDF', 'pdf')])
+  check('D4 pairing: same-stem matching ignores case in stem and extension',
+    `${JSON.stringify(d4CasePair.pairs)}`, JSON.stringify([{ drawing: '交付/Part.DWG', pdf: '交付/part.PDF', basis: 'same-stem' }]))
+  const d4OtherDir = __test.pairDeliverFiles([
+    d4File('交付/sub/甲.dwg', 'dwg'), d4File('交付/甲.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/sub/甲.dwg': '甲' } })
+  check('D4 pairing: title fallback never crosses directories; with no same-directory candidate pair.* is not applicable',
+    `${d4OtherDir.pairs.length}|${d4OtherDir.ambiguous.length}|${d4OtherDir.unresolved.length}`, '0|0|0')
+  const d4NoHintUnresolved = __test.pairDeliverFiles([
+    d4File('交付/part.dwg', 'dwg'), d4File('交付/other.pdf', 'pdf'),
+  ], { drawingTitles: { '交付/part.dwg': '不匹配的图名' } })
+  check('D4 pairing: a title hint that matches neither filename nor bookmark leaves one candidate unresolved',
+    `${d4NoHintUnresolved.pairs.length}|${JSON.stringify(d4NoHintUnresolved.unresolved)}|${d4NoHintUnresolved.ambiguous.length}`,
+    `0|${JSON.stringify([{ drawing: '交付/part.dwg', candidates: ['交付/other.pdf'] }])}|0`)
+
+  // ---- end-to-end runDeliver over real PDF bytes + injected drawing readback facts
+  const d4WsRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d4-ws-'))
+  try {
+    const d4Task = __test.ensureTask(d4WsRoot, 'D4PDF配对')
+    const d4Write = (dirName, fileName, content) => {
+      const dir = path.join(d4Task.deliverableDir, dirName)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(path.join(dir, fileName), content)
+      return `交付/${dirName}/${fileName}`
+    }
+    const d4RunWithHook = async (hook, args) => {
+      __test.setDeliverReadbackForTest(hook)
+      try { return await __test.runDeliver(args, { workspaceDir: d4WsRoot }) } finally { __test.setDeliverReadbackForTest(null) }
+    }
+    const d4Hook = drawing => async context => ({ ...drawing, format: context.file.kind })
+    const d4RowMap = file => Object.fromEntries(file.checks.map(row => [row.id, row]))
+
+    // s1: unique title fallback via real PDF filename; all D3/D4/D5 rows pass.
+    d4Write('s1', 'alpha.dwg', Buffer.from('D4 placeholder drawing bytes s1'))
+    d4Write('s1', 'D4-Assembly.pdf', d4A3Pdf)
+    const d4S1 = await d4RunWithHook(
+      d4Hook(d4CompliantDrawing({ title: 'D4-Assembly', extraLayouts: [d4EmptyA4] })),
+      { paths: ['交付/s1'] },
+    )
+    const d4S1Dwg = d4S1.files.find(file => file.kind === 'dwg')
+    const d4S1Pdf = d4S1.files.find(file => file.kind === 'pdf')
+    const d4S1Rows = d4RowMap(d4S1Dwg)
+    const d4S1D5 = d4S1Dwg.checks.filter(row => /^(standard\.|gear\.)/.test(row.id))
+    check('D4 runDeliver s1: title extracted from D3 facts pairs a differently named PDF by filename (basis title)',
+      JSON.stringify(d4S1.pairs), JSON.stringify([{ drawing: '交付/s1/alpha.dwg', pdf: '交付/s1/D4-Assembly.pdf', basis: 'title' }]))
+    check('D4 runDeliver s1: all eight drawing rows, both pair rows and both pdf rows pass; title_match uses the filename source',
+      `${d4S1Dwg.checks.filter(row => row.id.startsWith('drawing.')).every(row => row.ok === true)}|${d4S1Rows['pair.sheet_match'].ok}|${d4S1Rows['pair.sheet_match'].severity}|${d4S1Rows['pair.title_match'].ok}|${/与 PDF 文件名「D4-Assembly」一致/.test(d4S1Rows['pair.title_match'].detail)}|${d4S1Pdf.checks.map(row => `${row.id}:${row.ok}`).join(',')}|${/布局「布局1」420×297 mm/.test(d4S1Rows['pair.sheet_match'].detail)}|${/PDF「交付\/s1\/D4-Assembly\.pdf」共 1 页/.test(d4S1Rows['pair.sheet_match'].detail)}`,
+      'true|true|error|true|true|pdf.sheet:true,pdf.text:true|true|true')
+    check('D4+D5 runDeliver s1: the ten D5 rows resolve on this fully compliant fixture, so the complete drawing+PDF delivery reaches pass with 23 checked rows',
+      `${d4S1Dwg.checks.length}|${d4S1D5.length}|${d4S1D5.every(row => row.ok === true && /未指定|未发现齿轮|锚定材料/.test(row.detail))}|${JSON.stringify(d4S1.counts)}|${d4S1.ok}|${d4S1.verdict}|${d4S1.not_checked.length}`,
+      '20|10|true|{"files":2,"checked":23,"failures":0,"warnings":0,"unknown":0}|true|pass|0')
+
+    // s2: title fallback through real PDF outline/bookmark titles of a merged 2-page PDF.
+    d4Write('s2', 'beta.dwg', Buffer.from('D4 placeholder drawing bytes s2'))
+    d4Write('s2', 'merged.pdf', d4PdfTools.mergePdfs([d4TextPage('D4 MERGED PAGE ONE'), d4TextPage('D4 MERGED PAGE TWO')], { titles: ['Cover', 'D4-Gear-Part'] }))
+    const d4S2 = await d4RunWithHook(d4Hook(d4CompliantDrawing({ title: 'D4-Gear-Part' })), { paths: ['交付/s2'] })
+    const d4S2Dwg = d4S2.files.find(file => file.kind === 'dwg')
+    const d4S2Pdf = d4S2.files.find(file => file.kind === 'pdf')
+    const d4S2Rows = d4RowMap(d4S2Dwg)
+    check('D4 runDeliver s2: D3 title matches the merged PDF bookmark (not its filename) → basis title, title_match passes via bookmark',
+      `${JSON.stringify(d4S2.pairs)}|${d4S2Rows['pair.title_match'].ok}|${/与 PDF 书签「D4-Gear-Part」一致/.test(d4S2Rows['pair.title_match'].detail)}|${d4S2Rows['pair.sheet_match'].ok}`,
+      `${JSON.stringify([{ drawing: '交付/s2/beta.dwg', pdf: '交付/s2/merged.pdf', basis: 'title' }])}|true|true|true`)
+    check('D4 runDeliver s2: both pages of the merged PDF are analysed and pass sheet/text; counts match s1',
+      `${d4S2Pdf.checks.map(row => `${row.id}:${row.ok}`).join(',')}|${/共 2 页/.test(d4S2Pdf.checks[0].detail)}|${/已检查全部 2 页/.test(d4S2Pdf.checks[1].detail)}|${JSON.stringify(d4S2.counts)}|${d4S2.verdict}`,
+      'pdf.sheet:true,pdf.text:true|true|true|{"files":2,"checked":23,"failures":0,"warnings":0,"unknown":0}|pass')
+
+    // s3: same-stem A3 drawing vs A2 PDF → pair.sheet_match fails; D5-free aggregation is fail.
+    d4Write('s3', 'gamma.dwg', Buffer.from('D4 placeholder drawing bytes s3'))
+    d4Write('s3', 'gamma.pdf', d4TextPage('D4 A2 WRONG SHEET', 594, 420))
+    const d4S3 = await d4RunWithHook(d4Hook(d4CompliantDrawing({ title: 'D4-Mismatch' })), { paths: ['交付/s3'] })
+    const d4S3Dwg = d4S3.files.find(file => file.kind === 'dwg')
+    const d4S3Pdf = d4S3.files.find(file => file.kind === 'pdf')
+    const d4S3Rows = d4RowMap(d4S3Dwg)
+    check('D4 runDeliver s3: A3 drawing + same-stem A2 PDF → pair.sheet_match false/error naming A2 and the expected A3 layout; pdf.* still pass',
+      `${JSON.stringify(d4S3.pairs)}|${d4S3Rows['pair.sheet_match'].ok}|${d4S3Rows['pair.sheet_match'].severity}|${/594×420 mm（A2）/.test(d4S3Rows['pair.sheet_match'].detail)}|${/布局「布局1」420×297 mm/.test(d4S3Rows['pair.sheet_match'].detail)}|${d4S3Pdf.checks.map(row => `${row.id}:${row.ok}`).join(',')}`,
+      `${JSON.stringify([{ drawing: '交付/s3/gamma.dwg', pdf: '交付/s3/gamma.pdf', basis: 'same-stem' }])}|false|error|true|true|pdf.sheet:true,pdf.text:true`)
+    check('D4 runDeliver s3: title differs from filename and PDF has no bookmarks → pair.title_match warn:false; D5 rows now resolve, leaving 1 failure + 1 warning and zero unknown',
+      `${d4S3Rows['pair.title_match'].ok}|${d4S3Rows['pair.title_match'].severity}|${/与 PDF 文件名「gamma」不一致/.test(d4S3Rows['pair.title_match'].detail)}|${JSON.stringify(d4S3.counts)}|${d4S3.verdict}`,
+      'false|warn|true|{"files":2,"checked":23,"failures":1,"warnings":1,"unknown":0}|fail')
+    const d4S3Core = __test.buildDeliverResult({
+      files: [
+        { path: d4S3Dwg.path, kind: 'dwg', bytes: 1, sha256: 'x', checks: d4S3Dwg.checks.filter(row => row.id.startsWith('drawing.') || row.id.startsWith('pair.')) },
+        { path: d4S3Pdf.path, kind: 'pdf', bytes: 1, sha256: 'x', checks: d4S3Pdf.checks },
+      ],
+      checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'test input' }],
+    })
+    check('D4 aggregate s3: without the not-yet-wired D5 rows the A3↔A2 pair.sheet_match error alone yields fail (1 failure, 1 warn)',
+      `${d4S3Core.ok}|${d4S3Core.verdict}|${JSON.stringify(d4S3Core.counts)}`, 'false|fail|{"files":2,"checked":13,"failures":1,"warnings":1,"unknown":0}')
+
+    // s4: same-stem matching sheet but title mismatch only → warn does not block when D5 rows are excluded.
+    d4Write('s4', 'delta.dwg', Buffer.from('D4 placeholder drawing bytes s4'))
+    d4Write('s4', 'delta.pdf', d4A3Pdf)
+    const d4S4 = await d4RunWithHook(d4Hook(d4CompliantDrawing({ title: 'D4-TitleWarn' })), { paths: ['交付/s4'] })
+    const d4S4Dwg = d4S4.files.find(file => file.kind === 'dwg')
+    const d4S4Pdf = d4S4.files.find(file => file.kind === 'pdf')
+    const d4S4Rows = d4RowMap(d4S4Dwg)
+    const d4S4Core = __test.buildDeliverResult({
+      files: [
+        { path: d4S4Dwg.path, kind: 'dwg', bytes: 1, sha256: 'x', checks: d4S4Dwg.checks.filter(row => row.id.startsWith('drawing.') || row.id.startsWith('pair.')) },
+        { path: d4S4Pdf.path, kind: 'pdf', bytes: 1, sha256: 'x', checks: d4S4Pdf.checks },
+      ],
+      checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'test input' }],
+    })
+    check('D4 aggregate s4: sheet matches and only the warn-level pair.title_match fails → warning counted, verdict still pass',
+      `${d4S4Rows['pair.sheet_match'].ok}|${d4S4Rows['pair.title_match'].ok}|${d4S4Rows['pair.title_match'].severity}|${d4S4Core.ok}|${d4S4Core.verdict}|${JSON.stringify(d4S4Core.counts)}`,
+      'true|false|warn|true|pass|{"files":2,"checked":13,"failures":0,"warnings":1,"unknown":0}')
+
+    // s5: two PDFs whose bookmarks both carry the drawing title → ambiguous, pair rows unknown + not_checked.
+    d4Write('s5', 'eps.dwg', Buffer.from('D4 placeholder drawing bytes s5'))
+    d4Write('s5', 'x.pdf', d4PdfTools.mergePdfs([d4TextPage('D4 AMBIG X')], { titles: ['D4-Ambiguous'] }))
+    d4Write('s5', 'y.pdf', d4PdfTools.mergePdfs([d4TextPage('D4 AMBIG Y')], { titles: ['D4-Ambiguous'] }))
+    const d4S5 = await d4RunWithHook(d4Hook(d4CompliantDrawing({ title: 'D4-Ambiguous' })), { paths: ['交付/s5'] })
+    const d4S5Dwg = d4S5.files.find(file => file.kind === 'dwg')
+    const d4S5Rows = d4RowMap(d4S5Dwg)
+    check('D4 runDeliver s5: two bookmark-matching PDFs are ambiguous → pairs [], both pair rows unknown with candidates, not_checked explains',
+      `${d4S5.pairs.length}|${d4S5Rows['pair.sheet_match'].ok}|${d4S5Rows['pair.title_match'].ok}|${/交付\/s5\/x\.pdf、交付\/s5\/y\.pdf/.test(d4S5Rows['pair.sheet_match'].detail)}|${d4S5.not_checked.filter(item => /^交付\/s5\/eps\.dwg:/.test(item) && /多个 PDF 候选/.test(item) && /pair\.\* 记为 unknown/.test(item)).length}|${JSON.stringify(d4S5.counts)}|${d4S5.verdict}`,
+      `0|null|null|true|1|${JSON.stringify({ files: 3, checked: 23, failures: 0, warnings: 0, unknown: 2 })}|unknown`)
+    check('D4 runDeliver s5: both unpaired-to-be PDFs are still independently analysed (pdf.sheet + pdf.text true)',
+      `${d4S5.files.filter(file => file.kind === 'pdf').every(file => file.checks.length === 2 && file.checks.every(row => row.ok === true && /analyzePdfContent/.test(row.detail) === false && row.detail.includes(`[${row.id}]`)))}`, 'true')
+
+    // s6: corrupt and encrypted PDF-only delivery → unknown under both ids, never thrown, never fail/pass.
+    d4Write('s6', 'bad.pdf', Buffer.from('%PDF-not-really'))
+    d4Write('s6', 'enc.pdf', d4Encrypted)
+    const d4S6 = await __test.runDeliver({ paths: ['交付/s6'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s6: corrupt + encrypted PDFs are valid calls returning unknown (4 unknown rows), not exceptions or fail',
+      `${d4S6.ok}|${d4S6.verdict}|${JSON.stringify(d4S6.counts)}|${d4S6.files.every(file => file.checks.length === 2 && file.checks.every(row => row.ok === null))}|${d4S6.files.find(file => file.path.endsWith('bad.pdf')).checks.every(row => /PDF 内容分析失败/.test(row.detail))}|${d4S6.files.find(file => file.path.endsWith('enc.pdf')).checks.every(row => /加密/.test(row.detail))}|${d4S6.not_checked.filter(item => /PDF 内容分析失败/.test(item)).length}`,
+      'false|unknown|{"files":2,"checked":1,"failures":0,"warnings":0,"unknown":4}|true|true|true|2')
+
+    // s7: PDF-only valid A3 text page → complete pass (D4 rows can reach pass when nothing is pending).
+    d4Write('s7', 'good.pdf', d4A3Pdf)
+    const d4S7 = await __test.runDeliver({ paths: ['交付/s7'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s7: a valid A3 text PDF alone reaches pass (pdf.sheet true warn, pdf.text true error, input true)',
+      `${d4S7.ok}|${d4S7.verdict}|${JSON.stringify(d4S7.counts)}|${d4S7.files[0].checks.map(row => `${row.id}:${row.ok}`).join(',')}|${d4S7.not_checked.length}`,
+      'true|pass|{"files":1,"checked":3,"failures":0,"warnings":0,"unknown":0}|pdf.sheet:true,pdf.text:true|1')
+
+    // s8: pdf.sheet is advisory: non-ISO page size alone only adds a warning and still passes.
+    d4Write('s8', 'wide.pdf', d4TextPage('D4 WIDE PAGE', 500, 400))
+    const d4S8 = await __test.runDeliver({ paths: ['交付/s8'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s8: non-ISO MediaBox is warn:false on pdf.sheet; pdf.text passes; verdict stays pass with 1 warning',
+      `${d4S8.ok}|${d4S8.verdict}|${JSON.stringify(d4S8.counts)}|${d4S8.files[0].checks.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}`,
+      'true|pass|{"files":1,"checked":3,"failures":0,"warnings":1,"unknown":0}|pdf.sheet:false:warn,pdf.text:true:error')
+
+    // s9: PDF-only vector/image-like page with no text layer → error-level fail.
+    d4Write('s9', 'scan.pdf', d4RuleOnlyPdf)
+    const d4S9 = await __test.runDeliver({ paths: ['交付/s9'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s9: a PDF page without a real text layer fails as error (pdf.sheet still true)',
+      `${d4S9.ok}|${d4S9.verdict}|${JSON.stringify(d4S9.counts)}|${d4S9.files[0].checks.map(row => `${row.id}:${row.ok}:${row.severity}`).join(',')}|${/textCount=0/.test(d4S9.files[0].checks[1].detail)}`,
+      'false|fail|{"files":1,"checked":3,"failures":1,"warnings":0,"unknown":0}|pdf.sheet:true:warn,pdf.text:false:error|true')
+
+    // s10: multi-page PDF where only page 2 is textless → fail names page 2.
+    d4Write('s10', 'multi.pdf', d4PdfTools.mergePdfs([d4TextPage('D4 MULTI PAGE ONE'), d4RulePage()], { titles: ['封面', '第二页无文字'] }))
+    const d4S10 = await __test.runDeliver({ paths: ['交付/s10'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s10: multi-page PDF with a textless page 2 fails on page 2 (not only page 1 checked)',
+      `${d4S10.ok}|${d4S10.verdict}|${JSON.stringify(d4S10.counts)}|${/已检查全部 2 页/.test(d4S10.files[0].checks[1].detail)}|${/第 2 页/.test(d4S10.files[0].checks[1].detail)}|${d4S10.files[0].checks[0].ok}`,
+      'false|fail|{"files":1,"checked":3,"failures":1,"warnings":0,"unknown":0}|true|true|true')
+
+    // s11: readback=false on a drawing+PDF delivery → CAD/pair rows unknown, PDF static checks still pass.
+    const d4S11 = await __test.runDeliver({ paths: ['交付/s1'], readback: false }, { workspaceDir: d4WsRoot })
+    const d4S11Dwg = d4S11.files.find(file => file.kind === 'dwg')
+    const d4S11Pdf = d4S11.files.find(file => file.kind === 'pdf')
+    check('D4 runDeliver s11: readback=false leaves the drawing and pair rows unknown with the skip reason while the paired PDF is still analysed',
+      `${d4S11.ok}|${d4S11.verdict}|${d4S11Dwg.checks.every(row => row.ok === null && (row.id.startsWith('pair.') ? /readback=false/.test(row.detail) : true))}|${d4S11Pdf.checks.map(row => `${row.id}:${row.ok}`).join(',')}|${d4S11.not_checked.some(item => /readback=false/.test(item))}`,
+      'false|unknown|true|pdf.sheet:true,pdf.text:true|true')
+
+    // s12: require missing still comes from presence; pair check does not invent a PDF requirement.
+    const d4S12 = await __test.runDeliver({ paths: ['交付/s4/delta.dwg'], readback: false }, { workspaceDir: d4WsRoot })
+    check('D4 runDeliver s12: selecting only a drawing does not pair with an unselected same-stem PDF and emits no pair.* rows',
+      `${d4S12.pairs.length}|${d4S12.files[0].checks.some(row => row.id.startsWith('pair.'))}|${d4S12.files[0].checks.length}`, '0|false|18')
+
+    // s13: a truncated outline walk must not be used as title-pairing hints.
+    d4Write('s13', 'trunc.pdf', d4SiblingOverflowPdf)
+    d4Write('s13', 'drawing.dwg', Buffer.from('D4 placeholder drawing bytes s13'))
+    const d4S13 = await d4RunWithHook(d4Hook(d4CompliantDrawing({ title: 'Sibling 1' })), { paths: ['交付/s13'] })
+    const d4S13Dwg = d4S13.files.find(file => file.kind === 'dwg')
+    const d4S13Pdf = d4S13.files.find(file => file.kind === 'pdf')
+    const d4S13Rows = d4RowMap(d4S13Dwg)
+    check('D4 runDeliver s13: a 501-sibling truncated bookmark walk is incomplete and is not used as a pairing hint — title “Sibling 1” present in the retained first 500 entries does not create a pair',
+      `${d4S13.pairs.length}|${d4S13Rows['pair.sheet_match'].ok}|${d4S13Rows['pair.title_match'].ok}|${/既不是同 stem/.test(d4S13Rows['pair.title_match'].detail)}|${JSON.stringify(d4S13.counts)}|${d4S13.files.find(file => file.kind === 'pdf').checks.map(row => `${row.id}:${row.ok}`).join(',')}`,
+      '0|null|null|true|{"files":2,"checked":21,"failures":0,"warnings":0,"unknown":2}|pdf.sheet:true,pdf.text:true')
+  } finally {
+    try { rmSync(d4WsRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------ v0.48.0 D5 standards / gear / bom.rows
+{
+  const d5RawStandards = JSON.parse(readFileSync(new URL('../lib/standards.json', import.meta.url), 'utf8'))
+  const d5Clone = value => JSON.parse(JSON.stringify(value))
+  const d5BadStandard = mutate => {
+    const copy = d5Clone(d5RawStandards)
+    mutate(copy)
+    return copy
+  }
+  const d5Info = __test.deliverStandardsInfo()
+  check('D5.1: lib/standards.json is readable at runtime with schema dsh-auto-cad-deliver-standards-1',
+    `${d5Info.ok}|${d5Info.schema}`, 'true|dsh-auto-cad-deliver-standards-1')
+  check('D5.1: table counts are frozen at materials 30 / fits 40 / Ra 14 / heat treatments 15',
+    `${d5Info.materials.length}|${d5Info.fits.length}|${d5Info.roughness.length}|${d5Info.heatTreatments.length}`,
+    '30|40|14|15')
+  check('D5.1: Ra table is exactly the 14 basic-series preferred values from GB/T 1031-2009',
+    d5Info.roughness.join(','), '0.012,0.025,0.05,0.1,0.2,0.4,0.8,1.6,3.2,6.3,12.5,25,50,100')
+  check('D5.1: fit table is 20 hole + 20 shaft codes and includes H7 and g6',
+    `${d5Info.fits.filter(item => item.startsWith('hole:')).length}|${d5Info.fits.filter(item => item.startsWith('shaft:')).length}|${d5Info.fits.includes('hole:H7')}|${d5Info.fits.includes('shaft:g6')}`,
+    '20|20|true|true')
+  check('D5.1: material, fit, Ra and heat-treatment tables have unique canonical/alias keys',
+    `${new Set(d5Info.materials).size}|${new Set(d5Info.fits).size}|${new Set(d5Info.roughness).size}|${new Set(d5Info.heatTreatments).size}`,
+    '30|40|14|15')
+  checkTrue('D5.1: every table row carries a non-empty source and every table has its own source narrative',
+    Object.values(d5RawStandards.tables).every(table => typeof table.source === 'string' && table.source.trim()
+      && table.entries.every(entry => typeof entry.source === 'string' && entry.source.trim())))
+  check('D5.1: the standards document passes structural validation', __test.validateDeliverStandards(d5RawStandards).ok, true)
+  const d5BadTables = [
+    ['wrong schema', copy => { copy.schema = 'other' }],
+    ['materials count 29', copy => { copy.tables.materials.entries.pop() }],
+    ['duplicate material alias', copy => { copy.tables.materials.entries[1].aliases.push('45钢') }],
+    ['missing entry source', copy => { delete copy.tables.fits.entries[0].source }],
+    ['fit hole lowercase', copy => { copy.tables.fits.entries[0].code = 'h6' }],
+    ['fit grade mismatch', copy => { copy.tables.fits.entries[0].grade = 7 }],
+    ['fit kind unknown', copy => { copy.tables.fits.entries[30].kind = 'other' }],
+    ['Ra not increasing', copy => { copy.tables.roughness.entries[2].value = 0.01 }],
+    ['heat alias collision', copy => { copy.tables.heat_treatments.entries[1].aliases.push('调质处理') }],
+  ]
+  for (const [label, mutate] of d5BadTables) {
+    const result = __test.validateDeliverStandards(d5BadStandard(mutate))
+    check(`D5.1: structural validation rejects ${label}`, `${result.ok}|${result.error?.length > 0}`, 'false|true')
+  }
+  checkTrue('D5.1: package.json ships lib/standards.json in the npm file set',
+    (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).files ?? []).includes('lib/standards.json'))
+  // ---- helpers shared by all D5 pure cases
+  const d5Entity = (type, extra = {}) => ({
+    type, handle: '', layer: '0', color: null, linetype: '', lineweight: null,
+    x1: 0, y1: 0, z1: 0, text: '', height: 3.5, rotation: 0,
+    closed: null, vertexCount: null, area: null, points: [],
+    blockName: '', effectiveName: '', dimKind: null, measurement: null, dimStyleName: 'ISO-25',
+    flags: null, textStyleName: 'Standard', attributes: [], ...extra,
+  })
+  const d5Attr = (tag, value, parentHandle = 'TB1') => ({ tag, value, parentHandle, x: 0, y: 0, height: 3.5 })
+  const d5Text = (handle, text, extra = {}) => d5Entity('TEXT', { handle, text, x1: 10, y1: 60, height: 4, ...extra })
+  const d5Title = (attributes, extra = {}) => d5Entity('INSERT', {
+    handle: 'TB1', blockName: 'GB_TITLE', effectiveName: 'GB_TITLE', attributes, ...extra,
+  })
+  const d5Req = (text, handle = 'REQ', extra = {}) => d5Text(handle, text, { x1: 10, y1: 150, ...extra })
+  const d5Drawing = (entities = [], extra = {}) => {
+    const count = entities.length
+    return {
+      schema: 'deliver-readback-1', format: 'dwg', complete: true, variables: { INSUNITS: 4 }, variablesMissing: [],
+      layouts: [{ name: 'Model', isModel: true, kind: 'model', entities }], blocks: [], layers: [], textStyles: [], dimStyles: [],
+      summary: { entCount: count, skipped: 0, truncated: false, attrCount: 0 },
+      counts: { modelEntities: count, paperEntities: 0, blockDefinitions: 0, blockEntities: 0, attributes: 0, dimensions: 0, modelDimensions: 0, paperDimensions: 0, blockDimensions: 0, texts: 0 },
+      sectionErrors: [], rowMismatches: [], coverageNotes: [], layoutMetaError: '', ...extra,
+      cleanup: { openedByUs: true, closed: true, activeRestored: true, previousActive: 'user.dwg', activeAfter: 'user.dwg', closeError: '', restoreError: '' },
+    }
+  }
+  const d5Std = (drawing, filePath = '交付/d5.dwg') => Object.fromEntries(__test.evaluateDeliverStandards(drawing, filePath).map(row => [row.id, row]))
+  const d5ExpectedPrefix = id => `交付/d5.dwg [${id}] `
+  const d5InvalidTableRows = __test.evaluateDeliverStandards(d5Drawing([]), '交付/d5.dwg', d5BadStandard(copy => { copy.tables.materials.entries.pop() }))
+  check('D5.1: an invalid/missing standards table makes all four standard checks unknown, never guessed pass',
+    `${d5InvalidTableRows.length}|${d5InvalidTableRows.every(row => row.ok === null && row.severity === 'error' && /标准表不可用/.test(row.detail) && row.detail.includes(`[${row.id}]`))}`,
+    '4|true')
+
+  // ---- D5.1 material anchors
+  const d5MatValid = d5Drawing([
+    d5Req('技术要求：1. 材料：20CrMnTi；2. 未注公差按 GB/T 1804-m。'),
+    d5Title([d5Attr('TITLE', '齿轮零件图'), d5Attr('材料', 'Q235-A')]),
+  ])
+  const d5MatValidRow = d5Std(d5MatValid)['standard.material']
+  check('D5.2 material: title-block 材料 alias + technical-requirement material both resolve through the 30-entry table',
+    `${d5MatValidRow.ok}|${d5MatValidRow.severity}|${d5MatValidRow.detail.startsWith(d5ExpectedPrefix('standard.material'))}|${/材料表（30 条）/.test(d5MatValidRow.detail)}|${/20CrMnTi/.test(d5MatValidRow.detail)}|${/Q235A/.test(d5MatValidRow.detail)}`,
+    'true|error|true|true|true|true')
+  for (const [label, drawing, pattern] of [
+    ['unknown grade', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('MATERIAL', '不锈铁')])]), /不锈铁/],
+    ['empty MATERIAL field', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('MATERIAL', '   ')])]), /缺值/],
+    ['table-outside compound value', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('材料', '45钢+调质')])]), /45钢\+调质/],
+    ['technical-requirement missing value', d5Drawing([d5Req('技术要求：材料：')]), /缺值/],
+  ]) {
+    const row = d5Std(drawing)['standard.material']
+    check(`D5.2 material: ${label} is a known fail, never guessed`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}`, 'false|error|true')
+  }
+  const d5MatOutside = d5Std(d5Drawing([
+    d5Text('X1', '不锈铁', { x1: 10, y1: 10 }),
+    d5Entity('INSERT', { handle: 'X2', blockName: 'DATA_BLOCK', effectiveName: 'DATA_BLOCK', attributes: [d5Attr('MATERIAL', '不锈铁', 'X2')] }),
+  ]))['standard.material']
+  check('D5.2 material: text outside 技术要求 and a non-title-block INSERT are ignored — no drawing-wide regex scan',
+    `${d5MatOutside.ok}|${d5MatOutside.severity}|${/未指定材料/.test(d5MatOutside.detail)}`, 'true|error|true')
+  const d5MatTextBad = d5Std(d5Drawing([d5Text('MT', '图名：齿轮零件图\n材料：不锈铁', { x1: 10, y1: 10 })]))['standard.material']
+  const d5MatTextNearBlock = d5Std(d5Drawing([d5Title([d5Attr('TITLE', '齿轮零件图')]), d5Text('MT', '材料：不锈铁', { x1: 10, y1: 10 })]))['standard.material']
+  const d5MatTextLone = d5Std(d5Drawing([d5Text('MT', '材料：不锈铁', { x1: 10, y1: 10 })]))['standard.material']
+  const d5MatVerbBad = d5Std(d5Drawing([d5Req('技术要求：材料应选用不锈铁。')]))['standard.material']
+  const d5MatVerbGood = d5Std(d5Drawing([d5Req('技术要求：材料应选用45钢。')]))['standard.material']
+  check('D5.2 material: structurally qualified title-block TEXT cluster/neighborhood and common 材料应选用… clause are anchored (bad grades fail, valid 45钢 passes)',
+    `${d5MatTextBad.ok}|${d5MatTextBad.severity}|${/不锈铁/.test(d5MatTextBad.detail)}|${d5MatTextNearBlock.ok}|${d5MatVerbBad.ok}|${/不锈铁/.test(d5MatVerbBad.detail)}|${d5MatVerbGood.ok}`,
+    'false|error|true|false|false|true|true')
+  check('D5.2 review N1: a lone ordinary TEXT 材料：不锈铁 far from any title-block structure is ignored, not misread as a title-block field',
+    `${d5MatTextLone.ok}|${/未指定材料/.test(d5MatTextLone.detail)}`, 'true|true')
+  const d5MatQualityOnly = d5Std(d5Drawing([
+    d5Title([d5Attr('TITLE', '齿轮零件图'), d5Attr('MATERIAL', '45钢')]),
+    d5Req('技术要求：材料应符合GB/T 3077；材料应有质量证明书；材料应进行调质处理。'),
+  ]))['standard.material']
+  check('D5.2 review N2: 材料应符合… / 材料应有… / 材料应进行… are quality clauses, not material values; a valid title-block 45钢 still passes',
+    `${d5MatQualityOnly.ok}|${/45钢/.test(d5MatQualityOnly.detail)}`, 'true|true')
+  check('D5.2 material: genuine title-block precedence is structural, not arbitrary-INSERT matching',
+    `${d5Std(d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('material', '45')])]))['standard.material'].ok}|${d5Std(d5Drawing([d5Entity('INSERT', { handle: 'BM', blockName: 'BOM_TABLE', effectiveName: 'BOM_TABLE', attributes: [d5Attr('TITLE', '清单'), d5Attr('MATERIAL', '不锈铁', 'BM')] })]))['standard.material'].ok}`,
+    'true|true')
+  const d5MatNonAnchorWords = d5Std(d5Drawing([d5Req('技术要求：材料力学性能按 GB/T 228.1；未注公差按 GB/T 1804-m。')]))['standard.material']
+  check('D5.2 material: a clause about material mechanical properties is not a material value anchor',
+    `${d5MatNonAnchorWords.ok}|${/未指定材料/.test(d5MatNonAnchorWords.detail)}`, 'true|true')
+
+  // ---- D5.2 fit anchors: H7 and g6 are checked separately with hole/shaft roles
+  for (const [label, drawing, pattern] of [
+    ['standard φ40H7/g6', d5Drawing([d5Req('技术要求：配合：φ40H7/g6。')]), /H7（孔）.*g6（轴）/],
+    ['H8/f7 inside 轴孔配合 clause', d5Drawing([d5Req('技术要求：轴孔配合：φ40H8/f7。')]), /H8（孔）.*f7（轴）/],
+    ['bare H7/k6 in a requirement', d5Drawing([d5Req('技术要求：孔轴采用H7/k6配合。')]), /H7（孔）.*k6（轴）/],
+    ['dedicated 配合 title attribute', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('配合', 'φ40H7/g6')])]), /H7（孔）.*g6（轴）/],
+    ['two valid pairs in one requirement', d5Drawing([d5Req('技术要求：φ40H7/g6；φ50H8/f7。')]), /配合标注 2 处/],
+  ]) {
+    const row = d5Std(drawing)['standard.fit']
+    check(`D5.2 fit: ${label} passes both halves`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}|${row.detail.startsWith(d5ExpectedPrefix('standard.fit'))}`, 'true|error|true|true')
+  }
+  for (const [label, drawing, pattern] of [
+    ['unknown shaft g5', d5Drawing([d5Req('技术要求：配合：φ40H7/g5。')]), /g5 不在配合表内/],
+    ['only one half φ40H7', d5Drawing([d5Req('技术要求：配合：φ40H7。')]), /拆不出/],
+    ['reversed g6/H7 roles', d5Drawing([d5Req('技术要求：配合：g6/H7。')]), /不能放在孔的位置|不能放在轴的位置/],
+    ['two hole codes H7/G7', d5Drawing([d5Req('技术要求：轴孔配合：H7/G7。')]), /不能放在轴的位置/],
+    ['dedicated FIT one half', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('FIT', 'φ40H7')])]), /拆不出/],
+    ['empty dedicated 配合', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('配合', '')])]), /缺值/],
+    ['label with missing value 配合。', d5Drawing([d5Req('技术要求：配合。')]), /缺值/],
+  ]) {
+    const row = d5Std(drawing)['standard.fit']
+    check(`D5.2 fit: ${label} is a known fail naming the bad half/reason`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}`, 'false|error|true')
+  }
+  const d5FitOutside = d5Std(d5Drawing([
+    d5Text('X1', '未注公差按 GB/T 1804-m', { x1: 10, y1: 10 }),
+    d5Entity('INSERT', { handle: 'X2', blockName: 'DATA_BLOCK', effectiveName: 'DATA_BLOCK', attributes: [d5Attr('FIT', 'H7/g5', 'X2')] }),
+  ]))['standard.fit']
+  const d5FitStandaloneBad = d5Std(d5Drawing([d5Text('X3', 'φ40H7/g5', { x1: 10, y1: 10 })]))['standard.fit']
+  const d5FitStandaloneBare = d5Std(d5Drawing([d5Text('X4', 'H7/g6', { x1: 10, y1: 10 })]))['standard.fit']
+  check('D5.2 fit: general tolerance note / non-title-block FIT attribute is not misread',
+    `${d5FitOutside.ok}|${/未指定配合/.test(d5FitOutside.detail)}`, 'true|true')
+  check('D5.2 review N1: lone ordinary fit notes outside 技术要求 / title-block structure are ignored, never anchored as title-block fields',
+    `${d5FitStandaloneBad.ok}|${/未指定配合/.test(d5FitStandaloneBad.detail)}|${d5FitStandaloneBare.ok}|${/未指定配合/.test(d5FitStandaloneBare.detail)}`, 'true|true|true|true')
+  const d5FitSlashRatio = d5Std(d5Drawing([d5Req('技术要求：φ10/20。')]))['standard.fit']
+  check('D5.2 review N8: a non-fit diameter slash shorthand φ10/20 is not misread as a half-missing fit', `${d5FitSlashRatio.ok}|${/未指定配合/.test(d5FitSlashRatio.detail)}`, 'true|true')
+  const d5FitGeneralTolerance = d5Std(d5Drawing([d5Req('技术要求：配合公差按 GB/T 1804-m。')]))['standard.fit']
+  check('D5.2 fit: a general tolerance note is not misread as a fit callout', `${d5FitGeneralTolerance.ok}|${/未指定配合/.test(d5FitGeneralTolerance.detail)}`, 'true|true')
+
+  // ---- D5.2 Ra preferred series and syntax
+  const d5RaFailures = []
+  for (const value of d5Info.roughness) {
+    const row = d5Std(d5Drawing([d5Req(`技术要求：表面粗糙度 Ra${value} μm。`)]))['standard.ra']
+    if (!(row.ok === true && row.detail.includes(`Ra ${value} μm`))) d5RaFailures.push(String(value))
+  }
+  check('D5.2 Ra: all 14 preferred values from the table pass Ra-after-number syntax', d5RaFailures.join(','), '')
+  for (const [label, drawing] of [
+    ['Ra≤3.2 comparator', d5Drawing([d5Req('技术要求：表面粗糙度 Ra≤3.2。')])],
+    ['Ra=6.3 with equals', d5Drawing([d5Req('技术要求：Ra=6.3。')])],
+    ['Ra:1.6 with colon', d5Drawing([d5Req('技术要求：Ra:1.6。')])],
+    ['粗糙度 label with pure preferred value', d5Drawing([d5Req('技术要求：粗糙度：0.8 μm。')])],
+    ['title attribute RA=3.2', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('RA', '3.2')])])],
+    ['title attribute ROUGHNESS=Ra 12.5 μm', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('ROUGHNESS', 'Ra 12.5 μm')])])],
+    ['trailing zeros normalize numerically', d5Drawing([d5Req('技术要求：Ra 0.050。')])],
+  ]) {
+    check(`D5.2 Ra: ${label} passes`, `${d5Std(drawing)['standard.ra'].ok}|${d5Std(drawing)['standard.ra'].severity}`, 'true|error')
+  }
+  for (const [label, drawing, pattern] of [
+    ['non-preferred 3.25', d5Drawing([d5Req('技术要求：Ra3.25。')]), /3\.25 不在 Ra 优先数系内/],
+    ['non-preferred 2.0', d5Drawing([d5Req('技术要求：Ra 2.0。')]), /2\.0 不在 Ra 优先数系内/],
+    ['supplementary-series 0.016 is outside the 14-entry table', d5Drawing([d5Req('技术要求：Ra0.016。')]), /0\.016 不在 Ra 优先数系内/],
+    ['missing number after Ra', d5Drawing([d5Req('技术要求：Ra。')]), /Ra 后没有有效数字/],
+    ['roughness label without value', d5Drawing([d5Req('技术要求：表面粗糙度：未注。')]), /粗糙度字段存在但没有有效 Ra 数值/],
+    ['malformed decimal 3.2.1', d5Drawing([d5Req('技术要求：Ra3.2.1。')]), /Ra 后没有有效数字/],
+    ['empty title RA field', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('RA', '')])]), /缺值/],
+    ['one invalid among valid values', d5Drawing([d5Req('技术要求：Ra3.2；Ra4.0。')]), /4\.0 不在 Ra 优先数系内/],
+  ]) {
+    const row = d5Std(drawing)['standard.ra']
+    check(`D5.2 Ra: ${label} is a known fail with reason`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}`, 'false|error|true')
+  }
+  const d5RaStandalone = d5Std(d5Drawing([d5Text('X1', 'Ra3.25', { x1: 10, y1: 10 })]))['standard.ra']
+  const d5RaBareNumber = d5Std(d5Drawing([d5Text('X1', '3.25', { x1: 10, y1: 10 })]))['standard.ra']
+  const d5RaNonTitleAttr = d5Std(d5Drawing([d5Entity('INSERT', { handle: 'X2', blockName: 'NOTE', effectiveName: 'NOTE', attributes: [d5Attr('RA', '3.25', 'X2')] })]))['standard.ra']
+  const d5RaTitleTextQualified = d5Std(d5Drawing([d5Text('RT', '图名：齿轮零件图\n表面粗糙度：Ra3.25', { x1: 10, y1: 10 })]))['standard.ra']
+  check('D5.2 review N1: a lone ordinary Ra3.25 note is ignored, and bare number/non-title-block RA attrs are not scanned; a structurally qualified title-block Ra text fails 3.25',
+    `${d5RaStandalone.ok}|${/未指定表面粗糙度/.test(d5RaStandalone.detail)}|${d5RaBareNumber.ok}|${/未指定表面粗糙度/.test(d5RaBareNumber.detail)}|${d5RaNonTitleAttr.ok}|${d5RaTitleTextQualified.ok}|${d5RaTitleTextQualified.severity}|${/3\.25 不在 Ra 优先数系内/.test(d5RaTitleTextQualified.detail)}`,
+    'true|true|true|true|true|false|error|true')
+
+  // ---- D5.2 heat-treatment anchors
+  const d5HeatFailures = []
+  for (const value of d5Info.heatTreatments) {
+    const explicit = d5Std(d5Drawing([d5Req(`技术要求：热处理：${value}。`)]))['standard.heat_treatment']
+    const natural = d5Std(d5Drawing([d5Req(`技术要求：1. ${value}。`)]))['standard.heat_treatment']
+    if (!(explicit.ok === true && natural.ok === true && explicit.detail.includes(`「${value}」`) && natural.detail.includes(`「${value}」`))) d5HeatFailures.push(value)
+  }
+  check('D5.2 heat treatment: all 15 table entries pass via explicit 热处理 field and via stand-alone requirement clause', d5HeatFailures.join(','), '')
+  for (const [label, drawing, canonical] of [
+    ['alias 调质处理', d5Drawing([d5Req('技术要求：热处理：调质处理。')]), '调质'],
+    ['alias 氮化', d5Drawing([d5Req('技术要求：热处理：氮化。')]), '渗氮'],
+    ['alias 软氮化 in natural clause', d5Drawing([d5Req('技术要求：软氮化。')]), '氮碳共渗'],
+    ['hardness suffix 调质处理（HB220～250）', d5Drawing([d5Req('技术要求：调质处理（HB220～250）。')]), '调质'],
+    ['title attribute 热处理=高频感应淬火', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('热处理', '高频感应淬火')])]), '高频淬火'],
+  ]) {
+    const row = d5Std(drawing)['standard.heat_treatment']
+    check(`D5.2 heat treatment: ${label} resolves to ${canonical}`, `${row.ok}|${row.severity}|${row.detail.includes(`「${canonical}」`)}`, 'true|error|true')
+  }
+  for (const [label, drawing, pattern] of [
+    ['out-of-table 盐浴渗氮', d5Drawing([d5Req('技术要求：热处理：盐浴渗氮。')]), /盐浴渗氮/],
+    ['empty explicit field', d5Drawing([d5Req('技术要求：热处理：。')]), /缺值/],
+    ['surface treatment 发黑 is not in the heat-treatment table', d5Drawing([d5Req('技术要求：热处理：发黑。')]), /发黑/],
+    ['compound 淬火+回火 is not silently split', d5Drawing([d5Req('技术要求：热处理：淬火+回火。')]), /淬火\+回火/],
+    ['empty title heat field', d5Drawing([d5Title([d5Attr('TITLE', '图'), d5Attr('热处理', '')])]), /缺值/],
+  ]) {
+    const row = d5Std(drawing)['standard.heat_treatment']
+    check(`D5.2 heat treatment: ${label} is a known fail, never guessed`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}`, 'false|error|true')
+  }
+  check('D5.2 heat treatment: treatment words outside 技术要求 and non-title-block attributes are ignored',
+    `${d5Std(d5Drawing([d5Text('X1', '调质处理', { x1: 10, y1: 10 }), d5Entity('INSERT', { handle: 'X2', blockName: 'NOTE', effectiveName: 'NOTE', attributes: [d5Attr('热处理', '盐浴渗氮', 'X2')] })]))['standard.heat_treatment'].ok}|${/未指定热处理/.test(d5Std(d5Drawing([d5Text('X1', '调质处理', { x1: 10, y1: 10 })]))['standard.heat_treatment'].detail)}`,
+    'true|true')
+  const d5ReqLabelOnly = d5Drawing([
+    d5Text('REQ', '技术要求', { x1: 10, y1: 100, height: 4 }),
+    d5Text('R1', '1. 材料：45钢', { x1: 10, y1: 95 }),
+    d5Text('R2', '2. 表面粗糙度：Ra3.2', { x1: 10, y1: 91 }),
+    d5Text('R3', '3. 热处理：调质处理', { x1: 10, y1: 87 }),
+    d5Text('R4', '4. 配合：φ40H7/g6', { x1: 10, y1: 83 }),
+    d5Text('FAR', '5. 材料：不锈铁', { x1: 10, y1: 0 }),
+  ])
+  const d5ReqLabelRows = d5Std(d5ReqLabelOnly)
+  check('D5.2 anchors: label-only 技术要求 heading gathers contiguous sibling rows in one layout; a far-away row outside the section is ignored',
+    ['standard.material', 'standard.fit', 'standard.ra', 'standard.heat_treatment'].map(id => `${id}:${d5ReqLabelRows[id].ok}`).join(','),
+    'standard.material:true,standard.fit:true,standard.ra:true,standard.heat_treatment:true')
+  const d5TechAttr = d5Drawing([d5Entity('INSERT', { handle: 'TA', blockName: 'NOTE', effectiveName: 'NOTE', attributes: [d5Attr('技术要求', '1. 材料：35钢；2. Ra6.3。', 'TA')] })])
+  check('D5.2 anchors: an explicit 技术要求 attribute is an anchored section too',
+    `${d5Std(d5TechAttr)['standard.material'].ok}|${d5Std(d5TechAttr)['standard.ra'].ok}`, 'true|true')
+  const d5UnspecifiedRows = d5Std(d5Drawing([]))
+  check('D5.2 unspecified: when no anchor exists, the four checks are explicit true/non-applicable statuses, not invented requirements',
+    Object.values(d5UnspecifiedRows).map(row => `${row.ok}|${/未指定/.test(row.detail)}`).join(','),
+    'true|true,true|true,true|true,true|true')
+  const d5GateNoFact = __test.deliverStandardChecks({ path: '交付/a.dwg', kind: 'dwg' }, { readback: false, fact: null })
+  const d5GateFailed = __test.deliverStandardChecks({ path: '交付/a.dwg', kind: 'dwg' }, { fact: { ok: false, error: '未连接' } })
+  const d5GateIncomplete = __test.deliverStandardChecks({ path: '交付/a.dwg', kind: 'dwg' }, { fact: { ok: true, complete: false, drawing: { complete: false, summary: { truncated: true } } } })
+  check('D5 gate: readback=false, failed and incomplete facts all make the four standards rows ok:null with reasons',
+    `${d5GateNoFact.length}|${d5GateNoFact.every(row => row.ok === null && /readback=false/.test(row.detail))}|${d5GateFailed.every(row => row.ok === null && /图纸回读失败/.test(row.detail))}|${d5GateIncomplete.every(row => row.ok === null && /覆盖不完整/.test(row.detail))}`,
+    '4|true|true|true')
+
+  // ---- D5 independent-review regressions (MTEXT \P paragraphs, half fits, out-of-table heat clauses, Ra trailing period)
+  const d5MTextDwg = d5Drawing([d5Entity('MTEXT', {
+    handle: 'MT1', x1: 10, y1: 150, height: 4,
+    text: '技术要求：\\P1. 材料：45钢\\P2. 热处理：调质处理\\P3. 配合：φ40H7/g6\\P4. Ra3.2',
+  })])
+  const d5MTextRows = d5Std(d5MTextDwg)
+  check('D5.2 review H1: MTEXT paragraph code \\P splits technical-requirement clauses; all four anchored standards pass on one MTEXT',
+    Object.values(d5MTextRows).map(row => `${row.ok}:${row.severity}`).join(','),
+    'true:error,true:error,true:error,true:error')
+  check('D5.2 review H1: material does not swallow later clauses and heat treatment is actually checked in the same MTEXT',
+    `${/45钢/.test(d5MTextRows['standard.material'].detail)}|${/「调质」/.test(d5MTextRows['standard.heat_treatment'].detail)}|${/没有有效|缺值/.test(d5MTextRows['standard.material'].detail)}`, 'true|true|false')
+  for (const [label, drawing, pattern] of [
+    ['φ40H7/g missing shaft digits', d5Drawing([d5Req('技术要求：φ40H7/g。')]), /轴公差带（斜杠右侧）缺值|拆不出/],
+    ['φ40H7/ dangling slash', d5Drawing([d5Req('技术要求：φ40H7/。')]), /轴公差带（斜杠右侧）缺值|拆不出/],
+    ['φ40H7/g6x garbled second half', d5Drawing([d5Req('技术要求：φ40H7/g6x。')]), /拆不出完整/],
+    ['bare H7/g missing shaft grade digits', d5Drawing([d5Req('技术要求：H7/g。')]), /缺值|拆不出/],
+    ['no-space 配合H7 missing shaft half', d5Drawing([d5Req('技术要求：配合H7。')]), /拆不出/],
+    ['title-block text 配合：H7 only', d5Drawing([d5Text('FT', '图名：齿轮零件图\n配合：H7', { x1: 10, y1: 10 })]), /拆不出/],
+  ]) {
+    const row = d5Std(drawing)['standard.fit']
+    check(`D5.2 review H2: unlabeled/malformed fit ${label} is a known error, not 未指定`, `${row.ok}|${row.severity}|${pattern.test(row.detail)}`, 'false|error|true')
+  }
+  const d5HeatSalt = d5Std(d5Drawing([d5Req('技术要求：1. 盐浴渗氮。')]))['standard.heat_treatment']
+  const d5HeatSurface = d5Std(d5Drawing([d5Req('技术要求：1. 表面淬火。')]))['standard.heat_treatment']
+  const d5HeatSubject = d5Std(d5Drawing([d5Req('技术要求：1. 齿轮调质处理（HB220～250）。')]))['standard.heat_treatment']
+  check('D5.2 review H4: stand-alone out-of-table heat-treatment clauses 盐浴渗氮 / 表面淬火 are anchored errors; a valid subject-prefixed 齿轮调质处理 maps to 调质',
+    `${d5HeatSalt.ok}|${d5HeatSalt.severity}|${/盐浴渗氮/.test(d5HeatSalt.detail)}|${d5HeatSurface.ok}|${d5HeatSurface.severity}|${/表面淬火/.test(d5HeatSurface.detail)}|${d5HeatSubject.ok}|${/「调质」/.test(d5HeatSubject.detail)}`,
+    'false|error|true|false|error|true|true|true')
+  check('D5.2 review M2: Ra3.2 followed by an ASCII sentence period is valid; 3.2.1 stays malformed',
+    `${d5Std(d5Drawing([d5Req('技术要求：Ra3.2.')]))['standard.ra'].ok}|${d5Std(d5Drawing([d5Req('技术要求：Ra3.2.1.')]))['standard.ra'].ok}`, 'true|false')
+  const d5HeatTextBad = d5Std(d5Drawing([d5Text('HT', '图名：齿轮零件图\n热处理：盐浴渗氮', { x1: 10, y1: 10 })]))['standard.heat_treatment']
+  const d5FitTextGood = d5Std(d5Drawing([d5Text('FT', '图名：齿轮零件图\n配合：φ40H7/g6', { x1: 10, y1: 10 })]))['standard.fit']
+  const d5LoneHeat = d5Std(d5Drawing([d5Text('HT', '热处理：盐浴渗氮', { x1: 10, y1: 10 })]))['standard.heat_treatment']
+  const d5LoneFit = d5Std(d5Drawing([d5Text('FT', '配合：H7', { x1: 10, y1: 10 })]))['standard.fit']
+  check('D5.2: structurally qualified TEXT title-block fields for 热处理 and 配合 are parsed as anchors too; lone ordinary notes are ignored (review N1)',
+    `${d5HeatTextBad.ok}|${/盐浴渗氮/.test(d5HeatTextBad.detail)}|${d5FitTextGood.ok}|${/H7（孔）.*g6（轴）/.test(d5FitTextGood.detail)}|${d5LoneHeat.ok}|${/未指定热处理/.test(d5LoneHeat.detail)}|${d5LoneFit.ok}|${/未指定配合/.test(d5LoneFit.detail)}`,
+    'false|true|true|true|true|true|true|true')
+  const d5HeatTeethMedium = d5Std(d5Drawing([d5Req('技术要求：1. 齿部调质处理。')]))['standard.heat_treatment']
+  const d5HeatTeethHigh = d5Std(d5Drawing([d5Req('技术要求：1. 齿面高频淬火。')]))['standard.heat_treatment']
+  const d5HeatCrack = d5Std(d5Drawing([d5Req('技术要求：1. 齿面不得有淬火裂纹。')]))['standard.heat_treatment']
+  const d5HeatDeform = d5Std(d5Drawing([d5Req('技术要求：1. 避免淬火变形。')]))['standard.heat_treatment']
+  const d5HeatNegated = d5Std(d5Drawing([d5Req('技术要求：1. 不经淬火处理。')]))['standard.heat_treatment']
+  check('D5.2 review N3: common legal prefixes 齿部调质处理 / 齿面高频淬火 resolve to table entries; prohibitive/descriptive clauses 不得有淬火裂纹 / 避免淬火变形 / 不经淬火处理 are not misread as out-of-table values',
+    `${d5HeatTeethMedium.ok}|${/「调质」/.test(d5HeatTeethMedium.detail)}|${d5HeatTeethHigh.ok}|${/「高频淬火」/.test(d5HeatTeethHigh.detail)}|${d5HeatCrack.ok}|${/未指定热处理/.test(d5HeatCrack.detail)}|${d5HeatDeform.ok}|${/未指定热处理/.test(d5HeatDeform.detail)}|${d5HeatNegated.ok}|${/未指定热处理/.test(d5HeatNegated.detail)}`,
+    'true|true|true|true|true|true|true|true|true|true')
+  const d5HeatR1Misses = []
+  for (const term of ['完全退火', '等温退火', '等温淬火', '光亮淬火', '多次回火', '去氢退火', '形变热处理']) {
+    const row = d5Std(d5Drawing([d5Req(`技术要求：1. ${term}。`)]))['standard.heat_treatment']
+    if (!(row.ok === false && row.severity === 'error' && row.detail.includes(term))) d5HeatR1Misses.push(term)
+  }
+  check('D5.2 review R1: stand-alone out-of-table designations 完全退火/等温退火/等温淬火/光亮淬火/多次回火/去氢退火/形变热处理 are known errors, not silently unspecified', d5HeatR1Misses.join(','), '')
+  const d5HeatHardnessNote = d5Std(d5Drawing([d5Req('技术要求：1. 热处理后齿面硬度 HRC45～50。')]))['standard.heat_treatment']
+  const d5HeatTemperHardness = d5Std(d5Drawing([d5Req('技术要求：1. 调质后齿面硬度 220～250HB。')]))['standard.heat_treatment']
+  check('D5.2 review R1: descriptive hardness notes mentioning 热处理后…/调质后… are not misread as treatment values or missing fields',
+    `${d5HeatHardnessNote.ok}|${/未指定热处理/.test(d5HeatHardnessNote.detail)}|${d5HeatTemperHardness.ok}|${/未指定热处理/.test(d5HeatTemperHardness.detail)}`, 'true|true|true|true')
+  const d5HeatR4Misses = []
+  for (const wording of ['无需调质处理', '不需调质处理', '不做调质处理', '无须热处理', '取消调质处理', '热处理后精加工', '调质后精加工', '调质处理后磨削', '淬火后精加工']) {
+    const row = d5Std(d5Drawing([d5Req(`技术要求：1. ${wording}。`)]))['standard.heat_treatment']
+    if (!(row.ok === true && /未指定热处理/.test(row.detail))) d5HeatR4Misses.push(wording)
+  }
+  check('D5.2 review R4: negated/waived treatment clauses (无需/不需/不做/无须/取消…) and post-heat finishing narratives (…后精加工/后磨削) stay unspecified true, not blocking errors', d5HeatR4Misses.join(','), '')
+  const d5HeatR6Misses = []
+  for (const wording of ['选用渗碳钢', '采用非调质钢', '材料为渗碳钢', '选用调质钢', '齿轮材料选用渗碳钢']) {
+    const row = d5Std(d5Drawing([d5Req(`技术要求：1. ${wording}。`)]))['standard.heat_treatment']
+    if (!(row.ok === true && /未指定热处理/.test(row.detail))) d5HeatR6Misses.push(wording)
+  }
+  check('D5.2 review R6: material-category names containing heat roots (渗碳钢/非调质钢/调质钢) are not misread as out-of-table heat-treatment values', d5HeatR6Misses.join(','), '')
+  const d5HeatR7Misses = []
+  for (const wording of ['淬火后冷处理', '调质后去应力', '固溶后冷处理']) {
+    const row = d5Std(d5Drawing([d5Req(`技术要求：1. ${wording}。`)]))['standard.heat_treatment']
+    if (!(row.ok === false && row.severity === 'error' && row.detail.includes(wording))) d5HeatR7Misses.push(wording)
+  }
+  check('D5.2 review R7: real compound/out-of-table treatments 淬火后冷处理/调质后去应力/固溶后冷处理 are not skipped as post-heat machining narrative', d5HeatR7Misses.join(','), '')
+  const d5MatR2Bad = d5Std(d5Drawing([d5Req('技术要求：材料应选不锈铁。')]))['standard.material']
+  const d5MatR2Good = d5Std(d5Drawing([d5Req('技术要求：材料应选45钢。')]))['standard.material']
+  check('D5.2 review R2: 材料应选… shorthand is an anchored material connector (bad grade error, 45钢 passes)',
+    `${d5MatR2Bad.ok}|${d5MatR2Bad.severity}|${/不锈铁/.test(d5MatR2Bad.detail)}|${d5MatR2Good.ok}`, 'false|error|true|true')
+  const d5MatR5Unspecified = ['材料选型应符合GB/T 3077。', '材料选型要求见附表。', '材料应选型。']
+    .map(text => d5Std(d5Drawing([d5Req(`技术要求：${text}`)]))['standard.material'])
+  const d5MatR5Selected = d5Std(d5Drawing([d5Req('技术要求：材料选定45钢。')]))['standard.material']
+  check('D5.2 review R5: 材料选型/选材 policy clauses are not material values; 材料选定45钢 is anchored and passes with 45钢',
+    `${d5MatR5Unspecified.every(row => row.ok === true && /未指定材料/.test(row.detail))}|${d5MatR5Selected.ok}|${/45钢/.test(d5MatR5Selected.detail)}`, 'true|true|true')
+  const d5TitleFarNoteDwg = d5Drawing([
+    d5Title([
+      { ...d5Attr('TITLE', '齿轮零件图'), x: 100, y: 50 },
+      { ...d5Attr('MATERIAL', '45钢'), x: 100, y: 40 },
+    ]),
+    d5Text('FAR', '材料：见明细表', { x1: 0, y1: 120 }),
+  ])
+  const d5TitleFarNote = d5Std(d5TitleFarNoteDwg)['standard.material']
+  const d5HardClusterFarDwg = d5Drawing([
+    d5Text('H1', '设计：某某', { x1: 0, y1: 0 }),
+    d5Text('H2', '材料：见明细表', { x1: 200, y1: 100 }),
+  ])
+  const d5HardClusterFar = d5Std(d5HardClusterFarDwg)['standard.material']
+  check('D5.2 review R3: tighter title-block neighborhood/cluster bounds do not absorb a nearby ordinary note; only the real MATERIAL attr is read',
+    `${d5TitleFarNote.ok}|${/45钢/.test(d5TitleFarNote.detail)}|${/见明细表/.test(d5TitleFarNote.detail)}|${d5HardClusterFar.ok}|${/未指定材料/.test(d5HardClusterFar.detail)}`,
+    'true|true|false|true|true')
+
+  // ---- D5.2/5.3 gear fixture builders (contract stubs; no gear generator is added in v0.48.0)
+  const d5ProfilePoints = (m, z, count, radiusFor) => {
+    const inner = m * (z - 2.5) / 2
+    const outer = m * (z + 2) / 2
+    const midpoint = (inner + outer) / 2
+    return Array.from({ length: count }, (_, index) => {
+      const angle = 2 * Math.PI * index / count
+      const radius = typeof radiusFor === 'function' ? radiusFor(index, count, inner, outer) : (radiusFor ?? midpoint)
+      return [Number((radius * Math.cos(angle)).toFixed(9)), Number((radius * Math.sin(angle)).toFixed(9))]
+    })
+  }
+  const d5ProfilePolyline = (handle, points, extra = {}) => d5Entity('LWPOLYLINE', {
+    handle, closed: true, vertexCount: points.length, points, ...extra,
+  })
+  const d5GearDrawing = (options = {}) => {
+    const list = []
+    if (options.table !== false) list.push(d5Text('GT', options.tableText ?? '齿轮参数表：模数 m=2，齿数 z=20', { x1: 10, y1: 120, height: 4 }))
+    list.push(...(options.entities ?? []))
+    if (options.tech !== undefined) list.push(d5Req(options.tech))
+    return d5Drawing(list)
+  }
+  const d5GearRecord = (process, options = {}) => {
+    const {
+      handles = ['GC'], source = 'user', partSource, partProcess = true, processSnapshot = true,
+      processValue = process, extraPart = {}, mode = 'simplified', rootStyle = 'none',
+    } = options
+    const part = { type: 'gear', handles, mode, rootStyle, at: '2026-12-15T00:00:00Z', ...extraPart }
+    if (partProcess) part.process = process
+    if (partSource !== undefined) part.source = partSource
+    const drawing = { parts: [part] }
+    if (processSnapshot) drawing.process = { value: processValue, source, mode, rootStyle }
+    return { status: 'ok', key: 'gear', drawing }
+  }
+  const d5GearRows = (drawing, record = { status: 'none' }, filePath = '交付/gear.dwg') =>
+    Object.fromEntries(__test.evaluateDeliverGear(drawing, filePath, record).map(row => [row.id, row]))
+  const d5GearIds = ['gear.process_match', 'gear.contour_closed', 'gear.params', 'gear.process_default', 'gear.process_declared', 'gear.process_unrecorded']
+  const d5GearCheck = (label, row, expected) => check(label, row ? `${row.ok}|${row.severity}` : 'missing', expected)
+
+  // Parser is limited to gear parameter table lines / explicit m,z labels.
+  const d5ParsedInline = __test.deliverGearParseParameters(['齿轮参数表', '模数 m=2', '齿数 z=20'])
+  const d5ParsedSymbol = __test.deliverGearParseParameters(['m=2 z=20'])
+  const d5ParsedConflict = __test.deliverGearParseParameters(['m=2 z=20；m=3 z=20'])
+  const d5ParsedMissing = __test.deliverGearParseParameters(['m=2'])
+  check('D5.3 parser: 模数 m=2 / 齿数 z=20 rows parse to m=2,z=20',
+    `${d5ParsedInline.m}|${d5ParsedInline.z}|${d5ParsedInline.problem}|${d5ParsedSymbol.m}|${d5ParsedSymbol.z}`, '2|20||2|20')
+  check('D5.3 parser: conflicting m or missing z is not guessed',
+    `${d5ParsedConflict.m}|${d5ParsedConflict.z}|${/多个不同值/.test(d5ParsedConflict.problem)}|${d5ParsedMissing.m}|${d5ParsedMissing.z}|${/未读出齿数/.test(d5ParsedMissing.problem)}`,
+    'null|null|true|null|null|true')
+  const d5ParsedMn = __test.deliverGearParseParameters(['齿轮参数表：法向模数 mn=2，齿数 z=20'])
+  const d5ParsedBracket = __test.deliverGearParseParameters(['模数（m）=2，齿数（z）=20'])
+  const d5ParsedMt = __test.deliverGearParseParameters(['端面模数 mt = 2.5；齿数（z）= 40'])
+  check('D5.3 review M3: common gear parameter notation (法向模数 mn, 模数（m）, 端面模数 mt, 齿数（z）) parses instead of forcing unknown',
+    `${d5ParsedMn.m}|${d5ParsedMn.z}|${d5ParsedBracket.m}|${d5ParsedBracket.z}|${d5ParsedMt.m}|${d5ParsedMt.z}`,
+    '2|20|2|20|2.5|40')
+
+  // G5-style positive: machining simplified circle + parameter table + user source + declared 机加工.
+  const d5SimpleDwg = d5GearDrawing({
+    entities: [d5Entity('CIRCLE', { handle: 'GC', x1: 0, y1: 0, radius: 22 })],
+    tech: '技术要求：工艺：机加工；材料：45钢。',
+  })
+  const d5SimpleRecord = d5GearRecord('machining', { handles: ['GC'] })
+  const d5G5Rows = d5GearRows(d5SimpleDwg, d5SimpleRecord)
+  check('D5.3 gear contract: six gear rows in frozen order/severity and file+[id] diagnostics',
+    `${Object.keys(d5G5Rows).join(',')}|${Object.values(d5G5Rows).map(row => row.severity).join(',')}|${Object.values(d5G5Rows).every(row => row.detail.startsWith(`交付/gear.dwg [${row.id}] `))}`,
+    `${d5GearIds.join(',')}|warn,error,error,warn,warn,warn|true`)
+  check('D5.3 G5 contract positive: machining simplified gear with parameter table, user source and consistent declared process passes all six rows',
+    Object.values(d5G5Rows).map(row => `${row.id}:${row.ok}`).join(','),
+    d5GearIds.map(id => `${id}:true`).join(','))
+  check('D5.3 gear.params: no gear anywhere is explicit not-applicable true, not a failure or unknown',
+    `${Object.values(d5GearRows(d5Drawing([]))).every(row => row.ok === true && /未发现齿轮/.test(row.detail))}`, 'true')
+  const d5PlainDenseDwg = d5Drawing([
+    d5ProfilePolyline('P1', d5ProfilePoints(10, 20, 32, 25)),
+  ])
+  const d5PlainDenseRows = d5GearRows(d5PlainDenseDwg, { status: 'none' }, '交付/plain.dwg')
+  check('D5.3 review H3: a generic dense circular polyline with no gear record/table/label is NOT hard-classified as gear (no false gear.params error)',
+    `${Object.values(d5PlainDenseRows).every(row => row.ok === true)}|${/未发现齿轮/.test(d5PlainDenseRows['gear.params'].detail)}`,
+    'true|true')
+
+  // ---- gear.params table forms
+  const d5BlockTableDwg = d5Drawing([
+    d5Entity('INSERT', {
+      handle: 'PB', blockName: 'GEAR_PARAMS', effectiveName: 'GEAR_PARAMS',
+      attributes: [{ tag: 'M', value: '2' }, { tag: 'Z', value: '20' }],
+    }),
+    d5Entity('CIRCLE', { handle: 'GC', radius: 22 }),
+  ])
+  const d5BlockTableRows = d5GearRows(d5BlockTableDwg, d5GearRecord('machining', { handles: ['GC'] }))
+  check('D5.3 gear.params: gear parameter block attributes M=2 / Z=20 are recognized as a table and feed m,z',
+    `${d5BlockTableRows['gear.params'].ok}|${/handle PB：m=2, z=20/.test(d5BlockTableRows['gear.params'].detail)}|${d5BlockTableRows['gear.process_match'].ok}`,
+    'true|true|true')
+  const d5RowsTableDwg = d5Drawing([
+    d5Text('GT', '齿轮参数表', { x1: 10, y1: 120, height: 4 }),
+    d5Text('TR1', '模数 m=2', { x1: 10, y1: 115 }),
+    d5Text('TR2', '齿数 z=20', { x1: 10, y1: 110 }),
+    d5Entity('CIRCLE', { handle: 'GC', radius: 22 }),
+  ])
+  const d5RowsTable = d5GearRows(d5RowsTableDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.params']
+  check('D5.3 gear.params: heading-only parameter table gathers its following rows in the same layout',
+    `${d5RowsTable.ok}|${/handle GT：m=2, z=20/.test(d5RowsTable.detail)}`, 'true|true')
+  const d5LabelOnlyDwg = d5Drawing([
+    d5Text('GL', 'm=2 z=20', { x1: 10, y1: 120, height: 4 }),
+    d5Entity('CIRCLE', { handle: 'GC', radius: 22 }),
+  ])
+  const d5LabelOnlyRows = d5GearRows(d5LabelOnlyDwg, d5GearRecord('machining', { handles: ['GC'] }))
+  check('D5.3 gear.params: a standalone m=2 z=20 label is gear evidence but NOT a parameter table',
+    `${d5LabelOnlyRows['gear.params'].ok}|${d5LabelOnlyRows['gear.params'].severity}|${/仅有 m=… z=… 标注不算参数表/.test(d5LabelOnlyRows['gear.params'].detail)}|${d5LabelOnlyRows['gear.process_unrecorded'].ok}`,
+    'false|error|true|true')
+  const d5NoTableDwg = d5Drawing([d5Entity('CIRCLE', { handle: 'GC', radius: 22 })])
+  const d5NoTable = d5GearRows(d5NoTableDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.params']
+  check('D5.3 gear.params: a gear record + gear entity with no table at all fails gear.params as error',
+    `${d5NoTable.ok}|${d5NoTable.severity}|${/没有找到齿轮参数表/.test(d5NoTable.detail)}`, 'false|error|true')
+  const d5HeadingOnlyDense = d5GearRows(
+    d5GearDrawing({ tableText: '齿轮参数表', entities: [d5ProfilePolyline('GC', d5ProfilePoints(2, 20, 168))] }),
+    d5GearRecord('machining', { handles: ['GC'] }),
+  )
+  check('D5.3 gear.params: an empty parameter table still counts as a table, but process_match cannot judge 8z/df–da without m,z and stays unknown',
+    `${d5HeadingOnlyDense['gear.params'].ok}|${d5HeadingOnlyDense['gear.process_match'].ok}|${/没有可用的 m、z/.test(d5HeadingOnlyDense['gear.process_match'].detail)}|${d5HeadingOnlyDense['gear.params'].detail.includes('参数行不完整')}`,
+    'true|null|true|true')
+
+  // ---- gear.process_match: per-drawing record, true tooth profile criterion
+  const d5DenseProfile = d5ProfilePoints(2, 20, 168, (index, _count, inner, outer) => (index % 2 === 0 ? outer - 0.5 : inner + 1))
+  const d5DenseDwg = d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5DenseProfile)] })
+  const d5MatchMachining = d5GearRows(d5DenseDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  check('D5.3 process_match: machining + true tooth profile (168 > 8z=160, radii inside df=35–da=44) is warn:false naming handle and measured bounds',
+    `${d5MatchMachining.ok}|${d5MatchMachining.severity}|${/handle GC 有 168 个顶点 > 8z=160/.test(d5MatchMachining.detail)}|${/df=35, da=44/.test(d5MatchMachining.detail)}`,
+    'false|warn|true|true')
+  const d5MatchAssembly = d5GearRows(d5DenseDwg, d5GearRecord('assembly', { handles: ['GC'] }))['gear.process_match']
+  check('D5.3 process_match: assembly + true tooth profile is warn:false too', `${d5MatchAssembly.ok}|${d5MatchAssembly.severity}`, 'false|warn')
+  const d5MatchCuttingRows = d5GearRows(d5DenseDwg, d5GearRecord('cutting', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))
+  check('D5.3 process_match: cutting with the same dense closed profile does not trigger the machining/assembly tooth warning',
+    `${d5MatchCuttingRows['gear.process_match'].ok}|${/不触发 machining\/assembly/.test(d5MatchCuttingRows['gear.process_match'].detail)}|${d5MatchCuttingRows['gear.contour_closed'].ok}`,
+    'true|true|true')
+  const d5MatchReference = d5GearRows(d5DenseDwg, d5GearRecord('reference', { handles: ['GC'], mode: 'profile', rootStyle: 'trochoid' }))['gear.process_match']
+  check('D5.3 process_match: reference with true profile is allowed', `${d5MatchReference.ok}|${/不触发/.test(d5MatchReference.detail)}`, 'true|true')
+  const d5NotationDwg = d5GearDrawing({
+    tableText: '齿轮参数表：法向模数 mn=2，齿数 z=20',
+    entities: [d5ProfilePolyline('GC', d5DenseProfile)],
+  })
+  const d5NotationMatch = d5GearRows(d5NotationDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  check('D5.3 review M3: true-profile machining conflict is resolved to warn:false with 法向模数 mn=2 notation instead of unknown',
+    `${d5NotationMatch.ok}|${d5NotationMatch.severity}|${/168 个顶点 > 8z=160/.test(d5NotationMatch.detail)}`, 'false|warn|true')
+  const d5ExplodedPoints = d5ProfilePoints(2, 20, 168, (index, _count, inner, outer) => (index % 2 === 0 ? outer - 0.5 : inner + 1))
+  const d5ExplodedLines = d5ExplodedPoints.map((point, index) => d5Entity('LINE', {
+    handle: `EL${index}`, x1: point[0], y1: point[1],
+    x2: d5ExplodedPoints[(index + 1) % d5ExplodedPoints.length][0], y2: d5ExplodedPoints[(index + 1) % d5ExplodedPoints.length][1],
+  }))
+  const d5ExplodedDwg = d5GearDrawing({ entities: d5ExplodedLines })
+  const d5ExplodedRows = d5GearRows(d5ExplodedDwg, d5GearRecord('machining', { handles: d5ExplodedLines.map(line => line.handle) }))
+  check('D5.3 review M4: an exploded tooth profile (168 LINE primitives > 8z) cannot be confirmed safe and stays unknown, never true',
+    `${d5ExplodedRows['gear.process_match'].ok}|${/168 条 LINE\/ARC/.test(d5ExplodedRows['gear.process_match'].detail)}|${/炸开的真齿廓/.test(d5ExplodedRows['gear.process_match'].detail)}|${d5ExplodedRows['gear.params'].ok}`,
+    'null|true|true|true')
+  const d5ExplodedMaskedDwg = d5GearDrawing({
+    entities: [...d5ExplodedLines, d5ProfilePolyline('AUX', [[0, 0], [1, 0], [0, 1]])],
+  })
+  const d5ExplodedMaskedRows = d5GearRows(d5ExplodedMaskedDwg, d5GearRecord('machining', { handles: [...d5ExplodedLines.map(line => line.handle), 'AUX'] }))
+  check('D5.3 review N4: one unrelated small polyline cannot mask >8z exploded LINE/ARC; process_match stays unknown',
+    `${d5ExplodedMaskedRows['gear.process_match'].ok}|${/168 条 LINE\/ARC/.test(d5ExplodedMaskedRows['gear.process_match'].detail)}|${/炸开的真齿廓/.test(d5ExplodedMaskedRows['gear.process_match'].detail)}`,
+    'null|true|true')
+  const d5Boundary160 = d5GearRows(d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5ProfilePoints(2, 20, 160, 20))] }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  const d5Boundary161 = d5GearRows(d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5ProfilePoints(2, 20, 161, 20))] }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  check('D5.3 process_match boundary: vertex count must be strictly > 8z (160 passes, 161 fails)',
+    `${d5Boundary160.ok}|${d5Boundary161.ok}|${d5Boundary161.severity}`, 'true|false|warn')
+  const d5RadiusOut = d5ProfilePoints(2, 20, 168, index => (index === 3 ? 22.05 : 20))
+  const d5RadiusIn = d5ProfilePoints(2, 20, 168, index => (index === 3 ? 17.45 : 20))
+  const d5RadiusOutRow = d5GearRows(d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5RadiusOut)] }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  const d5RadiusInRow = d5GearRows(d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5RadiusIn)] }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
+  check('D5.3 process_match boundary: every vertex radius must lie within df/2–da/2; one radius above da or below df is not a true profile',
+    `${d5RadiusOutRow.ok}|${d5RadiusInRow.ok}`, 'true|true')
+  const d5NoParamsDense = d5GearRows(
+    d5GearDrawing({ table: false, entities: [d5ProfilePolyline('GC', d5DenseProfile)] }),
+    d5GearRecord('machining', { handles: ['GC'] }),
+  )
+  check('D5.3 process_match unknown: machining + dense polyline without m,z cannot compute 8z/df–da, so stays ok:null (and gear.params fails error)',
+    `${d5NoParamsDense['gear.process_match'].ok}|${/没有可用的 m、z/.test(d5NoParamsDense['gear.process_match'].detail)}|${d5NoParamsDense['gear.params'].ok}`,
+    'null|true|false')
+  const d5PartialHandleRecord = d5GearRecord('machining', { handles: ['GC', 'MISSING'] })
+  const d5PartialHandleRows = d5GearRows(d5DenseDwg, d5PartialHandleRecord)
+  check('D5.3 process_match unknown: a partially missing handles list keeps the row unknown rather than claiming no true profile',
+    `${d5PartialHandleRows['gear.process_match'].ok}|${/找不到（MISSING）/.test(d5PartialHandleRows['gear.process_match'].detail)}`, 'null|true')
+  const d5SplineDwg = d5GearDrawing({ entities: [d5Entity('SPLINE', { handle: 'SP' })] })
+  const d5SplineRows = d5GearRows(d5SplineDwg, d5GearRecord('machining', { handles: ['SP'] }))
+  check('D5.3 process_match unknown: an unsupported SPLINE in the recorded gear handles cannot be proven not to be a true profile',
+    `${d5SplineRows['gear.process_match'].ok}|${/SPLINE/.test(d5SplineRows['gear.process_match'].detail)}|${d5SplineRows['gear.contour_closed'].ok}`, 'null|true|true')
+
+  // ---- gear.contour_closed: cutting/additive requires exactly one closed polyline contour
+  const d5ClosedProfile = d5ProfilePolyline('GC', d5DenseProfile)
+  const d5AuxEntities = [d5ClosedProfile, d5Entity('CIRCLE', { handle: 'AUX1', radius: 19 }), d5Entity('LINE', { handle: 'AUX2', x1: 0, y1: 0, x2: 50, y2: 0 })]
+  const d5CuttingDwg = d5GearDrawing({ entities: d5AuxEntities })
+  const d5CuttingRecord = d5GearRecord('cutting', { handles: ['GC', 'AUX1', 'AUX2'], mode: 'profile', rootStyle: 'fillet' })
+  const d5ContourGood = d5GearRows(d5CuttingDwg, d5CuttingRecord)
+  check('D5.3 contour_closed: cutting with exactly one closed polyline (aux circles/lines ignored) passes, single closed contour',
+    `${d5ContourGood['gear.contour_closed'].ok}|${d5ContourGood['gear.contour_closed'].severity}|${/恰好 1 条带闭合标志/.test(d5ContourGood['gear.contour_closed'].detail)}`,
+    'true|error|true')
+  const d5AdditiveDwg = d5GearDrawing({ entities: [d5Entity('POLYLINE', { handle: 'GC', closed: true, points: d5DenseProfile, vertexCount: d5DenseProfile.length })] })
+  const d5AdditiveRows = d5GearRows(d5AdditiveDwg, d5GearRecord('additive', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))
+  check('D5.3 contour_closed: additive POLYLINE closed=true passes', `${d5AdditiveRows['gear.contour_closed'].ok}|${d5AdditiveRows['gear.process_match'].ok}`, 'true|true')
+  const d5OpenProfileDwg = d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5DenseProfile, { closed: false })] })
+  const d5OpenContour = d5GearRows(d5OpenProfileDwg, d5GearRecord('cutting', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))['gear.contour_closed']
+  check('D5.3 contour_closed: cutting + open polyline is error:false naming handle and closed=false',
+    `${d5OpenContour.ok}|${d5OpenContour.severity}|${/handle GC 的 closed=false/.test(d5OpenContour.detail)}`, 'false|error|true')
+  const d5TwoProfilesDwg = d5GearDrawing({ entities: [d5ProfilePolyline('GC', d5DenseProfile), d5ProfilePolyline('GC2', d5DenseProfile)] })
+  const d5TwoContours = d5GearRows(d5TwoProfilesDwg, d5GearRecord('cutting', { handles: ['GC', 'GC2'], mode: 'profile' }))['gear.contour_closed']
+  check('D5.3 contour_closed: two closed polylines are not a SINGLE closed contour → error',
+    `${d5TwoContours.ok}|${d5TwoContours.severity}|${/找到 2 条多段线轮廓/.test(d5TwoContours.detail)}`, 'false|error|true')
+  const d5NoPolylineDwg = d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'AUX1', radius: 19 }), d5Entity('LINE', { handle: 'AUX2', x1: 0, y1: 0, x2: 10, y2: 0 })] })
+  const d5NoPolyline = d5GearRows(d5NoPolylineDwg, d5GearRecord('cutting', { handles: ['AUX1', 'AUX2'], mode: 'profile' }))['gear.contour_closed']
+  check('D5.3 contour_closed: cutting with no polyline contour at all is error (circles/lines do not prove a single closed contour)',
+    `${d5NoPolyline.ok}|${d5NoPolyline.severity}|${/没有多段线轮廓/.test(d5NoPolyline.detail)}`, 'false|error|true')
+  const d5DegenerateDwg = d5GearDrawing({ entities: [d5Entity('LWPOLYLINE', { handle: 'GC', closed: true, points: [[0, 0], [10, 0], [0, 0]], vertexCount: 3 })] })
+  const d5Degenerate = d5GearRows(d5DegenerateDwg, d5GearRecord('cutting', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))['gear.contour_closed']
+  check('D5.3 contour_closed: closed flag with fewer than 3 distinct vertices is a degenerate known error',
+    `${d5Degenerate.ok}|${d5Degenerate.severity}|${/不同顶点 2 个/.test(d5Degenerate.detail)}`, 'false|error|true')
+  const d5NoPointsDwg = d5GearDrawing({ entities: [d5Entity('LWPOLYLINE', { handle: 'GC', closed: true, points: null, vertexCount: 168 })] })
+  const d5NoPoints = d5GearRows(d5NoPointsDwg, d5GearRecord('cutting', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))['gear.contour_closed']
+  check('D5.3 contour_closed unknown: closed polyline with unreadable points cannot be judged, stays ok:null',
+    `${d5NoPoints.ok}|${/顶点不可读/.test(d5NoPoints.detail)}`, 'null|true')
+  const d5FreeformContourDwg = d5GearDrawing({ entities: [d5ClosedProfile, d5Entity('SPLINE', { handle: 'SP' })] })
+  const d5FreeformContour = d5GearRows(d5FreeformContourDwg, d5GearRecord('cutting', { handles: ['GC', 'SP'], mode: 'profile' }))['gear.contour_closed']
+  check('D5.3 contour_closed unknown: cutting handles include an unsupported SPLINE, cannot prove single closed contour',
+    `${d5FreeformContour.ok}|${/SPLINE/.test(d5FreeformContour.detail)}`, 'null|true')
+  const d5PartialContour = d5GearRows(d5CuttingDwg, d5GearRecord('cutting', { handles: ['GC', 'MISSING'], mode: 'profile' }))['gear.contour_closed']
+  check('D5.3 contour_closed unknown: missing referenced handle keeps contour status unknown',
+    `${d5PartialContour.ok}|${/找不到（MISSING）/.test(d5PartialContour.detail)}`, 'null|true')
+  const d5MachiningOpenContour = d5GearRows(d5OpenProfileDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.contour_closed']
+  check('D5.3 contour_closed: machining + open polyline does not trigger the cutting/additive contour rule (not applicable true)', `${d5MachiningOpenContour.ok}`, 'true')
+  const d5InvalidProcessRecord = d5GearRecord('laser', { handles: ['GC'] })
+  const d5InvalidProcessRows = d5GearRows(d5DenseDwg, d5InvalidProcessRecord)
+  check('D5.3 gear records: an invalid process value is never guessed; process_match and contour_closed stay unknown',
+    `${d5InvalidProcessRows['gear.process_match'].ok}|${d5InvalidProcessRows['gear.contour_closed'].ok}|${/不是五个合法值/.test(d5InvalidProcessRows['gear.process_match'].detail)}`, 'null|null|true')
+
+  // ---- gear.process_default
+  const d5DefaultRows = d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'default' }))
+  check('D5.3 process_default: source=default is warn:false naming the fallback and recording it does not block a warning-only aggregate',
+    `${d5DefaultRows['gear.process_default'].ok}|${d5DefaultRows['gear.process_default'].severity}|${/source='default'/.test(d5DefaultRows['gear.process_default'].detail)}`,
+    'false|warn|true')
+  check('D5.3 process_default: user and task sources pass; the check reports non-default source',
+    `${d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'user' }))['gear.process_default'].ok}|${d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'task' }))['gear.process_default'].ok}|${/不是工具兜底/.test(d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'task' }))['gear.process_default'].detail)}`,
+    'true|true|true')
+  const d5NoSourceRecord = { status: 'ok', key: 'gear', drawing: { process: { value: 'machining', mode: 'simplified', rootStyle: 'none' }, parts: [{ type: 'gear', handles: ['GC'], process: 'machining', mode: 'simplified', rootStyle: 'none' }] } }
+  const d5NoSourceDefault = d5GearRows(d5SimpleDwg, d5NoSourceRecord)['gear.process_default']
+  const d5AutoSource = d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'auto' }))['gear.process_default']
+  check('D5.3 process_default unknown: missing or invalid source stays ok:null, never assumed non-default',
+    `${d5NoSourceDefault.ok}|${/没有 source/.test(d5NoSourceDefault.detail)}|${d5AutoSource.ok}|${/非法 source/.test(d5AutoSource.detail)}`, 'null|true|null|true')
+  const d5PartDefault = d5GearRows(d5SimpleDwg, d5GearRecord('machining', { handles: ['GC'], source: 'user', partSource: 'default' }))['gear.process_default']
+  check('D5.3 process_default: a per-part source=default is not hidden by a non-default drawing snapshot',
+    `${d5PartDefault.ok}|${d5PartDefault.severity}`, 'false|warn')
+
+  // ---- gear.process_declared
+  const d5DeclaredTrue = d5GearRows(d5GearDrawing({ entities: d5AuxEntities, tech: '技术要求：1. 采用线切割加工；2. 未注公差按 GB/T 1804-m。' }), d5CuttingRecord)['gear.process_declared']
+  check('D5.3 process_declared: technical requirement 线切割加工 agrees with the recorded cutting process',
+    `${d5DeclaredTrue.ok}|${d5DeclaredTrue.severity}|${/声明工艺「切割 cutting」与图记录一致/.test(d5DeclaredTrue.detail)}`, 'true|warn|true')
+  const d5DeclaredMismatchDwg = d5GearDrawing({
+    entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })],
+    tech: '技术要求：齿轮采用线切割加工。',
+  })
+  const d5DeclaredMismatch = d5GearRows(d5DeclaredMismatchDwg, d5GearRecord('machining', { handles: ['GC'] }), '交付/gear.dwg')['gear.process_declared']
+  check('D5.3 process_declared: machining record + 技术要求 uses 线切割 → warn:false, not rewritten to another default',
+    `${d5DeclaredMismatch.ok}|${d5DeclaredMismatch.severity}|${/技术要求声明工艺「切割 cutting」与图记录「机加工 machining」不一致/.test(d5DeclaredMismatch.detail)}`, 'false|warn|true')
+  const d5DeclaredAdditive = d5GearRows(d5GearDrawing({ entities: [d5Entity('POLYLINE', { handle: 'GC', closed: true, points: d5DenseProfile, vertexCount: d5DenseProfile.length })], tech: '技术要求：采用3D打印成形。' }), d5GearRecord('additive', { handles: ['GC'], mode: 'profile', rootStyle: 'fillet' }))['gear.process_declared']
+  const d5DeclaredAssembly = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：按装配示意处理。' }), d5GearRecord('assembly', { handles: ['GC'] }))['gear.process_declared']
+  const d5DeclaredReference = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：仅作测绘参考。' }), d5GearRecord('reference', { handles: ['GC'], rootStyle: 'trochoid' }))['gear.process_declared']
+  check('D5.3 process_declared: additive 3D打印, assembly 装配示意 and reference 测绘 map to their recorded processes',
+    `${d5DeclaredAdditive.ok}|${d5DeclaredAssembly.ok}|${d5DeclaredReference.ok}`, 'true|true|true')
+  const d5DeclaredNoneTech = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：调质处理；未注公差按 GB/T 1804-m。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 process_declared: heat treatment/tolerance notes are not gear-process declarations → true, no declaration to compare',
+    `${d5DeclaredNoneTech.ok}|${/未写齿轮工艺声明/.test(d5DeclaredNoneTech.detail)}`, 'true|true')
+  const d5DeclaredConflict = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：先机加工后线切割。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 process_declared unknown: two conflicting declared processes make comparison ambiguous, not a guessed match/mismatch',
+    `${d5DeclaredConflict.ok}|${/多个不同工艺声明/.test(d5DeclaredConflict.detail)}`, 'null|true')
+  const d5DeclaredUnparsed = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：加工工艺：特种成形。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 process_declared unknown: an explicit 加工工艺 field with an unmappable value stays unknown',
+    `${d5DeclaredUnparsed.ok}|${/无法映射到五类工艺/.test(d5DeclaredUnparsed.detail)}`, 'null|true')
+  const d5DeclaredWeak = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：调质处理。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 process_declared: a generic 工艺 field naming heat treatment is not misread as a gear-process declaration',
+    `${d5DeclaredWeak.ok}|${/未写齿轮工艺声明/.test(d5DeclaredWeak.detail)}`, 'true|true')
+  const d5SimpleCircle = d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：加工工艺：装配。' })
+  const d5DeclaredExplicitAssembly = d5GearRows(d5SimpleCircle, d5GearRecord('assembly', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 review M5: explicit 加工工艺：装配 maps to assembly and agrees with an assembly record',
+    `${d5DeclaredExplicitAssembly.ok}|${/声明工艺「装配\/示意 assembly」与图记录一致/.test(d5DeclaredExplicitAssembly.detail)}`, 'true|true')
+  const d5WeakAssembly = d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：装配。' })
+  const d5WeakAssemblyMismatch = d5GearRows(d5WeakAssembly, d5GearRecord('cutting', { handles: ['GC'], mode: 'profile' }))['gear.process_declared']
+  const d5SlashAssemblyMismatch = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：装配/示意。' }), d5GearRecord('cutting', { handles: ['GC'], mode: 'profile' }))['gear.process_declared']
+  check('D5.3 review M5: 工艺：装配 and 工艺：装配/示意 are recognized and mismatch a cutting record as warn:false',
+    `${d5WeakAssemblyMismatch.ok}|${d5WeakAssemblyMismatch.severity}|${/装配\/示意 assembly/.test(d5WeakAssemblyMismatch.detail)}|${d5SlashAssemblyMismatch.ok}|${d5SlashAssemblyMismatch.severity}`,
+    'false|warn|true|false|warn')
+  const d5RefNote = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：参考GB/T 1804-m。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  const d5PrintNote = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：制造工艺：打印标识。' }), d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  const d5SketchNote = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：示意性说明。' }), d5GearRecord('cutting', { handles: ['GC'], mode: 'profile' }))['gear.process_declared']
+  check('D5.3 review N7: bare 参考/打印/示意 inside descriptive notes do not create false declared-process mismatches (no warn:false)',
+    `${d5RefNote.ok}|${/未写齿轮工艺声明/.test(d5RefNote.detail)}|${d5PrintNote.ok}|${d5PrintNote.severity}|${d5SketchNote.ok}|${/未写齿轮工艺声明/.test(d5SketchNote.detail)}`,
+    'true|true|null|warn|true|true')
+  const d5DeclaredOutsideDwg = d5GearDrawing({
+    entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 }), d5Text('OUT', '线切割加工', { x1: 10, y1: 10 })],
+  })
+  const d5DeclaredOutside = d5GearRows(d5DeclaredOutsideDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.process_declared']
+  check('D5.3 process_declared: process words outside 技术要求 do not mismatch a machining record',
+    `${d5DeclaredOutside.ok}|${/未写齿轮工艺声明/.test(d5DeclaredOutside.detail)}`, 'true|true')
+
+  // ---- gear.process_unrecorded and old drawings
+  const d5OldRows = d5GearRows(d5DenseDwg, { status: 'none' })
+  check('D5.4 old drawing without parts[]: gear.process_unrecorded is warn:false, and all record-dependent rows stay true/not-guessed (no invented process)',
+    `${d5OldRows['gear.process_unrecorded'].ok}|${d5OldRows['gear.process_unrecorded'].severity}|${/没有有效的 parts\[\] 齿轮记录/.test(d5OldRows['gear.process_unrecorded'].detail)}|${['gear.process_match', 'gear.contour_closed', 'gear.params', 'gear.process_default', 'gear.process_declared'].every(id => d5OldRows[id].ok === true && /不猜工艺|不适用|参数表/.test(d5OldRows[id].detail))}`,
+    'false|warn|true|true')
+  const d5OldAggregate = __test.buildDeliverResult({
+    files: [{ path: '交付/gear.dwg', kind: 'dwg', bytes: 1, sha256: 'x', checks: __test.evaluateDeliverGear(d5DenseDwg, '交付/gear.dwg', { status: 'none' }) }],
+    checks: [{ id: 'input.files', ok: true, severity: 'error', detail: '测试输入' }],
+  })
+  check('D5.4 aggregate: old drawing missing parts[] yields pass with exactly one warn (unrecorded), not fail or unknown',
+    `${d5OldAggregate.ok}|${d5OldAggregate.verdict}|${JSON.stringify(d5OldAggregate.counts)}`,
+    'true|pass|{"files":1,"checked":7,"failures":0,"warnings":1,"unknown":0}')
+  const d5GeometryOnlyOld = d5GearRows(d5GearDrawing({ table: false, entities: [d5ProfilePolyline('GC', d5DenseProfile)] }), { status: 'none' })
+  check('D5.4 review N5: pure-geometry old gear (168-vertex closed tooth polyline, no record/table/label) fires ONLY warn gear.process_unrecorded; params stays true (no geometry-derived blocking error)',
+    `${d5GeometryOnlyOld['gear.process_unrecorded'].ok}|${d5GeometryOnlyOld['gear.process_unrecorded'].severity}|${/高置信齿形多段线/.test(d5GeometryOnlyOld['gear.process_unrecorded'].detail)}|${['gear.process_match', 'gear.contour_closed', 'gear.params', 'gear.process_default', 'gear.process_declared'].every(id => d5GeometryOnlyOld[id].ok === true)}`,
+    'false|warn|true|true')
+  const d5NoTableOld = d5GearRows(d5GearDrawing({
+    table: false,
+    entities: [d5Text('GL', 'm=2 z=20', { x1: 10, y1: 120, height: 4 }), d5ProfilePolyline('GC', d5DenseProfile)],
+  }), { status: 'none' })
+  check('D5.4 old drawing without parameter table: gear.params error AND gear.process_unrecorded warn coexist (not masked)',
+    `${d5NoTableOld['gear.params'].ok}|${d5NoTableOld['gear.params'].severity}|${d5NoTableOld['gear.process_unrecorded'].ok}|${d5NoTableOld['gear.process_unrecorded'].severity}`, 'false|error|false|warn')
+  const d5StaleRecord = { status: 'ok', key: 'gear', drawing: { process: { value: 'cutting', source: 'user' }, parts: [{ type: 'gear', handles: ['OLD-HANDLE'], process: 'cutting', mode: 'profile', rootStyle: 'fillet' }] } }
+  const d5StaleRows = d5GearRows(d5DenseDwg, d5StaleRecord)
+  check('D5.4 stale-only parts[]: a deleted historical handle is ignored; current gear entity without an active record is warn:false and names the stale history',
+    `${d5StaleRows['gear.process_unrecorded'].ok}|${d5StaleRows['gear.process_unrecorded'].severity}|${/历史记录句柄已不在图纸中/.test(d5StaleRows['gear.process_unrecorded'].detail)}|${d5StaleRows['gear.process_match'].ok}|${d5StaleRows['gear.contour_closed'].ok}`,
+    'false|warn|true|true|true')
+  const d5HistoryRecord = d5GearRecord('machining', { handles: ['GC'] })
+  d5HistoryRecord.drawing.parts.unshift({ type: 'gear', handles: ['OLD-HANDLE'], process: 'cutting', mode: 'profile', rootStyle: 'fillet', at: '2026-12-14T00:00:00Z' })
+  const d5HistoryRows = d5GearRows(d5GearDrawing({ entities: [d5Entity('CIRCLE', { handle: 'GC', radius: 22 })], tech: '技术要求：工艺：机加工。' }), d5HistoryRecord)
+  check('D5.4 append-only redraw history: old record with deleted handles is ignored; current machining record drives all six rows',
+    `${Object.values(d5HistoryRows).map(row => row.ok).join(',')}|${/另有 1 条历史记录句柄已不在图纸中/.test(d5HistoryRows['gear.process_unrecorded'].detail)}|${/与图记录一致/.test(d5HistoryRows['gear.process_declared'].detail)}`,
+    'true,true,true,true,true,true|true|true')
+  const d5CorruptRecord = { status: 'corrupt', error: 'drawings.gear 不是对象' }
+  const d5CorruptNoGear = d5GearRows(d5Drawing([]), d5CorruptRecord)
+  check('D5.4 corrupt record on a drawing with no gear evidence stays not-applicable (does not poison unrelated drawings)',
+    Object.values(d5CorruptNoGear).every(row => row.ok === true && /未发现齿轮/.test(row.detail)), true)
+  const d5CorruptRows = d5GearRows(d5DenseDwg, d5CorruptRecord)
+  check('D5.4 corrupt record with gear evidence: record-dependent rows unknown with reason, gear.params still evaluates independently',
+    `${['gear.process_match', 'gear.contour_closed', 'gear.process_default', 'gear.process_declared', 'gear.process_unrecorded'].every(id => d5CorruptRows[id].ok === null && /齿轮记录不可读/.test(d5CorruptRows[id].detail))}|${d5CorruptRows['gear.params'].ok}`,
+    'true|true')
+  const d5GateGearNoRead = __test.deliverGearChecks({ path: '交付/gear.dwg', kind: 'dwg' }, { readback: false, fact: null, gearRecord: d5CuttingRecord })
+  const d5GateGearFailed = __test.deliverGearChecks({ path: '交付/gear.dwg', kind: 'dwg' }, { fact: { ok: false, error: 'AutoCAD 未连接' }, gearRecord: d5CuttingRecord })
+  const d5GateGearIncomplete = __test.deliverGearChecks({ path: '交付/gear.dwg', kind: 'dwg' }, { fact: { ok: true, complete: false, drawing: { complete: false, summary: { skipped: 1 } } }, gearRecord: d5CuttingRecord })
+  check('D5 gate: readback=false/failed/incomplete facts make all six gear rows ok:null and never consult records for a pass',
+    `${d5GateGearNoRead.length}|${d5GateGearNoRead.every(row => row.ok === null && /readback=false/.test(row.detail))}|${d5GateGearFailed.every(row => row.ok === null && /图纸回读失败/.test(row.detail))}|${d5GateGearIncomplete.every(row => row.ok === null && /覆盖不完整/.test(row.detail) && /跳过 1/.test(row.detail))}`,
+    '6|true|true|true')
+
+  // ---- record adapter: key matching, corrupt states, strict read-only
+  const d5AdapterKeys = __test.deliverGearRecordKeys({ path: '交付/sub/Gear-001.DWG', kind: 'dwg' }, { task: '任务' })
+  const d5AdapterDxfKeys = __test.deliverGearRecordKeys({ path: '交付/sub/Gear-001.DXF', kind: 'dxf' }, { task: '任务' })
+  check('D5.4 adapter: per-drawing keys cover task-relative path, basename and stem; DXF may fall back to the same-stem DWG record',
+    `${d5AdapterKeys.slice(0, 4).join(',')}|${d5AdapterKeys.includes('Gear-001')}|${d5AdapterDxfKeys.includes('Gear-001.DWG')}`,
+    'sub/Gear-001.DWG,交付/sub/Gear-001.DWG,Gear-001.DWG,Gear-001|true|true')
+  const d5AdapterRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d5-record-'))
+  try {
+    const d5AdapterTask = __test.ensureTask(d5AdapterRoot, '适配器')
+    const d5AdapterStateRoot = path.join(d5AdapterRoot, 'CAD输出')
+    const d5AdapterStatePath = path.join(d5AdapterStateRoot, '.dsh-cad-workspace.json')
+    const d5AdapterState = __test.readWorkspaceState(d5AdapterStateRoot)
+    d5AdapterState.tasks[d5AdapterTask.task].process = { value: 'machining', source: 'default', mode: 'simplified', rootStyle: 'none' }
+    d5AdapterState.tasks[d5AdapterTask.task].drawings = { 'gear-001': d5CuttingRecord.drawing }
+    __test.writeWorkspaceState(d5AdapterStateRoot, d5AdapterState)
+    const d5AdapterFiles = [{ path: '交付/Gear-001.DWG', kind: 'dwg' }, { path: '交付/other.dwg', kind: 'dwg' }]
+    const d5AdapterBefore = readFileSync(d5AdapterStatePath, 'utf8')
+    const d5AdapterMap = __test.deliverReadGearRecordContexts({ root: d5AdapterStateRoot, task: d5AdapterTask.task }, d5AdapterFiles)
+    const d5AdapterAfter = readFileSync(d5AdapterStatePath, 'utf8')
+    check('D5.4 adapter: tasks.<current>.drawings.<stem> is matched case-insensitively; unrelated drawing is none; state file is untouched',
+      `${d5AdapterMap.get('交付/Gear-001.DWG').status}|${d5AdapterMap.get('交付/Gear-001.DWG').key}|${d5AdapterMap.get('交付/other.dwg').status}|${d5AdapterBefore === d5AdapterAfter}`,
+      'ok|gear-001|none|true')
+    const d5AdapterCorruptState = __test.readWorkspaceState(d5AdapterStateRoot)
+    d5AdapterCorruptState.tasks[d5AdapterTask.task].drawings = 'not-an-object'
+    __test.writeWorkspaceState(d5AdapterStateRoot, d5AdapterCorruptState)
+    const d5AdapterCorrupt = __test.deliverReadGearRecordContexts({ root: d5AdapterStateRoot, task: d5AdapterTask.task }, d5AdapterFiles)
+    check('D5.4 adapter: malformed drawings map is reported corrupt, not silently treated as no record',
+      `${d5AdapterCorrupt.get('交付/Gear-001.DWG').status}|${/drawings 不是对象/.test(d5AdapterCorrupt.get('交付/Gear-001.DWG').error)}`, 'corrupt|true')
+    writeFileSync(d5AdapterStatePath, '{broken json', 'utf8')
+    const d5AdapterBroken = __test.deliverReadGearRecordContexts({ root: d5AdapterStateRoot, task: d5AdapterTask.task }, d5AdapterFiles)
+    check('D5.4 adapter: unparseable workspace JSON is reported corrupt for every drawing, never thrown',
+      `${d5AdapterBroken.get('交付/Gear-001.DWG').status}|${/JSON 无效/.test(d5AdapterBroken.get('交付/Gear-001.DWG').error)}`, 'corrupt|true')
+  } finally {
+    try { rmSync(d5AdapterRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // ---- D5.5 bom.rows over real XLSX bytes generated by the existing helper
+  const d5XlsxDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-d5-xlsx-'))
+  try {
+    const d5GoodXlsxPath = path.join(d5XlsxDir, 'good.xlsx')
+    __test.writeXlsxFile(d5GoodXlsxPath, [
+      { name: '说明', rows: [['本工作簿记录标准件与自制件']] },
+      { name: '明细表', rows: [['序号', '代号', '名称', '数量', '材料'], ['1', 'A-01', '齿轮', '1', '45钢'], ['2', 'A-02', '轴', '1', '40Cr']] },
+    ])
+    const d5GoodXlsxBytes = readFileSync(d5GoodXlsxPath)
+    const d5GoodXlsxFact = __test.readDeliverXlsxFacts(d5GoodXlsxBytes)
+    const d5GoodBom = __test.evaluateDeliverBom(d5GoodXlsxFact, '交付/明细表.xlsx')
+    check('D5.3 bom.rows: real 2-row 明细表 passes error-level row, reports sheet/header/data rows via bom-tools facts',
+      `${d5GoodBom.length}|${d5GoodBom[0].id}|${d5GoodBom[0].ok}|${d5GoodBom[0].severity}|${d5GoodBom[0].detail.startsWith('交付/明细表.xlsx [bom.rows] ')}|${/bom-tools/.test(d5GoodBom[0].detail)}|${/明细表「明细表」第 1 行表头/.test(d5GoodBom[0].detail)}|${/2 行非空数据/.test(d5GoodBom[0].detail)}`,
+      '1|bom.rows|true|error|true|true|true|true')
+    const d5HeaderOnlyPath = path.join(d5XlsxDir, 'header-only.xlsx')
+    __test.writeXlsxFile(d5HeaderOnlyPath, [{ name: '明细表', rows: [['序号', '代号', '名称', '数量']] }])
+    const d5HeaderOnlyFact = __test.readDeliverXlsxFacts(readFileSync(d5HeaderOnlyPath))
+    const d5HeaderOnlyRow = __test.evaluateDeliverBom(d5HeaderOnlyFact, '交付/header-only.xlsx')[0]
+    check('D5.3 bom.rows: recognized BOM header with 0 data rows fails as error and records zero rows',
+      `${d5HeaderOnlyRow.ok}|${d5HeaderOnlyRow.severity}|${/0 行数据/.test(d5HeaderOnlyRow.detail)}|${/空明细表判 error/.test(d5HeaderOnlyRow.detail)}`, 'false|error|true|true')
+    const d5NoteOnlyPath = path.join(d5XlsxDir, 'note-only.xlsx')
+    __test.writeXlsxFile(d5NoteOnlyPath, [{ name: '说明', rows: [['本工作簿仅用于说明，没有明细表']] }])
+    const d5NoteOnlyFact = __test.readDeliverXlsxFacts(readFileSync(d5NoteOnlyPath))
+    const d5NoteOnlyRow = __test.evaluateDeliverBom(d5NoteOnlyFact, '交付/note-only.xlsx')[0]
+    check('D5.3 bom.rows: a workbook with no recognizable BOM header fails as error (not treated as a zero-row BOM or a pass)',
+      `${d5NoteOnlyRow.ok}|${d5NoteOnlyRow.severity}|${/没有识别到明细表表头/.test(d5NoteOnlyRow.detail)}|${/无明细表判 error/.test(d5NoteOnlyRow.detail)}`, 'false|error|true|true')
+    const d5CorruptBomFact = __test.readDeliverXlsxFacts(Buffer.from('not a zip workbook'))
+    const d5CorruptBomRow = __test.evaluateDeliverBom(d5CorruptBomFact, '交付/bad.xlsx')[0]
+    check('D5.3 bom.rows unknown: corrupt/unreadable XLSX yields ok:null, never fail as zero rows and never pass',
+      `${d5CorruptBomRow.ok}|${d5CorruptBomRow.severity}|${/XLSX 读取失败/.test(d5CorruptBomRow.detail)}|${/unknown/.test(d5CorruptBomRow.detail)}`, 'null|error|true|true')
+    const d5BomIncomplete = __test.deliverBomRowsResult({ ok: true, complete: false, sheets: [] })
+    const d5BomEmptyFact = __test.deliverBomRowsResult(null)
+    check('D5.3 bom.rows unknown: incomplete facts or missing facts stay ok:null with explicit reason',
+      `${d5BomIncomplete.ok}|${/不完整/.test(d5BomIncomplete.detail)}|${d5BomEmptyFact.ok}|${/没有可用的 XLSX 解析事实/.test(d5BomEmptyFact.detail)}`, 'null|true|null|true')
+    const d5BomValidPlusEmpty = __test.deliverBomRowsResult({
+      ok: true, complete: true,
+      sheets: [
+        { name: '空表', ok: true, headerRow: null, headerScore: 0, dataRows: null },
+        { name: '明细表', ok: true, headerRow: 1, headerScore: 20, dataRows: 3 },
+      ],
+    })
+    check('D5.3 bom.rows: an unrelated empty sheet does not turn a valid BOM workbook into unknown',
+      `${d5BomValidPlusEmpty.ok}|${/明细表「明细表」第 1 行表头/.test(d5BomValidPlusEmpty.detail)}|${/3 行非空数据/.test(d5BomValidPlusEmpty.detail)}`, 'true|true|true')
+    const d5BomMalformed = __test.deliverBomRowsResult({ ok: true, complete: true, sheets: [{ name: '明细表', ok: true, headerRow: 1, headerScore: 20, dataRows: null }] })
+    check('D5.3 bom.rows unknown: a BOM-like sheet with missing row count is unknown, not assumed 0 or pass',
+      `${d5BomMalformed.ok}|${/缺少可判定的表头\/数据行计数/.test(d5BomMalformed.detail)}`, 'null|true')
+    const d5BomPartial = __test.deliverBomRowsResult({
+      ok: true, complete: true,
+      sheets: [
+        { name: '说明', ok: true, headerRow: 1, headerScore: 0, dataRows: 0 },
+        { name: '明细表', ok: false, error: '工作表损坏/不支持' },
+      ],
+    })
+    check('D5.3 review M6: if any worksheet is unreadable, bom.rows is unknown even when another sheet was parsed — cannot rule out a hidden BOM',
+      `${d5BomPartial.ok}|${/工作表不可读/.test(d5BomPartial.detail)}|${/无法排除其中含明细表/.test(d5BomPartial.detail)}|${/不判 0 行\/无明细表/.test(d5BomPartial.detail)}`, 'null|true|true|true')
+    const d5PartialNote = __test.deliverIncompleteXlsxNote('交付/part.xlsx', { ok: true, complete: false, sheets: [{ name: '明细表', ok: false, error: '损坏' }] })
+    check('D5.3 review N9: an incomplete XLSX fact produces a not_checked explanation naming unreadable sheets and unknown bom.rows',
+      `${/^交付\/part\.xlsx:/.test(d5PartialNote)}|${/1 个工作表不可读/.test(d5PartialNote)}|${/「明细表」/.test(d5PartialNote)}|${/bom\.rows 记为 unknown/.test(d5PartialNote)}|${__test.deliverIncompleteXlsxNote('交付/ok.xlsx', { ok: true, complete: true, sheets: [] }) === ''}`,
+      'true|true|true|true|true')
+
+    const d5BomWs = mkdtempSync(path.join(os.tmpdir(), 'dsh-d5-bom-ws-'))
+    try {
+      const d5BomTaskGood = __test.ensureTask(d5BomWs, 'BOM有效')
+      writeFileSync(path.join(d5BomTaskGood.deliverableDir, 'BOM.xlsx'), d5GoodXlsxBytes)
+      const d5BomRunGood = await __test.runDeliver({ readback: false }, { workspaceDir: d5BomWs })
+      check('D5.5 runDeliver XLSX integration: a valid 2-row BOM alone passes (input.files + bom.rows), 2 checked / 0 unknown',
+        `${d5BomRunGood.ok}|${d5BomRunGood.verdict}|${JSON.stringify(d5BomRunGood.counts)}|${d5BomRunGood.files[0].checks.length}|${d5BomRunGood.files[0].checks[0].id}`,
+        'true|pass|{"files":1,"checked":2,"failures":0,"warnings":0,"unknown":0}|1|bom.rows')
+      const d5BomTaskEmpty = __test.ensureTask(d5BomWs, 'BOM零行')
+      writeFileSync(path.join(d5BomTaskEmpty.deliverableDir, 'BOM.xlsx'), readFileSync(d5HeaderOnlyPath))
+      const d5BomRunEmpty = await __test.runDeliver({ readback: false }, { workspaceDir: d5BomWs })
+      check('D5.5 runDeliver XLSX integration: header-only BOM is fail with bom.rows error counted (not unknown)',
+        `${d5BomRunEmpty.ok}|${d5BomRunEmpty.verdict}|${JSON.stringify(d5BomRunEmpty.counts)}|${d5BomRunEmpty.files[0].checks[0].id}:${d5BomRunEmpty.files[0].checks[0].ok}:${d5BomRunEmpty.files[0].checks[0].severity}`,
+        'false|fail|{"files":1,"checked":2,"failures":1,"warnings":0,"unknown":0}|bom.rows:false:error')
+      const d5BomTaskCorrupt = __test.ensureTask(d5BomWs, 'BOM损坏')
+      writeFileSync(path.join(d5BomTaskCorrupt.deliverableDir, 'BOM.xlsx'), Buffer.from('broken xlsx bytes'))
+      const d5BomRunCorrupt = await __test.runDeliver({ readback: false }, { workspaceDir: d5BomWs })
+      check('D5.5 runDeliver XLSX integration: corrupt XLSX is unknown with bom.rows ok:null and an explicit not_checked reason',
+        `${d5BomRunCorrupt.ok}|${d5BomRunCorrupt.verdict}|${JSON.stringify(d5BomRunCorrupt.counts)}|${d5BomRunCorrupt.files[0].checks[0].ok}|${d5BomRunCorrupt.not_checked.some(item => /XLSX 读取失败/.test(item) && /unknown/.test(item))}`,
+        'false|unknown|{"files":1,"checked":1,"failures":0,"warnings":0,"unknown":1}|null|true')
+    } finally {
+      try { rmSync(d5BomWs, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  } finally {
+    try { rmSync(d5XlsxDir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // ---- D5.3/D5.4 runDeliver integration: task defaults never change a historical drawing's verdict
+  const d5WsRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d5-gear-ws-'))
+  try {
+    const d5GearTask = __test.ensureTask(d5WsRoot, 'D5齿轮记录')
+    writeFileSync(path.join(d5GearTask.deliverableDir, 'gear-pass.dwg'), Buffer.from('D5 gear contract fixture bytes'))
+    const d5StateRoot = path.join(d5WsRoot, 'CAD输出')
+    const d5StatePath = path.join(d5StateRoot, '.dsh-cad-workspace.json')
+    const d5SetTaskRecord = (drawings, taskProcess) => {
+      const state = __test.readWorkspaceState(d5StateRoot)
+      state.tasks[d5GearTask.task] = {
+        ...state.tasks[d5GearTask.task],
+        ...(taskProcess !== undefined ? { process: taskProcess } : {}),
+        drawings,
+      }
+      __test.writeWorkspaceState(d5StateRoot, state)
+    }
+    const d5RawWorkerDrawing = drawing => ({
+      ...drawing,
+      layouts: drawing.layouts.map(layout => ({
+        ...layout,
+        entities: layout.entities.map(entity => (Array.isArray(entity.points) && (entity.type === 'LWPOLYLINE' || entity.type === 'POLYLINE'))
+          ? { ...entity, points: entity.points.map(point => point.slice(0, 2).join(',')).join(',') }
+          : entity),
+      })),
+    })
+    const d5RunGearHook = async drawing => {
+      __test.setDeliverReadbackForTest(async context => ({ ...d5RawWorkerDrawing(drawing), format: context.file.kind }))
+      try { return await __test.runDeliver({ paths: ['交付/gear-pass.dwg'] }, { workspaceDir: d5WsRoot }) }
+      finally { __test.setDeliverReadbackForTest(null) }
+    }
+    const d5RunGearRows = result => Object.fromEntries(result.files[0].checks.filter(row => row.id.startsWith('gear.')).map(row => [row.id, row]))
+    const d5ContractDwg = d5GearDrawing({
+      entities: d5AuxEntities,
+      tech: '技术要求：工艺：线切割；材料：45钢。',
+    })
+    const d5ContractStateDrawing = d5CuttingRecord.drawing
+    d5SetTaskRecord({ 'gear-pass': d5ContractStateDrawing }, { value: 'machining', source: 'default', mode: 'simplified', rootStyle: 'none' })
+    const d5StateBeforeRead = readFileSync(d5StatePath, 'utf8')
+    const d5RunTaskDefaultMachining = await d5RunGearHook(d5ContractDwg)
+    const d5StateAfterRead = readFileSync(d5StatePath, 'utf8')
+    const d5RunRowsA = d5RunGearRows(d5RunTaskDefaultMachining)
+    check('D5.4 runDeliver: valid per-drawing cutting record beats a task-level machining/default default; all six gear rows pass and declared cutting agrees',
+      `${Object.values(d5RunRowsA).map(row => row.ok).join(',')}|${/与图记录一致/.test(d5RunRowsA['gear.process_declared'].detail)}|${/不是工具兜底/.test(d5RunRowsA['gear.process_default'].detail)}|${d5RunTaskDefaultMachining.files[0].checks.length}`,
+      'true,true,true,true,true,true|true|true|18')
+    check('D5.4 runDeliver: reading the gear record is strictly read-only (workspace state bytes unchanged)', d5StateBeforeRead === d5StateAfterRead, true)
+    d5SetTaskRecord({ 'gear-pass': d5ContractStateDrawing }, { value: 'additive', source: 'default', mode: 'profile', rootStyle: 'trochoid' })
+    const d5RunTaskDefaultAdditive = await d5RunGearHook(d5ContractDwg)
+    check('D5.4 runDeliver: changing the task-level default cannot change a historical drawing delivery verdict or any gear row',
+      JSON.stringify(d5RunTaskDefaultAdditive) === JSON.stringify(d5RunTaskDefaultMachining), true)
+    d5SetTaskRecord({}, { value: 'machining', source: 'default' })
+    const d5RunNoRecord = await d5RunGearHook(d5ContractDwg)
+    const d5RunRowsOld = d5RunGearRows(d5RunNoRecord)
+    check('D5.4 runDeliver: a gear drawing with no parts[] yields exactly gear.process_unrecorded warn:false and no guessed cutting/declared/default result',
+      `${d5RunRowsOld['gear.process_unrecorded'].ok}|${d5RunRowsOld['gear.process_unrecorded'].severity}|${['gear.process_match', 'gear.contour_closed', 'gear.params', 'gear.process_default', 'gear.process_declared'].every(id => d5RunRowsOld[id].ok === true)}|${/不猜工艺/.test(d5RunRowsOld['gear.process_match'].detail)}`,
+      'false|warn|true|true')
+    d5SetTaskRecord({ 'gear-pass': 'not-an-object' }, { value: 'machining', source: 'user' })
+    const d5RunBadRecord = await d5RunGearHook(d5ContractDwg)
+    const d5RunRowsBad = d5RunGearRows(d5RunBadRecord)
+    check('D5.4 runDeliver: malformed per-drawing record makes record-dependent gear rows unknown, params stays true, and not_checked explains why',
+      `${d5RunRowsBad['gear.process_match'].ok}|${d5RunRowsBad['gear.contour_closed'].ok}|${d5RunRowsBad['gear.params'].ok}|${d5RunRowsBad['gear.process_default'].ok}|${d5RunRowsBad['gear.process_declared'].ok}|${d5RunRowsBad['gear.process_unrecorded'].ok}|${d5RunBadRecord.not_checked.some(item => /齿轮记录不可读/.test(item))}`,
+      'null|null|true|null|null|null|true')
+    d5SetTaskRecord({ 'gear-pass': d5ContractStateDrawing }, { value: 'machining', source: 'user' })
+    let d5ReadbackFalseHookCalls = 0
+    __test.setDeliverReadbackForTest(async () => { d5ReadbackFalseHookCalls += 1; throw new Error('must not be called') })
+    let d5RunNoRead
+    try { d5RunNoRead = await __test.runDeliver({ paths: ['交付/gear-pass.dwg'], readback: false }, { workspaceDir: d5WsRoot }) }
+    finally { __test.setDeliverReadbackForTest(null) }
+    const d5RunRowsNoRead = d5RunGearRows(d5RunNoRead)
+    check('D5.4 runDeliver: readback=false skips CAD and marks all ten standard/gear rows ok:null despite a recorded gear state',
+      `${d5ReadbackFalseHookCalls}|${Object.values(d5RunRowsNoRead).length}|${Object.values(d5RunRowsNoRead).every(row => row.ok === null && /readback=false/.test(row.detail))}|${d5RunNoRead.files[0].checks.filter(row => /^(standard\.|gear\.)/.test(row.id)).length}|${d5RunNoRead.files[0].checks.filter(row => /^(standard\.|gear\.)/.test(row.id)).every(row => row.ok === null)}`,
+      '0|6|true|10|true')
+  } finally {
+    try { rmSync(d5WsRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------ v0.48.0 D6 aggregate/manifest/CLI
+{
+  // ---- D6.1 aggregation: warn never blocks, unknown always outranks fail/missing
+  const d6WarnOnly = __test.buildDeliverResult({
+    files: [{ path: '交付/a.pdf', kind: 'pdf', checks: [
+      { id: 'pdf.sheet', ok: true, severity: 'warn', detail: 'ok' },
+      { id: 'pdf.text', ok: false, severity: 'warn', detail: '建议级' },
+    ] }],
+    checks: [{ id: 'input.files', ok: true, severity: 'error', detail: 'ok' }],
+  })
+  check('D6.1 aggregation: warn-only false stays pass with warnings counted, checked includes every boolean row',
+    `${d6WarnOnly.ok}|${d6WarnOnly.verdict}|${JSON.stringify(d6WarnOnly.counts)}`,
+    'true|pass|{"files":1,"checked":3,"failures":0,"warnings":1,"unknown":0}')
+  const d6UnknownAgg = __test.buildDeliverResult({
+    files: [{ path: '交付/a.dwg', kind: 'dwg', checks: [
+      { id: 'drawing.units', ok: false, severity: 'error', detail: '单位 0' },
+      { id: 'drawing.dim_values', ok: null, severity: 'warn', detail: '无法判定' },
+    ] }],
+    checks: [],
+    missing: ['pdf', 'pdf'],
+  })
+  check('D6.1 aggregation: unknown outranks a known error and missing requirements; missing is deduplicated',
+    `${d6UnknownAgg.ok}|${d6UnknownAgg.verdict}|${JSON.stringify(d6UnknownAgg.counts)}|${JSON.stringify(d6UnknownAgg.missing)}`,
+    'false|unknown|{"files":1,"checked":1,"failures":1,"warnings":0,"unknown":1}|["pdf"]')
+  const d6MalformedOk = __test.buildDeliverResult({
+    files: [{ path: '交付/a.dwg', checks: [
+      { id: 'a', ok: 'false', severity: 'error', detail: 'x' },
+      { id: 'b', ok: 0, severity: 'error', detail: 'x' },
+      { id: 'c', severity: 'error', detail: 'x' },
+    ] }],
+    checks: [],
+  })
+  check('D6.1 aggregation: only explicit booleans are checked; malformed/missing ok values are counted unknown, never pass',
+    `${d6MalformedOk.verdict}|${d6MalformedOk.ok}|${JSON.stringify(d6MalformedOk.counts)}`,
+    'unknown|false|{"files":1,"checked":0,"failures":0,"warnings":0,"unknown":3}')
+  const d6TotalRows = [...d6UnknownAgg.checks, ...d6UnknownAgg.files.flatMap(file => file.checks)].length
+  check('D6.1 counts: checked + unknown equals all global and per-file checks',
+    d6UnknownAgg.counts.checked + d6UnknownAgg.counts.unknown === d6TotalRows
+      && d6WarnOnly.counts.checked + d6WarnOnly.counts.unknown
+        === d6WarnOnly.checks.length + d6WarnOnly.files.reduce((sum, file) => sum + file.checks.length, 0),
+    true)
+  check('D6.1 ok invariant: ok is true exactly when verdict is pass',
+    [d6WarnOnly, d6UnknownAgg, d6MalformedOk].every(value => value.ok === (value.verdict === 'pass')), true)
+  check('D6.4 deliverExitCode: 0 pass / 1 fail / 2 unknown (next-best/unknown strings stay 2)',
+    [__test.deliverExitCode('pass'), __test.deliverExitCode({ verdict: 'fail' }),
+      __test.deliverExitCode({ verdict: 'unknown' }), __test.deliverExitCode('blocked'),
+      __test.deliverExitCode(undefined)].join(','),
+    '0,1,2,2,2')
+
+  // ---- D6.3 pure schema 2 manifest + verdict combination
+  check('D6.3 manifest schema: deliveryManifestSchema now reports 2', __test.deliveryManifestSchema().schema, 2)
+  const d6Generated = new Date('2026-12-15T01:02:03.000Z')
+  const d6RbFail = {
+    ok: false, verdict: 'fail',
+    counts: { files: 1, checked: 1, failures: 1, warnings: 0, unknown: 0 },
+    files: [{ path: '交付/a.pdf', kind: 'pdf', bytes: 1, sha256: 'x', checks: [] }],
+    missing: [], not_checked: ['x'], checks: [], pairs: [],
+  }
+  const d6ManifestFail = __test.buildDeliveryManifest({
+    files: [], checks: [__test.deliveryCheck('files.fingerprint', 'ok', 'x')],
+    generated: d6Generated, readback: d6RbFail,
+  })
+  check('D6.3 manifest: schema 2 keeps v0.47 manifest fields and appends readback (stable key order)',
+    `${d6ManifestFail.schema}|${Object.keys(d6ManifestFail).join(',')}`,
+    '2|schema,generated,verdict,files,checks,not_checked,readback')
+  check('D6.3 manifest: readback fail maps to top-level blocked while readback.verdict keeps the literal fail',
+    `${d6ManifestFail.verdict}|${d6ManifestFail.readback.verdict}|${d6ManifestFail.generated}`,
+    'blocked|fail|2026-12-15T01:02:03.000Z')
+  const d6CombineCases = [
+    ['pass', 'pass'], ['pass', 'fail'], ['blocked', 'pass'], ['blocked', 'fail'],
+    ['pass', 'unknown'], ['unknown', 'pass'], ['unknown', 'fail'], ['unknown', 'unknown'],
+  ]
+  check('D6.3 combine: unknown > blocked(manifest fail/readback fail) > pass',
+    d6CombineCases.map(([manifest, readback]) => __test.combineDeliveryVerdicts(manifest, readback)).join(','),
+    'pass,blocked,blocked,blocked,unknown,unknown,unknown,unknown')
+  check('D6.3 manifest: invalid readback verdict is treated as unknown, never pass',
+    __test.buildDeliveryManifest({
+      checks: [__test.deliveryCheck('files.fingerprint', 'ok', 'x')], generated: d6Generated,
+      readback: { verdict: 'maybe-ok' },
+    }).verdict, 'unknown')
+  check('D6.3 manifest: unknown manifest-level status outranks a passing readback',
+    __test.buildDeliveryManifest({
+      checks: [__test.deliveryCheck('legacy.review', 'unknown', '旧未查')], generated: d6Generated,
+      readback: { verdict: 'pass' },
+    }).verdict, 'unknown')
+  const d6NoRb = __test.buildDeliveryManifest({
+    files: [], checks: [__test.deliveryCheck('package.outputs', 'ok', 'ok')], generated: d6Generated,
+  })
+  check('D6.3 manifest: no readback keeps the old key set and old verdict path (package/export rewrite)',
+    `${Object.keys(d6NoRb).join(',')}|${d6NoRb.verdict}|${Object.hasOwn(d6NoRb, 'readback')}`,
+    'schema,generated,verdict,files,checks,not_checked|pass|false')
+  check('D6.3 manifest: optional process precedes files and readback is appended last',
+    Object.keys(__test.buildDeliveryManifest({
+      checks: [__test.deliveryCheck('files.fingerprint', 'ok', 'x')], generated: d6Generated,
+      readback: { verdict: 'pass' }, process: { '交付/a.dwg': { value: 'cutting' } },
+    })).join(','),
+    'schema,generated,verdict,process,files,checks,not_checked,readback')
+  const d6Payload = __test.deliverReadbackPayload({
+    ok: false, verdict: 'fail', counts: d6RbFail.counts, files: d6RbFail.files, missing: ['pdf'],
+    not_checked: ['x'], checks: [{ id: 'input.files' }], pairs: [{ drawing: 'a', pdf: 'b', basis: 'same-stem' }],
+    report: { ok: true, kind: 'manifest' }, process: { '交付/a.dwg': { value: 'cutting' } }, extra: 'drop-me',
+  })
+  check('D6.2 readback payload keeps the full structured result but strips the transient report receipt and stray keys',
+    `${Object.keys(d6Payload).join(',')}|${Object.hasOwn(d6Payload, 'report')}|${Object.hasOwn(d6Payload, 'extra')}|${JSON.stringify(d6Payload.missing)}`,
+    'ok,verdict,counts,files,missing,not_checked,checks,pairs,process|false|false|["pdf"]')
+  check('D6.2 buildDeliverResult: empty/null process is omitted, a real non-empty record is preserved',
+    `${Object.hasOwn(__test.buildDeliverResult({ process: null }), 'process')}|${Object.hasOwn(__test.buildDeliverResult({ process: {} }), 'process')}|${Object.hasOwn(__test.buildDeliverResult({ process: { '交付/a.dwg': { value: 'cutting' } } }), 'process')}`,
+    'false|false|true')
+
+  // ---- D6.2 recorded process exposure (only real per-drawing records)
+  const d6ProcFiles = [
+    { path: '交付/a.dwg', kind: 'dwg' },
+    { path: '交付/b.dwg', kind: 'dxf' },
+    { path: '交付/c.pdf', kind: 'pdf' },
+    { path: '交付/d.dwg', kind: 'dwg' },
+    { path: '交付/e.dwg', kind: 'dwg' },
+  ]
+  const d6ProcMap = new Map([
+    ['交付/a.dwg', { status: 'ok', drawing: {
+      process: { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', ignored: 'no' },
+      parts: [
+        { type: 'gear', handles: ['H1', 'H1', 'H2'], process: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', at: '2026-12-15T00:00:00Z', extra: 'no' },
+        { type: 'bolt', process: 'machining' },
+      ],
+    } }],
+    ['交付/b.dwg', { status: 'ok', drawing: { parts: [{ type: 'GEAR', handles: ['G9'], process: 'machining' }] } }],
+    ['交付/c.pdf', { status: 'ok', drawing: { process: { value: 'additive' } } }],
+    ['交付/d.dwg', { status: 'corrupt', error: 'bad json' }],
+    ['交付/e.dwg', { status: 'none' }],
+  ])
+  const d6ProcFactsFor = handles => ({
+    ok: true, complete: true,
+    drawing: {
+      complete: true,
+      layouts: [{ name: 'Model', isModel: true, entities: handles.map(handle => ({ type: 'CIRCLE', handle })) }],
+      blocks: [],
+    },
+  })
+  const d6ProcFacts = {
+    '交付/a.dwg': d6ProcFactsFor(['H1', 'H2']),
+    '交付/b.dwg': d6ProcFactsFor(['G9']),
+    '交付/c.pdf': d6ProcFactsFor([]),
+    '交付/d.dwg': d6ProcFactsFor(['X']),
+    '交付/e.dwg': d6ProcFactsFor(['X']),
+  }
+  const d6ProcOut = __test.deliverRecordedProcesses(d6ProcFiles, d6ProcMap, d6ProcFacts)
+  check('D6.2 process: only drawings with a real ok record + complete facts + active gear part appear (PDF/corrupt/absent contexts omitted)',
+    Object.keys(d6ProcOut ?? {}).join(','), '交付/a.dwg,交付/b.dwg')
+  check('D6.2 process: per-drawing snapshot is copied verbatim (only documented fields) and gear part records are preserved',
+    `${d6ProcOut['交付/a.dwg'].value}|${d6ProcOut['交付/a.dwg'].source}|${d6ProcOut['交付/a.dwg'].mode}|${d6ProcOut['交付/a.dwg'].rootStyle}|${Object.hasOwn(d6ProcOut['交付/a.dwg'], 'ignored')}|${d6ProcOut['交付/a.dwg'].parts.length}|${d6ProcOut['交付/a.dwg'].parts[0].handles.join('/')}|${d6ProcOut['交付/a.dwg'].parts[0].process}|${Object.hasOwn(d6ProcOut['交付/a.dwg'].parts[0], 'extra')}`,
+    'cutting|user|profile|fillet|false|1|H1/H2|cutting|false')
+  check('D6.2 process: a part-only record omits fabricated snapshot fields and keeps the real part values',
+    `${Object.hasOwn(d6ProcOut['交付/b.dwg'], 'value')}|${d6ProcOut['交付/b.dwg'].parts.length}|${d6ProcOut['交付/b.dwg'].parts[0].process}`,
+    'false|1|machining')
+  const d6ProcOne = d6ProcFiles.slice(0, 1)
+  const d6ProcCtx = drawing => new Map([['交付/a.dwg', { status: 'ok', drawing }]])
+  check('D6.2 process: stale handles / invalid handles / non-object part / snapshot-only are not presented as current active records',
+    [
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcCtx({ parts: [{ type: 'gear', handles: ['STALE'], process: 'cutting' }] }), d6ProcFacts),
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcCtx({ parts: [{ type: 'gear', handles: [], process: 'cutting' }] }), d6ProcFacts),
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcCtx({ parts: [null] }), d6ProcFacts),
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcCtx({ process: { value: 'cutting' } }), d6ProcFacts),
+    ].map(value => value === undefined ? 'omitted' : 'leaked').join(','),
+    'omitted,omitted,omitted,omitted')
+  check('D6.2 process: no record / missing or incomplete drawing facts yield undefined (caller omits the key, no task-default fallback)',
+    [
+      __test.deliverRecordedProcesses(d6ProcFiles, new Map([['交付/a.dwg', { status: 'none' }]]), d6ProcFacts),
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcMap),
+      __test.deliverRecordedProcesses(d6ProcOne, d6ProcMap, { '交付/a.dwg': { ok: true, complete: false, drawing: { layouts: [], blocks: [] } } }),
+    ].every(value => value === undefined), true)
+
+  // ---- D6.3 manifest integration: default-full creates/upgrades/writes schema 2 atomically
+  const d6Ws = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-manifest-'))
+  try {
+    const d6Task = __test.ensureTask(d6Ws, 'D6清单')
+    const d6MmPt = mm => mm * 72 / 25.4
+    const d6Page = text => createTextPdfPage([{ text, size: 20, x: 100, y: 400 }], {
+      widthPt: d6MmPt(420), heightPt: d6MmPt(297),
+    })
+    const d6PdfBytes = d6Page('D6 MANIFEST A3 TEXT')
+    writeFileSync(path.join(d6Task.deliverableDir, '图纸.pdf'), d6PdfBytes)
+    writeFileSync(path.join(d6Task.deliverableDir, '备注.txt'), 'unsupported but fingerprinted\n')
+    const d6TaskPaths = { taskDir: d6Task.taskDir, deliverableDir: d6Task.deliverableDir, task: d6Task.task, root: d6Task.root }
+    const d6ManifestPath = path.join(d6Task.deliverableDir, 'delivery.json')
+    const d6Sha = value => createHash('sha256').update(value).digest('hex')
+    const d6ReadManifest = () => JSON.parse(readFileSync(d6ManifestPath, 'utf8'))
+
+    const d6Run1 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6Raw1 = readFileSync(d6ManifestPath, 'utf8')
+    const d6M1 = JSON.parse(d6Raw1)
+    check('D6.3 run: default-full writes 交付/delivery.json and reports a manifest receipt (no out)',
+      `${d6Run1.verdict}|${d6Run1.report?.kind}|${d6Run1.report?.ok}|${d6Run1.report?.path}|${d6Run1.report?.schema}|${d6Run1.report?.verdict}|${d6Run1.report?.readbackVerdict}`,
+      'pass|manifest|true|交付/delivery.json|2|pass|pass')
+    check('D6.3 run: receipt bytes/sha256/generated match the manifest exactly on disk',
+      `${d6Run1.report?.bytes === Buffer.byteLength(d6Raw1, 'utf8')}|${d6Run1.report?.sha256 === d6Sha(Buffer.from(d6Raw1, 'utf8'))}|${d6Run1.report?.generated === d6M1.generated}`,
+      'true|true|true')
+    check('D6.3 run: manifest is schema 2 with v0.47 fields then readback; no absolute path leaks',
+      `${Object.keys(d6M1).join(',')}|${d6M1.schema}|${d6Raw1.includes(d6Ws)}`,
+      'schema,generated,verdict,files,checks,not_checked,readback|2|false')
+    check('D6.3 run: manifest files are fresh fingerprints of every deliverable except the root manifest itself',
+      `${d6M1.files.length}|${d6M1.files.some(file => file.path === '交付/图纸.pdf' && file.sha256 === d6Sha(d6PdfBytes))}|${d6M1.files.some(file => file.path === '交付/备注.txt')}|${d6M1.files.some(file => file.path === '交付/delivery.json')}`,
+      '2|true|true|false')
+    check('D6.3 run: manifest-level files.fingerprint is fresh and ok; no fabricated process',
+      `${d6M1.checks[0]?.id}|${d6M1.checks[0]?.status}|${d6M1.not_checked.length}|${Object.hasOwn(d6M1, 'process')}`,
+      'files.fingerprint|ok|0|false')
+    check('D6.3 run: readback is the complete pre-receipt result, with no self-referential report inside the file',
+      `${JSON.stringify(d6M1.readback) === JSON.stringify(__test.deliverReadbackPayload(d6Run1))}|${Object.hasOwn(d6M1.readback, 'report')}|${d6M1.readback.verdict}|${d6M1.verdict}`,
+      'true|false|pass|pass')
+    check('D6.3 run: the report receipt does not change counts or verdict',
+      JSON.stringify(d6Run1.counts) + '|' + d6Run1.verdict, '{"files":1,"checked":3,"failures":0,"warnings":0,"unknown":0}|pass')
+
+    // An existing schema 1 manifest (v0.47) is readable and upgraded; other
+    // manifest-level checks survive while fingerprint rows are refreshed.
+    const d6Legacy = {
+      schema: 1,
+      generated: '2026-12-01T00:00:00.000Z',
+      verdict: 'pass',
+      files: [{ path: '交付/旧文件.txt', bytes: 1, sha256: 'old', kind: 'txt' }],
+      checks: [
+        { id: 'package.outputs', status: 'ok', detail: '旧包 ok' },
+        { id: 'export.pdf', status: 'warn', detail: '旧建议' },
+        { id: 'files.fingerprint', status: 'ok', detail: '旧指纹行应被替换' },
+      ],
+      not_checked: [
+        { id: 'content.verdict', reason: '旧边界' },
+        { id: 'package.zip', reason: '旧包备注' },
+        { id: 'files.scan', reason: '旧扫描记录' },
+      ],
+    }
+    writeFileSync(d6ManifestPath, JSON.stringify(d6Legacy, null, 2))
+    const d6Run2 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6M2 = d6ReadManifest()
+    check('D6.3 schema 1 upgrade: readable, rewritten as schema 2 with a successful receipt',
+      `${d6Run2.report?.ok}|${d6Run2.report?.schema}|${d6M2.schema}|${d6M2.verdict}`,
+      'true|2|2|pass')
+    check('D6.3 schema 1 upgrade: manifest-level checks are preserved, stale fingerprint replaced by the fresh one',
+      `${d6M2.checks.map(row => row.id).join(',')}|${d6M2.checks[0].detail !== d6Legacy.checks[2].detail}|${d6M2.checks[1].detail}|${d6M2.checks[2].detail}`,
+      'files.fingerprint,package.outputs,export.pdf|true|旧包 ok|旧建议')
+    check('D6.3 schema 1 upgrade: old content/scan notes are dropped, unrelated package note survives, files refreshed',
+      `${d6M2.not_checked.map(item => item.id).join(',')}|${d6M2.files.some(file => file.path === '交付/旧文件.txt')}|${d6M2.files.length}`,
+      'package.zip|false|2')
+    check('D6.3 schema 1 upgrade: fresh readback equals the current result (deterministic), old missing readback is not an error',
+      `${JSON.stringify(d6M2.readback) === JSON.stringify(__test.deliverReadbackPayload(d6Run2))}|${JSON.stringify(d6M2.readback) === JSON.stringify(__test.deliverReadbackPayload(d6Run1))}`,
+      'true|true')
+
+    writeFileSync(d6ManifestPath, JSON.stringify({
+      schema: 1, generated: '2026-12-01T00:00:00.000Z', verdict: 'blocked', files: [],
+      checks: [{ id: 'package.outputs', status: 'fail', detail: '旧包失败待重打' }],
+      not_checked: [],
+    }, null, 2))
+    const d6Run3 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6M3 = d6ReadManifest()
+    check('D6.3 combined verdict: preserved manifest-level blocked makes the manifest blocked even when readback passes',
+      `${d6Run3.verdict}|${d6Run3.report?.verdict}|${d6Run3.report?.readbackVerdict}|${d6M3.verdict}|${d6M3.readback.verdict}|${d6M3.checks.map(row => row.id + ':' + row.status).join(',')}`,
+      'pass|blocked|pass|blocked|pass|files.fingerprint:ok,package.outputs:fail')
+    writeFileSync(d6ManifestPath, JSON.stringify({
+      schema: 1, generated: '2026-12-01T00:00:00.000Z', verdict: 'unknown', files: [],
+      checks: [{ id: 'legacy.review', status: 'unknown', detail: '旧未查项' }],
+      not_checked: [],
+    }, null, 2))
+    const d6Run4 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6M4 = d6ReadManifest()
+    check('D6.3 combined verdict: manifest-level unknown outranks a passing readback and stays unknown in the receipt',
+      `${d6Run4.verdict}|${d6Run4.report?.verdict}|${d6Run4.report?.ok}|${d6M4.verdict}|${d6M4.readback.verdict}`,
+      'pass|unknown|true|unknown|pass')
+
+    writeFileSync(d6ManifestPath, JSON.stringify({
+      schema: 2, generated: '2026-12-01T00:00:00.000Z', verdict: 'blocked', files: [],
+      checks: [{ id: 'files.fingerprint', status: 'ok', detail: 'old' }], not_checked: [],
+      readback: { verdict: 'fail', marker: 'stale' },
+    }, null, 2))
+    const d6Run5 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6M5 = d6ReadManifest()
+    check('D6.3 schema 2 rerun: old readback is replaced wholesale, its stale fail/marker cannot poison the new verdict',
+      `${Object.hasOwn(d6M5.readback, 'marker')}|${d6M5.readback.verdict}|${d6M5.verdict}|${d6Run5.report?.verdict}|${JSON.stringify(d6M5.readback) === JSON.stringify(__test.deliverReadbackPayload(d6Run5))}`,
+      'false|pass|pass|pass|true')
+
+    writeFileSync(d6ManifestPath, '{ not valid json')
+    const d6Run6 = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    const d6M6 = d6ReadManifest()
+    check('D6.3 corrupt previous manifest: rebuilt as schema 2, manifest-level conclusion becomes unknown (not pass), readback keeps its own pass, explicit check+note',
+      `${d6Run6.report?.ok}|${d6Run6.report?.verdict}|${d6Run6.report?.readbackVerdict}|${d6Run6.verdict}|${d6M6.schema}|${d6M6.verdict}|${d6M6.readback.verdict}|${d6M6.checks.find(row => row.id === 'manifest.previous')?.status}|${d6M6.not_checked.some(item => item.id === 'manifest.previous' && /重建/.test(item.reason))}`,
+      'true|unknown|pass|pass|2|unknown|pass|unknown|true')
+    const d6Snapshot = readFileSync(d6ManifestPath, 'utf8')
+    const d6OutPath = path.join(d6Task.taskDir, '中间', '子目录', '单独报告.json')
+
+    // ---- D6.2 out report: atomic, independent from the manifest
+    const d6Out1 = await __test.runDeliver({
+      paths: ['交付/图纸.pdf'], out: '中间/子目录/单独报告.json', readback: false,
+    }, { workspaceDir: d6Ws })
+    const d6OutRaw = readFileSync(d6OutPath, 'utf8')
+    const d6OutJson = JSON.parse(d6OutRaw)
+    check('D6.2 out: explicit paths + out writes a standalone JSON report with a matching receipt',
+      `${d6Out1.verdict}|${d6Out1.report?.kind}|${d6Out1.report?.ok}|${d6Out1.report?.path}|${d6Out1.report?.bytes === Buffer.byteLength(d6OutRaw, 'utf8')}|${d6Out1.report?.sha256 === d6Sha(Buffer.from(d6OutRaw, 'utf8'))}`,
+      'pass|out|true|中间/子目录/单独报告.json|true|true')
+    check('D6.2 out: the file is the complete result without the transient report receipt; task manifest is byte-identical',
+      `${JSON.stringify(d6OutJson) === JSON.stringify(__test.deliverReadbackPayload(d6Out1))}|${Object.hasOwn(d6OutJson, 'report')}|${readFileSync(d6ManifestPath, 'utf8') === d6Snapshot}`,
+      'true|false|true')
+    writeFileSync(d6OutPath, 'OLD REPORT SENTINEL')
+    const d6Out2 = await __test.runDeliver({
+      paths: ['交付/图纸.pdf'], out: '中间/子目录/单独报告.json', readback: false,
+    }, { workspaceDir: d6Ws })
+    check('D6.2 out: overwrite success replaces the old file with the fresh report',
+      `${d6Out2.report?.ok}|${JSON.parse(readFileSync(d6OutPath, 'utf8')).verdict}|${readFileSync(d6OutPath, 'utf8') !== 'OLD REPORT SENTINEL'}`,
+      'true|pass|true')
+    const d6OutFull = await __test.runDeliver({ out: '中间/全量副本.json', readback: false }, { workspaceDir: d6Ws })
+    check('D6.2 out: default paths + out still does not update 交付/delivery.json',
+      `${d6OutFull.report?.kind}|${d6OutFull.report?.ok}|${existsSync(path.join(d6Task.taskDir, '中间', '全量副本.json'))}|${readFileSync(d6ManifestPath, 'utf8') === d6Snapshot}`,
+      'out|true|true|true')
+
+    const d6OutBeforeFail = readFileSync(d6OutPath, 'utf8')
+    __test.setDeliverWriteHooksForTest({ renameSync: () => { throw new Error('simulated D6 out rename failure') } })
+    let d6OutFail = null
+    try {
+      d6OutFail = await __test.runDeliver({
+        paths: ['交付/图纸.pdf'], out: '中间/子目录/单独报告.json', readback: false,
+      }, { workspaceDir: d6Ws })
+    } finally { __test.setDeliverWriteHooksForTest(null) }
+    check('D6.2 out failure: clear receipt names the out path/error, content verdict is unchanged, old report survives, no temp left',
+      `${d6OutFail?.report?.ok}|${d6OutFail?.report?.kind}|${d6OutFail?.report?.path}|${/simulated D6 out rename failure/.test(d6OutFail?.report?.error ?? '')}|${d6OutFail?.verdict}|${d6OutFail?.ok}|${readFileSync(d6OutPath, 'utf8') === d6OutBeforeFail}|${readdirSync(path.dirname(d6OutPath)).some(name => name.startsWith('.单独报告.json.') && name.endsWith('.tmp'))}`,
+      'false|out|中间/子目录/单独报告.json|true|pass|true|true|false')
+    const d6OutDir = path.join(d6Task.taskDir, '中间', '是个目录.json')
+    mkdirSync(d6OutDir, { recursive: true })
+    const d6OutDirRun = await __test.runDeliver({
+      paths: ['交付/图纸.pdf'], out: '中间/是个目录.json', readback: false,
+    }, { workspaceDir: d6Ws })
+    check('D6.2 out failure: a directory target is refused with a clear receipt and left intact',
+      `${d6OutDirRun.report?.ok}|${d6OutDirRun.report?.kind}|${/目录/.test(d6OutDirRun.report?.error ?? '')}|${statSync(d6OutDir).isDirectory()}|${d6OutDirRun.verdict}`,
+      'false|out|true|true|pass')
+    check('D6.2 out guard: direct traversal/outside paths are refused before writing',
+      (() => { try { __test.deliverResolveOutTarget(d6TaskPaths, '../escape.json'); return false } catch { return true } })(), true)
+    // A junction alias inside the task whose real target is 交付/delivery.json
+    // must not let `out` overwrite the task manifest (D-05).
+    const d6ManifestAlias = path.join(d6Task.taskDir, '中间', 'manifest-alias')
+    let d6ManifestAliasCreated = false
+    try {
+      symlinkSync(d6Task.deliverableDir, d6ManifestAlias, 'junction')
+      d6ManifestAliasCreated = true
+    } catch (error) {
+      console.log(`skip - D6.2 out alias guard (cannot create junction: ${error.message})`)
+    }
+    if (d6ManifestAliasCreated) {
+      const d6AliasBefore = readFileSync(d6ManifestPath, 'utf8')
+      const d6AliasRun = await __test.runDeliver({
+        paths: ['交付/图纸.pdf'], out: '中间/manifest-alias/delivery.json', readback: false,
+      }, { workspaceDir: d6Ws })
+      check('D6.2 out alias guard: junction alias resolving to 交付/delivery.json is refused as a manifest target; manifest untouched',
+        `${d6AliasRun.report?.ok}|${d6AliasRun.report?.kind}|${d6AliasRun.report?.path}|${/任务清单|delivery\.json/.test(d6AliasRun.report?.error ?? '')}|${readFileSync(d6ManifestPath, 'utf8') === d6AliasBefore}|${d6AliasRun.verdict}|${d6AliasRun.verdict === 'pass'}`,
+        'false|out|中间/manifest-alias/delivery.json|true|true|pass|true')
+      rmSync(d6ManifestAlias, { force: true })
+      check('D6.2 out alias cleanup: junction removed, real manifest stays', `${existsSync(d6ManifestAlias)}|${existsSync(d6ManifestPath)}`, 'false|true')
+    }
+
+    const d6ManifestBeforeFail = readFileSync(d6ManifestPath, 'utf8')
+    const d6PdfBeforeFail = readFileSync(path.join(d6Task.deliverableDir, '图纸.pdf'))
+    __test.setDeliverWriteHooksForTest({ renameSync: () => { throw new Error('simulated D6 manifest rename failure') } })
+    let d6ManifestFailRun = null
+    try {
+      d6ManifestFailRun = await __test.runDeliver({ readback: false }, { workspaceDir: d6Ws })
+    } finally { __test.setDeliverWriteHooksForTest(null) }
+    check('D6.3 manifest write failure: clear receipt, old manifest and deliverables byte-identical, no temp file, content verdict intact',
+      `${d6ManifestFailRun?.report?.ok}|${d6ManifestFailRun?.report?.kind}|${d6ManifestFailRun?.report?.path}|${/simulated D6 manifest rename failure/.test(d6ManifestFailRun?.report?.error ?? '')}|${readFileSync(d6ManifestPath, 'utf8') === d6ManifestBeforeFail}|${readFileSync(path.join(d6Task.deliverableDir, '图纸.pdf')).equals(d6PdfBeforeFail)}|${readdirSync(d6Task.deliverableDir).some(name => name.startsWith('.delivery.json.') && name.endsWith('.tmp'))}|${d6ManifestFailRun?.verdict}|${d6ManifestFailRun?.ok}`,
+      'false|manifest|交付/delivery.json|true|true|true|false|pass|true')
+
+    // D-05: package/export rewrites the manifest fresh and drops the old readback.
+    const d6Rewritten = await __test.writeDeliveryManifest({
+      taskPaths: d6TaskPaths,
+      checks: [__test.deliveryCheck('package.outputs', 'ok', '重写清单')],
+      now: new Date('2026-12-15T03:04:05.000Z'),
+    })
+    const d6RewrittenM = d6ReadManifest()
+    const d6Existing = __test.readExistingDeliveryManifest(d6TaskPaths)
+    check('D6.3 package/export rewrite: schema 2 again but readback is discarded, old content verdict invalidated, content.verdict boundary restored',
+      `${d6RewrittenM.schema}|${Object.hasOwn(d6RewrittenM, 'readback')}|${d6RewrittenM.verdict}|${d6RewrittenM.checks.map(row => row.id).join(',')}|${d6RewrittenM.not_checked.some(item => item.id === 'content.verdict')}|${d6Existing.status}|${d6Existing.hadReadback}`,
+      '2|false|pass|package.outputs,files.fingerprint|true|ok|false')
+    const d6ProbeManifestDir = path.join(d6Ws, '清单读取探针')
+    mkdirSync(d6ProbeManifestDir, { recursive: true })
+    writeFileSync(path.join(d6ProbeManifestDir, 'delivery.json'), JSON.stringify({
+      schema: 1, generated: '2026-12-01T00:00:00.000Z', verdict: 'pass', files: [], checks: [], not_checked: [],
+    }))
+    const d6ProbeLegacy = __test.readExistingDeliveryManifest({ deliverableDir: d6ProbeManifestDir })
+    writeFileSync(path.join(d6ProbeManifestDir, 'delivery.json'), JSON.stringify({ schema: 99, checks: [] }))
+    const d6ProbeUnknown = __test.readExistingDeliveryManifest({ deliverableDir: d6ProbeManifestDir })
+    writeFileSync(path.join(d6ProbeManifestDir, 'delivery.json'), JSON.stringify({
+      schema: 1, generated: '2026-12-01T00:00:00.000Z', verdict: 'pass', files: [], checks: 'oops', not_checked: [],
+    }))
+    const d6ProbeBadField = __test.readExistingDeliveryManifest({ deliverableDir: d6ProbeManifestDir })
+    writeFileSync(path.join(d6ProbeManifestDir, 'delivery.json'), JSON.stringify({
+      schema: 1, generated: '2026-12-01T00:00:00.000Z', verdict: 'blocked', files: [],
+      checks: [{ id: 'x', status: 'ok', detail: 'ok' }], not_checked: [],
+    }))
+    const d6ProbeInconsistent = __test.readExistingDeliveryManifest({ deliverableDir: d6ProbeManifestDir })
+    check('D6.3 readExistingDeliveryManifest: legacy schema 1 accepted without readback; unknown schema, damaged field types, inconsistent verdict are invalid; missing dir is missing',
+      `${d6ProbeLegacy.status}|${d6ProbeLegacy.schema}|${d6ProbeLegacy.hadReadback}|${d6ProbeUnknown.status}|${/不受支持/.test(d6ProbeUnknown.error ?? '')}|${d6ProbeBadField.status}|${/checks/.test(d6ProbeBadField.error ?? '')}|${d6ProbeInconsistent.status}|${/不一致/.test(d6ProbeInconsistent.error ?? '')}|${__test.readExistingDeliveryManifest({ deliverableDir: path.join(d6Ws, '不存在') }).status}`,
+      'ok|1|false|invalid|true|invalid|true|invalid|true|missing')
+  } finally {
+    try { rmSync(d6Ws, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d6NoWriteRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-nowrite-'))
+  try {
+    const d6NoWriteTask = __test.ensureTask(d6NoWriteRoot, 'D6定向不回写')
+    const d6MmPt2 = mm => mm * 72 / 25.4
+    writeFileSync(path.join(d6NoWriteTask.deliverableDir, '图纸.pdf'), createTextPdfPage([
+      { text: 'D6 TARGETED NO WRITE', size: 20, x: 100, y: 400 },
+    ], { widthPt: d6MmPt2(420), heightPt: d6MmPt2(297) }))
+    const d6NoWriteManifest = path.join(d6NoWriteTask.deliverableDir, 'delivery.json')
+    const d6OnlyOut = await __test.runDeliver({ out: '中间/仅报告.json', readback: false }, { workspaceDir: d6NoWriteRoot })
+    check('D6.2 out without paths: writes the report but leaves no/new task manifest',
+      `${d6OnlyOut.report?.kind}|${d6OnlyOut.report?.ok}|${existsSync(path.join(d6NoWriteTask.taskDir, '中间', '仅报告.json'))}|${existsSync(d6NoWriteManifest)}`,
+      'out|true|true|false')
+    const d6Targeted = await __test.runDeliver({ paths: ['交付/图纸.pdf'], readback: false }, { workspaceDir: d6NoWriteRoot })
+    check('D6.3 targeted read (explicit paths, no out): returns checks but writes neither report nor manifest',
+      `${d6Targeted.verdict}|${Object.hasOwn(d6Targeted, 'report')}|${existsSync(d6NoWriteManifest)}`,
+      'pass|false|false')
+  } finally {
+    try { rmSync(d6NoWriteRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // ---- D6.3 boundary: 交付 as a junction outside the task must not be fingerprinted or written
+  const d6JunctionRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-junction-'))
+  const d6OutsideDir = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-outside-'))
+  let d6JunctionTask = null
+  let d6JunctionCreated = false
+  try {
+    d6JunctionTask = __test.ensureTask(d6JunctionRoot, 'D6越界清单')
+    rmSync(d6JunctionTask.deliverableDir, { recursive: true, force: true })
+    writeFileSync(path.join(d6OutsideDir, 'outside-secret.txt'), 'secret outside task\n')
+    writeFileSync(path.join(d6OutsideDir, 'outside.pdf'), 'outside pdf placeholder')
+    writeFileSync(path.join(d6OutsideDir, 'delivery.json'), 'OLD OUTSIDE MANIFEST SENTINEL')
+    try {
+      symlinkSync(d6OutsideDir, d6JunctionTask.deliverableDir, 'junction')
+      d6JunctionCreated = true
+    } catch (error) {
+      console.log(`skip - D6.3 junction boundary (cannot create junction: ${error.message})`)
+    }
+    if (d6JunctionCreated) {
+      const d6JunctionRun = await __test.runDeliver({ readback: false }, { workspaceDir: d6JunctionRoot })
+      check('D6.3 boundary: 交付 junction outside task is refused by the manifest writer (no external read/write, old outside manifest intact)',
+        `${d6JunctionRun.verdict}|${d6JunctionRun.checks[0]?.ok}|${d6JunctionRun.files.length}|${d6JunctionRun.report?.ok}|${d6JunctionRun.report?.kind}|${d6JunctionRun.report?.path}|${/真实路径越出当前任务目录/.test(d6JunctionRun.report?.error ?? '')}|${readFileSync(path.join(d6OutsideDir, 'delivery.json'), 'utf8') === 'OLD OUTSIDE MANIFEST SENTINEL'}|${readdirSync(d6OutsideDir).sort().join(',')}`,
+        'unknown|null|0|false|manifest|交付/delivery.json|true|true|delivery.json,outside-secret.txt,outside.pdf')
+      let d6JunctionPlainError = ''
+      try {
+        await __test.writeDeliveryManifest({
+          taskPaths: { taskDir: d6JunctionTask.taskDir, deliverableDir: d6JunctionTask.deliverableDir, task: d6JunctionTask.task, root: d6JunctionTask.root },
+          checks: [__test.deliveryCheck('package.outputs', 'ok', 'x')],
+        })
+      } catch (error) { d6JunctionPlainError = String(error?.message ?? error) }
+      check('D6.3 boundary: the shared package/export manifest writer (collectDeliveryManifestFiles guard) also refuses an outside 交付 junction',
+        `${/真实路径越出当前任务目录/.test(d6JunctionPlainError)}|${readFileSync(path.join(d6OutsideDir, 'delivery.json'), 'utf8') === 'OLD OUTSIDE MANIFEST SENTINEL'}|${readdirSync(d6OutsideDir).sort().join(',')}`,
+        'true|true|delivery.json,outside-secret.txt,outside.pdf')
+    }
+  } finally {
+    if (d6JunctionTask && d6JunctionCreated) {
+      try { rmSync(d6JunctionTask.deliverableDir, { force: true }) } catch { /* best effort */ }
+    }
+    try { rmSync(d6JunctionRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+    try { rmSync(d6OutsideDir, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // ---- D6.2 runDeliver: process comes only from real per-drawing records, never the task default
+  const d6ProcRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-process-'))
+  try {
+    const d6ProcTask = __test.ensureTask(d6ProcRoot, 'D6工艺输出')
+    writeFileSync(path.join(d6ProcTask.deliverableDir, 'a.dwg'), 'D6 process fixture A')
+    writeFileSync(path.join(d6ProcTask.deliverableDir, 'b.dwg'), 'D6 process fixture B')
+    const d6StateRoot = path.join(d6ProcRoot, 'CAD输出')
+    const d6ProcEntity = (type, handle) => ({
+      type, handle, layer: '0', color: null, linetype: '', lineweight: null,
+      x1: 0, y1: 0, z1: 0, text: '', height: 3.5, rotation: 0,
+      closed: null, vertexCount: null, area: null, points: [],
+      blockName: '', effectiveName: '', dimKind: null, measurement: null, dimStyleName: 'ISO-25',
+      flags: null, textStyleName: 'Standard', attributes: [],
+    })
+    const d6ProcDrawingFacts = (handles, format) => ({
+      schema: 'deliver-readback-1', format,
+      variables: { INSUNITS: 4 }, variablesMissing: [],
+      layouts: [{ name: 'Model', isModel: true, kind: 'model', entities: handles.map(handle => d6ProcEntity('CIRCLE', handle)) }],
+      blocks: [], layers: [], textStyles: [], dimStyles: [],
+      summary: { entCount: handles.length, skipped: 0, truncated: false, attrCount: 0 },
+      counts: {
+        modelEntities: handles.length, paperEntities: 0, blockDefinitions: 0, blockEntities: 0,
+        attributes: 0, dimensions: 0, modelDimensions: 0, paperDimensions: 0, blockDimensions: 0, texts: 0,
+      },
+      complete: true, sectionErrors: [], rowMismatches: [], coverageNotes: [], layoutMetaError: '',
+      cleanup: {
+        openedByUs: true, closed: true, activeRestored: true, previousActive: 'a.dwg', activeAfter: 'a.dwg',
+        closeError: '', restoreError: '',
+      },
+      timings: {},
+    })
+    const d6WithProcHook = async callback => {
+      __test.setDeliverReadbackForTest(async context => d6ProcDrawingFacts(
+        context.file.path === '交付/a.dwg' ? ['H1', 'H2'] : ['G9'], context.file.kind))
+      try { return await callback() } finally { __test.setDeliverReadbackForTest(null) }
+    }
+    const d6SetRecords = (drawings, taskProcess) => {
+      const state = __test.readWorkspaceState(d6StateRoot)
+      state.tasks[d6ProcTask.task] = {
+        ...state.tasks[d6ProcTask.task],
+        ...(taskProcess !== undefined ? { process: taskProcess } : {}),
+        drawings,
+      }
+      __test.writeWorkspaceState(d6StateRoot, state)
+    }
+    d6SetRecords({
+      a: {
+        process: { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet' },
+        parts: [
+          { type: 'gear', handles: ['H1', 'H2'], process: 'cutting', mode: 'profile', rootStyle: 'fillet', at: '2026-12-15T00:00:00Z' },
+          { type: 'bolt', handles: ['B1'], process: 'machining' },
+        ],
+      },
+      b: { parts: [{ type: 'gear', handles: ['G9'], process: 'machining', source: 'task', mode: 'simplified', rootStyle: 'none' }] },
+    }, { value: 'assembly', source: 'default', mode: 'simplified', rootStyle: 'none' })
+    const d6ProcRun = await d6WithProcHook(() =>
+      __test.runDeliver({ paths: ['交付/a.dwg', '交付/b.dwg'] }, { workspaceDir: d6ProcRoot }))
+    check('D6.2 runDeliver: active per-drawing process records (with verified facts) are exposed and the task-level default never leaks in',
+      `${Object.keys(d6ProcRun.process ?? {}).join(',')}|${d6ProcRun.process?.['交付/a.dwg']?.value}|${d6ProcRun.process?.['交付/a.dwg']?.source}|${Object.hasOwn(d6ProcRun.process?.['交付/b.dwg'] ?? {}, 'value')}|${d6ProcRun.process?.['交付/b.dwg']?.parts?.[0]?.process}|${JSON.stringify(d6ProcRun.process ?? {}).includes('assembly')}|${d6ProcRun.process?.['交付/a.dwg']?.parts?.length}`,
+      '交付/a.dwg,交付/b.dwg|cutting|user|false|machining|false|1')
+    const d6ProcNoFactsRun = await __test.runDeliver({ paths: ['交付/a.dwg', '交付/b.dwg'], readback: false }, { workspaceDir: d6ProcRoot })
+    check('D6.2 runDeliver: readback=false omits process entirely (no verified complete facts) and keeps every row unknown',
+      `${Object.hasOwn(d6ProcNoFactsRun, 'process')}|${d6ProcNoFactsRun.verdict}|${d6ProcNoFactsRun.files.every(file => file.checks.every(row => /readback=false/.test(row.detail)))}`,
+      'false|unknown|true')
+    const d6ProcManifestRun = await d6WithProcHook(() =>
+      __test.runDeliver({}, { workspaceDir: d6ProcRoot }))
+    const d6ProcManifest = JSON.parse(readFileSync(path.join(d6ProcTask.deliverableDir, 'delivery.json'), 'utf8'))
+    check('D6.2 delivery.json: verified active process records are stored under readback.process and top-level process (same data)',
+      `${d6ProcManifestRun.report?.ok}|${JSON.stringify(d6ProcManifest.readback?.process) === JSON.stringify(d6ProcRun.process)}|${JSON.stringify(d6ProcManifest.process) === JSON.stringify(d6ProcRun.process)}|${d6ProcManifest.verdict}|${d6ProcManifest.readback?.verdict}`,
+      'true|true|true|unknown|unknown')
+    d6SetRecords({}, { value: 'assembly', source: 'default', mode: 'simplified', rootStyle: 'none' })
+    const d6NoProcRun = await d6WithProcHook(() =>
+      __test.runDeliver({ paths: ['交付/a.dwg', '交付/b.dwg'] }, { workspaceDir: d6ProcRoot }))
+    check('D6.2 runDeliver: missing records omit process entirely even with complete facts and a task-level default (no fabrication)',
+      `${Object.hasOwn(d6NoProcRun, 'process')}|${d6NoProcRun.verdict}`,
+      'false|unknown')
+    d6SetRecords({ a: { parts: [{ type: 'gear', handles: ['STALE'], process: 'cutting' }] } }, { value: 'assembly', source: 'default' })
+    const d6StaleProcRun = await d6WithProcHook(() =>
+      __test.runDeliver({ paths: ['交付/a.dwg'] }, { workspaceDir: d6ProcRoot }))
+    check('D6.2 runDeliver: stale append-only handles are not exposed as current process records',
+      `${Object.hasOwn(d6StaleProcRun, 'process')}|${d6StaleProcRun.verdict}`,
+      'false|unknown')
+  } finally {
+    try { rmSync(d6ProcRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // ---- D6.4 CLI: same verdict path, machine stdout, diagnostics stderr, strict 0/1/2
+  const d6CliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'cad-deliver.mjs')
+  const d6CliWorkspace = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-cli-'))
+  const d6Capture = () => {
+    const chunks = []
+    return { write(text) { chunks.push(String(text)); return true }, text() { return chunks.join('') } }
+  }
+  try {
+    const d6CliParsed = parseCadDeliverCliArgs(['--workspace', d6CliWorkspace, '--paths', '交付/a.pdf', '--paths=交付/b.pdf',
+      '--require', 'drawing,pdf', '--profile', 'delivery', '--out', '中间/r.json', '--no-readback'], { cwd: d6CliWorkspace })
+    check('D6.4 CLI parse: repeated paths, comma/repeated require, profile/out/readback flags become tool args',
+      `${d6CliParsed.workspace === path.resolve(d6CliWorkspace)}|${JSON.stringify(d6CliParsed.args)}`,
+      `true|${JSON.stringify({ paths: ['交付/a.pdf', '交付/b.pdf'], require: ['drawing', 'pdf'], profile: 'delivery', out: '中间/r.json', readback: false })}`)
+    check('D6.4 CLI parse: defaults are empty tool args + cwd workspace; --readback/--readback=false work',
+      `${JSON.stringify(parseCadDeliverCliArgs([], { cwd: d6CliWorkspace }).args)}|${parseCadDeliverCliArgs(['--readback'], { cwd: d6CliWorkspace }).args.readback}|${parseCadDeliverCliArgs(['--readback=false'], { cwd: d6CliWorkspace }).args.readback}|${parseCadDeliverCliArgs(['--readback', 'false'], { cwd: d6CliWorkspace }).args.readback}`,
+      '{}|true|false|false')
+    const d6JsonArgs = parseCadDeliverCliArgs(['--workspace', d6CliWorkspace, '--args', '{"require":["pdf"],"readback":false}'], { cwd: d6CliWorkspace })
+    const d6PositionalArgs = parseCadDeliverCliArgs(['--workspace', d6CliWorkspace, '{"require":["pdf"],"readback":false}'], { cwd: d6CliWorkspace })
+    check('D6.4 CLI parse: --args JSON and a single positional JSON produce the same tool args',
+      JSON.stringify(d6JsonArgs.args) === JSON.stringify(d6PositionalArgs.args) && d6JsonArgs.args.require[0] === 'pdf',
+      true)
+    const d6CliRejected = [
+      ['unknown option', ['--bogus']],
+      ['mixed --args and --paths', ['--args', '{}', '--paths', '交付/a.pdf']],
+      ['mixed positional JSON and --out', ['{}', '--out', '中间/r.json']],
+      ['invalid JSON', ['{bad']],
+      ['array JSON', ['[]']],
+      ['unknown JSON key', ['{"save":true}']],
+      ['missing value', ['--workspace']],
+      ['bad readback value', ['--readback=maybe']],
+      ['duplicate profile', ['--profile', 'delivery', '--profile', 'delivery']],
+      ['duplicate readback', ['--readback', '--no-readback']],
+      ['help with extra', ['--help', '--paths', 'x']],
+      ['extra positional', ['a', 'b']],
+    ]
+    const d6CliRejectedCodes = d6CliRejected.map(([, argv]) => {
+      try { parseCadDeliverCliArgs(argv, { cwd: d6CliWorkspace }); return 'accepted' } catch (error) { return error.code ?? 'error' }
+    })
+    check('D6.4 CLI parse: malformed syntax/unknown keys/mixed forms are INVALID_ARGUMENT',
+      d6CliRejectedCodes.join(','), d6CliRejected.map(() => 'INVALID_ARGUMENT').join(','))
+    check('D6.4 CLI parse: --help is the only help form', parseCadDeliverCliArgs(['--help'], { cwd: d6CliWorkspace }).help, true)
+
+    const d6CliCalls = []
+    const d6CliVerdicts = ['pass', 'fail', 'unknown']
+    const d6CliInjectedCodes = []
+    for (const verdict of d6CliVerdicts) {
+      const out = d6Capture()
+      const err = d6Capture()
+      const code = await cadDeliverCliMain(['--workspace', d6CliWorkspace, '--require', 'pdf'], {
+        cwd: d6CliWorkspace, stdout: out, stderr: err,
+        runDeliver: async (args, exec) => {
+          d6CliCalls.push({ args, exec })
+          return { ok: verdict === 'pass', verdict, counts: { files: 0, checked: 0, failures: 0, warnings: 0, unknown: 0 }, files: [], missing: [], not_checked: [], checks: [], pairs: [] }
+        },
+      })
+      d6CliInjectedCodes.push(code)
+      const printed = JSON.parse(out.text())
+      check(`D6.4 CLI main (${verdict}): exit ${verdict === 'pass' ? 0 : verdict === 'fail' ? 1 : 2}, stdout is the complete JSON result, stderr clean`,
+        `${code}|${printed.verdict}|${printed.ok}|${err.text() === '' ? 'EMPTY' : 'DIRTY'}|${d6CliCalls.at(-1)?.args?.require?.join(',')}|${d6CliCalls.at(-1)?.exec?.workspaceDir === path.resolve(d6CliWorkspace)}`,
+        `${verdict === 'pass' ? 0 : verdict === 'fail' ? 1 : 2}|${verdict}|${verdict === 'pass'}|EMPTY|pdf|true`)
+    }
+    check('D6.4 CLI main: the same runner entry is called for all three verdicts (no separate verdict logic in the CLI)',
+      `${d6CliInjectedCodes.join(',')}|${d6CliCalls.length}`, '0,1,2|3')
+    const d6ErrOut = d6Capture()
+    const d6ErrDiag = d6Capture()
+    const d6BadProfileCode = await cadDeliverCliMain(['--workspace', d6CliWorkspace, '--profile', 'review'], {
+      cwd: d6CliWorkspace, stdout: d6ErrOut, stderr: d6ErrDiag,
+    })
+    const d6BadProfileJson = JSON.parse(d6ErrOut.text())
+    check('D6.4 CLI main: invalid tool args (profile=review) exit 2, stdout JSON error code INVALID_ARGUMENT, diagnostic on stderr',
+      `${d6BadProfileCode}|${d6BadProfileJson.ok}|${d6BadProfileJson.error?.code}|${/profile/.test(d6BadProfileJson.error?.message ?? '')}|${/\[cad-deliver\]/.test(d6ErrDiag.text())}|${d6ErrDiag.text().includes('review')}`,
+      '2|false|INVALID_ARGUMENT|true|true|true')
+    const d6MissingOut = d6Capture()
+    const d6MissingDiag = d6Capture()
+    const d6MissingCode = await cadDeliverCliMain(['--workspace', path.join(d6CliWorkspace, '不存在')], {
+      cwd: d6CliWorkspace, stdout: d6MissingOut, stderr: d6MissingDiag,
+      runDeliver: async () => { throw new Error('must not be called for a missing workspace') },
+    })
+    check('D6.4 CLI main: a missing --workspace exits 2 with a machine-readable error and never calls the runner',
+      `${d6MissingCode}|${JSON.parse(d6MissingOut.text()).error?.code}|${/workspace/.test(d6MissingDiag.text())}`,
+      '2|INVALID_ARGUMENT|true')
+
+    // Real child-process exit codes (no CAD: readback=false) against real PDF bytes.
+    const d6CliTask = __test.ensureTask(d6CliWorkspace, 'D6命令行')
+    const d6MmPt3 = mm => mm * 72 / 25.4
+    const d6CliPage = (parts) => createTextPdfPage(parts, { widthPt: d6MmPt3(420), heightPt: d6MmPt3(297) })
+    writeFileSync(path.join(d6CliTask.deliverableDir, '好.pdf'), d6CliPage([{ text: 'D6 CLI PASS A3', size: 20, x: 100, y: 400 }]))
+    writeFileSync(path.join(d6CliTask.deliverableDir, '坏.pdf'), d6CliPage([]))
+    writeFileSync(path.join(d6CliTask.deliverableDir, '坏档.pdf'), '%PDF-1.4 not really a pdf')
+    const d6Spawn = argv => spawnSync(process.execPath, [d6CliPath, ...argv], {
+      cwd: path.dirname(path.dirname(d6CliPath)), encoding: 'utf8', timeout: 90000, windowsHide: true,
+    })
+    const d6SpawnPass = d6Spawn(['--workspace', d6CliWorkspace, '--paths', '交付/好.pdf', '--no-readback'])
+    const d6SpawnBad = d6Spawn(['--workspace', d6CliWorkspace, '--paths', '交付/坏.pdf', '--no-readback'])
+    const d6SpawnUnknown = d6Spawn(['--workspace', d6CliWorkspace, '--paths', '交付/坏档.pdf', '--no-readback'])
+    const d6SpawnPassJson = JSON.parse(d6SpawnPass.stdout || '{}')
+    const d6SpawnBadJson = JSON.parse(d6SpawnBad.stdout || '{}')
+    const d6SpawnUnknownJson = JSON.parse(d6SpawnUnknown.stdout || '{}')
+    check('D6.4 CLI child: pass → exit 0, stdout JSON verdict pass, no top-level report (explicit paths), stderr clean',
+      `${d6SpawnPass.status}|${d6SpawnPassJson.verdict}|${d6SpawnPassJson.ok}|${Object.hasOwn(d6SpawnPassJson, 'report')}|${d6SpawnPass.stderr}`,
+      '0|pass|true|false|')
+    check('D6.4 CLI child: fail → exit 1, stdout JSON verdict fail (not merged with unknown)',
+      `${d6SpawnBad.status}|${d6SpawnBadJson.verdict}|${d6SpawnBadJson.ok}|${d6SpawnBadJson.files?.[0]?.checks?.find(row => row.id === 'pdf.text')?.ok}`,
+      '1|fail|false|false')
+    check('D6.4 CLI child: unknown → exit 2, stdout JSON verdict unknown with null checks',
+      `${d6SpawnUnknown.status}|${d6SpawnUnknownJson.verdict}|${d6SpawnUnknownJson.ok}|${d6SpawnUnknownJson.files?.[0]?.checks?.every(row => row.ok === null)}|${d6SpawnUnknownJson.counts?.unknown > 0}`,
+      '2|unknown|false|true|true')
+    const d6SpawnBadArgs = d6Spawn(['--workspace', d6CliWorkspace, '--profile', 'review'])
+    check('D6.4 CLI child: invalid tool arg exits 2 with JSON error on stdout and diagnostic on stderr',
+      `${d6SpawnBadArgs.status}|${JSON.parse(d6SpawnBadArgs.stdout || '{}').error?.code}|${/\[cad-deliver\]/.test(d6SpawnBadArgs.stderr)}`,
+      '2|INVALID_ARGUMENT|true')
+    const d6CliOutPath = path.join(d6CliTask.taskDir, '中间', 'cli报告.json')
+    const d6SpawnOut = d6Spawn(['--workspace', d6CliWorkspace, '--paths', '交付/好.pdf', '--out', '中间/cli报告.json', '--no-readback'])
+    check('D6.4 CLI child: --out passes through to runDeliver and writes the report without a manifest',
+      `${d6SpawnOut.status}|${JSON.parse(d6SpawnOut.stdout || '{}').report?.kind}|${existsSync(d6CliOutPath)}|${existsSync(path.join(d6CliTask.deliverableDir, 'delivery.json'))}`,
+      '0|out|true|false')
+    const d6CliBadOutDir = path.join(d6CliTask.taskDir, '中间', 'cli-out-is-dir.json')
+    mkdirSync(d6CliBadOutDir, { recursive: true })
+    const d6CliOutFailBuff = d6Capture()
+    const d6CliOutFailDiag = d6Capture()
+    const d6CliOutFailCode = await cadDeliverCliMain([
+      '--workspace', d6CliWorkspace, '--paths', '交付/好.pdf', '--out', '中间/cli-out-is-dir.json', '--no-readback',
+    ], { cwd: d6CliWorkspace, stdout: d6CliOutFailBuff, stderr: d6CliOutFailDiag })
+    const d6CliOutFailJson = JSON.parse(d6CliOutFailBuff.text())
+    check('D6.4 CLI out failure: strict verdict exit 0 (content pass), stdout report.ok:false, stderr explains the write failure, directory intact',
+      `${d6CliOutFailCode}|${d6CliOutFailJson.verdict}|${d6CliOutFailJson.ok}|${d6CliOutFailJson.report?.ok}|${d6CliOutFailJson.report?.kind}|${/报告写入失败/.test(d6CliOutFailDiag.text())}|${statSync(d6CliBadOutDir).isDirectory()}`,
+      '0|pass|true|false|out|true|true')
+    const d6CliFailWs = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-cli-writefail-'))
+    try {
+      const d6CliFailTask = __test.ensureTask(d6CliFailWs, 'D6CLI写失败')
+      writeFileSync(path.join(d6CliFailTask.deliverableDir, '好.pdf'), d6CliPage([{ text: 'D6 CLI MANIFEST WRITE FAIL', size: 20, x: 100, y: 400 }]))
+      mkdirSync(path.join(d6CliFailTask.deliverableDir, 'delivery.json'))
+      const d6CliManFailBuff = d6Capture()
+      const d6CliManFailDiag = d6Capture()
+      const d6CliManFailCode = await cadDeliverCliMain(['--workspace', d6CliFailWs, '--no-readback'], {
+        cwd: d6CliFailWs, stdout: d6CliManFailBuff, stderr: d6CliManFailDiag,
+      })
+      const d6CliManFailJson = JSON.parse(d6CliManFailBuff.text())
+      check('D6.4 CLI manifest failure: strict exit 0 for content pass, report.ok:false kind manifest, stderr says write failed',
+        `${d6CliManFailCode}|${d6CliManFailJson.verdict}|${d6CliManFailJson.ok}|${d6CliManFailJson.report?.ok}|${d6CliManFailJson.report?.kind}|${/报告写入失败/.test(d6CliManFailDiag.text())}`,
+        '0|pass|true|false|manifest|true')
+    } finally {
+      try { rmSync(d6CliFailWs, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+
+    // v0.48.0 D6 review Medium: invoking through a Windows junction alias used to
+    // make direct-run detection compare two different path strings and exit 0
+    // with no output. Entry detection now compares real paths.
+    const d6CliRepoRoot = path.resolve(path.dirname(d6CliPath), '..')
+    const d6CliAliasRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-cli-alias-'))
+    try {
+      const d6CliAlias = path.join(d6CliAliasRoot, 'repo-alias')
+      let d6CliAliasCreated = false
+      try {
+        symlinkSync(d6CliRepoRoot, d6CliAlias, 'junction')
+        d6CliAliasCreated = true
+      } catch (error) {
+        console.log(`skip - D6.4 CLI junction alias (cannot create junction: ${error.message})`)
+      }
+      if (d6CliAliasCreated) {
+        const d6AliasHelp = spawnSync(process.execPath, [path.join(d6CliAlias, 'scripts', 'cad-deliver.mjs'), '--help'], {
+          cwd: d6CliAliasRoot, encoding: 'utf8', timeout: 90000, windowsHide: true,
+        })
+        check('D6.4 CLI alias: absolute junction path invocation still detects direct run and prints usage (not a silent exit 0)',
+          `${d6AliasHelp.status}|${d6AliasHelp.stdout.includes('用法')}|${d6AliasHelp.stderr === ''}`,
+          '0|true|true')
+        const d6AliasCwdHelp = spawnSync(process.execPath, ['scripts\\cad-deliver.mjs', '--help'], {
+          cwd: d6CliAlias, encoding: 'utf8', timeout: 90000, windowsHide: true,
+        })
+        check('D6.4 CLI alias: relative invocation from a junction cwd still prints usage and does not silently succeed empty',
+          `${d6AliasCwdHelp.status}|${d6AliasCwdHelp.stdout.includes('用法')}|${d6AliasCwdHelp.stderr === ''}`,
+          '0|true|true')
+        const d6AliasPass = spawnSync(process.execPath, [path.join(d6CliAlias, 'scripts', 'cad-deliver.mjs'),
+          '--workspace', d6CliWorkspace, '--paths', '交付/好.pdf', '--no-readback'], {
+          cwd: d6CliWorkspace, encoding: 'utf8', timeout: 90000, windowsHide: true,
+        })
+        let d6AliasPassJson = {}
+        try { d6AliasPassJson = JSON.parse(d6AliasPass.stdout || '{}') } catch { /* checked below */ }
+        check('D6.4 CLI alias: a real verdict through the junction alias exits 0 with parseable JSON verdict pass',
+          `${d6AliasPass.status}|${d6AliasPassJson.verdict}|${d6AliasPassJson.ok}`,
+          '0|pass|true')
+        rmSync(d6CliAlias, { force: true })
+      }
+    } finally {
+      try { rmSync(d6CliAliasRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+
+    const d6CliDefaultWs = mkdtempSync(path.join(os.tmpdir(), 'dsh-d6-cli-default-'))
+    try {
+      const d6CliDefaultTask = __test.ensureTask(d6CliDefaultWs, 'D6CLI默认全量')
+      writeFileSync(path.join(d6CliDefaultTask.deliverableDir, '好.pdf'), d6CliPage([{ text: 'D6 CLI DEFAULT FULL', size: 20, x: 100, y: 400 }]))
+      const d6SpawnDefault = d6Spawn(['--workspace', d6CliDefaultWs, '--no-readback'])
+      const d6SpawnDefaultJson = JSON.parse(d6SpawnDefault.stdout || '{}')
+      const d6CliDefaultManifest = path.join(d6CliDefaultTask.deliverableDir, 'delivery.json')
+      check('D6.4 CLI child: default-full exits by the same verdict, writes schema 2 delivery.json with matching readback',
+        `${d6SpawnDefault.status}|${d6SpawnDefaultJson.verdict}|${d6SpawnDefaultJson.report?.kind}|${existsSync(d6CliDefaultManifest)}|${existsSync(d6CliDefaultManifest) ? JSON.parse(readFileSync(d6CliDefaultManifest, 'utf8')).schema : 'missing'}|${existsSync(d6CliDefaultManifest) ? JSON.stringify(JSON.parse(readFileSync(d6CliDefaultManifest, 'utf8')).readback) === JSON.stringify(__test.deliverReadbackPayload(d6SpawnDefaultJson)) : false}`,
+        '0|pass|manifest|true|2|true')
+    } finally {
+      try { rmSync(d6CliDefaultWs, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  } finally {
+    try { rmSync(d6CliWorkspace, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+}
+
+// ------------------------------------------------ v0.48.0 D7.1 offline acceptance gaps
+{
+  // M1 from the D7 coverage audit: the old D1 tests proved the verdict/counts
+  // for input.files but did not pin the exact id/severity/detail, and never
+  // reached the unreadable/200-cap branches end to end. Each case below asserts
+  // the exact global input.files row, not only the aggregate verdict.
+  const d7InputRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d7-input-files-'))
+  try {
+    const d7EmptyTask = __test.ensureTask(d7InputRoot, 'D7空交付')
+    const d7Empty = await __test.runDeliver({}, { workspaceDir: d7InputRoot })
+    const d7EmptyRow = d7Empty.checks[0]
+    check('D7.1 input.files: empty delivery is fail on the exact input.files/error row',
+      `${d7Empty.checks.length}|${d7EmptyRow.id}|${d7EmptyRow.ok}|${d7EmptyRow.severity}|${d7Empty.verdict}|${d7Empty.ok}`,
+      '1|input.files|false|error|fail|false')
+    check('D7.1 input.files: empty delivery detail names the supported inputs and is not a generic failure',
+      /没有找到可回读的输入文件/.test(d7EmptyRow.detail) && /\.dwg/.test(d7EmptyRow.detail) && /\.dxf/.test(d7EmptyRow.detail) && /\.pdf/.test(d7EmptyRow.detail) && /\.xlsx/.test(d7EmptyRow.detail),
+      true)
+    check('D7.1 input.files: empty delivery counts are files=0 checked=1 failures=1',
+      JSON.stringify(d7Empty.counts), '{"files":0,"checked":1,"failures":1,"warnings":0,"unknown":0}')
+    check('D7.1 input.files: empty delivery still writes the default manifest and reports it',
+      d7Empty.report?.ok === true && existsSync(path.join(d7EmptyTask.deliverableDir, 'delivery.json')), true)
+
+    writeFileSync(path.join(d7EmptyTask.deliverableDir, 'only.png'), 'png')
+    const d7Unsupported = await __test.runDeliver({}, { workspaceDir: d7InputRoot })
+    const d7UnsupportedRow = d7Unsupported.checks[0]
+    check('D7.1 input.files: unsupported-only delivery is fail on the exact input.files/error row with supported-input detail',
+      `${d7Unsupported.checks.length}|${d7UnsupportedRow.id}|${d7UnsupportedRow.ok}|${d7UnsupportedRow.severity}|${d7Unsupported.verdict}|${/没有找到可回读的输入文件/.test(d7UnsupportedRow.detail)}`,
+      '1|input.files|false|error|fail|true')
+    check('D7.1 input.files: unsupported-only delivery keeps the unsupported item in not_checked',
+      d7Unsupported.not_checked.some(item => /only\.png/.test(item) && /不支持的类型/.test(item)), true)
+  } finally {
+    try { rmSync(d7InputRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d7MissingRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d7-input-missing-'))
+  try {
+    __test.ensureTask(d7MissingRoot, 'D7显式缺失')
+    const d7Missing = await __test.runDeliver({ paths: ['交付/missing.pdf'] }, { workspaceDir: d7MissingRoot })
+    const d7MissingRow = d7Missing.checks[0]
+    check('D7.1 input.files: explicit missing path is unknown on the exact input.files/error row, not fail/pass',
+      `${d7Missing.checks[0].id}|${d7MissingRow.ok}|${d7MissingRow.severity}|${d7Missing.verdict}|${d7Missing.ok}`,
+      'input.files|null|error|unknown|false')
+    check('D7.1 input.files: explicit missing path detail names incomplete scan and the missing path',
+      /输入没有完整扫描/.test(d7MissingRow.detail) && /输入路径「交付\/missing\.pdf」不存在/.test(d7MissingRow.detail), true)
+    check('D7.1 input.files: explicit missing path unknown count and not_checked agree',
+      `${JSON.stringify(d7Missing.counts)}|${d7Missing.not_checked.some(item => /交付\/missing\.pdf/.test(item) && /不存在/.test(item))}`,
+      '{"files":0,"checked":0,"failures":0,"warnings":0,"unknown":1}|true')
+  } finally {
+    try { rmSync(d7MissingRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d7UnreadableRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d7-input-unreadable-'))
+  try {
+    const d7UnreadableTask = __test.ensureTask(d7UnreadableRoot, 'D7不可读交付')
+    // A regular file at the 交付 directory path makes readdir fail; this drives
+    // the real unreadablePaths branch without relying on ACLs/admin rights.
+    rmSync(d7UnreadableTask.deliverableDir, { recursive: true, force: true })
+    writeFileSync(d7UnreadableTask.deliverableDir, 'this is a file, not a delivery directory')
+    const d7Unreadable = await __test.runDeliver({}, { workspaceDir: d7UnreadableRoot })
+    const d7UnreadableRow = d7Unreadable.checks[0]
+    check('D7.1 input.files: unreadable 交付 location is unknown on the exact input.files/error row',
+      `${d7Unreadable.checks.length}|${d7UnreadableRow.id}|${d7UnreadableRow.ok}|${d7UnreadableRow.severity}|${d7Unreadable.verdict}`,
+      '1|input.files|null|error|unknown')
+    check('D7.1 input.files: unreadable delivery detail names incomplete scan and directory enumeration failure',
+      /输入没有完整扫描/.test(d7UnreadableRow.detail) && /无法读取或目录枚举不完整/.test(d7UnreadableRow.detail), true)
+    check('D7.1 input.files: unreadable delivery counts unknown=1 and manifest write receipt honestly fails',
+      `${d7Unreadable.counts.files}|${d7Unreadable.counts.checked}|${d7Unreadable.counts.failures}|${d7Unreadable.counts.unknown}|${d7Unreadable.report?.ok}|${d7Unreadable.report?.kind}`,
+      '0|0|0|1|false|manifest')
+  } finally {
+    try { rmSync(d7UnreadableRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  const d7CapRoot = mkdtempSync(path.join(os.tmpdir(), 'dsh-d7-input-cap-'))
+  try {
+    const d7CapTask = __test.ensureTask(d7CapRoot, 'D7条目上限')
+    for (let index = 0; index < 201; index += 1) {
+      writeFileSync(path.join(d7CapTask.deliverableDir, `note${String(index).padStart(3, '0')}.txt`), 'x')
+    }
+    const d7Cap = await __test.runDeliver({}, { workspaceDir: d7CapRoot })
+    const d7CapRow = d7Cap.checks[0]
+    check('D7.1 input.files: >200 directory entries flow end to end to unknown on the exact input.files/error row',
+      `${d7Cap.checks.length}|${d7CapRow.id}|${d7CapRow.ok}|${d7CapRow.severity}|${d7Cap.verdict}|${JSON.stringify(d7Cap.counts)}`,
+      '1|input.files|null|error|unknown|{"files":0,"checked":0,"failures":0,"warnings":0,"unknown":1}')
+    check('D7.1 input.files: >200 entries detail and not_checked both state the scan cap (never a silent empty pass)',
+      /输入没有完整扫描/.test(d7CapRow.detail) && /最多 200 个条目、深度 4 层/.test(d7CapRow.detail)
+      && d7Cap.not_checked.some(item => /最多 200 个条目、深度 4 层/.test(item)), true)
+  } finally {
+    try { rmSync(d7CapRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  // L2 from the audit: row-level dim_values previously had only the +0.2%
+  // upper boundary. Exercise the -0.2% lower boundary through the whole D3 row,
+  // and prove a second paper layout cannot hide a tampered DIMENSION.
+  const d7DimDrawing = (paperDims) => ({
+    complete: true,
+    variables: { INSUNITS: 4, DIMSTYLE: 'ISO-25' },
+    variablesMissing: [],
+    layouts: [
+      { name: 'Model', isModel: true, entities: [] },
+      ...paperDims.map(layout => ({
+        name: layout.name,
+        isModel: false,
+        entities: layout.dimensions.map(dim => ({
+          type: 'DIMENSION',
+          handle: dim.handle,
+          layer: '0',
+          color: null,
+          linetype: '',
+          lineweight: null,
+          dimKind: 0,
+          measurement: dim.measurement,
+          text: dim.text,
+          flags: 32,
+          dimStyleName: 'ISO-25',
+          textStyleName: 'Standard',
+          blockName: '',
+          effectiveName: '',
+          attributes: [],
+        })),
+      })),
+    ],
+    blocks: [],
+    layers: [],
+    textStyles: [],
+    dimStyles: [{ name: 'ISO-25', vars: { 144: 1, 45: 0 } }],
+  })
+  const d7DimRow = drawing => __test.evaluateDeliverDrawing(drawing, '交付/D7下界.dwg').find(row => row.id === 'drawing.dim_values')
+  const d7LowerPass = d7DimRow(d7DimDrawing([{ name: '布局1', dimensions: [{ handle: 'P1', measurement: 50, text: '49.9' }] }]))
+  check('D7.1 dim_values row: exact -0.2% lower boundary 49.9 vs 50 passes through the full D3 rule',
+    `${d7LowerPass.ok}|${d7LowerPass.severity}|${/均 ≤ 0\.2%/.test(d7LowerPass.detail)}`, 'true|error|true')
+  const d7LowerFail = d7DimRow(d7DimDrawing([{ name: '布局1', dimensions: [{ handle: 'P1', measurement: 50, text: '49.899' }] }]))
+  check('D7.1 dim_values row: just outside the lower boundary 49.899 vs 50 fails as a known error with 0.202%',
+    `${d7LowerFail.ok}|${d7LowerFail.severity}|${/0\.202% > 0\.2%/.test(d7LowerFail.detail)}|${/纸空间「布局1」 handle P1/.test(d7LowerFail.detail)}`,
+    'false|error|true|true')
+  const d7SecondPaper = d7DimRow(d7DimDrawing([
+    { name: '布局1', dimensions: [{ handle: 'P1', measurement: 50, text: '50.1' }] },
+    { name: '布局2', dimensions: [{ handle: 'P2', measurement: 80, text: '81' }] },
+  ]))
+  check('D7.1 dim_values row: a valid first paper layout does not mask a tampered second paper layout (布局2 handle P2)',
+    `${d7SecondPaper.ok}|${/发现 1 处/.test(d7SecondPaper.detail)}|${/纸空间「布局2」 handle P2/.test(d7SecondPaper.detail)}|${/1\.25% > 0\.2%/.test(d7SecondPaper.detail)}`,
+    'false|true|true|true')
 }
 
 if (failures > 0) {

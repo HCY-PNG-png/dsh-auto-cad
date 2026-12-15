@@ -506,7 +506,7 @@ cad_diff {before:"旧版/装配图.dwg", after:"新版/装配图.dwg"}
   8. **版本快照** — `中间/备份/` 里有几份快照；
   9. **明细表** — `交付/` 里有没有导出过 CSV/XLSX。
 - **结论（v0.47.0 起四态）**：顶部一条横幅给出「可以交付 / 可以交付（有建议）/ 没查完，不能作为交付依据 / 还不能交付」，并显示时间；`unknown` 的优先级最高——清单里只要有一项没查完，即使同时存在阻断项也显示「没查完」。每行显示彩色圆点 + 「通过 / 建议 / 未查 / 阻断」标签（文字与颜色都来自宿主返回的 `status`，面板只在宿主缺字段时兜底）；失败的检查会显示「无法检查：<原因>」，不会让整次体检失败。旧 host（payload 无 `unknown` 字段）按 0 处理、回三态显示，不报错。
-- **阈值与 `unknown`（建议级，规则版本 1，v0.47.0 C1）**：**只有 `交付/` 为空算 `fail`（阻断）**；缺字体、GB 样式不符、没识别到图名、图幅不是 A 系列、图纸未保存、没有快照、没有明细表仍是 `warn`（建议），不影响交付。**检查跑不了就是 `unknown`**：工具调用失败/超时、180 秒总预算用尽被跳过、本机打印样式目录读不到/没有返回可用清单（含读取不完整）且有样式名、交付目录有不可读条目、任一外部参照未解析。判定优先级 **`unknown` > `fail` > `warn` > `ready`**。要收紧阈值必须同时改 `PANEL_PREFLIGHT_RULES_VERSION` 和 `docs/limits.md`。**一版回退**：设 `DSH_AUTO_CAD_PREFLIGHT_UNKNOWN=legacy` 把 `unknown` 折回 `warn`（清单结论回到三态；只作用于清单行与清单 verdict，`AUTOCAD_UNAVAILABLE` / `NO_ACTIVE_DOC` 等运行级拒绝没有 summary，仍显式返回 `verdict:"unknown"`），v0.48.0 删除。
+- **阈值与 `unknown`（建议级，规则版本 1，v0.47.0 C1）**：**只有 `交付/` 为空算 `fail`（阻断）**；缺字体、GB 样式不符、没识别到图名、图幅不是 A 系列、图纸未保存、没有快照、没有明细表仍是 `warn`（建议），不影响交付。**检查跑不了就是 `unknown`**：工具调用失败/超时、180 秒总预算用尽被跳过、本机打印样式目录读不到/没有返回可用清单（含读取不完整）且有样式名、交付目录有不可读条目、任一外部参照未解析。判定优先级 **`unknown` > `fail` > `warn` > `ready`**。要收紧阈值必须同时改 `PANEL_PREFLIGHT_RULES_VERSION` 和 `docs/limits.md`。自 v0.48.0 起体检始终保持四态，原先的一版回退已被移除（迁移见 [CHANGELOG.md](../CHANGELOG.md)）。
 
 | 体检项 | 会记 `unknown`（没查成）的情况 | 仍是 `ok` / `warn` / `fail` 的情况 |
 |---|---|---|
@@ -809,19 +809,21 @@ cad_finalize {profile:"review"}                         # 其它值 → [INVALID
   - **与面板「交付体检」的分工**：面板 9 项是建议级（有 `warn` 也能交付），`cad_finalize` 是硬闸门（`fail` / `unknown` 一律拒绝）；交付以闸门为准。
   - **C4 负能力场景**：坏图/英制单位/改名假 PDF 这类输入按 `error.details.checks[].id` 对号入座——`drawing.units`、`deliverables.pdf` 给 `fail`，环境类问题给 `unknown`；`details.reasons` 是可以直接读给用户的原因摘要。
 
-### 交付清单 `delivery.json` 与文件指纹（`cad_package` / `cad_file export_pdf`，v0.47.0 C3）
+### 交付清单 `delivery.json` 与文件指纹（`cad_package` / `cad_file export_pdf` / `cad_deliver`，schema 2）
 ```text
 cad_package {paths:[...], name:"减速器-交付"}             # 交付/<包名>.zip 内也带 delivery.json
 cad_file {action:"export_pdf", path:"装配图.pdf"}           # 成功后写 交付/delivery.json
 cad_file {action:"export_pdf", path:"装配图.pdf", kind:"test"} # 落 中间/，不碰 delivery.json
+cad_deliver {}                                              # 默认全量回读，写 schema 2 清单（含 readback）
 ```
-- **何时写、写在哪**：`cad_package` 成功落盘后、生成 ZIP 之前，或 `cad_file {action:"export_pdf"}` 成功且输出位于当前任务 `交付/` 内时，覆盖写 `<当前任务>/交付/delivery.json`（同一文件重复运行只覆盖，不追加）。导出到 `中间/` 或任务目录之外的绝对路径不写清单。`cad_finalize` 只读取证，不写清单。
-- **schema 1**：
-  `{schema:1, generated:"ISO 时间", verdict:"pass|blocked|unknown", files:[{path,bytes,sha256,kind}], checks:[{id,status,detail}], not_checked:[{id,reason}]}`。
+- **何时写、写在哪**：`cad_package` 成功落盘后、生成 ZIP 之前，或 `cad_file {action:"export_pdf"}` 成功且输出位于当前任务 `交付/` 内时，覆盖写 `<当前任务>/交付/delivery.json`（同一文件重复运行只覆盖，不追加）。导出到 `中间/` 或任务目录之外的绝对路径不写清单。`cad_finalize` 只读取证，不写清单。`cad_deliver` 只在**默认全量（省略 `paths`）且省略 `out`** 时写任务清单；显式 `paths` 且无 `out` 只返回结果，有 `out` 只写独立报告。
+- **schema 2（v0.48.0 D6 兼容扩展）**：
+  `{schema:2, generated:"ISO 时间", verdict:"pass|blocked|unknown", process?:{...}, files:[{path,bytes,sha256,kind}], checks:[{id,status,detail}], not_checked:[{id,reason}], readback?:{...}}`。
   - `files[]` 是**写入时的当前任务 `交付/` 树快照**（沿用面板/闸门的 **200 个文件、深度 4** 上限），`path` 一律相对任务目录（如 `交付/<包名>/xxx.pdf`），`sha256` 用流式读计算，`kind` 是小写扩展名（`pdf` / `dwg` / `dxf` / `txt` / `json` 等）。
   - `files[]` **排除清单自身**（根目录 `交付/delivery.json`）；`cad_package` 还会排除本次即将改写的目标 ZIP（`交付/<包名>.zip`，它要包含本清单，自指哈希不可能稳定）。包内嵌套的 `delivery.json` 是普通交付文件，仍会列入。旧 ZIP 或本次未改写的其它文件按当前指纹列入。
-  - `process` 字段为可选：v0.47.0 尚无真实工艺记录，**不伪造该字段**；v0.48+ 有任务/图纸工艺记录时再写入 `{value, source, mode, rootStyle}`。
-- **判决与检查项**：`verdict` 用与 `cad_finalize` 相同的优先级 **`unknown` > `blocked` > `pass`**（`warn` 不阻断）。
+  - `process` 字段为可选：只在完整回读下有真实、当前有效的逐图齿轮记录时才写（与 `cad_deliver` 的结果同一份），不读任务默认、不伪造占位。
+  - `readback` 字段为可选：`cad_deliver` 默认全量写入时，里面是本轮 `cad_deliver` 的完整核心结果 `{ok, verdict:"pass"|"fail"|"unknown", counts, files, missing, not_checked, checks, pairs, process?}`（不含 `report` 回执）。`cad_package` / `cad_file export_pdf` 重建清单时**不带 `readback`**（旧回读随文件变化失效），需要再跑一次 `cad_deliver`。旧 schema 1 可读并在默认全量回读时升级为 schema 2；旧 `readback` 整体替换。
+- **判决与检查项**：只有清单级检查时 `verdict` 用 **`unknown` > `blocked` > `pass`**（`warn` 不阻断）；带 `readback` 时取整体更严者：任一方 `unknown` → `unknown`；清单级 `blocked` 或 `readback.verdict:"fail"` → `blocked`；否则 `pass`。`readback.verdict` 保留 `pass` / `fail` / `unknown` 原词。
 
   | check id | ok / warn | fail（blocked） | unknown（unknown） |
   |---|---|---|---|
@@ -829,12 +831,139 @@ cad_file {action:"export_pdf", path:"装配图.pdf", kind:"test"} # 落 中间/�
   | `package.outputs`（仅打包） | 无失败，或只有 `pdf-warning`（`warn`） | 有硬失败（DWG/PDF/DXF/封面/水印等阶段失败或没有 DWG） | — |
   | `export.pdf`（仅单文件出图） | 文件存在、非空、文件头为 `%PDF-` | 没有落盘、空文件、不是 PDF | 文件存在但读不到 |
 
-  `not_checked` 总会写明 `content.verdict`（**只记录指纹，不判断图纸/PDF 内容是否合格；内容判决请调用 `cad_finalize`**）；打包还会写 `package.zip`（ZIP 在清单之后生成并包含清单，无法自指，未列入 `files`）；读取/扫描失败分别追加 `files.sha256` / `files.scan`。`pass` 只表示「清单写入时列出的文件都被记录了指纹，且清单级检查没发现问题」，**不等于图纸内容合格**。
+  `cad_package` / `cad_file export_pdf` 重建的纯指纹清单在 `not_checked` 写明 `content.verdict`（**只记录指纹，不判断图纸/PDF 内容是否合格**；该条固定文案仍提示「内容判决请调用 `cad_finalize`」，实际内容回读用 `cad_deliver`，硬闸门用 `cad_finalize`）；打包还会写 `package.zip`（ZIP 在清单之后生成并包含清单，无法自指，未列入 `files`）；读取/扫描失败分别追加 `files.sha256` / `files.scan`。纯指纹清单的 `pass` 只表示「清单写入时列出的文件都被记录了指纹，且清单级检查没发现问题」，**不等于图纸内容合格**。带 `readback` 的清单才包含 `cad_deliver` 的内容判决；旧清单损坏/结构无效或 verdict 不一致时，不沿用旧结论，写 `manifest.previous:unknown`（顶层取严为 `unknown`），直到成功重建。
 - **原子写与失败**：先写同目录临时文件再 `rename` 覆盖；写入/改名失败只清理临时文件，已有 `delivery.json` 和其它交付文件保持不变。清单写入失败**不把已成功的出图/打包判为失败**：工具结果带 `deliveryManifest:{ok:false,error}` 与 warning，ZIP 也不会夹带旧清单。
-- **工具结果**：成功时 `cad_package` / `cad_file export_pdf` 多一个 `deliveryManifest` 回执：`{ok:true, path:"交付/delivery.json", verdict, generated, files:<数量>, not_checked:<数量>, sha256, bytes}`（`sha256` 是清单文件本身的摘要）；回退开关生效时为 `{skipped:true, path:"交付/delivery.json", reason}`。
+- **工具结果**：成功时 `cad_package` / `cad_file export_pdf` 多一个 `deliveryManifest` 回执：`{ok:true, path:"交付/delivery.json", verdict, generated, files:<数量>, not_checked:<数量>, sha256, bytes}`（`sha256` 是清单文件本身的摘要）。
 - **面板与 ZIP**：`交付/delivery.json` 在交付文件树中显示为 `manifest`（只有下载）；宿主 `/panel` 额外给 `manifestCount`、`deliverableCount`、`deliverableBytes`，页面标题按**不含清单**的交付物数量显示。面板「交付体检」的交付产物项与 `cad_finalize` 的 `deliverables` 行都不把清单算作 DWG/PDF；`cad_finalize.evidence` 仍指 `交付/` 里的文件清单（清单存在时会包含它，但 `require` 与计数不会把 JSON 当图纸）。`cad_package` 的 `<包名>.zip` **包含 `交付/delivery.json` 的同一份字节**（位于 ZIP 顶层 `delivery.json`，不是另一份清单）。
-- **一版回退开关**：`DSH_AUTO_CAD_DELIVERY_JSON=0` 时 `cad_package` 与 `cad_file export_pdf` 都**不写** `交付/delivery.json`（返回 `deliveryManifest.skipped:true`），新 ZIP 也不包含清单；已存在的旧清单不会被删除/改写。**一版后（v0.48.0）删除**。默认开启；除 `0` 以外的值都按开启处理。
+- **到期回退已移除（v0.48.0，breaking）**：v0.47.0 的清单关闭回退已删除；`cad_package` 与 `cad_file export_pdf` 始终尝试写清单，旧环境变量不再生效。迁移与兼容说明见 [CHANGELOG.md](../CHANGELOG.md) 的 v0.48.0 段。
 - **校验指纹**：用 `certutil -hashfile <文件> SHA256` 或 `Get-FileHash` 复算 `files[].sha256`。AutoCAD 打开着的 DWG 可能被共享锁拦住外部工具，需先关闭图纸再复算（插件自己的流式读取对占用文件仍可读）。
+
+## 交付回读（`cad_deliver`，v0.48.0）
+
+`cad_deliver` 是第 **39** 个工具（`timeoutMs: 420000`，不在 `core` 子集）。它把当前任务交付目录里的 DWG/DXF 交给 **AutoCAD 自己重新读一遍**，PDF 复用 `analyzePdfContent`，XLSX 复用 `bom-tools.js` 的读取器，再结合标准表和每张图自己的齿轮记录给出逐文件判决。**它只读图、只写报告；不改 DWG/DXF、不保存图纸、不改 `cad_finalize` 的硬闸门口径。** 自动回读不能替代人工复核，边界见 [docs/limits.md](limits.md) 的 v0.48.0 段。
+
+### 参数（全部可选）
+
+```text
+cad_deliver {}                                                       # 默认全量：交付/ → 回读 → 写 schema 2 清单
+cad_deliver {require:["drawing","pdf"]}                              # 缺 DWG/DXF 或 PDF → missing + fail
+cad_deliver {paths:["交付/装配图.dwg","交付/装配图.pdf"], out:"中间/回读.json"}
+cad_deliver {readback:false, out:"中间/静态检查.json"}               # 只做 PDF/XLSX 静态检查；不启动 CAD 回读
+cad_deliver {profile:"delivery"}                                     # 本版唯一 profile；其它值 → [INVALID_ARGUMENT]
+```
+
+| 参数 | 类型 | 默认 | 口径 |
+|---|---|---|---|
+| `paths` | string[] | 省略 = 当前任务 `交付/` | 每项是相对当前任务的普通文件或目录（目录递归）。拒绝空数组、空项、绝对/盘符/UNC、`..`、非法路径字符、大小写不敏感重复；单次最多 200 项。默认递归扫描沿用 **最多 200 个条目、深度 4 层**；根 `交付/delivery.json` 自排除，不自动解 ZIP，不跟随符号链接出任务。显式路径缺失、越界、不可读或扫描截断进入 `input.files` 的 `unknown` 与 `not_checked`。 |
+| `require` | string[] | `[]` | 只收 `drawing` / `pdf` / `xlsx`；空数组、重复、未知值 → `[INVALID_ARGUMENT]`。`drawing` 由至少一个 `.dwg` 或 `.dxf` 输入满足。缺的类别写进 `missing[]` 并强制 `fail`（若同时有 `unknown`，按优先级仍为 `unknown`）。 |
+| `profile` | string | `delivery` | 本版只支持 `delivery`（大小写不敏感，去空白）；其它值 → `[INVALID_ARGUMENT]`，不静默回退。 |
+| `out` | string | 无 | 相对当前任务、必须以 `.json` 结尾的独立报告路径；不能是 `交付/delivery.json` 或其路径别名。成功时原子写独立报告、**不改任务清单**；失败回执见 `report`。 |
+| `readback` | boolean | `true` | `false` 只跳过 AutoCAD 读 DWG/DXF：`drawing.*`、`standard.*`、`gear.*` 与存在 PDF 候选时的 `pair.*` 全为 `ok:null`（`unknown`）；PDF 两项与 XLSX `bom.rows` 照常检查。 |
+
+所有参数先校验，再触碰文件或 worker；非法形状/取值直接抛 `[INVALID_ARGUMENT]`，不会产生半份报告。
+
+### 返回结构
+
+有效调用**始终返回同一份结构化对象**，不因内容 `fail`/`unknown` 抛错；**只有 `verdict:"pass"` 时 `ok:true`**，`fail` / `unknown` 都是 `ok:false`。
+
+```json
+{
+  "ok": true,
+  "verdict": "pass | fail | unknown",
+  "counts": { "files": 2, "checked": 23, "failures": 0, "warnings": 0, "unknown": 0 },
+  "files": [
+    { "path": "交付/装配图.dwg", "kind": "dwg", "bytes": 19199, "sha256": "…",
+      "checks": [{ "id": "drawing.dimensions", "ok": true, "severity": "error", "detail": "…" }] }
+  ],
+  "missing": [],
+  "not_checked": [],
+  "checks": [{ "id": "input.files", "ok": true, "severity": "error", "detail": "…" }],
+  "pairs": [{ "drawing": "交付/装配图.dwg", "pdf": "交付/装配图.pdf", "basis": "same-stem" }],
+  "process": { "交付/装配图.dwg": { "value": "machining", "source": "user", "mode": "simplified", "rootStyle": "solid",
+    "parts": [{ "index": 0, "handles": ["125"], "process": "machining", "source": "user" }] } },
+  "report": { "kind": "manifest", "ok": true, "path": "交付/delivery.json", "schema": 2,
+              "verdict": "pass", "readbackVerdict": "pass", "generated": "ISO 时间",
+              "bytes": 12345, "sha256": "…" }
+}
+```
+
+- `files[]` 只列实际读取并计算指纹的支持输入，稳定按相对路径字典序；每项固定 `{path,kind,bytes,sha256,checks}`，`kind` 为 `dwg` / `dxf` / `pdf` / `xlsx`。不支持的扩展名不进入 `files[]`，只在 `not_checked` 说明。
+- `checks[]` 是**全局检查**，当前为一条 `input.files`；逐文件检查在 `files[].checks[]`。每条都是 `{id, ok, severity, detail}`：`ok:true` 通过、`ok:false` 已知不合格、`ok:null` 未查成；`severity` 固定为 `error` 或 `warn`。`detail` 最多 400 字符，带相对路径与 `[检查 id]`，并给出实测/期望或不能判的原因。
+- `counts`：`files = files.length`；`checked =` 全部检查中 `ok` 为显式布尔的条数；`failures =` `severity:"error"` 且 `ok:false` 的条数；`warnings =` `severity:"warn"` 且 `ok:false` 的条数；`unknown =` `ok:null` 的条数。**`checked + unknown` 恒等于全局 + 逐文件的全部检查条数**；`ok:true` 不计入任何失败计数，`ok:false + warn` 只计 `warnings`。
+- **判决优先级 `unknown > fail > pass`**：任一 `ok:null` → `unknown`；否则有 error 级 `ok:false` 或非空 `missing` → `fail`；否则 `pass`。warn 不阻断。`ok === (verdict === "pass")` 恒成立。
+- `not_checked` 是去重后的可读字符串原因列表（读图失败、PDF/XLSX 不完整、不支持扩展名、配对歧义、齿轮记录坏、`readback=false` 等）；任何 `ok:null` 都在 `detail` 留因，并不因 `not_checked` 含字面量而自动改判。
+- `pairs[]` 只记录唯一配对 `{drawing, pdf, basis}`，`basis` 为 `same-stem` 或 `title`。同目录多候选/多图纸来源竞争/无标题证据而有歧义时**不放进 `pairs[]`**，对应图纸仍生成两行 `pair.*` 且为 `ok:null`，并写入 `not_checked`。
+- `process?`：仅当至少一张图有**完整回读事实**、真实逐图记录且至少一个齿轮 part 的句柄在当前图纸存在时出现；值来自当前任务 `drawings.<图>.process` 快照与活动 `parts[]`（白名单 `value/source/mode/rootStyle`、`index/handles/process/source/mode/rootStyle/at`），绝不读取任务级默认；只有带可输出白名单字段的 active gear part 才进入 `parts[]`（不会输出空 `parts:[]`）。无记录/坏记录/仅历史句柄/回读不完整时整个键省略。
+- `report?`：只有本次发生写盘（清单或 `out`）才出现。清单成功：`{kind:"manifest", ok:true, path:"交付/delivery.json", schema:2, verdict:<清单顶层>, readbackVerdict:<cad_deliver verdict>, generated, bytes, sha256}`；`out` 成功：`{kind:"out", ok:true, path:<out>, bytes, sha256}`；失败：`{kind:"manifest"|"out", ok:false, path, error}`。`bytes/sha256` 按落盘文件实际字节复算，`report` 本身不写进清单或 `out`。**`report.ok` 是写盘回执，不是内容判决**：写盘失败不改变 `ok/verdict/counts`，调用方要同时检查 `report.ok`。
+
+### 逐文件检查与 24 项注册表
+
+- DWG / DXF：固定 8 项 `drawing.*` + 4 项 `standard.*` + 6 项 `gear.*` = 18 项；同目录存在 PDF 候选时追加 2 项 `pair.*`（唯一配对则真判，歧义/未决则 `ok:null`），没有候选时不生成 `pair.*`。
+- PDF：固定 2 项 `pdf.sheet`、`pdf.text`。XLSX：固定 1 项 `bom.rows`。全局：`input.files`。全套注册表共 **24** 个唯一 id（**15 error / 9 warn**）。
+
+| 检查 id | 级别 | 通过 / 已知不合格 / 未查成的口径 |
+|---|---|---|
+| `drawing.dimensions` | error | Model + **全部纸布局**的主实体中至少 1 个 DIMENSION。只存在块定义内标注或全部已读空间无标注 → `false`；布局事实缺失/不完整 → `null`。 |
+| `drawing.units` | error | `$INSUNITS` 为整数且 `≠ 0`；`=0` → `false`；缺失/非整数 → `null`。 |
+| `drawing.sheets` | error | 至少一个布局（Model 或纸布局）有主实体；全空 → `false`；无布局事实 → `null`。块内实体不算布局内容。 |
+| `drawing.scale` | error | 从 TEXT/MTEXT 与 INSERT 有效 ATTRIB 取比例。专用 `比例/SCALE` 属性必须是合法的正数 `N:M`，坏值/空值直接 `false`，不能被别处有效文字掩盖；文本支持自然连接词及尾随免责声明、独立 `N:M` 回退；无有效比例证据 → `false`，回读不足 → `null`。 |
+| `drawing.titleblock` | warn | 优先 Model/纸布局 INSERT 的**标题名称类**有效属性；无合格属性时才做带结构证据的文字回退。普通文字/技术说明、仅 `DWGNO/MATERIAL/SCALE` 或 BOM/明细表块里的标题不算 → `false`。 |
+| `drawing.fonts` | warn | 每个文字样式的**主字体与大字体**都解析成功，且至少一个中文能力样式（受支持的中文 TTF 或中文字体 SHX；拉丁 `gbenor.shx` 单独不算，未知大字库不证明）。缺任一字体或中文能力 → `false`；样式表为空/事实不足 → `null`。 |
+| `drawing.lineweights` | warn | Model/纸布局及其已插入块内**有效可打印图元**解析出的正线宽去重后 ≥2 种。ByLayer/ByBlock 按层/容器解析，块内 0 层继承 INSERT 层；默认、显式 0、未使用图层、`plot=0` 层的线宽不计数。0/1 种 → `false`；层表/块上下文不足 → `null`。 |
+| `drawing.dim_values` | error | 扫描 Model + 全部纸布局 + 全部非布局块定义（含匿名块）的直接 DIMENSION：显示值与 `Measurement`（按有效样式应用 DIMLFAC、DIMRND）相对误差 **≤0.2%（含等号）** 通过；超过 → `false` 并报位置、句柄、显示值/实测值/偏差。自动显示（原始空替代串、纯 `<>` 占位）仅在 `dimKind/flags` 可确定、Measurement 可得（线性还须样式可解析）时按自动值通过；自动显示的 `dimKind/flags` 缺失、空白/仅格式码抑制、非单个数值的复合文字、显式数值的角度/坐标、缺 Measurement/样式等不能判 → `null`。无标注时本项为 `true`（缺标注由 `drawing.dimensions` 报）。 |
+| `pdf.sheet` | warn | 每页 `/MediaBox` 的短/长边都落在 **ISO 216 A0–A10 或 B0–B10** 的 ±2 mm（含等号）内；超差/非正尺寸 → `false`；缺/非有限 MediaBox → `null`。逐页检查；只看 MediaBox，不看 CropBox/内容框。 |
+| `pdf.text` | error | **每一页**都有真实文字层（分析器统计 Tj/TJ 等文字显示算子）。某页 `textCount=0` 且内容流完整解码、分析完成、无未展开/未解析 Form XObject → `false`（空页、纯图像/矢量、SHX 轮廓出图属于此类）；流无法解码、使用了不支持的过滤器、或文字可能藏在未展开 Form XObject → `null`，不误报 error。 |
+| `pair.sheet_match` | error | 唯一配对后，图纸**有图元的纸布局**页面设置 `CanonicalMediaName` 的物理尺寸 ↔ PDF 每页 MediaBox，**双向覆盖**（每页至少匹配一个图纸图幅，每个非空纸布局图幅至少被一页覆盖），±2 mm。非正尺寸或任一页不匹配/某图幅未被覆盖 → `false`；无带图元纸布局（纯模型/纸布局全空/Model 标签默认值不算）、任一非空纸布局 media 不可解析、任一 PDF 页 MediaBox 缺失/非有限、或 PDF 事实不完整 → `null`。 |
+| `pair.title_match` | warn | 唯一配对后，`drawing.titleblock` 识别出的图名与 PDF **文件名去扩展名**或**完整书签**归一（去首尾空白、折叠空白、忽略大小写）后任一相等 → `true`；均不同或图纸完整但识别不到标题 → `false`（warn）；书签提取不完整/PDF 不完整且无文件名正证据 → `null`。 |
+| `standard.material` | error | 在合格标题栏材料字段或技术要求段的「材料」锚点里实际出现的牌号，经规范/别名整值命中 `lib/standards.json` 的 **30** 条材料表 → `true`；有锚点但空值、表外、复合值/畸形 → `false`；整项没有指定 → `true`（未指定，不猜）；标准表不可用/回读不足 → `null`。 |
+| `standard.fit` | error | 合格标题栏配合字段或技术要求段的配合标注：`H7/g6` 两半拆开分别按角色查 **40** 条孔/轴公差带表；两半都在表且角色正确 → `true`；缺一半、表外、角色反、畸形 → `false`；未指定 → `true`；事实/表不足 → `null`。`GB/T`、`M8/10`、`Ra3.2/6.3`、裸 `φ10/20` 不当配合。 |
+| `standard.ra` | error | 合格标题栏粗糙度字段或技术要求段的 `Ra`/粗糙度锚点必须跟一个实际数值，且精确等于 **14** 个优先值（0.012、0.025、0.05、0.1、0.2、0.4、0.8、1.6、3.2、6.3、12.5、25、50、100）之一 → `true`；缺数字、非优先值、畸形小数 → `false`；未指定 → `true`；事实/表不足 → `null`。 |
+| `standard.heat_treatment` | error | 合格标题栏热处理字段、技术要求段显式 `热处理…：` 或独立热处理声明，经规范/别名整值命中 **15** 条热处理表 → `true`；锚点空值、表外或复合无法匹配 → `false`；整项未指定/只是禁止或质量叙述 → `true`；事实/表不足 → `null`。 |
+| `bom.rows` | error | 可读 XLSX 能识别到明细表表头且至少 1 行非空数据 → `true`；只有表头 0 行或无任何可识别明细表 → `false`；损坏/无法读取/任一分表不可读导致不能排除明细表 → `null`（真实加密 XLSX 未实测，读取失败同样归 `null`）。 |
+| `input.files` | error | 扫描完整且至少发现 1 个受支持文件 → `true`；扫描完整但没有任何受支持文件（含空交付/只有 PNG 等）→ `false`；当前无任务、显式路径缺失、不可读、越界、符号链接或扫描超过 200 条目/4 层被截断 → `null`。 |
+| `gear.process_match` | warn | 该图有效记录工艺为 `machining` / `assembly` 时，其活动 handles 的多段线顶点数 **> 8z** 且所有顶点到质心的半径在 **df/2–da/2**（`df=m(z−2.5)`、`da=m(z+2)`，含边界）→ 真齿廓冲突，`false`；不满足 → `true`。cutting/additive/reference 或无记录/无齿轮迹象不触发；炸开的 LINE/ARC 超 8z、自由曲线、缺 handles、无唯一 m/z 等无法确认 → `null`。 |
+| `gear.contour_closed` | error | 有效记录工艺为 `cutting` / `additive` 时，该 part 的 handles 中必须**恰好一条闭合多段线**且去重顶点 ≥3（可带圆/线等辅助图元）→ `true`；0 条、多于 1 条、未闭合、闭合但顶点不足 → `false`；其他工艺/无记录不适用为 `true`；SPLINE/ELLIPSE/REGION/3DSOLID 等无法判闭合或 handles 缺失 → `null`。 |
+| `gear.params` | error | 有齿轮迹象（有效 `parts[]` 记录、齿轮参数表/齿轮参数块、m/z 标注）却找不到显式参数表 → `false`；找到显式齿轮参数表头（含标题行+下表行）或齿轮参数块 → `true`（存在性检查，不重新校核表内每个数值）；无任何齿轮迹象 → `true`。纯几何只作高置信齿形提示，不单独把本项变成 error。 |
+| `gear.process_default` | warn | 该图有效记录中任一 `source:"default"`（逐图快照或 part）→ `false`；全部为 `user`/`task` 且无矛盾 → `true`；source 缺失/非法/字段类型错 → `null`；无记录不猜、不适用。 |
+| `gear.process_declared` | warn | 技术要求段声明的工艺（显式 `工艺/加工工艺/…：` 或自然工艺词）与图记录集合唯一且一致 → `true`；有任一不一致 → `false`；多个冲突声明/强工艺字段无法映射 → `null`；无声明/无记录不适用为 `true`。 |
+| `gear.process_unrecorded` | warn | 该图有有效记录 → `true`；有齿轮迹象但无有效 `parts[]`（老图/手画、只有失效历史句柄）→ `false`（warn，不猜工艺）；记录结构损坏且有齿轮迹象 → `null`；无齿轮迹象 → `true`。高置信老图仅凭闭合、≥32 点、径向波动 3%–45%、≥6 个径向波峰的多段线给 warn 提示。 |
+
+> 标准四项与齿轮六项都只在 DWG/DXF 回读事实完整时评估。**标准表缺失/损坏 → 四项 `standard.*` 全 `null`，不采用近似通过**；技术要求的 MTEXT `\P`/换行保留为段边界，孤立普通 TEXT 注记不作锚点。
+
+### 半交付校验的数据源 `lib/standards.json`
+
+`lib/standards.json`（schema `dsh-auto-cad-deliver-standards-1`）是判定事实源并随包发布：材料 **30**、孔/轴公差带 **40**（孔 20、轴 20）、Ra 优先值 **14**、热处理 **15**。它是常用值/牌号/工艺的**策展白名单**（逐表来源与逐条 `source` 可核对，例如 GB/T 699、GB/T 3077、GB/T 1800.2、GB/T 1031、GB/T 7232 等，不是相应标准的全表）；结构错误、条数不对、重复别名/键、缺来源都会使标准表不可用。
+
+**只校验锚定字段中实际出现的值，不在全图做关键词正则扫描，也不凭空要求四项都填写**：整项未指定记 `true`（未指定）；锚点已出现但空值、表外、缺半/畸形记 `false`；不能读回/标准表坏记 `null`。材料/配合/Ra/热处理只在合格标题栏属性（或合格标题栏结构邻域内的文本字段）与「技术要求」段取词；标题栏结构邻域、自然条款的否定/后续加工/材料类别词边界等实现细节与已知接受边界见 [docs/limits.md](limits.md)。
+
+### 齿轮记录合同（只读）
+
+齿轮检查按**当前任务该图纸自己的记录**判定：只读任务状态 `tasks.<任务>.drawings.<图纸键>`（键按 `交付/` 内相对路径 → 任务相对路径 → basename → stem 顺序查找，DXF 可回退同 stem 的 `.dwg` 记录），从 `process{value,source,mode,rootStyle}` 快照与 `parts[]`（`type/handles/process/mode/rootStyle/at`，兼容 `source`）取事实。**不读任务级 `process` 默认值，改变任务默认不改变已画图的判定。** 无 `parts[]`/仅历史句柄不推断工艺；部分句柄失效只让依赖几何的行 `null`，不拿旧记录冒充当前。
+
+本版（v0.48.0）**只做交付侧读取**：不生成齿形、不做工艺询问、不改 `cad_finalize`；`parts[]`/`process` 的写侧合同与真实齿轮生成后的复验归 **v0.49.0**。D5.5 的 13 条与 D7 的 G5/B8 齿轮记录都是按合同写入的测试夹具，**不是真实齿轮生成**。若将来参数表使用 AutoCAD `TABLE` 实体，写侧/回读需同时扩展（当前 TABLE 单元格不在回读事实中）。
+
+### 写盘、退出码与调用方式
+
+| 调用形态 | 任务清单 `交付/delivery.json` | `out` 独立报告 | 返回 `report?` |
+|---|---|---|---|
+| 省略 `paths`、省略 `out`（默认全量，含 `readback:false`） | 原子写 schema 2（含 `readback`） | 不写 | 有 `manifest` 回执 |
+| 任意调用带 `out` | **不改** | 原子写 | 有 `out` 回执 |
+| 显式 `paths`、省略 `out` | **不改** | 不写 | 无 |
+
+- 写清单/`out` 都用同目录临时文件 + rename 原子替换；写失败只清临时文件、保留旧文件，并把 `report.ok` 置 `false`。写目标拒绝越出当前任务、符号链接/目录目标、以及经 junction/大小写别名指向根清单的 `out`。`交付/` 是指向任务外目录的 junction 时清单/证据读取与写入都拒绝，不碰外部文件。
+- CLI 与工具共用 `runCadDeliver` 与同一判决函数（`scripts/cad-deliver.mjs`，随包发布）：
+
+```powershell
+node scripts/cad-deliver.mjs --workspace "D:\项目" --require drawing,pdf
+node scripts/cad-deliver.mjs --workspace "D:\项目" --paths "交付/装配图.dwg" --out "中间/回读.json"
+node scripts/cad-deliver.mjs --workspace "D:\项目" --no-readback --require pdf --out "中间/pdf.json"
+node scripts/cad-deliver.mjs --workspace "D:\项目" --args '{"require":["pdf"],"out":"中间/pdf.json","readback":false}'
+```
+
+- `--workspace <目录>`（默认当前目录，必须存在且为目录；当前任务从该工作区 `CAD输出/` 状态解析，不新建任务）；`--paths <rel>`（可重复）；`--require <类型>`（可重复或逗号分隔）；`--profile <名>`；`--out <rel.json>`；`--readback [true|false]` / `--no-readback`；`--args <JSON>` 或单个位置 JSON（只接受五个工具参数键，与逐项选项互斥）；`--help` 只能单独使用，打印纯文本用法并 exit 0（不是机器判决 JSON）。缺值、未知选项、重复标量、JSON 混用、非法工具参数一律 `INVALID_ARGUMENT` → 退出码 `2`，不启动第二套判决。
+- 正常调用：**stdout 只输出一份机器可读 JSON**（与工具结果相同，含可选 `report`），诊断/写回执失败只走 stderr。参数或运行错误：stdout `{ok:false,error:{code,message}}`（`INVALID_ARGUMENT` 或 `CLI_ERROR`），stderr 同原因。入口用真实路径解析，经 junction/subst/相对路径调用也能正常执行。
+- 退出码严格来自内容判决：**`0` = pass，`1` = fail，`2` = unknown；参数错误/无法形成判决也是 `2`**，没有第四种。`report.ok:false` 不改变内容判决，所以内容为 pass 但写盘失败时 CLI 仍退 `0`、stderr 报写失败；请同时看 `report.ok`。
+- 任务清单 schema 2 的字段与包内嵌、旧 schema 1 兼容、损坏旧清单 `manifest.previous:unknown` 等口径见上一节「交付清单 `delivery.json` 与文件指纹」；`cad_package` / `cad_file export_pdf` 会重建无 `readback` 的清单，所以打包/出图后要重新跑 `cad_deliver` 才有新的内容判决。
 
 ## 布局批量出图、明细表回写与 PDF 水印（v0.9）
 

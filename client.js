@@ -3685,9 +3685,20 @@ window.__ModuleLoader__.load({
      * check and the "让 AI 修" copy button (the panel has no AI dialog).
      */
     function PreflightSection({ preflight, result, running, progress, lockReason, onRun, onCopy }) {
+      // Hooks must run on every render: the two early `return null` paths below
+      // hide the section when the payload has no preflight slice or no task and
+      // no rows, and React counts hooks before those returns. Keeping the ref
+      // and effect here (above every return) prevents the live "React error
+      // #300 / Rendered fewer hooks than expected" when that state changes.
+      const progressRef = React.useRef(null)
+      // The button disables itself while running, so it loses focus; move focus to
+      // the progress region instead of dropping the keyboard user on <body>.
+      React.useEffect(() => {
+        if (!running) return
+        try { progressRef.current?.focus?.() } catch { /* older shells */ }
+      }, [running])
       if (!preflight || typeof preflight !== 'object' || Array.isArray(preflight)) return null
       const task = typeof preflight.task === 'string' ? preflight.task : ''
-      const progressRef = React.useRef(null)
       const items = result && Array.isArray(result.items)
         ? result.items.filter(item => item && typeof item.id === 'string' && typeof item.label === 'string')
         : []
@@ -3727,12 +3738,6 @@ window.__ModuleLoader__.load({
           : lockReason || `对当前图纸跑 ${total} 项只读检查（不会修改图纸）`
       const buttonLabel = running ? '体检中…' : '开始体检'
       const percent = Math.min(100, Math.round((Math.min(runningDone, runningTotal) / runningTotal) * 100))
-      // The button disables itself while running, so it loses focus; move focus to
-      // the progress region instead of dropping the keyboard user on <body>.
-      React.useEffect(() => {
-        if (!running) return
-        try { progressRef.current?.focus?.() } catch { /* older shells */ }
-      }, [running])
       return h('div', { className: 'cadp-section' },
         h('div', { className: 'cadp-section-head' },
           h('div', { className: 'cadp-section-titles' },

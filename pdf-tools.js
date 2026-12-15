@@ -1198,26 +1198,48 @@ function replaceContentsClause(pageDict, clause, replacement) {
   return beforeClosingDict(pageDict, ` /Contents ${replacement}`)
 }
 
-function contentStreamText(object, budget) {
-  if (!object?.stream) return ''
-  const filterMatch = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(object.dict ?? '')
+/**
+ * Decode one content stream with an explicit success flag. The v0.45 analyser
+ * only inflates plain FlateDecode streams; other filters, corrupt Flate data,
+ * oversized streams and exhausted budgets used to collapse into the empty
+ * string, which made "could not read" indistinguishable from "no operators".
+ * D4's pdf.text needs that distinction (unknown vs a real zero-text failure).
+ */
+function decodeContentStream(object, budget) {
+  if (!object?.stream) return { ok: false, text: '', reason: 'missing-stream' }
+  const dict = object.dict ?? ''
+  const filterMatch = /\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(dict)
   const remaining = MAX_TOTAL_INFLATED_CONTENT - budget.used
-  if (remaining <= 0) return ''
+  if (remaining <= 0) return { ok: false, text: '', reason: 'inflate-budget-exhausted' }
+  if (!filterMatch && /\/Filter\s+\d+\s+\d+\s+R/.test(dict)) {
+    return { ok: false, text: '', reason: 'unsupported-filter:indirect' }
+  }
   if (filterMatch) {
-    if (!/FlateDecode/.test(filterMatch[1])) return ''
+    const filters = [...filterMatch[1].matchAll(/\/([A-Za-z0-9]+)/g)].map(match => match[1])
+    if (filters.length !== 1 || filters[0] !== 'FlateDecode') {
+      return { ok: false, text: '', reason: `unsupported-filter:${filters.join('+') || 'unknown'}` }
+    }
     const maxOutputLength = Math.min(MAX_INFLATED_STREAM, remaining)
     try {
       const inflated = inflateSync(object.stream, { maxOutputLength }).toString('latin1')
       budget.used += inflated.length
-      return inflated
+      return { ok: true, text: inflated, reason: '' }
     } catch {
-      return ''
+      return { ok: false, text: '', reason: 'flate-decode-failed' }
     }
   }
-  if (object.stream.length > Math.min(MAX_INFLATED_STREAM, remaining)) return ''
+  if (object.stream.length > Math.min(MAX_INFLATED_STREAM, remaining)) {
+    return { ok: false, text: '', reason: 'stream-too-large' }
+  }
   const raw = object.stream.toString('latin1')
   budget.used += raw.length
-  return raw
+  return { ok: true, text: raw, reason: '' }
+}
+
+/** Legacy string wrapper: callers that only measure line widths keep '' on failure. */
+function contentStreamText(object, budget) {
+  const decoded = decodeContentStream(object, budget)
+  return decoded.ok ? decoded.text : ''
 }
 
 /**
@@ -1638,28 +1660,39 @@ function collectNamedDestinations(source) {
  * 0-based page the bookmark points at (or null when the destination cannot be
  * resolved). Nested bookmarks are flattened in document order.
  */
-export function readPdfOutlines(buffer) {
+/**
+ * Walk the outline tree and report whether the walk was complete. The public
+ * readPdfOutlines() keeps returning just the entry titles; D4's title pairing
+ * uses the detailed form so a truncated/dangling outline tree is unknown, not
+ * evidence that "there are no matching bookmarks".
+ */
+export function readPdfOutlinesDetailed(buffer) {
   const source = parsePdf(buffer)
   const catalogRef = /\/Outlines\s+(\d+)\s+\d+\s+R/.exec(source.catalog.dict)
-  if (!catalogRef) return []
+  if (!catalogRef) return { entries: [], complete: true, notes: [] }
   const pageIndex = new Map(source.pageOrder.map((id, index) => [id, index]))
   const namedDestinations = collectNamedDestinations(source)
   const entries = []
   const visited = new Set()
+  const notes = []
   let inspected = 0
+  const mark = note => { if (!notes.includes(note)) notes.push(note) }
   const walk = (startId, depth) => {
-    if (depth > MAX_PDF_OUTLINE_DEPTH || !startId) return
+    if (!startId) return
+    if (depth > MAX_PDF_OUTLINE_DEPTH) { mark('outline-depth-limit'); return }
     let current = startId
     let guard = 0
-    while (current && guard < MAX_PDF_OUTLINE_SIBLINGS) {
-      guard += 1
+    while (current) {
+      if (guard >= MAX_PDF_OUTLINE_SIBLINGS) { mark('outline-sibling-limit'); break }
       // A corrupt outline can reach the same object through several paths; only
       // walk it once so the traversal stays linear in the number of objects.
-      if (visited.has(current) || inspected >= MAX_PDF_OUTLINE_ITEMS) break
+      if (visited.has(current)) { mark('outline-cycle-or-shared-link'); break }
+      if (inspected >= MAX_PDF_OUTLINE_ITEMS) { mark('outline-item-limit'); break }
+      guard += 1
       visited.add(current)
       inspected += 1
       const object = source.objects.get(current)
-      if (!object) break
+      if (!object) { mark(`outline-object-missing:${current}`); break }
       const titleMatch = /\/Title\s*(<[0-9A-Fa-f\s]+>|\((?:\\.|[^)\\]|\\(?:[()\\]|\d{1,3}))*\))/.exec(object.dict)
       const title = titleMatch ? decodePdfOutlineString(titleMatch[1]) : ''
       let targetIndex
@@ -1684,7 +1717,11 @@ export function readPdfOutlines(buffer) {
     }
   }
   walk(Number(catalogRef[1]), 0)
-  return entries
+  return { entries, complete: notes.length === 0, notes }
+}
+
+export function readPdfOutlines(buffer) {
+  return readPdfOutlinesDetailed(buffer).entries
 }
 
 // ------------------------------------------------- page rotation & reorder
@@ -2464,7 +2501,7 @@ function skipContentInlineImage(text, index) {
  * Next meaningful content token: `{ type: 'number'|'operator', value, next }`
  * or null at the end of the stream. Never throws.
  */
-function nextContentToken(text, index) {
+function nextContentToken(text, index, withNames = false) {
   let cursor = index
   while (cursor < text.length) {
     const char = text[cursor]
@@ -2489,6 +2526,11 @@ function nextContentToken(text, index) {
       continue
     }
     if (char === '/') {
+      if (withNames) {
+        let end = cursor + 1
+        while (end < text.length && !isContentDelimiterChar(text[end])) end += 1
+        return { type: 'name', value: text.slice(cursor + 1, end), next: end }
+      }
       cursor = skipContentName(text, cursor)
       continue
     }
@@ -2823,17 +2865,115 @@ function analyzeContentStreamText(text) {
 
 // ------------------------------------------------------ page-level analysis
 
-/** Concatenated, inflated text of every content stream referenced by a page. */
-function pageContentStreamsText(pageDict, objects, budget) {
+/**
+ * Concatenated decoded text of every content stream referenced by a page, with
+ * an explicit ok flag. Missing referenced streams, unsupported filters, corrupt
+ * Flate data, oversized streams and budget exhaustion are reported as reasons
+ * instead of being indistinguishable from a genuinely empty content stream.
+ */
+function readPageContentStreamsText(pageDict, objects, budget) {
   const { refs } = pageContentReferences(pageDict, objects)
   const parts = []
+  const reasons = []
+  if (refs.length === 0) {
+    if (/\/Contents\b/.test(pageDict) && !/\/Contents\s*\[\s*\]/.test(pageDict)) reasons.push('content-reference-unresolved')
+    return { text: '', ok: reasons.length === 0, reasons: [...new Set(reasons)] }
+  }
   for (const ref of refs) {
     const object = objects.get(Number(ref))
-    if (!object) continue
-    const text = contentStreamText(object, budget)
-    if (text) parts.push(text)
+    if (!object || !object.stream) {
+      reasons.push(`missing-content-stream:${ref}`)
+      continue
+    }
+    const decoded = decodeContentStream(object, budget)
+    if (!decoded.ok) {
+      reasons.push(decoded.reason)
+      continue
+    }
+    if (decoded.text) parts.push(decoded.text)
   }
-  return parts.join('\n')
+  return { text: parts.join('\n'), ok: reasons.length === 0, reasons: [...new Set(reasons)] }
+}
+
+/** Legacy string view (kept for existing internal callers). */
+function pageContentStreamsText(pageDict, objects, budget) {
+  return readPageContentStreamsText(pageDict, objects, budget).text
+}
+
+/**
+ * Names used as operands of `Do` in a content stream. Names are normally
+ * skipped by the operator machine; this scan asks nextContentToken to surface
+ * them so Form XObject invocations can be told apart from plain image XObjects.
+ */
+function collectContentXObjectNames(text) {
+  const names = []
+  let pendingName = null
+  let index = 0
+  for (;;) {
+    const token = nextContentToken(text, index, true)
+    if (!token) break
+    index = token.next
+    if (token.type === 'name') {
+      pendingName = token.value
+      continue
+    }
+    if (token.type === 'number') continue
+    if (token.value === 'Do' && pendingName !== null) names.push(pendingName)
+    pendingName = null
+  }
+  return names
+}
+
+/** The effective /Resources dictionary of a page (own or inherited via /Parent). */
+function pageResourcesDictionary(pageDict, objects) {
+  let current = pageDict
+  for (let depth = 0; depth < 12 && current; depth += 1) {
+    if (/\/Resources\b/.test(current)) {
+      const value = readPdfValueForKey(current, 'Resources', objects)
+      return typeof value === 'string' ? value : null
+    }
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(current)
+    if (!parent) break
+    const parentObject = objects.get(Number(parent[1]))
+    if (!parentObject) break
+    current = parentObject.dict
+  }
+  return null
+}
+
+/**
+ * Count `Do` invocations of Form XObjects (which the v0.45 analyser does not
+ * expand, so text inside them is invisible to textCount). Image XObjects carry
+ * no text operators and are ignored. Anything unresolved is marked so callers
+ * can stay unknown instead of treating it as "no text".
+ */
+function scanPageFormXObjects(text, pageDict, objects) {
+  const names = collectContentXObjectNames(text)
+  if (names.length === 0) return { formXObjects: 0, unresolved: false }
+  const resources = pageResourcesDictionary(pageDict, objects)
+  const xobjects = resources ? readPdfValueForKey(resources, 'XObject', objects) : null
+  let formXObjects = 0
+  let unresolved = false
+  for (const rawName of names) {
+    if (typeof xobjects !== 'string') {
+      unresolved = true
+      continue
+    }
+    const escaped = String(rawName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const target = readPdfValueForKey(xobjects, escaped, objects)
+    if (typeof target !== 'string') {
+      unresolved = true
+      continue
+    }
+    const subtype = /\/Subtype\s*\/([A-Za-z0-9]+)/.exec(target)?.[1] ?? ''
+    if (subtype === 'Image') continue
+    if (subtype === 'Form') {
+      formXObjects += 1
+      continue
+    }
+    unresolved = true
+  }
+  return { formXObjects, unresolved }
 }
 
 /** True when the raw content box sticks out of the visible page by > 0.5 mm. */
@@ -2846,7 +2986,13 @@ function contentExtendsOutsidePage(rawBox, visibleBox) {
     || rawBox.y1 > visibleBox.y1 + tolerance
 }
 
-/** Analysis result for one page; an unreadable stream degrades to "no content". */
+/**
+ * Analysis result for one page. Existing numeric fields keep their v0.45
+ * semantics (an unreadable stream still contributes zero text/widths); new
+ * additive reliability fields let D4 distinguish "read successfully and truly
+ * has no text operators" from "content could not be read / may contain text
+ * inside a Form XObject".
+ */
 function analyzeContentPage(source, pageNumber, budget) {
   const pageDict = source.objects.get(source.pageOrder[pageNumber - 1])?.dict ?? ''
   const mediaBox = inheritedPdfBox(pageDict, 'MediaBox', source.objects)
@@ -2865,18 +3011,35 @@ function analyzeContentPage(source, pageNumber, budget) {
     hasClip: false,
     textCount: 0,
     qBalance: 0,
+    contentStreamsReadable: false,
+    contentStreamsErrors: [],
+    contentAnalysisComplete: false,
+    formXObjects: 0,
+    formXObjectsUnresolved: false,
   }
+  const streams = readPageContentStreamsText(pageDict, source.objects, budget)
+  if (!streams.ok) result.contentStreamsErrors = streams.reasons
+  result.contentStreamsReadable = streams.ok
+  // Legacy numeric facts are computed from whatever streams did decode (the
+  // v0.45 behaviour for a partially readable page); only the new reliability
+  // flag records that the analysis was incomplete.
+  if (!streams.ok && !streams.text) return result
   let analysis = null
   try {
-    analysis = analyzeContentStreamText(pageContentStreamsText(pageDict, source.objects, budget))
+    analysis = analyzeContentStreamText(streams.text)
   } catch {
-    // A single page must never take the whole document down.
+    // A single page must never take the whole document down; the reliability
+    // flags stay false so D4's pdf.text reports unknown rather than error.
     return result
   }
+  result.contentAnalysisComplete = streams.ok
   result.lineWidthsPt = analysis.lineWidthsPt
   result.hasClip = analysis.hasClip
   result.textCount = analysis.textCount
   result.qBalance = analysis.qBalance
+  const formScan = scanPageFormXObjects(streams.text, pageDict, source.objects)
+  result.formXObjects = formScan.formXObjects
+  result.formXObjectsUnresolved = formScan.unresolved
   result.contentBBoxRawMm = analysis.rawBox ? contentBoxMm(analysis.rawBox) : null
   if (visibleBox && !isEmptyContentBox(visibleBox)) {
     const clipped = analysis.visibleBox ? intersectContentBoxes(analysis.visibleBox, visibleBox) : null
