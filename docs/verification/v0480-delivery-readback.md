@@ -1,7 +1,7 @@
 # v0.48.0 交付回读 · 验收与复验记录
 
 > 日期：**2026-12-15**　｜　范围：**D0–D8**（基线、口径、接口、回读底座、24 项检查、清单/CLI、真机验收、D8 文档/到期回退/复验/复审）
-> 状态：**D0–D7 与 D8.1–D8.3 已完成，独立复审已完成并可收口（Blocker 0 / High 0 / Medium 0，首次 Low 3 文档项已修正）；D8.4 发版按用户 2026-12-15 指示「别发版」未执行。** `package.json` 仍为已发布版本 **0.47.0**，无 v0.48.0 tag、无新 Release 附件、无 npm 0.48.0 发布。最终 D8 门禁与复审结果见第 7–10 节。
+> 状态：**v0.48.0 已于 2026-12-15 正式发布，D0–D8 全部完成。** tag **`v0.48.0`** → `1613b37`；GitHub/CNB Release 附件 1,669,032 B、SHA256 `1DB4145E492A2FE57A52B6780D4B35D68E0CDC372DDA8B7D61B55443E6F086DD`；npm `@hcykksk/dsh-auto-cad@0.48.0` 已为 `latest`；独立复审可收口（Blocker 0 / High 0 / Medium 0，首次 Low 3 文档项已修正）。复验见第 7 节，独立复审与完整发布回读见第 10 节。
 > 依据：`v0.48.0-交付回读-任务清单.md`、`中间/v0.48.0-d0/口径冻结.md`、`升级方案.md` §6/§13/§14/§19，以及 D0–D7 验收记录与 `中间/v0.48.0-d8/` 的最终复验证据。
 
 ## 1. 结论与交付范围
@@ -9,7 +9,7 @@
 - **实现已收口**：第 39 个工具 `cad_deliver { paths?, require?, profile?, out?, readback? }`，由 AutoCAD 2026 在临时副本上只读回读 DWG/DXF，PDF 复用 `analyzePdfContent`，XLSX 复用 `bom-tools.js`，并结合 `lib/standards.json` 与逐图齿轮记录输出 **24 项检查**（15 error / 9 warn）及 `pass / fail / unknown` 判决。
 - **计数**：工具 **39**（core 17）/ 面板路由 **16** / worker op **42**（新增内部只读 `deliver_readback`）/ 工具面 **33,397 ≤ 33,500**（`cad_deliver` 面 628，余 103）。`cad_finalize` 未改写；`cad_deliver` 只读图、只写报告/清单。
 - **D7 真机结果**：AutoCAD 2026 真实整轮 **666 ok / 0 FAIL**（最终成功轮 `retries=0`）：G1–G5 全 `pass`、B1–B8 全 `fail` 且命中正确 id；B3 主验收 fail + 配对边界探针 unknown；关闭 AutoCAD 后工具/真实 CLI 均 unknown（21 ok / 0 FAIL）；真实 CLI 默认回读 exit 0/1/2 通过；用户批准的 12 条替代用例 12/12（68 子断言、覆盖 24/24 id）。
-- **D8 范围**：补齐 `docs/guide.md`（参数/返回 schema/24 项/半交付/齿轮/退出码）、`docs/limits.md`（回读/标准/配对/unknown 与已接受 Low）、README/README.en、architecture、locale、CONTRIBUTING 与 CHANGELOG；删除两项 v0.47.0 到期回退实现/文档/旧行为测试；复验并独立复审。**未运行发版、未升版本号、未 commit/tag/push、未发布 npm 或上传 Release。**
+- **D8 范围**：补齐 `docs/guide.md`（参数/返回 schema/24 项/半交付/齿轮/退出码）、`docs/limits.md`（回读/标准/配对/unknown 与已接受 Low）、README/README.en、architecture、locale、CONTRIBUTING 与 CHANGELOG；删除两项 v0.47.0 到期回退实现/文档/旧行为测试；复验、独立复审并按用户「发版吧」完成 **v0.48.0 发布与双端/npm 回读**（详见 §10.2）。
 - **不做什么**：不引入 ezdxf/Python、不重写 PDF 分析器、不生成齿轮/齿形、不在本版实现 v0.49.0 写侧 `parts[]/process` 合同、不改 `cad_finalize` 硬闸门、不自动解包 ZIP。
 
 ## 2. 契约摘要
@@ -131,16 +131,16 @@ cad_deliver { paths?, require?, profile?, out?, readback? }
 | `test-release` | 108 | 108 | 0 |
 | **合计** | **5,336** | **5,348** | **+12** |
 
-- D7 已经跑过的真机 666/0、无 AutoCAD 21/0、12 替代用例 12/12、D5.5 13/13 是本次代码基线；D8 清理仅删旧环境变量分支并改测试/文档，不触碰回读、判定、清单或 CLI 逻辑，未重跑真机（无需新增 AutoCAD 用例；若发版前要求重新真机，按 `中间/v0.48.0-d7/real-d7.mjs` 重跑）。
+- D7 已经跑过的真机 666/0、无 AutoCAD 21/0、12 替代用例 12/12、D5.5 13/13 是本次代码基线；D8 清理仅删旧环境变量分支并改测试/文档，不触碰回读、判定、清单或 CLI 逻辑，发版前未重跑真机（沿用 D7 真机基线；如需重跑见 `中间/v0.48.0-d7/real-d7.mjs`）。
 
 ### 7.2 静态、打包与计数（D8 最终）
 
 - **语法**：`node --check` 9 个文件 exit 0（`index.js`、`pdf-tools.js`、`bom-tools.js`、`scripts/cad-deliver.mjs`、`scripts/test-host.mjs`、`scripts/test-catalog.mjs`、`scripts/test-host-safety.mjs` 及两个 D8 证据脚本）；日志 `syntax-check.txt`。
 - **PowerShell 双 AST**：PowerShell **7.7.0** 与 Windows PowerShell **5.1.26100.10248** 解析 `cad-worker.ps1` 均 **tokens=119,953 / errors=0**（`powershell-ast.txt`）。
 - **ASCII-only**：`cad-worker.ps1` 848,045 B / 非 ASCII 0 / SHA256 `fac940c356ed99bfacc84bf060718f386a41f4bfcc3d87b4e7d362423efda741`；`deliver-readback.lsp` 20,753 B / 非 ASCII 0 / SHA256 `df9d02a7007633d497d8959a177de8577246b25863ea84a3d0fbfe167f4cbeec`（`ascii-check.txt`）。
-- **发布包干跑**：`npm pack --dry-run --json` exit 0，**74 个文件**（D7 73 + 新增 `docs/verification/v0480-delivery-readback.md`），包含 `deliver-readback.lsp`、`scripts/cad-deliver.mjs`、`lib/standards.json`、新验收记录、worker、文档与 CHANGELOG；`package.json` 版本仍 **0.47.0**。证据 `npm-pack-dry-run.json`、`counts.json`。
+- **发布包干跑（发版前）**：`npm pack --dry-run --json` exit 0，**74 个文件**（D7 73 + 新增 `docs/verification/v0480-delivery-readback.md`），包含 `deliver-readback.lsp`、`scripts/cad-deliver.mjs`、`lib/standards.json`、新验收记录、worker、文档与 CHANGELOG；当时 `package.json` 版本仍 **0.47.0**。证据 `npm-pack-dry-run.json`、`counts.json`。随后 `release.mjs` 把版本升为 0.48.0，并在其内再次跑 `npm test` **5,348 ok / 0 FAIL**。
 - **运行时计数**（`counts.json#runtime`）：工具 **39**、core **17**、面板路由 **16**、worker op **42**（含只读 `deliver_readback`）；工具描述 **4,272** + schema **29,125** = 工具面 **33,397 ≤ 33,500**（余 **103**）；`cad_deliver` 面 **628**；检查注册表 **24**（15 error / 9 warn）。
-- **文档与门禁一致**：README.md 保持 **189 行**（`test-catalog` 换行 split 计数 190 ≤ 190）首屏 39 项；README.en 首屏修正旧漂移 **38→39**；locale 中英文、`package.json#description`、CONTRIBUTING 均 39；architecture.html 的 4 个版本标记均为 **0.47.0** 与 package 一致，工具 39 / core 17 / 路由 16 / op 42 与运行时一致；`test-catalog` 用源码/注册表/目录交叉核对并全绿（1,117/0）。不存在的 v0.48.0 tag/发布附件/npm 0.48.0 未被写成已发布。
+- **文档与门禁一致（发版前快照）**：README.md 保持 **189 行**（`test-catalog` 换行 split 计数 190 ≤ 190）首屏 39 项；README.en 首屏修正旧漂移 **38→39**；locale 中英文、`package.json#description`、CONTRIBUTING 均 39；发版前 architecture.html 的 4 个版本标记均为 **0.47.0** 与 package 一致，工具 39 / core 17 / 路由 16 / op 42 与运行时一致；`test-catalog` 用源码/注册表/目录交叉核对并全绿（1,117/0）。`release.mjs` 随后把 package.json 与 README.md 的 3 处、architecture.html 的 4 处版本标记同步为 0.48.0；发布回读见 §10.2。
 - **到期开关静态检查**：`index.js` 不含两个旧环境变量名或 `preflightUnknownLegacy`/`deliveryJsonEnabled`；guide/limits 不含旧开关名；CHANGELOG v0.48.0 段含 **breaking**、移除说明与两个变量名（`test-catalog` 3 条新门禁全绿）。
 
 ## 8. D8 到期回退清理验证
@@ -161,17 +161,24 @@ cad_deliver { paths?, require?, profile?, out?, readback? }
 ### 10.1 独立只读复审（`d8-reviewer`，共享任务 task-3）
 
 - **结论**：**可收口；Blocker 0 / High 0 / Medium 0，首次报告 Low 3（均非产品阻断，均为文档状态或措辞精度）**。复审全程只读，未改工作区文件、未运行 release/版本提升/git commit/push/tag、未操作 AutoCAD；探针仅写 `%TEMP%` 并清理。
-- **独立核对通过项**：① D8.2 清理彻底（`index.js` 无两个旧环境变量、两个 helper 或 `deliveryManifest.skipped` 分支；`__test` 不再导出；guide/limits 无旧开关名；历史记录保留）；② 独立探针置旧 env=legacy 后 preflight 行/跳过项/计数/verdict 仍四态 `unknown` 最高，旧 env=0 时真实 host 写盘路径仍写清单（`test-host-safety` 假 worker 端到端），非反向掩盖；③ CLI 四个示例解析全部成功、`--args` 与逐项互斥/`--help` 单独用等边界与文档一致；独立子进程复验 `--help` exit 0 纯文本非 JSON，`--args … --require pdf` 混用 exit 2、stdout `INVALID_ARGUMENT` JSON、stderr 诊断；内容判决 0/1/2 沿用 D7 `cli-real-d7.json` 真 CLI 证据；④ 独立探针复验 MediaBox 缺失/非有限→`null`、非正→`false`、自动显示缺 `dimKind/flags`→`unknown`、显式超差→`false`、`process` 不输出空 `parts`；嵌套块探针证明 INNER 自身坏 DIMENSION 仍被判 `false`（只是不递归块中块）；⑤ 计数独立复算工具 39/core 17/路由 16/op 42/工具面 33,397（描述 4,272+schema 29,125，余 103）/`cad_deliver` 面 628/检查 24（15 error/9 warn），与 `counts.json` 及文档一致；`lib/standards.json` 30/40（孔20/轴20）/14/15；⑥ 抽查 D2 102、D3 69、D4 128、D5 13/13、D7 666/0、no-autocad 21/0、替代用例 12/12·68/68·24 id、真 CLI 7 行全过，均与阶段记录一致；⑦ 未发版：版本 0.47.0、HEAD `5354aa6`、无 v0.48.0 tag、变更未提交，文档无伪造发布证据。
+- **独立核对通过项**：① D8.2 清理彻底（`index.js` 无两个旧环境变量、两个 helper 或 `deliveryManifest.skipped` 分支；`__test` 不再导出；guide/limits 无旧开关名；历史记录保留）；② 独立探针置旧 env=legacy 后 preflight 行/跳过项/计数/verdict 仍四态 `unknown` 最高，旧 env=0 时真实 host 写盘路径仍写清单（`test-host-safety` 假 worker 端到端），非反向掩盖；③ CLI 四个示例解析全部成功、`--args` 与逐项互斥/`--help` 单独用等边界与文档一致；独立子进程复验 `--help` exit 0 纯文本非 JSON，`--args … --require pdf` 混用 exit 2、stdout `INVALID_ARGUMENT` JSON、stderr 诊断；内容判决 0/1/2 沿用 D7 `cli-real-d7.json` 真 CLI 证据；④ 独立探针复验 MediaBox 缺失/非有限→`null`、非正→`false`、自动显示缺 `dimKind/flags`→`unknown`、显式超差→`false`、`process` 不输出空 `parts`；嵌套块探针证明 INNER 自身坏 DIMENSION 仍被判 `false`（只是不递归块中块）；⑤ 计数独立复算工具 39/core 17/路由 16/op 42/工具面 33,397（描述 4,272+schema 29,125，余 103）/`cad_deliver` 面 628/检查 24（15 error/9 warn），与 `counts.json` 及文档一致；`lib/standards.json` 30/40（孔20/轴20）/14/15；⑥ 抽查 D2 102、D3 69、D4 128、D5 13/13、D7 666/0、no-autocad 21/0、替代用例 12/12·68/68·24 id、真 CLI 7 行全过，均与阶段记录一致；⑦ 复审时（发版前）版本 0.47.0、HEAD `5354aa6`、无 v0.48.0 tag、变更未提交；随后用户批准发版，实际发布回读见 §10.2。
 - **独立复跑**：14 套件逐个 exit 0，**5,348 ok / 0 FAIL**（37/0/26/57/14/19/29/175/84/1117/3111/39/532/108）；`npm pack --dry-run --json` 74 文件含 LISP/CLI/standards/本记录；worker/LISP ASCII 0，PowerShell 7.7.0 与 5.1 双 AST tokens 119,953 / errors 0，`node --check` 关键文件 exit 0。与 lead 的 `d8-offline-suites.json`、`counts.json` 完全一致。
 - **Low 3 处置（收口回填时均已修正）**：L1 文档状态不一致（本记录顶部/§10、CHANGELOG、任务清单、升级方案已按实际结果回填，无“待回填”占位）；L2 CHANGELOG/本记录中“顶层块定义”的简写已改为“Blocks 表每个非布局块定义各自的直接图元，不沿 INSERT 递归”；L3 guide 中 `content.verdict` 提示已与实际固定文案「内容判决请调用 `cad_finalize`」对齐，并说明内容回读用 `cad_deliver`。复审员对 L2、L3 做只读复核后确认**已关闭**，L1 产品文档内容核对一致；剩余升级方案回填与两处措辞精度由 lead 完成。**无未关闭的 Blocker / High / Medium。** 复审未新增产品代码修改、未重跑真机（D8 为文档与到期开关清理；沿用 D7 真机基线）。
 
-**D8.4 发版未执行。**
+### 10.2 v0.48.0 发版执行与回读（2026-12-15 完成）
 
-### 10.2 发版步骤（用户指示暂缓）
+- **授权与发版前提交**：用户 2026-12-15 在 D8 收口后指示「发版吧」。发版前把 D0–D8 代码/文档/测试提交为 **`8b2b4c7755d770c0e503c1f27192e032d3d8fef8`**（`feat: v0.48.0 交付回读（安全回读/24 项检查/清单 schema 2/CLI）`，21 文件，含 `deliver-readback.lsp`、`lib/standards.json`、`scripts/cad-deliver.mjs`、新验收记录）；本地任务清单/升级方案与本任务无关的本地任务书保留为本地忽略文件，不进入发布包。预演 `node scripts/release.mjs minor --no-npm --verify-download` exit0，目标 **0.48.0**、双端令牌可用。日志 `中间/v0.48.0-release/release-dryrun.log`。
+- **正式发行命令**：`node scripts/release.mjs minor --yes --no-npm --verify-download` **exit 0**。步骤：package.json **0.47.0→0.48.0**；README.md 3 处、docs/architecture.html 4 处版本标记同步为 **v0.48.0**；`npm test` **5,348 ok / 0 FAIL** 通过；提交 **`1613b377c8d799c4a9ccc973dc6791b25674bf45`**（`chore: v0.48.0`，父 `8b2b4c7`）；创建并推送 annotated tag **`v0.48.0`**（tag object `b3664ff9cea5cf1e6e82877cc4f19bf2daf8cd86`）与 `master` 到 CNB、GitHub。日志 `中间/v0.48.0-release/release.log`。
+- **GitHub Release**：id **482904857**，`https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.48.0`；tag `v0.48.0`、target `master`、draft `false`、prerelease `false`、published `2026-12-15T08:44:08Z`；附件 `hcykksk-dsh-auto-cad-0.48.0.tgz` **1,669,032 字节**，API `digest=sha256:1db4145e492a2fe57a52b6780d4b35d68e0cdc372dda8b7d61b55443e6f086dd`、state `uploaded`。发布脚本 `--verify-download` 下载回读通过；随后独立重新下载并复算 SHA256 = **`1DB4145E492A2FE57A52B6780D4B35D68E0CDC372DDA8B7D61B55443E6F086DD`**。
+- **CNB Release**：id **2132758577512759296**，tag `v0.48.0`、draft `false`、prerelease `false`、created `2026-12-15T08:44:04Z`；附件 URL `https://cnb.cool/edge-avoidance/dsh-auto-cad/-/releases/download/v0.48.0/hcykksk-dsh-auto-cad-0.48.0.tgz`；发布脚本下载回读通过，独立重新下载为 **1,669,032 字节**、SHA256 与 GitHub 附件、发布脚本本地包完全一致（`1DB4145E…86DD`）。双端 `git ls-remote --tags` 均指向 tag object `b3664ff9cea5cf1e6e82877cc4f19bf2daf8cd86`，解引用为 `1613b37…`。
+- **GitHub Actions**：`publish` [run **49500287452**](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49500287452) — push tag `v0.48.0`、head `1613b37…`、**completed / success**；`Publish to npm (OIDC)` 步骤 success。日志显示 `Publishing to https://registry.npmjs.org/ with tag latest and public access`、`Signed provenance statement`、`Provenance statement published to transparency log`（logIndex 4414809465）、`+ @hcykksk/dsh-auto-cad@0.48.0`，包内 74 文件。`ci` [run **49500275767**](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49500275767) — head `1613b37…`、**completed / success**；`powershell-syntax` success、`offline-tests (20)` success、`offline-tests (22)` success、`autocad-integration` skipped（按设计仅手动触发）。证据 `中间/v0.48.0-release/actions-*.json`、`actions-publish-job-152388716824.log`。
+- **npm registry / OIDC**：`dist-tags.latest = "0.48.0"`，`versions.0.48.0` 可见；registry publish 时间 **`2026-12-15T08:48:25.412Z`**（工作流 08:44:17Z 发布成功，约 4 分钟传播）；`gitHead = 1613b377c8d799c4a9ccc973dc6791b25674bf45`；tarball `https://registry.npmjs.org/@hcykksk/dsh-auto-cad/-/dsh-auto-cad-0.48.0.tgz`，shasum `eae7ee191d376e74e0c76cf6528e0515f8a35854`，integrity `sha512-eQGNzhaHtsQpDeE8OJjozB08usbdNmJEBuV9a8d3qUl+StxNcTA8RDXgrqQRnvaHoJ17Og5ipXLWMfiqseYBfw==`。发布后下载 npm tarball：**1,663,242 字节**，SHA256 `1F905A867E551A83C608AC3E45E0E07C610DD0382636DA96FEDA97CFC3D4B865`，**74 文件**，`package.json` version 0.48.0、description 含 39，含 `index.js`、`deliver-readback.lsp`、`lib/standards.json`、`scripts/cad-deliver.mjs`、`docs/verification/v0480-delivery-readback.md`、`README.en.md`、`CHANGELOG.md`。`https://registry.npmjs.org/-/npm/v1/attestations/@hcykksk%2fdsh-auto-cad@0.48.0` 返回 2 条 attestation；解码 SLSA provenance v1 的 DSSE payload 后确认含仓库 `HCY-PNG-png/dsh-auto-cad`、ref `refs/tags/v0.48.0`、workflow `publish.yml`、commit `1613b37…` 与 publish run `49500287452`，subject 为 `pkg:npm/%40hcykksk/dsh-auto-cad@0.48.0`。证据 `中间/v0.48.0-release/{npm-registry-summary,npm-tarball-verification,npm-attestation-verification,release-verification-summary}.json` 与 `npm-attestation-*-payload.json`。
+- **复核结论**：tag、双端 Release 附件、npm OIDC 发布与 `latest` 全部实测通过；release 前后离线门禁均为 **5,348 ok / 0 FAIL**，没有产品代码改动越过 tag。
 
-- 用户 2026-12-15 明确指示「做 D8，先做，别发版」。因此以下步骤**全部未执行**：`node scripts/release.mjs minor --yes --no-npm --verify-download`、package.json 版本提升、CHANGELOG 发布提交、git tag/push、GitHub/CNB Release 及附件上传回读、GitHub Actions npm OIDC 发布、npm `latest` 核对、发布后回填升级方案/任务清单的发布记录。
-- 当前事实：`package.json` 版本 **0.47.0**，git tag 最新仍为 **v0.47.0**，本次 D0–D8 代码/文档变更在工作区未提交；无 v0.48.0 发布物。**不得把本记录当作 v0.48.0 已发布或可下载的证据。**
-- 后续发版前置：完成 D8 最终复验与独立复审收口、提交本次变更（含 CHANGELOG v0.48.0 段），得到用户发版授权后按发布流程执行；发布成功后再回填 tag/commit、双端附件 SHA256、Actions/OIDC run 与 npm latest 实测。
+### 10.3 已发布快照的文档说明
+
+- `release.mjs` 从发版前的 CHANGELOG 标题/正文生成 tag 注释与 Release 说明。本次发版前 CHANGELOG 标题/状态与 README/验收记录仍带“未发布，待发版/待发版”的收口阶段字样，因此在 **`v0.48.0` tag 的不可变附件、tag 注释以及 npm 0.48.0 tarball 内的文档快照**中保留了这些发版前状态行；包代码、版本号、工具/计数与功能均为正式 0.48.0，npm 0.48.0 可正常安装使用。发布后仓库 `master` 的 README/CHANGELOG/验收记录已回填为已发布状态；GitHub 与 CNB Release 的名称与说明已同步更正并去掉“未发布/待发版”标题（tag 对象与 npm tarball 内容本身不可原地改写）。若后续要求 npm 包内 README/CHANGELOG 与 tag 注释也不含发版前状态，需要单独的文档补丁版本或重写 tag，须另行获得授权，本次未做。
+- **发布后回填**：只改仓库文档、任务清单、验收记录与 Release 名称/说明，不改代码、不改 tag、不重发 npm；发布记录提交推送至 GitHub/CNB `master`，可在 `git log --oneline -- docs/verification/v0480-delivery-readback.md` 查看。
 
 ## 11. 证据索引
 
@@ -179,3 +186,4 @@ cad_deliver { paths?, require?, profile?, out?, readback? }
 - D1–D7：`中间/v0.48.0-d1/验收记录.md` … `中间/v0.48.0-d7/验收记录.md` 及各目录日志/夹具/哈希清单。
 - D7 真机：`中间/v0.48.0-d7/matrix.json`、`matrix.log`、`results/`、`fixtures/`（28 文件）、`cli-real-d7.json/log`、`no-autocad.json/log`、`substitute-results.json`、`d7-offline-suites.json`、`d7-offline-final.log`、`d7-npm-test-offline.log`、`powershell-ast.txt`、`ascii-check.txt`、`npm-pack-dry-run.json`、`artifacts.sha256`。
 - D8 最终：`中间/v0.48.0-d8/`（复验脚本、离线日志/逐套件计数、AST/ASCII/语法/打包计数、独立复审记录、`artifacts.sha256`）。
+- 发布证据：`中间/v0.48.0-release/`（`release-dryrun.log`、`release.log`、`release-verification-summary.json`、`github-release.json`、`cnb-release-raw.json`、`actions-publish-run.json`、`actions-ci-run.json`、`actions-publish-job-152388716824.log`、`npm-registry-summary.json`、`npm-tarball-verification.json`、`npm-attestation-verification.json`、`npm-attestation-*-payload.json`、`asset-downloads.json`、`downloads/`）。

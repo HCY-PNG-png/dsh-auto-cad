@@ -2,9 +2,9 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
-## v0.48.0 交付回读（未发布，待发版）
+## v0.48.0 交付回读（2026-12-15 已发布）
 
-> 状态（2026-12-15）：D0–D8 的代码、文档、到期回退清理、复验与独立复审已完成；**尚未发版**，`package.json` 仍为已发布版本 **0.47.0**，未创建 tag、未上传 Release、未发布 npm。发版步骤与结果待实际发版后回填。
+> 发布状态（2026-12-15）：**已发布**。tag **`v0.48.0`** → 发布提交 **`1613b377c8d799c4a9ccc973dc6791b25674bf45`**（`chore: v0.48.0`；功能提交 `8b2b4c7`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.48.0.tgz` **1,669,032 字节**，SHA256 `1DB4145E492A2FE57A52B6780D4B35D68E0CDC372DDA8B7D61B55443E6F086DD`，双端下载回读一致；GitHub Actions `publish` [run 49500287452](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49500287452) success（OIDC + provenance），CI [run 49500275767](https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49500275767) success（Node 20/22 与 PowerShell 语法；AutoCAD integration job 按设计 skipped）；npm `@hcykksk/dsh-auto-cad@0.48.0` 已是 **`latest`**（registry publish 时间 `2026-12-15T08:48:25.412Z`）。完整发布证据与回读见 [docs/verification/v0480-delivery-readback.md §10](docs/verification/v0480-delivery-readback.md)。npm 包内 README/CHANGELOG/验收记录为 tag 时快照，其中“待发版/未发布”状态行是发版前状态；当前状态以本页、仓库发布记录与 GitHub/CNB Release 说明为准。
 
 **breaking**：本版**移除两项 v0.47.0 的一版回退**，体检始终保持四态，打包/出图始终尝试写交付清单。新增第 39 个工具 **`cad_deliver`** 交付回读和 `delivery.json` **schema 2** 兼容扩展；工具 39 / 面板路由 16 / worker op 42 / 工具面 **33,397 ≤ 33,500**（余 103）。
 
@@ -35,7 +35,7 @@
 - **D7 最终真机矩阵**：AutoCAD 2026 最终整轮 **666 ok / 0 FAIL**（`retries=0`），G1–G5 全 `pass`、B1–B8 全 `fail` 且命中 id 正确；B3 空图仅 DWG 主验收 fail，同 stem PDF 边界探针如实 unknown（唯一 `pair.sheet_match`）；关闭 AutoCAD 后工具/真实 CLI 均 unknown（20 个 CAD 依赖行 null、PDF 静态两行 true），无 AutoCAD 21/0；真实 CLI 默认开启真回读 exit 0/1/2 通过；用户批准的 12 条替代 O 用例 12/12、68/68 子断言、覆盖 24/24 id（**非原对手素材**）。安全回归覆盖未保存脏图、损坏 DWG、外会话占用锁、真实 5 s 看门狗超时、源指纹与临时项清理。
 - **D7 两处真机缺陷已修**：worker 超时 dump 从 `%TEMP%` 根移入 staged copy 目录随 stage 清理；真实回读 CLI 改为 stdout/stderr flush 后显式退出。`test-catalog` 加静态防回归门禁。D7 仍保留非阻断观察：既有 `cad_file export_pdf/export_dxf` 在快速连续夹具生成中偶发瞬态/错页，D7 夹具独立校验并重试规避，最终成功轮零重试，归后续专项。
 - **D5.5 边界**：13 条合成合同夹具 13/13，但脚本在 `中间/`、未纳入 `npm run test:offline`（非阻断）；G5/B8 为真实图实体+合同写入的齿轮记录，不是 v0.49.0 真实齿轮生成。
-- **D8 文档/回退/复验**：guide 新增 `cad_deliver` 参数表、返回 schema、24 项检查、半交付锚定、齿轮只读记录与 CLI 退出码；limits 写入回读/标准/配对/unknown 边界与 D3/D4/D5/D6/D7 已接受 Low；README/README.en、architecture、locale、CONTRIBUTING 计数与 `cad_deliver` 说明同步；新增 `docs/verification/v0480-delivery-readback.md` 汇总基线→复验、夹具矩阵与发布状态。两项到期开关的实现/旧行为测试/指南与限制说明已删除，改为反向断言与 breaking 迁移说明。D8 复验与独立复审结果见验收记录。
+- **D8 文档/回退/复验/发布**：guide 新增 `cad_deliver` 参数表、返回 schema、24 项检查、半交付锚定、齿轮只读记录与 CLI 退出码；limits 写入回读/标准/配对/unknown 边界与 D3/D4/D5/D6/D7 已接受 Low；README/README.en、architecture、locale、CONTRIBUTING 计数与 `cad_deliver` 说明同步；新增 `docs/verification/v0480-delivery-readback.md` 汇总基线→复验、夹具矩阵与发布状态。两项到期开关的实现/旧行为测试/指南与限制说明已删除，改为反向断言与 breaking 迁移说明。D8 最终离线 5,348 ok / 0 FAIL、独立复审可收口（Blocker 0 / High 0 / Medium 0，首次 Low 3 文档项已修正）；发布回读见上。完整结果见验收记录。
 
 ## v0.47.0 判决定稿（C1 四态 + C2 闸门 + C3 清单 + C4 负能力矩阵）
 
