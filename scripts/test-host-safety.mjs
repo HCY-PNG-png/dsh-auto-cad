@@ -48,6 +48,9 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $log = [string]$env:DSH_FAKE_LOG
 $failMarker = [string]$env:DSH_FAKE_FAIL_OPEN
+$gearTargetFile = [string]$env:DSH_FAKE_GEAR_TARGET_FILE
+$script:gearDrawSeq = 0
+$script:gearTableSeq = 0
 
 function Write-Out([object]$payload) {
   $json = $payload | ConvertTo-Json -Compress -Depth 10
@@ -82,6 +85,13 @@ function Save-CountFixture([string]$Path, $Fixture) {
     $json = $Fixture | ConvertTo-Json -Compress -Depth 6
     [System.IO.File]::WriteAllText($Path, $json, $utf8)
   } catch { }
+}
+
+function Read-Gear-Target {
+  if ($gearTargetFile -and [System.IO.File]::Exists($gearTargetFile)) {
+    try { return ([System.IO.File]::ReadAllText($gearTargetFile, $utf8)).Trim() } catch { }
+  }
+  return ''
 }
 
 function Handle-Request($req) {
@@ -431,6 +441,16 @@ function Handle-Request($req) {
         blocks = [int]$fixture.blocks
       }
     }
+    if ($a.counts -ne $true) {
+      # v0.49.0 G3 R7: the new gear path reads the real target path + saved flag
+      # through this read-only op. The marker is written only around gear cases.
+      $gearTarget = Read-Gear-Target
+      if ($gearTarget) {
+        $data.path = $gearTarget
+        $data.name = [System.IO.Path]::GetFileName($gearTarget)
+        $data.saved = $true
+      }
+    }
   } elseif ($op -eq 'transaction') {
     # P2-A2: transaction begin/commit/rollback for the orphan/retry tests.
     # The marker file (not an env var) is used because the warm daemon keeps the
@@ -450,6 +470,47 @@ function Handle-Request($req) {
   } elseif ($op -eq 'status') {
     $data.connected = $true
     $data.document = [ordered]@{ name = 'test'; saved = $true; path = '' }
+  } elseif ($op -eq 'bom_table') {
+    # v0.49.0 G3: native gear parameter table. Only the new gear path calls this
+    # op in this suite; rows are echoed as a real 3-column TEXT table response.
+    $rowsIn = @($a.rows)
+    $rowCount = $rowsIn.Count
+    $cols = 0
+    foreach ($r in $rowsIn) { $c = @($r).Count; if ($c -gt $cols) { $cols = $c } }
+    $script:gearTableSeq = [int]$script:gearTableSeq + 1
+    $data.handle = ('SHGT' + $script:gearTableSeq)
+    $data.rows = $rowCount
+    $data.columns = $cols
+    $data.rowsCompleted = $rowCount
+    $data.cellsWritten = $rowCount * $cols
+    $data.layer = 'TEXT'
+    $data.insertion = @($a.insertion)
+    $data.backup = $null
+  } elseif ($op -eq 'draw' -and ([string](Read-Gear-Target)) -ne '' -and $null -ne $a.entities) {
+    # v0.49.0 G3: the new gear path validates created handles strictly; return
+    # one uppercase handle per requested entity. Only active while the target
+    # marker exists (the gear cases), so other draw-tool tests keep old behavior.
+    $entityCount = @($a.entities).Count
+    $script:gearDrawSeq = [int]$script:gearDrawSeq + 1
+    $items = @()
+    for ($i = 0; $i -lt $entityCount; $i++) {
+      $items += [ordered]@{ handle = ('SHGD{0}H{1}' -f $script:gearDrawSeq, $i); type = [string]$a.entities[$i].type }
+    }
+    $data.created = $items
+    $data.failed = @()
+    $data.count = $entityCount
+    $data.action = 'draw'
+    $data.backup = $null
+  } elseif ($op -eq 'edit' -and ([string](Read-Gear-Target)) -ne '') {
+    # v0.49.0 G3 cleanup path: the new gear path deletes only the handles it
+    # created via edit {action:'delete'}; report every one deleted.
+    $handles = @($a.handles)
+    $data.action = [string]$a.action
+    $data.matched = $handles.Count
+    $data.okCount = $handles.Count
+    $data.failedCount = 0
+    $data.results = @()
+    $data.backup = $null
   } elseif ($op -eq 'edit' -or $op -eq 'clean' -or $op -eq 'draw' -or $op -eq 'text') {
     # A2: a simulated drawing write. It mutates the counter fixture so the host's
     # after-probe differs from its before-probe; a dry run touches nothing.
@@ -515,6 +576,11 @@ process.env.DSH_FAKE_COUNTS = countFixturePath
 // the environment it was spawned with).
 const plotRejectMarker = path.join(tempDir, 'plot-media-rejected.flag')
 process.env.DSH_FAKE_PLOT_REJECT_FILE = plotRejectMarker
+// v0.49.0 G3: while this marker exists the fake worker answers the new gear
+// path's fingerprint (real target path + saved:true), bom_table and draw with
+// strict created handles. It is written only around the two gear cases below.
+const gearTargetMarker = path.join(tempDir, 'gear-target.flag')
+process.env.DSH_FAKE_GEAR_TARGET_FILE = gearTargetMarker
 // v0.45.1 B2: fixtures for the abort / recover / busy-retry cases. The paths are
 // fixed here (the daemon inherits them); the files are written per case.
 const abortFixturePath = path.join(tempDir, 'abort-fixture.json')
@@ -2486,6 +2552,22 @@ try {
   // backfills the worker-reported routedTo/activeDrawing at the tool boundary —
   // including tools that build their own result object (cad_symbol/cad_part/
   // cad_bom). The legacy marker simulates an old worker: the fields stay absent.
+  // v0.49.0 G3: the cad_part route case takes the new gear path, which needs a
+  // begun task with a saved 交付/ target (R7) and fake fingerprint/bom_table.
+  // The marker is set only for that one case so other draw-tool tests keep their
+  // original fake behavior.
+  const routeGearWsDir = mkdtempSync(path.join(tempDir, 'b4-gear-route-'))
+  exec.workspaceDir = routeGearWsDir
+  let routeGearBegin
+  try {
+    routeGearBegin = await runTool('cad_workspace', { action: 'begin', task: 'B4齿轮路由' })
+  } finally {
+    delete exec.workspaceDir
+  }
+  check('B4 setup: gear route workspace task begun', routeGearBegin?.action, 'begin')
+  const routeGearTarget = path.join(routeGearBegin.deliverableDir, 'route-gear.dwg')
+  mkdirSync(path.dirname(routeGearTarget), { recursive: true })
+  writeFileSync(routeGearTarget, 'fake B4 gear target', 'utf8')
   const routedCases = [
     ['cad_frame', 'frame', { paper: 'A3', drawing: 'B.dwg' }],
     ['cad_clean', 'clean', { dryRun: true, drawing: 'B.dwg' }],
@@ -2497,11 +2579,36 @@ try {
   ]
   for (const [toolName, workerOp, args] of routedCases) {
     clearLog()
-    const value = await runTool(toolName, args)
+    const isGearRoute = toolName === 'cad_part'
+    if (isGearRoute) {
+      exec.workspaceDir = routeGearWsDir
+      writeFileSync(gearTargetMarker, routeGearTarget, 'utf8')
+    }
+    let value
+    try {
+      value = await runTool(toolName, args)
+    } finally {
+      if (isGearRoute) {
+        delete exec.workspaceDir
+        rmSync(gearTargetMarker, { force: true })
+      }
+    }
     const request = requestsOf(readLog(), workerOp)[0]
     check(`B4.1 ${toolName}: drawing reaches the worker as ${workerOp}`, request?.args?.drawing, 'B.dwg')
     check(`B4.2 ${toolName}: result reports routedTo`, value.routedTo, 'B.dwg')
     check(`B4.2 ${toolName}: result reports activeDrawing`, value.activeDrawing, 'test.dwg')
+    if (isGearRoute) {
+      check('B4.2 cad_part gear route uses the G3 new path (recorded true)', value.recorded, true)
+      check('B4.2 cad_part gear route calls bom_table once', requestsOf(readLog(), 'bom_table').length, 1)
+      check('B4.2 cad_part gear route bom_table writes layer TEXT', requestsOf(readLog(), 'bom_table')[0]?.args?.layer, 'TEXT')
+      const routeState = JSON.parse(readFileSync(path.join(routeGearWsDir, 'CAD输出', '.dsh-cad-workspace.json'), 'utf8'))
+      const routeTask = routeState?.tasks?.[routeGearBegin.task]
+      const routePart = routeTask?.drawings?.['交付/route-gear.dwg']?.parts?.[0]
+      check('B4.2 cad_part gear route records one real part', routeTask?.drawings?.['交付/route-gear.dwg']?.parts?.length, 1)
+      check('B4.2 cad_part gear route part points at machining/user', `${routePart?.process}/${routePart?.source}`, 'machining/user')
+      check('B4.2 cad_part gear route does not fabricate a task default', routeTask?.process, undefined)
+      check('B4.2 cad_part gear route result partId matches record', routePart?.id, value.partId)
+    }
   }
   // cad_plot_style single-drawing mode must not also send the batch lists (the
   // worker would route twice / take the batch branch).
@@ -2791,15 +2898,47 @@ try {
       check('G1 anchor: defaultProcess conflict rejected before draw', g1Conflict, 'CONFLICTING_PROCESS_SIGNAL')
       const g1Begin = await g1Run('cad_workspace', { action: 'begin', task: 'G1锚点', process: ' cutting ', processNote: '线切割' })
       check('G1 anchor: cad_workspace stores normalized process and note', `${g1Begin.process?.value}/${g1Begin.process?.note}`, 'cutting/线切割')
+      const g1StatePath = path.join(g1AnchorWs, 'CAD输出', '.dsh-cad-workspace.json')
+      const g1BytesAfterBegin = readFileSync(g1StatePath, 'utf8')
+      // G3 safety anchor: the current task has no saved 交付/ target yet, so R7
+      // rejects read-only before draw/table/cleanup/state writes.
+      clearLog()
+      let g1Unresolved = null
+      try {
+        await g1Run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
+      } catch (error) { g1Unresolved = error }
+      check('G1 anchor: missing saved target rejected by GEAR_RECORD_TARGET_UNRESOLVED', g1Unresolved?.code, 'GEAR_RECORD_TARGET_UNRESOLVED')
+      checkTrue('G1 anchor: R7 message has the frozen prefix', String(g1Unresolved?.message ?? '').startsWith('[GEAR_RECORD_TARGET_UNRESOLVED] '))
+      check('G1 anchor: R7 failure performs no draw/edit/bom_table', ['draw', 'edit', 'bom_table'].reduce((sum, op) => sum + requestsOf(readLog(), op).length, 0), 0)
+      checkTrue('G1 anchor: R7 failure only performed read-only fingerprint requests', readLog().every(item => item.op === 'fingerprint'))
+      check('G1 anchor: R7 failure keeps state bytes unchanged', readFileSync(g1StatePath, 'utf8'), g1BytesAfterBegin)
+      // Now provide a real saved target under the current task's 交付/ and retry.
+      const g1TargetAbs = path.join(g1Begin.deliverableDir, 'G1-锚点.dwg')
+      mkdirSync(g1Begin.deliverableDir, { recursive: true })
+      writeFileSync(g1TargetAbs, 'fake G1 anchor dwg', 'utf8')
+      writeFileSync(gearTargetMarker, g1TargetAbs, 'utf8')
       clearLog()
       const g1Inherited = await g1Run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
       check('G1 anchor: task default inherited with source task',
         `${g1Inherited.process?.value}/${g1Inherited.process?.source}/${g1Inherited.process?.inherited}`, 'cutting/task/true')
       check('G1 anchor: inherited gear call reaches fake worker draw once', requestsOf(readLog(), 'draw').length, 1)
+      check('G1 anchor: inherited gear call calls bom_table once', requestsOf(readLog(), 'bom_table').length, 1)
+      check('G1 anchor: bom_table targets the TEXT layer', requestsOf(readLog(), 'bom_table')[0]?.args?.layer, 'TEXT')
+      check('G1 anchor: only the draw request carries backupDir',
+        readLog().filter(item => item.args && Object.hasOwn(item.args, 'backupDir') && item.args.backupDir).map(item => item.op).join(','), 'draw')
+      check('G1 anchor: draw request excludes the native TABLE (entities - 1)', requestsOf(readLog(), 'draw')[0]?.args?.entities?.length, g1Inherited.entities - 1)
       const g1State = internals.readWorkspaceState(path.join(g1AnchorWs, 'CAD输出'))
       check('G1 anchor: task default survives the generated drawing', g1State?.tasks?.[g1Begin.task]?.process?.value, 'cutting')
-      check('G1 anchor: G1 new path writes no parts record (G4 scope)', g1State?.tasks?.[g1Begin.task]?.drawings, undefined)
+      check('G1 anchor: inherited call never rewrites the stored task default setAt', g1State?.tasks?.[g1Begin.task]?.process?.setAt, g1Begin.process?.setAt)
+      const g1Drawing = g1State?.tasks?.[g1Begin.task]?.drawings?.['交付/G1-锚点.dwg']
+      check('G1 anchor: G3 new path writes a real parts record', g1Drawing?.parts?.length, 1)
+      check('G1 anchor: recorded part process/source/mode/rootStyle',
+        `${g1Drawing?.parts?.[0]?.process}/${g1Drawing?.parts?.[0]?.source}/${g1Drawing?.parts?.[0]?.mode}/${g1Drawing?.parts?.[0]?.rootStyle}`, 'cutting/task/profile/fillet')
+      check('G1 anchor: recorded part id matches return partId', g1Drawing?.parts?.[0]?.id, g1Inherited.partId)
+      check('G1 anchor: recorded geometry handles match return', JSON.stringify(g1Drawing?.parts?.[0]?.handles), JSON.stringify(g1Inherited.geometryHandles))
+      check('G1 anchor: single-active drawing.process summary present', g1Drawing?.process?.partId, g1Inherited.partId)
     } finally {
+      try { rmSync(gearTargetMarker, { force: true }) } catch { /* best effort */ }
       try { rmSync(g1AnchorWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* best effort */ }
     }
   }
@@ -2822,6 +2961,7 @@ try {
   delete process.env.DSH_FAKE_FAIL_TX
   delete process.env.DSH_FAKE_FAIL_TX_FILE
   delete process.env.DSH_FAKE_PLOT_REJECT_FILE
+  delete process.env.DSH_FAKE_GEAR_TARGET_FILE
   delete process.env.DSH_FAKE_LEGACY_ROUTING_FILE
   delete process.env.DSH_FAKE_ROUTE_BUSY_FILE
   delete process.env.DSH_AUTO_CAD_NO_DAEMON

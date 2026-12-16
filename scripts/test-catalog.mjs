@@ -3771,6 +3771,12 @@ check('B6: tool count is unchanged', tools.length, 39)
   check('B6: cad_inspect still advertises overlapChecks', /overlapChecks: \{\s*type: 'boolean'/.test(source), true)
 }
 
+// v0.49.0 G3: the new builder, readback and host suites are part of the offline
+// gate (Task 4 wiring). The pre-existing chain and its order stay untouched.
+checkTrue('G3: gear output builder suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-output.mjs'))
+checkTrue('G3: deliver-readback suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-deliver-readback.mjs'))
+checkTrue('G3: gear G3 host suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-g3-host.mjs'))
+
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)
   process.exit(1)

@@ -11,8 +11,16 @@
  *  - G-C01 real two-process cad_workspace begin concurrency, G-C03 cross-window default change,
  *    G-C04 deleted state, G-C05 corrupt state refusal
  *
- * G1 deliberately does not implement G2 geometry, G3 tables, or G4 records/redraw.
- * Assertions therefore never claim a new profile/table/parts record exists here.
+ * G3 upgraded this suite to the new cad_part contract while keeping every G1
+ * control-plane assertion (signal resolution, 30-cell matrix, inheritance /
+ * cross-window, remember atomicity, legacy gate and state semantics):
+ *  - the new path needs a saved deliverable in the current task and a fake
+ *    worker that answers fingerprint / bom_table / edit as well as draw;
+ *  - successful new-path calls now really append a parts[] record (and may
+ *    commit remember in the same transaction), so old "state bytes unchanged /
+ *    no drawings" expectations for SUCCESS are asserted as real records;
+ *  - read-only / rejected / failed calls still assert bytes unchanged.
+ * G4 redraw/REPLACES and G4.5 read-side remain out of scope.
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -52,6 +60,7 @@ const fakeWorker = path.join(temp, 'g1-fake-worker.ps1')
 const logPath = path.join(temp, 'requests.ndjson')
 const failDrawMarker = path.join(temp, 'fail-draw.flag')
 const partialDrawMarker = path.join(temp, 'partial-draw.flag')
+const targetPathFile = path.join(temp, 'target-path.txt')
 
 writeFileSync(fakeWorker, String.raw`param([switch]$Server, [string]$RequestFile)
 $ErrorActionPreference = 'Stop'
@@ -67,27 +76,78 @@ function Handle-Request($req) {
   $op = [string]$req.op
   $a = $req.args
   if ($null -eq $a) { $a = [pscustomobject]@{} }
-  $log = [string]$env:DSH_FAKE_G1_LOG
+$log = [string]$env:DSH_FAKE_G1_LOG
+$targetFile = [string]$env:DSH_FAKE_G1_TARGET_FILE
+$script:drawSeq = 0
+$script:tableSeq = 0
   if ($log) { [System.IO.File]::AppendAllText($log, (($req | ConvertTo-Json -Compress -Depth 10) + [string][char]10), $utf8) }
   $data = [ordered]@{ op = $op }
   if ($op -eq 'draw') {
     $failMarker = [string]$env:DSH_FAKE_G1_FAIL_DRAW
     if ($failMarker -and [System.IO.File]::Exists($failMarker)) { return [ordered]@{ ok = $false; error = 'simulated G1 draw failure' } }
+    $entityCount = @($a.entities).Count
+    $script:drawSeq = [int]$script:drawSeq + 1
     $items = @()
-    $i = 0
-    foreach ($entity in @($a.entities)) {
-      $i += 1
-      $items += [ordered]@{ handle = ('G1H{0:X}' -f $i); index = $i }
+    $failed = @()
+    $partialMarker = [string]$env:DSH_FAKE_G1_PARTIAL_DRAW
+    if ($partialMarker -and [System.IO.File]::Exists($partialMarker)) {
+      for ($i = 0; $i -lt [Math]::Max(0, $entityCount - 1); $i++) {
+        $items += [ordered]@{ handle = ('G1D{0}H{1}' -f $script:drawSeq, $i); index = $i }
+      }
+      $failed = @([ordered]@{ index = [Math]::Max(0, $entityCount - 1); error = 'simulated partial entity failure' })
+    } else {
+      for ($i = 0; $i -lt $entityCount; $i++) {
+        $items += [ordered]@{ handle = ('G1D{0}H{1}' -f $script:drawSeq, $i); index = $i }
+      }
     }
     $data.created = $items
-    $data.failed = @()
-    $partialMarker = [string]$env:DSH_FAKE_G1_PARTIAL_DRAW
-    if ($partialMarker -and [System.IO.File]::Exists($partialMarker)) { $data.failed = @([ordered]@{ index = 0; error = 'simulated partial entity failure' }) }
+    $data.failed = $failed
     $data.action = 'draw'
+    $data.count = $entityCount
+    $data.backup = $null
+  } elseif ($op -eq 'fingerprint') {
+    $target = ''
+    if ($targetFile -and [System.IO.File]::Exists($targetFile)) { $target = ([System.IO.File]::ReadAllText($targetFile, $utf8)).Trim() }
+    if ($target) {
+      $data.name = [System.IO.Path]::GetFileName($target)
+      $data.path = $target
+      $data.saved = $true
+    } else {
+      $data.name = ''
+      $data.path = ''
+      $data.saved = $false
+    }
+    $data.readOnly = $false
+    $data.activeLayout = 'Model'
+    $data.modelSpaceCount = 0
+    $data.paperSpaceCount = 0
+  } elseif ($op -eq 'bom_table') {
+    $rowsIn = @($a.rows)
+    $rowCount = $rowsIn.Count
+    $cols = 0
+    foreach ($r in $rowsIn) { $c = @($r).Count; if ($c -gt $cols) { $cols = $c } }
+    $script:tableSeq = [int]$script:tableSeq + 1
+    $data.handle = ('G1T{0}' -f $script:tableSeq)
+    $data.rows = $rowCount
+    $data.columns = $cols
+    $data.rowsCompleted = $rowCount
+    $data.cellsWritten = $rowCount * $cols
+    $data.layer = 'TEXT'
+    $data.insertion = @($a.insertion)
+    $data.backup = $null
+  } elseif ($op -eq 'edit') {
+    $handles = @($a.handles)
+    $data.action = [string]$a.action
+    $data.matched = $handles.Count
+    $data.okCount = $handles.Count
+    $data.failedCount = 0
+    $data.results = @()
     $data.backup = $null
   } elseif ($op -eq 'status') {
+    $docPath = ''
+    if ($targetFile -and [System.IO.File]::Exists($targetFile)) { $docPath = ([System.IO.File]::ReadAllText($targetFile, $utf8)).Trim() }
     $data.connected = $true
-    $data.document = [ordered]@{ name = 'test'; saved = $true; path = '' }
+    $data.document = [ordered]@{ name = 'g1-control.dwg'; saved = $true; path = $docPath }
   } elseif ($op -eq 'template_dir') {
     $data.source = 'none'; $data.paths = @(); $data.primary = ''
   } elseif ($op -eq 'ping') {
@@ -117,6 +177,7 @@ process.env.DSH_AUTO_CAD_WORKER = fakeWorker
 process.env.DSH_FAKE_G1_LOG = logPath
 process.env.DSH_FAKE_G1_FAIL_DRAW = failDrawMarker
 process.env.DSH_FAKE_G1_PARTIAL_DRAW = partialDrawMarker
+process.env.DSH_FAKE_G1_TARGET_FILE = targetPathFile
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 delete process.env.DSH_AUTO_CAD_NO_DAEMON
 delete process.env.DSH_AUTO_CAD_NO_BACKUP
@@ -133,6 +194,27 @@ function freshWorkspace(tag) {
   return ws
 }
 function clearLog() { rmSync(logPath, { force: true }) }
+function setTargetMarker(targetPath) {
+  if (targetPath) writeFileSync(targetPathFile, targetPath, 'utf8')
+  else rmSync(targetPathFile, { force: true })
+}
+/** G3 record target: the current task must own a real saved deliverable in 交付/. */
+function prepareTarget(ws, file = 'g1-control.dwg') {
+  const state = stateOf(ws)
+  const task = state.current
+  const deliver = path.join(ws, 'CAD输出', task, '交付')
+  mkdirSync(deliver, { recursive: true })
+  const target = path.join(deliver, file)
+  if (!existsSync(target)) writeFileSync(target, 'fake g1 dwg payload', 'utf8')
+  setTargetMarker(target)
+  return { task, target, key: `交付/${file}` }
+}
+function drawingEntry(ws, task, key) {
+  return stateOf(ws)?.tasks?.[task]?.drawings?.[key]
+}
+function partsOf(ws, task, key) {
+  return drawingEntry(ws, task, key)?.parts ?? []
+}
 function logRows() {
   if (!existsSync(logPath)) return []
   return readFileSync(logPath, 'utf8').split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
@@ -249,6 +331,10 @@ try {
     check('AC-F01-1: zero state/record writes', existsSync(path.join(ws, 'CAD输出')), false)
     check('AC-F01-1: no parts record', JSON.stringify(payload ?? {}).includes('parts'), false)
 
+    const beginFallback = await run('cad_workspace', { action: 'begin', task: 'T-F01' })
+    check('AC-F01-2: setup task T-F01 created', beginFallback.created, true)
+    const targetF01 = prepareTarget(ws)
+    clearLog()
     const fallback = await run('cad_part', { type: 'gear', defaultProcess: true, params: { module: 2, teeth: 20 } })
     check('AC-F01-2: defaultProcess resolves machining', fallback.process.value, 'machining')
     check('AC-F01-2: source default', fallback.process.source, 'default')
@@ -259,12 +345,28 @@ try {
     checkTrue('AC-F01-2: warnings include PROCESS_DEFAULT_USED', (fallback.warnings ?? []).some(w => w.startsWith('[PROCESS_DEFAULT_USED] ')))
     checkTrue('AC-F01-2: meta.warningCodes include PROCESS_DEFAULT_USED', codes(fallback).includes('PROCESS_DEFAULT_USED'))
     check('AC-F01-2: top-level mode/rootStyle echo', `${fallback.mode}/${fallback.rootStyle}`, 'simplified/none')
-    checkTrue('G1 transition marker: explicit stageNotice and meta flags disclose the temporary old builder',
-      typeof fallback.stageNotice === 'string' && fallback.stageNotice.includes('G3/G4') && fallback.meta?.geometryPending === true
-      && fallback.meta?.stage === 'G1-control-plane' && fallback.meta?.geometryBuilder === 'existing-pre-v0.49-builder')
+    // G3 replaced the G1 transition shape: no stageNotice/geometryPending/stage/
+    // geometryBuilder; the new path reports table/warning facts and real records.
+    check('G3: no stageNotice field on new-path result', fallback != null && Object.hasOwn(fallback, 'stageNotice'), false)
+    check('G3: no geometryPending meta on new-path result', fallback.meta != null && Object.hasOwn(fallback.meta, 'geometryPending'), false)
+    check('G3: no stage meta on new-path result', fallback.meta != null && Object.hasOwn(fallback.meta, 'stage'), false)
+    check('G3: no geometryBuilder meta on new-path result', fallback.meta != null && Object.hasOwn(fallback.meta, 'geometryBuilder'), false)
+    check('G3: new path carries meta.tableHandle from bom_table', /^G1T\d+$/.test(fallback.meta?.tableHandle ?? ''), true)
+    checkJson('G3: defaultProcess warnings are PROCESS_DEFAULT_USED then ACCURACY_GRADE_MISSING', codes(fallback), ['PROCESS_DEFAULT_USED', 'ACCURACY_GRADE_MISSING'])
+    check('G3: entities equals handles length (includes table handle)', fallback.entities, fallback.handles?.length)
+    check('G3: draw request excludes the native TABLE (entities - 1)', draws()[0]?.args?.entities?.length, fallback.entities - 1)
+    check('G3: draw request = geometry + non-table annotations', draws()[0]?.args?.entities?.length, fallback.geometryHandles?.length + fallback.annotationHandles?.length - 1)
     const fallbackState = taskEntry(ws)
     check('AC-F01-2: defaultProcess without remember does not write task default', fallbackState.task.process, undefined)
-    checkTrue('AC-F01-2: no parts record in G1', !fallbackState.task.drawings)
+    const fallbackParts = partsOf(ws, targetF01.task, targetF01.key)
+    check('AC-F01-2: G3 success writes exactly one parts record', fallbackParts.length, 1)
+    check('AC-F01-2: recorded part id matches return partId', fallbackParts[0]?.id, fallback.partId)
+    check('AC-F01-2: recorded part process machining', fallbackParts[0]?.process, 'machining')
+    check('AC-F01-2: recorded part source default', fallbackParts[0]?.source, 'default')
+    check('AC-F01-2: recorded part mode/rootStyle simplified/none', `${fallbackParts[0]?.mode}/${fallbackParts[0]?.rootStyle}`, 'simplified/none')
+    checkJson('AC-F01-2: recorded geometry handles match return', fallbackParts[0]?.handles, fallback.geometryHandles)
+    check('AC-F01-2: record points at 交付/ POSIX key', fallback.record?.key, targetF01.key)
+    check('AC-F01-2: result recorded true', fallback.recorded, true)
 
     clearLog()
     const beforeConflict = readFileSync(statePath(ws), 'utf8')
@@ -277,6 +379,9 @@ try {
     check('AC-F01-3: conflict leaves state bytes unchanged', readFileSync(statePath(ws), 'utf8'), beforeConflict)
 
     const ws2 = freshWorkspace('f01-remember')
+    const beginRemember = await run('cad_workspace', { action: 'begin', task: 'T-F01-REM' })
+    check('AC-F01-4: setup task T-F01-REM created', beginRemember.created, true)
+    const targetRemember = prepareTarget(ws2)
     clearLog()
     const remembered = await run('cad_part', { type: 'gear', defaultProcess: true, remember: true, params: { module: 2, teeth: 20 } })
     check('AC-F01-4: return still says explicit default source/inherited false', `${remembered.process.source}/${remembered.process.inherited}`, 'default/false')
@@ -284,7 +389,12 @@ try {
     check('AC-F01-4: task default value machining', first.task.process.value, 'machining')
     check('AC-F01-4: task default stored source default', first.task.process.source, 'default')
     checkTrue('AC-F01-4: task default has ISO setAt', typeof first.task.process.setAt === 'string' && first.task.process.setAt.endsWith('Z'))
-    check('AC-F01-4: remember writes no parts record in G1', first.task.drawings, undefined)
+    const rememberedParts = partsOf(ws2, targetRemember.task, targetRemember.key)
+    check('AC-F01-4: remember success also writes a parts record', rememberedParts.length, 1)
+    check('AC-F01-4: remembered part carries source default', rememberedParts[0]?.source, 'default')
+    check('AC-F01-4: task.process setAt equals recorded part at (same transaction)', first.task.process?.setAt, rememberedParts[0]?.at)
+    check('AC-F01-4: task.updatedAt equals recorded part at', first.task.updatedAt, rememberedParts[0]?.at)
+    check('AC-F01-4: single active part exposes drawings[key].process summary', drawingEntry(ws2, targetRemember.task, targetRemember.key)?.process?.partId, remembered.partId)
     const inherited = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
     check('AC-F01-4: next call inherits machining', inherited.process.value, 'machining')
     check('AC-F01-4: next call source remains default', inherited.process.source, 'default')
@@ -292,10 +402,15 @@ try {
     check('AC-F01-4: inherited setAt echoes task default', inherited.process.setAt, first.task.process.setAt)
     checkTrue('AC-F01-4: inherited default warns PROCESS_DEFAULT_USED', codes(inherited).includes('PROCESS_DEFAULT_USED'))
     check('AC-F01-4: inherited call does not rewrite default setAt', taskEntry(ws2).task.process.setAt, first.task.process.setAt)
+    const inheritedTask = taskEntry(ws2).task
+    check('AC-F01-4: inherited success appends a second part', partsOf(ws2, targetRemember.task, targetRemember.key).length, 2)
+    check('AC-F01-4: inherited call keeps stored default object', JSON.stringify(inheritedTask.process), JSON.stringify(first.task.process))
+    check('AC-F01-4: multi-part drawing drops the single-active process summary', drawingEntry(ws2, targetRemember.task, targetRemember.key)?.process, undefined)
     clearLog()
     const explicitAfterDefault = await run('cad_part', { type: 'gear', process: 'cutting', params: { module: 2, teeth: 20 } })
     check('AC-F01-5: explicit process is user-sourced even with default task state', `${explicitAfterDefault.process.source}/${explicitAfterDefault.process.inherited}`, 'user/false')
     check('AC-F01-5: explicit call does not change stored default', taskEntry(ws2).task.process.source, 'default')
+    check('AC-F01-5: explicit success appends a third part', partsOf(ws2, targetRemember.task, targetRemember.key).length, 3)
     await expectError('AC-F01-5: no implicit default without a signal', () => {
       const ws3 = freshWorkspace('f01-no-implicit')
       return run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
@@ -306,7 +421,9 @@ try {
   {
     const ws = freshWorkspace('f02')
     await run('cad_workspace', { action: 'begin', task: 'T', process: 'cutting', processNote: '线切割' })
+    const targetF02 = prepareTarget(ws)
     const before = taskEntry(ws).task.process
+    const beforeProcessJson = JSON.stringify(before)
     clearLog()
     const simplified = await run('cad_part', { type: 'gear', mode: 'simplified', params: { module: 2, teeth: 20 } })
     check('AC-F02-1: process value null', simplified.process.value, null)
@@ -321,7 +438,14 @@ try {
     check('AC-F02-1: task default remains cutting', taskEntry(ws).task.process.value, 'cutting')
     check('AC-F02-1: task default setAt unchanged', taskEntry(ws).task.process.setAt, before.setAt)
     check('AC-F02-1: task default note unchanged', taskEntry(ws).task.process.note, '线切割')
-    check('AC-F02-1: no drawing snapshot for mode-only', taskEntry(ws).task.drawings, undefined)
+    const modeOnlyParts = partsOf(ws, targetF02.task, targetF02.key)
+    check('AC-F02-1: mode-only success writes a parts record', modeOnlyParts.length, 1)
+    check('AC-F02-1: mode-only part process null', modeOnlyParts[0]?.process, null)
+    check('AC-F02-1: mode-only part source null', modeOnlyParts[0]?.source, null)
+    check('AC-F02-1: mode-only part modeSource explicit', modeOnlyParts[0]?.modeSource, 'explicit')
+    check('AC-F02-1: mode-only part mode/rootStyle simplified/none', `${modeOnlyParts[0]?.mode}/${modeOnlyParts[0]?.rootStyle}`, 'simplified/none')
+    check('AC-F02-1: mode-only single-active summary omitted', drawingEntry(ws, targetF02.task, targetF02.key)?.process, undefined)
+    check('AC-F02-1: mode-only does not rewrite the task default object', JSON.stringify(taskEntry(ws).task.process), beforeProcessJson)
     const profile = await run('cad_part', { type: 'gear', mode: 'profile', params: { module: 2, teeth: 20 } })
     check('AC-F02: mode-only profile defaults rootStyle fillet', `${profile.process.value}/${profile.process.source}/${profile.process.mode}/${profile.process.rootStyle}`, 'null/null/profile/fillet')
     for (const rootStyle of ['none', 'fillet', 'trochoid']) {
@@ -334,11 +458,16 @@ try {
     await expectError('AC-F02: mode-only simplified fillet rejected', () => run('cad_part', { type: 'gear', mode: 'simplified', rootStyle: 'fillet', params: {} }), 'INVALID_ARGUMENT', 'ROOT_STYLE_NOT_APPLICABLE')
     check('AC-F02-5: rejected calls make zero draw', draws().length, 0)
     check('AC-F02-5: rejected calls keep task default', taskEntry(ws).task.process.value, 'cutting')
+    check('AC-F02-5: rejected calls keep the task default object intact', JSON.stringify(taskEntry(ws).task.process), beforeProcessJson)
+    check('AC-F02-5: five accepted mode-only calls appended five parts; rejected ones none', partsOf(ws, targetF02.task, targetF02.key).length, 5)
   }
 
   // -------------------------------------------------------- F-03 all 30 cells through host
   {
-    freshWorkspace('matrix')
+    const wsMatrix = freshWorkspace('matrix')
+    const beginMatrix = await run('cad_workspace', { action: 'begin', task: 'M' })
+    check('F-03: setup task M created', beginMatrix.created, true)
+    const targetMatrix = prepareTarget(wsMatrix)
     clearLog()
     const processes = ['machining', 'cutting', 'additive', 'assembly', 'reference']
     const modes = ['simplified', 'profile']
@@ -350,6 +479,9 @@ try {
       const warningCodes = []
       if (process === 'machining' && mode === 'profile') warningCodes.push('PROCESS_MODE_OVERRIDE')
       if (process === 'cutting' && mode === 'profile' && rootStyle === 'none') warningCodes.push('ROOT_STYLE_NONE')
+      // G3: machining without accuracyGrade now discloses ACCURACY_GRADE_MISSING
+      // (resolution warnings come first, then builder warnings, same order).
+      if (process === 'machining') warningCodes.push('ACCURACY_GRADE_MISSING')
       return { ok: true, warningCodes }
     }
     let cells = 0
@@ -366,6 +498,10 @@ try {
             check(`F-03 ${process}/${mode}/${rootStyle}: echo`, `${result.process.value}/${result.process.mode}/${result.process.rootStyle}/${result.process.source}`, `${process}/${mode}/${rootStyle}/user`)
             check(`F-03 ${process}/${mode}/${rootStyle}: one draw`, draws().length, beforeDraws + 1)
             checkTrue(`F-03 ${process}/${mode}/${rootStyle}: warnings start [CODE]`, (result.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
+            check(`F-03 ${process}/${mode}/${rootStyle}: new path recorded true`, result.recorded, true)
+            check(`F-03 ${process}/${mode}/${rootStyle}: new path has no stageNotice`, result != null && Object.hasOwn(result, 'stageNotice'), false)
+            checkTrue(`F-03 ${process}/${mode}/${rootStyle}: new path assigned a table handle`, typeof result.meta?.tableHandle === 'string' && result.meta.tableHandle.length > 0)
+            check(`F-03 ${process}/${mode}/${rootStyle}: table handle belongs to annotationHandles`, result.annotationHandles?.includes(result.meta?.tableHandle), true)
             accepted += 1
           } else {
             await expectError(`F-03 ${process}/${mode}/${rootStyle}`, () => run('cad_part', { type: 'gear', process, mode, rootStyle, params: { module: 2, teeth: 20 } }), 'INVALID_ARGUMENT', exp.reason)
@@ -381,19 +517,26 @@ try {
     ]) {
       const result = await run('cad_part', { type: 'gear', process, params: { module: 2, teeth: 20 } })
       check(`F-03 default derivation ${process}`, `${result.process.mode}/${result.process.rootStyle}`, `${mode}/${rootStyle}`)
-      checkJson(`F-03 default derivation ${process}: no warnings`, codes(result), [])
+      checkJson(`F-03 default derivation ${process}: G3 warnings`, codes(result), process === 'machining' ? ['ACCURACY_GRADE_MISSING'] : [])
     }
     const overOldLimit = await run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 110 } })
-    checkTrue('M1 regression: G1 z>100 builder disclosure is carried under a stable [TEETH_NOT_DRAWN] code',
-      (overOldLimit.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN] ')))
-    checkTrue('M1 regression: z>100 warningCodes match every coded warning', codes(overOldLimit).includes('TEETH_NOT_DRAWN')
-      && (overOldLimit.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
+    check('G3 regression: z=110 new path draws teeth (meta.teeth=110, teethDrawn true)', `${overOldLimit.meta?.teeth}/${overOldLimit.meta?.teethDrawn}`, '110/true')
+    check('G3 regression: z>100 new path does not emit TEETH_NOT_DRAWN',
+      (overOldLimit.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN] ')), false)
+    check('G3 regression: z>100 new path does not emit GEOMETRY_CREATE_FAILED warning',
+      (overOldLimit.warnings ?? []).some(w => w.startsWith('[GEOMETRY_CREATE_FAILED] ')), false)
+    checkJson('G3 regression: z>100 warnings only carry the missing accuracy disclosure', codes(overOldLimit), ['ACCURACY_GRADE_MISSING'])
+    check('G3 regression: z>100 simplified geometry stays three circles + two center lines', overOldLimit.geometryHandles?.length, 5)
+    checkTrue('G3 regression: z>100 warningCodes match every coded warning',
+      !codes(overOldLimit).includes('TEETH_NOT_DRAWN') && (overOldLimit.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
+    check('G3 regression: matrix + defaults + z110 appended one part each', partsOf(wsMatrix, targetMatrix.task, targetMatrix.key).length, 14 + 5 + 1)
   }
 
   // -------------------------------------------------------- inheritance / switch / cross-window / deleted state
   {
     const ws = freshWorkspace('inherit')
     await run('cad_workspace', { action: 'begin', task: 'A', process: 'cutting', processNote: '线切割' })
+    const targetInherit = prepareTarget(ws)
     const first = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
     check('inherit: source task', `${first.process.value}/${first.process.source}/${first.process.inherited}`, 'cutting/task/true')
     checkTrue('inherit: setAt is echoed from task default', first.process.setAt === taskEntry(ws).task.process.setAt)
@@ -409,6 +552,7 @@ try {
     check('same task begin without process keeps default', `${preserved.process.value}/${preserved.process.source}`, 'cutting/user')
     check('same task begin without process keeps note', preserved.process.note, '线切割')
     check('same task restored as current', stateOf(ws).current, 'A')
+    check('inherit: two inherited successes appended two parts', partsOf(ws, targetInherit.task, targetInherit.key).length, 2)
 
     // another window changes the default in the authoritative state (observer map untouched)
     const changed = __test.withWorkspaceTransaction(path.join(ws, 'CAD输出'), (state, { now }) => {
@@ -424,8 +568,10 @@ try {
     checkTrue('G-C03: warning text names additive', (observed.warnings ?? []).some(w => w.includes('[PROCESS_CHANGED_ELSEWHERE]') && w.includes('additive')))
     check('G-C03: setAt is newer writer value', observed.process.setAt, changed)
     check('G-C03: task default is additive', taskEntry(ws).task.process.value, 'additive')
+    check('G-C03: cross-window inherited success appends a third part', partsOf(ws, targetInherit.task, targetInherit.key).length, 3)
     const quiet = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
     check('G-C03: warning is once, not every call', codes(quiet).includes('PROCESS_CHANGED_ELSEWHERE'), false)
+    check('G-C03: repeated inherited success appends a fourth part', partsOf(ws, targetInherit.task, targetInherit.key).length, 4)
     clearLog()
     rmSync(statePath(ws), { force: true })
     await expectError('G-C04: deleted state -> PROCESS_UNSPECIFIED', () => run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
@@ -451,10 +597,12 @@ try {
     let rememberAfterSwitch = null
     await new Promise(resolve => setTimeout(resolve, 5))
     await run('cad_workspace', { action: 'begin', task: 'C' })
+    const targetH2 = prepareTarget(ws)
     rememberAfterSwitch = await run('cad_part', { type: 'gear', process: 'reference', remember: true, mode: 'profile', params: { module: 2, teeth: 20 } })
     const afterRemember = stateOf(ws)
     check('H2 regression: remember writes the task it resolved for', rememberAfterSwitch.process.value, 'reference')
     check('H2 regression: remember leaves current at the task just updated', afterRemember.current, 'C')
+    check('H2 regression: remember records the part under task C', partsOf(ws, targetH2.task, targetH2.key).length, 1)
     check('H2 regression: current has the max updatedAt after remember',
       Date.parse(afterRemember.tasks[afterRemember.current].updatedAt), Math.max(...Object.values(afterRemember.tasks).map(entry => Date.parse(entry.updatedAt))))
   }
@@ -463,6 +611,10 @@ try {
   {
     const ws = freshWorkspace('legacy')
     const savedEnv = process.env.DSH_AUTO_CAD_GEAR_PROCESS
+    const beginLegacy = await run('cad_workspace', { action: 'begin', task: 'L' })
+    check('legacy: setup task L created', beginLegacy.created, true)
+    const targetLegacy = prepareTarget(ws)
+    const stateTextBeforeLegacy = readFileSync(statePath(ws), 'utf8')
     clearLog()
     try {
       process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
@@ -473,10 +625,28 @@ try {
       const oldState = taskEntry(ws).task
       check('legacy: no task default fabricated', oldState.process, undefined)
       check('legacy: no parts record', oldState.drawings, undefined)
+      check('legacy: state bytes unchanged by old builder', readFileSync(statePath(ws), 'utf8'), stateTextBeforeLegacy)
+
+      // G3: z>100 old-builder disclosure (TEETH_NOT_DRAWN) belongs to legacy only.
+      clearLog()
+      const bytesBeforeOldOver = readFileSync(statePath(ws), 'utf8')
+      const oldOver = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 110 } })
+      checkTrue('legacy: z>100 keeps the old no-teeth warning text', (oldOver.warnings ?? []).some(w => /100/.test(w) && /齿形/.test(w)))
+      check('legacy: z>100 exposes no G1-transition [TEETH_NOT_DRAWN] code (that mapping was new-path only)', (oldOver.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN] ')), false)
+      checkTrue('legacy: z>100 still discloses [LEGACY_GEAR_BEHAVIOR]', (oldOver.warnings ?? []).some(w => w.startsWith('[LEGACY_GEAR_BEHAVIOR] ')))
+      check('legacy: z>100 old builder leaves state bytes unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforeOldOver)
+      check('legacy: z>100 old builder appends no parts', partsOf(ws, targetLegacy.task, targetLegacy.key).length, 0)
+      clearLog()
 
       const explicit = await run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 } })
       check('legacy env: explicit process still uses new path', `${explicit.process.value}/${explicit.process.source}`, 'machining/user')
       check('legacy env: explicit new call has no LEGACY warning', codes(explicit).includes('LEGACY_GEAR_BEHAVIOR'), false)
+      check('legacy env: explicit new call records a part', partsOf(ws, targetLegacy.task, targetLegacy.key).length, 1)
+      check('legacy env: explicit new call uses the native table', /^G1T\d+$/.test(explicit.meta?.tableHandle ?? ''), true)
+      check('legacy env: explicit new call still does not write task default', taskEntry(ws).task.process, undefined)
+      const explicitModeOnly = await run('cad_part', { type: 'gear', mode: 'simplified', params: { module: 2, teeth: 20 } })
+      check('legacy env: mode-only new call records a second part with null process', `${partsOf(ws, targetLegacy.task, targetLegacy.key).length}/${partsOf(ws, targetLegacy.task, targetLegacy.key)[1]?.process}`, '2/null')
+      check('legacy env: mode-only new call omits the single-active summary', drawingEntry(ws, targetLegacy.task, targetLegacy.key)?.process, undefined)
       const before = draws().length
       await expectError('legacy env: remember without process rejected', () => run('cad_part', { type: 'gear', remember: true, params: { module: 2, teeth: 20 } }), 'INVALID_ARGUMENT', 'REMEMBER_REQUIRES_PROCESS')
       await expectError('legacy env: redrawHandles is a new signal', () => run('cad_part', { type: 'gear', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
@@ -503,20 +673,29 @@ try {
   // -------------------------------------------------------- remember only after full success
   {
     const ws = freshWorkspace('remember')
+    const beginRemember = await run('cad_workspace', { action: 'begin', task: 'R' })
+    check('remember: setup task R created', beginRemember.created, true)
+    const target = prepareTarget(ws)
     clearLog()
     const first = await run('cad_part', { type: 'gear', process: 'cutting', remember: true, params: { module: 2, teeth: 20 } })
     check('remember: explicit cutting echo source user', `${first.process.value}/${first.process.source}`, 'cutting/user')
     const stored = taskEntry(ws).task.process
     check('remember: task default cutting/user', `${stored.value}/${stored.source}`, 'cutting/user')
     check('remember: task default has setAt', typeof stored.setAt, 'string')
+    check('remember: success writes the parts record too', partsOf(ws, target.task, target.key).length, 1)
+    check('remember: part at equals remembered process setAt', partsOf(ws, target.task, target.key)[0]?.at, stored.setAt)
+    check('remember: single active part exposes drawings[key].process', drawingEntry(ws, target.task, target.key)?.process?.partId, first.partId)
     const beforeBytes = readFileSync(statePath(ws), 'utf8')
     writeFileSync(failDrawMarker, 'fail', 'ascii')
     try {
       const beforeDraws = draws().length
       const error = await (async () => { try { await run('cad_part', { type: 'gear', process: 'additive', remember: true, params: { module: 2, teeth: 20 } }) } catch (e) { return e } return null })()
       checkTrue('remember failure: cad_draw error is surfaced', Boolean(error))
+      checkTrue('remember failure: error text keeps the worker failure', /simulated G1 draw failure/.test(String(error?.message ?? '')))
       check('remember failure: worker draw was attempted once', draws().length, beforeDraws + 1)
       check('remember failure: state bytes unchanged (failure mutates no default)', readFileSync(statePath(ws), 'utf8'), beforeBytes)
+      check('remember failure: failed draw appends no parts record', partsOf(ws, target.task, target.key).length, 1)
+      check('remember failure: task default still cutting', taskEntry(ws).task.process.value, 'cutting')
     } finally {
       rmSync(failDrawMarker, { force: true })
     }
@@ -524,14 +703,40 @@ try {
     check('remember failure: later success writes additive', taskEntry(ws).task.process.value, 'additive')
     check('remember failure: later success keeps source user', taskEntry(ws).task.process.source, 'user')
     check('remember failure: only successful call echo is additive', retry.process.value, 'additive')
+    check('remember failure: later success appends the second part', partsOf(ws, target.task, target.key).length, 2)
+    check('remember failure: multi-part drawing drops single-active process summary', drawingEntry(ws, target.task, target.key)?.process, undefined)
+
+    // G3 M1: a draw reporting one failed entity is now a hard failure (no ok:true
+    // warning result): cleanup deletes the handles it did create, never writes a
+    // record or remember. The old G1 "partial result still ok:true" expectation
+    // is replaced by this new contract, keeping the "failure never mutates the
+    // default; a later success may" core.
+    clearLog()
+    const bytesBeforePartial = readFileSync(statePath(ws), 'utf8')
+    const defaultBeforePartial = JSON.stringify(taskEntry(ws).task.process)
+    const partsBeforePartial = partsOf(ws, target.task, target.key).length
     writeFileSync(partialDrawMarker, 'partial', 'ascii')
+    let partialError = null
     try {
-      const partial = await run('cad_part', { type: 'gear', process: 'cutting', remember: true, params: { module: 2, teeth: 20 } })
-      checkTrue('M1 regression: partial entity failure carries [GEOMETRY_CREATE_FAILED] warning',
-        (partial.warnings ?? []).some(w => w.startsWith('[GEOMETRY_CREATE_FAILED] ')))
-      check('M1 regression: GEOMETRY_CREATE_FAILED is in meta.warningCodes', codes(partial).includes('GEOMETRY_CREATE_FAILED'), true)
-      checkTrue('M1 regression: every warning on a new-path result starts with [CODE]', (partial.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
-      check('M1 regression: partial entity failure does not rewrite the task default', taskEntry(ws).task.process.value, 'additive')
+      try {
+        await run('cad_part', { type: 'gear', process: 'cutting', remember: true, params: { module: 2, teeth: 20 } })
+      } catch (error) { partialError = error }
+    checkTrue('M1 regression: partial entity failure throws (no ok:true warning result)', partialError != null)
+    check('M1 regression: error code is GEOMETRY_CREATE_FAILED (error-only, not a warning)', partialError?.code, 'GEOMETRY_CREATE_FAILED')
+    checkTrue('M1 regression: error message starts with [GEOMETRY_CREATE_FAILED] ', String(partialError?.message ?? '').startsWith('[GEOMETRY_CREATE_FAILED] '))
+    check('M1 regression: partial draw reached the worker once', draws().length, 1)
+    const partialDraw = logRows().find(row => row.op === 'draw')
+    const partialEdits = logRows().filter(row => row.op === 'edit')
+    const partialTables = logRows().filter(row => row.op === 'bom_table')
+    check('M1 regression: partial failure calls cleanup edit exactly once', partialEdits.length, 1)
+    check('M1 regression: cleanup edit deletes only the created handles', partialEdits[0]?.args?.handles?.length, (partialDraw?.args?.entities?.length ?? 0) - 1)
+    check('M1 regression: cleanup handles are the created ones', (partialEdits[0]?.args?.handles ?? []).every(handle => /^G1D\d+H\d+$/.test(handle)), true)
+    check('M1 regression: cleanup edit action is delete', partialEdits[0]?.args?.action, 'delete')
+    check('M1 regression: cleanup edit carries no backupDir', Object.hasOwn(partialEdits[0]?.args ?? {}, 'backupDir'), false)
+    check('M1 regression: failed draw never reaches bom_table', partialTables.length, 0)
+    check('M1 regression: partial failure leaves state bytes unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforePartial)
+    check('M1 regression: partial failure does not rewrite the task default', JSON.stringify(taskEntry(ws).task.process), defaultBeforePartial)
+    check('M1 regression: partial failure appends no parts record', partsOf(ws, target.task, target.key).length, partsBeforePartial)
     } finally {
       rmSync(partialDrawMarker, { force: true })
     }
@@ -603,7 +808,10 @@ try {
     check('G-C05: begin left no task dir', existsSync(path.join(root, 'X')), false)
     await expectError('G-C05: missing signal still PROCESS_UNSPECIFIED', () => run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
     check('G-C05: missing signal made zero draw', draws().length, 0)
-    await expectError('G-C05: explicit gear path hits corrupt state before draw', () => run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 } }), 'WORKSPACE_STATE_CORRUPT')
+    // G3 R7: an explicit new-path gear call now rejects the corrupt-state record
+    // target before any write (0 worker), with the R7 code; begin still reports
+    // WORKSPACE_STATE_CORRUPT above. Corrupt bytes are untouched either way.
+    await expectError('G-C05: explicit gear path hits corrupt state before draw (R7 target precheck)', () => run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 } }), 'GEAR_RECORD_TARGET_UNRESOLVED')
     check('G-C05: explicit call made zero draw', draws().length, 0)
     check('G-C05: corrupt bytes unchanged after gear failure', Buffer.compare(readFileSync(statePath(ws)), before), 0)
     check('G-C05: no lock left behind', existsSync(path.join(root, 'workspace.lock')), false)
@@ -722,6 +930,7 @@ try {
   delete process.env.DSH_FAKE_G1_LOG
   delete process.env.DSH_FAKE_G1_FAIL_DRAW
   delete process.env.DSH_FAKE_G1_PARTIAL_DRAW
+  delete process.env.DSH_FAKE_G1_TARGET_FILE
   delete process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE
   delete process.env.DSH_AUTO_CAD_NO_BACKUP
   delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
