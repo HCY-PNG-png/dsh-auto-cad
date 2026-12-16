@@ -323,6 +323,17 @@ function Handle-Request($req) {
       $data.count = 0
       return [ordered]@{ ok = $true; data = $data }
     }
+    if ($what -eq 'entities') {
+      # G4.3 round 2: this fake has no entity store, so the read-only Model handle
+      # snapshot is an empty, complete list. Compensation can never prove an
+      # appeared handle here → the old disclosure/known-cleanup path must stay.
+      $data.entities = @()
+      $data.returned = 0
+      $data.total = 0
+      $data.offset = 0
+      $data.truncated = $false
+      return [ordered]@{ ok = $true; data = $data }
+    }
     return [ordered]@{ ok = $false; error = ('unsupported fake G3 query: ' + $what) }
   }
 
@@ -622,7 +633,7 @@ console.log('\n# A  simplified straight machining success')
   const log = readLog()
 
   // calls: fingerprint (read-only) → draw (only backupDir) → bom_table (no backupDir)
-  checkDeep('A: op order fingerprint→draw→bom_table', log.map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('A: op order fingerprint→snapshot query→draw→bom_table', log.map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
   check('A: fingerprint called once', opsOf('fingerprint').length, 1)
   check('A: fingerprint receives drawing', opsOf('fingerprint')[0]?.args?.drawing, '交付/测试.dwg')
   const draw = opsOf('draw')[0]
@@ -765,7 +776,7 @@ console.log('\n# B  helical cutting profile fillet (transformed placement, defau
   const res = await capture(run(p.ws, 'cad_part', args))
   const r = mustSucceed(res, 'B')
   const log = readLog()
-  checkDeep('B: op order', log.map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('B: op order fingerprint→snapshot query→draw→bom_table', log.map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
   check('B: exactly one backupDir request', backupRequests().length, 1)
   const draw = opsOf('draw')[0]
   const bom = opsOf('bom_table')[0]
@@ -865,7 +876,7 @@ console.log('\n# C  reference profile (base circle, no mesh line)')
   const res = await capture(run(p.ws, 'cad_part', { type: 'gear', process: 'reference', rootStyle: 'fillet', params, drawing: '交付/测试.dwg' }))
   const r = mustSucceed(res, 'C')
   const log = readLog()
-  checkDeep('C: op order', log.map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('C: op order fingerprint→snapshot query→draw→bom_table', log.map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
   const draw = opsOf('draw')[0]
   const entities = draw?.args?.entities ?? []
   checkDeep('C: entity types', entities.map(e => e.type), ['polyline', 'circle', 'line', 'line', 'circle', 'text', 'text'])
@@ -925,7 +936,7 @@ console.log('\n# D  trochoid degradation')
   clearLog()
   const res = await capture(run(p.ws, 'cad_part', { type: 'gear', ...control, params, drawing: '交付/测试.dwg' }))
   const r = mustSucceed(res, 'D')
-  checkDeep('D: op order', readLog().map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('D: op order fingerprint→snapshot query→draw→bom_table', readLog().map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
   checkSuccessInvariants('D', r)
   check('D: top-level rootStyle = fillet', r.rootStyle, 'fillet')
   check('D: process.rootStyle = fillet', r.process?.rootStyle, 'fillet')
@@ -973,7 +984,7 @@ console.log('\n# E  additive table:false')
   const res = await capture(run(p.ws, 'cad_part', { type: 'gear', process: 'additive', mode: 'profile', rootStyle: 'fillet', params, drawing: '交付/测试.dwg' }))
   const r = mustSucceed(res, 'E')
   const log = readLog()
-  checkDeep('E: ops = fingerprint + draw only', log.map(e => e.op), ['fingerprint', 'draw'])
+  checkDeep('E: ops = fingerprint + snapshot query + draw only', log.map(e => e.op), ['fingerprint', 'query', 'draw'])
   check('E: no bom_table call', opsOf('bom_table').length, 0)
   check('E: one backupDir request (draw)', backupRequests().length, 1)
   checkSuccessInvariants('E', r)
@@ -1014,7 +1025,7 @@ console.log('\n# F  mode-only profile')
   clearLog()
   const res = await capture(run(p.ws, 'cad_part', { type: 'gear', mode: 'profile', params, drawing: '交付/测试.dwg' }))
   const r = mustSucceed(res, 'F')
-  checkDeep('F: op order', readLog().map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('F: op order fingerprint→snapshot query→draw→bom_table', readLog().map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
   checkSuccessInvariants('F', r)
   checkDeep('F: process echo', r.process, {
     value: null, source: null, mode: 'profile', rootStyle: 'fillet',
@@ -1434,7 +1445,9 @@ console.log('\n# M  failure cleanup and atomicity')
     statusCheck('M1', ctx)
     check('M1: error.code', ctx.res.error?.code, 'GEOMETRY_CREATE_FAILED')
     checkIncludes('M1: error message mentions uncompleted draw', ctx.res.error?.message, '本次 draw 未完整成功')
-    checkDeep('M1: op order fingerprint→draw→edit', ctx.log.map(e => e.op), ['fingerprint', 'draw', 'edit'])
+  // G4.3 round 2: empty-store fake → snapshot query before draw, after-failure
+  // query yields appeared=[] (cannot prove) → fallback cleans the known handles.
+  checkDeep('M1: op order fingerprint→snapshot query→draw→after-query→edit', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'query', 'edit'])
     const drawLog = ctx.log.find(e => e.op === 'draw')
     const editLog = ctx.log.find(e => e.op === 'edit')
     const createdCount = (drawLog?.args?.entities ?? []).length - 1
@@ -1453,7 +1466,7 @@ console.log('\n# M  failure cleanup and atomicity')
     const ctx = await runFailure('draw-short', { draw: 'short' }, { remember: true })
     statusCheck('M2', ctx)
     check('M2: error.code', ctx.res.error?.code, 'GEOMETRY_CREATE_FAILED')
-    checkDeep('M2: ops', ctx.log.map(e => e.op), ['fingerprint', 'draw', 'edit'])
+  checkDeep('M2: ops fingerprint→snapshot query→draw→after-query→edit', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'query', 'edit'])
     const editLog = ctx.log.find(e => e.op === 'edit')
     check('M2: edit called with created handle count (n-1)', editLog?.args?.handles?.length, 6)
     checkFalse('M2: edit has no backupDir', Object.prototype.hasOwnProperty.call(editLog?.args ?? {}, 'backupDir'))
@@ -1467,7 +1480,7 @@ console.log('\n# M  failure cleanup and atomicity')
     check('M3: error.code', ctx.res.error?.code, 'GEOMETRY_CREATE_FAILED')
     checkIncludes('M3: message mentions empty handle', ctx.res.error?.message, '空句柄')
     checkIncludes('M3: message flags the unaddressable created item as possibly residual', ctx.res.error?.message, '无法通过 edit 定位，可能残留')
-    checkDeep('M3: ops', ctx.log.map(e => e.op), ['fingerprint', 'draw', 'edit'])
+  checkDeep('M3: ops fingerprint→snapshot query→draw→after-query→edit', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'query', 'edit'])
     const editLog = ctx.log.find(e => e.op === 'edit')
     check('M3: edit handles exclude the empty handle', editLog?.args?.handles?.length, 6)
     report((editLog?.args?.handles ?? []).every(h => typeof h === 'string' && h.trim() !== ''), 'M3: no empty handle sent to edit')
@@ -1478,7 +1491,7 @@ console.log('\n# M  failure cleanup and atomicity')
     const ctx = await runFailure('draw-fail', { draw: 'fail' }, { remember: true })
     report(!ctx.res.ok, 'M4: rejects')
     check('M4: exactly one backupDir request (the failed draw)', ctx.log.filter(hasBackup).length, 1)
-    checkDeep('M4: ops', ctx.log.map(e => e.op), ['fingerprint', 'draw'])
+  checkDeep('M4: ops fingerprint→snapshot query→draw→after-query (empty store, no edit)', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'query'])
     check('M4: state bytes unchanged', stateText(ctx.p.ws), ctx.beforeState)
     checkIncludes('M4: worker message preserved', ctx.res.error?.message, 'simulated G3 draw failure')
   }
@@ -1487,7 +1500,7 @@ console.log('\n# M  failure cleanup and atomicity')
   {
     const ctx = await runFailure('bom-fail', { bom_table: 'fail' }, { remember: true })
     statusCheck('M5', ctx)
-    checkDeep('M5: ops fingerprint→draw→bom_table→edit', ctx.log.map(e => e.op), ['fingerprint', 'draw', 'bom_table', 'edit'])
+  checkDeep('M5: ops fingerprint→snapshot query→draw→bom_table→after-query→edit', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table', 'query', 'edit'])
     const drawLog = ctx.log.find(e => e.op === 'draw')
     const bomLog = ctx.log.find(e => e.op === 'bom_table')
     const editLog = ctx.log.find(e => e.op === 'edit')
@@ -1504,7 +1517,7 @@ console.log('\n# M  failure cleanup and atomicity')
     statusCheck('M6a', ctx)
     check('M6a: error.code', ctx.res.error?.code, 'TABLE_CREATE_FAILED')
     checkIncludes('M6a: message layer detail', ctx.res.error?.message, 'layer="0"')
-    checkDeep('M6a: ops', ctx.log.map(e => e.op), ['fingerprint', 'draw', 'bom_table', 'edit'])
+  checkDeep('M6a: ops fingerprint→snapshot query→draw→bom_table→edit', ctx.log.map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
     const drawLog = ctx.log.find(e => e.op === 'draw')
     const editLog = ctx.log.find(e => e.op === 'edit')
     const handles = editLog?.args?.handles ?? []
@@ -1568,7 +1581,7 @@ console.log('\n# M  failure cleanup and atomicity')
     report(!res.ok, 'M7: commit failure rejects (no ok:true)')
     check('M7: original error.code preserved (WORKSPACE_STATE_CORRUPT)', res.error?.code, 'WORKSPACE_STATE_CORRUPT')
     checkIncludes('M7: original message preserved (drawings)', res.error?.message, 'drawings')
-    checkDeep('M7: ops fingerprint→draw→bom_table→edit', readLog().map(e => e.op), ['fingerprint', 'draw', 'bom_table', 'edit'])
+  checkDeep('M7: ops fingerprint→snapshot query→draw→bom_table→edit', readLog().map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
     const editLog = opsOf('edit')[0]
     const tableHandle = /^G3T\d+$/.test(String(editLog?.args?.handles?.[editLog?.args?.handles?.length - 1])) ? editLog.args.handles[editLog.args.handles.length - 1] : null
     check('M7: edit handles = 6 draw + 1 table', editLog?.args?.handles?.length, 7)
@@ -1628,7 +1641,7 @@ console.log('\n# M  failure cleanup and atomicity')
     }
     const r = mustSucceed(res, 'M10')
     checkSuccessInvariants('M10', r)
-    checkDeep('M10: ops fingerprint→draw→bom_table', readLog().map(e => e.op), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('M10: ops fingerprint→snapshot query→draw→bom_table', readLog().map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table'])
     check('M10: zero requests carry backupDir', backupRequests().length, 0)
     checkDeep('M10: backup is null', r.backup, null)
     checkFalse('M10: draw args have no backupDir key', Object.prototype.hasOwnProperty.call(opsOf('draw')[0]?.args ?? {}, 'backupDir'))
@@ -1657,7 +1670,7 @@ console.log('\n# M  failure cleanup and atomicity')
     }
     report(!res.ok, 'M11: lock-busy commit rejects (no ok:true)')
     check('M11: error.code is WORKSPACE_STATE_BUSY', res.error?.code, 'WORKSPACE_STATE_BUSY')
-    checkDeep('M11: ops fingerprint→draw→bom_table→edit', readLog().map(e => e.op), ['fingerprint', 'draw', 'bom_table', 'edit'])
+  checkDeep('M11: ops fingerprint→snapshot query→draw→bom_table→edit', readLog().map(e => e.op), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
     const editLog = opsOf('edit')[0]
     check('M11: cleanup handles = 7 draw + 1 table', editLog?.args?.handles?.length, 8)
     checkMatch('M11: table handle included in cleanup', editLog?.args?.handles?.[editLog?.args?.handles?.length - 1], /^G3T\d+$/)

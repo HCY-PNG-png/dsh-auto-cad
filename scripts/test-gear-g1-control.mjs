@@ -135,6 +135,29 @@ $script:tableSeq = 0
     $data.layer = 'TEXT'
     $data.insertion = @($a.insertion)
     $data.backup = $null
+  } elseif ($op -eq 'query') {
+    # G4.3 round 2: this stateful-less fake has no entity store, so the read-only
+    # Model handle snapshot (what=entities) is an empty complete list and the
+    # redraw bbox fallback reports every requested handle missing.
+    $what = ([string]$a.what).Trim().ToLowerInvariant()
+    if ($what -eq 'entities') {
+      $data.entities = @()
+      $data.returned = 0
+      $data.total = 0
+      $data.offset = 0
+      $data.truncated = $false
+    } elseif ($what -eq 'bbox') {
+      $missing = @()
+      foreach ($h in @($a.handles)) {
+        $text = ([string]$h).Trim()
+        if ($text) { $missing += $text.ToUpperInvariant() }
+      }
+      $data.bboxes = @()
+      $data.missing = @($missing)
+      $data.count = 0
+    } else {
+      return [ordered]@{ ok = $false; error = ('unsupported fake G1 control query: ' + $what) }
+    }
   } elseif ($op -eq 'edit') {
     $handles = @($a.handles)
     $data.action = [string]$a.action

@@ -27,6 +27,11 @@
  *      physically owning task; inheritance rebinds to the target task)
  *   O  G4.3 top-level write-error residual compensation / disclosure
  *   P  G4.6 legacy escape hatch + old industrial params (write-side)
+ *   Q  G4.3 round 2: before/after Model-handle snapshot diff compensation — negative
+ *      gates (foreign type, count overflow, snapshot unavailable/after-failure,
+ *      empty snapshot, non-TABLE unknown), pagination (entityPageLimit=2, limit
+ *      1000 requests), contract empty-handle hidden TABLE, partial/empty-handle
+ *      draw diff compensation, diff cleanup delete failure
  *
  * Run: node scripts/test-gear-g4-host.mjs
  */
@@ -118,6 +123,7 @@ const fakeWorker = path.join(tempDir, 'fake-cad-g4-worker.ps1')
 const logPath = path.join(tempDir, 'requests.ndjson')
 const controlPath = path.join(tempDir, 'control.json')
 const storePath = path.join(tempDir, 'entity-store.json')
+const queryCounterPath = path.join(tempDir, 'query-entities-counter.txt')
 const appDataDir = path.join(tempDir, 'appdata')
 const localAppDataDir = path.join(tempDir, 'localappdata')
 mkdirSync(appDataDir, { recursive: true })
@@ -144,6 +150,7 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $log = [string]$env:DSH_FAKE_G4_LOG
 $controlFile = [string]$env:DSH_FAKE_G4_CONTROL
 $storeFile = [string]$env:DSH_FAKE_G4_STORE
+$counterFile = [string]$env:DSH_FAKE_G4_QUERY_COUNTER
 
 function Write-Out([object]$payload) {
   $json = $payload | ConvertTo-Json -Compress -Depth 20
@@ -210,6 +217,25 @@ function Store-Remove($store, [string]$handle) {
   return $false
 }
 
+# Fake store type (spec type / 'table' / injected foreign) → ObjectName exactly as
+# the real dump-based query returns it: AcDb* for the gear builder shapes and the
+# raw DXF name ACAD_TABLE for a native TABLE (the worker objectName switch does
+# not remap ACAD_TABLE).
+function ObjectName-Of([string]$type) {
+  switch ($type.Trim().ToLowerInvariant()) {
+    'line' { return 'AcDbLine' }
+    'circle' { return 'AcDbCircle' }
+    'arc' { return 'AcDbArc' }
+    'polyline' { return 'AcDbPolyline' }
+    'text' { return 'AcDbText' }
+    'mtext' { return 'AcDbMText' }
+    'point' { return 'AcDbPoint' }
+    'table' { return 'ACAD_TABLE' }
+    'ellipse' { return 'AcDbEllipse' }
+    default { return ('AcDb' + $type.Trim()) }
+  }
+}
+
 function Handle-Request($req) {
   if ($log) {
     try { [System.IO.File]::AppendAllText($log, (($req | ConvertTo-Json -Compress -Depth 20) + [string][char]10), $utf8) } catch { }
@@ -244,6 +270,60 @@ function Handle-Request($req) {
 
   if ($op -eq 'query') {
     $what = Mode-Of $a.what
+    if ($what -eq 'entities') {
+      # G4.3 round 2: read-only Model handle snapshot source. Returns current store
+      # entities with ObjectName-style type; supports offset/limit pagination and
+      # env-controlled failures for the negative snapshot tests.
+      $store = Read-Store
+      $mode = ''
+      if ($null -ne $ctl -and $null -ne $ctl.queryEntities) { $mode = Mode-Of $ctl.queryEntities }
+      $qcount = 0
+      if ($counterFile -and [System.IO.File]::Exists($counterFile)) {
+        try { $qcount = [int]([System.IO.File]::ReadAllText($counterFile, $utf8)) } catch { $qcount = 0 }
+      }
+      $qcount += 1
+      if ($counterFile) { try { [System.IO.File]::WriteAllText($counterFile, [string]$qcount, $utf8) } catch { } }
+      if ($mode -eq 'fail') { return [ordered]@{ ok = $false; error = 'simulated G4 entities query failure' } }
+      if ($mode -eq 'failafterfirst' -and $qcount -gt 1) { return [ordered]@{ ok = $false; error = 'simulated G4 post-failure entities query failure' } }
+      if ($mode -eq 'empty') {
+        $data.entities = @()
+        $data.returned = 0
+        $data.total = 0
+        $data.offset = 0
+        $data.truncated = $false
+        return [ordered]@{ ok = $true; data = $data }
+      }
+      $names = @($store.entities.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+      $total = $names.Count
+      $offset = 0
+      if ($null -ne $a.offset) { $offset = [int]$a.offset }
+      if ($offset -lt 0) { $offset = 0 }
+      $limit = 1000
+      if ($null -ne $a.limit) { $limit = [int]$a.limit }
+      if ($limit -lt 1) { $limit = 1 }
+      $pageSize = $limit
+      if ($null -ne $ctl -and $null -ne $ctl.entityPageLimit) {
+        $capped = [int]$ctl.entityPageLimit
+        if ($capped -gt 0 -and $capped -lt $pageSize) { $pageSize = $capped }
+      }
+      $list = @()
+      $end = [Math]::Min($total, $offset + $pageSize)
+      for ($i = $offset; $i -lt $end; $i++) {
+        $h = [string]$names[$i]
+        $prop = $store.entities.PSObject.Properties[$h]
+        $rawType = ''
+        if ($null -ne $prop) { $rawType = [string]$prop.Value.type }
+        $list += [ordered]@{ handle = $h; type = (ObjectName-Of $rawType); layer = '' }
+      }
+      $truncated = ($offset + $list.Count) -lt $total
+      $data.entities = @($list)
+      $data.returned = $list.Count
+      $data.total = $total
+      $data.offset = $offset
+      $data.truncated = $truncated
+      if ($truncated) { $data.nextOffset = $offset + $list.Count }
+      return [ordered]@{ ok = $true; data = $data }
+    }
     if ($what -ne 'bbox') { return [ordered]@{ ok = $false; error = ('unsupported fake G4 query: ' + $what) } }
     $mode = ''
     if ($null -ne $ctl -and $null -ne $ctl.query) { $mode = Mode-Of $ctl.query }
@@ -293,6 +373,32 @@ function Handle-Request($req) {
       Save-Store $store
       return [ordered]@{ ok = $false; error = ('simulated G4 draw crashed after creating ' + $n + ' entities; created handles were not returned') }
     }
+    if ($mode -eq 'failresidueforeign') {
+      # 2 attempted-type residue entities + 1 foreign-type entity (ellipse) →
+      # appeared ObjectName multiset is NOT a sub-multiset of the attempted specs.
+      $n = 2
+      if ($count -lt $n) { $n = $count }
+      for ($i = 0; $i -lt $n; $i++) {
+        $store.seq = [int]$store.seq + 1
+        $h = 'G4R' + [string]$store.seq
+        Store-Add $store $h ([string]$entities[$i].type) ([string]$entities[$i].layer)
+      }
+      $store.seq = [int]$store.seq + 1
+      Store-Add $store ('G4F' + [string]$store.seq) 'ellipse' 'OUTLINE'
+      Save-Store $store
+      return [ordered]@{ ok = $false; error = ('simulated G4 draw crashed after creating ' + ($n + 1) + ' entities; created handles were not returned') }
+    }
+    if ($mode -eq 'failresiduemany') {
+      # More appeared entities than the call attempted → count overflow, ambiguous.
+      for ($i = 0; $i -le $count; $i++) {
+        $store.seq = [int]$store.seq + 1
+        $h = 'G4R' + [string]$store.seq
+        $spec = $entities[$i % $count]
+        Store-Add $store $h ([string]$spec.type) ([string]$spec.layer)
+      }
+      Save-Store $store
+      return [ordered]@{ ok = $false; error = ('simulated G4 draw crashed after creating ' + ($count + 1) + ' entities; created handles were not returned') }
+    }
     $limit = 0
     if ($mode -eq 'partial' -or $mode -eq 'short' -or $mode -eq 'emptyhandle' -or $mode -eq 'reuseold') { $limit = [Math]::Max(0, $count - 1) }
     for ($i = 0; $i -lt $limit; $i++) {
@@ -305,7 +411,13 @@ function Handle-Request($req) {
       $failed += [ordered]@{ index = [Math]::Max(0, $count - 1); error = 'simulated G4 entity failure' }
     }
     if ($mode -eq 'emptyhandle') {
-      if ($count -gt 0) { $created += [ordered]@{ type = [string]$entities[$count - 1].type; handle = '' } }
+      if ($count -gt 0) {
+        # The entity WAS created in the drawing but its handle is empty in the
+        # response → only the after-snapshot diff can locate it (hidden G4E* handle).
+        $store.seq = [int]$store.seq + 1
+        Store-Add $store ('G4E' + [string]$store.seq) ([string]$entities[$count - 1].type) ([string]$entities[$count - 1].layer)
+        $created += [ordered]@{ type = [string]$entities[$count - 1].type; handle = '' }
+      }
     }
     if ($mode -eq 'reuseold') {
       $rh = ''
@@ -352,6 +464,21 @@ function Handle-Request($req) {
       Save-Store $store
       return [ordered]@{ ok = $false; error = 'table chunk failed: simulated G4 failure before AutoCAD returned the TABLE handle (the TABLE may have been created in the drawing memory and was not saved; call cad_undo or restore a snapshot to remove a partial TABLE)' }
     }
+    if ($mode -eq 'failnohandleonlyline') {
+      # Exactly ONE unknown appeared handle, but its ObjectName is a LINE, not a TABLE.
+      $line = 'G4F' + [string]$store.tableSeq
+      Store-Add $store $line 'line' 'OUTLINE'
+      Save-Store $store
+      return [ordered]@{ ok = $false; error = 'table chunk failed: simulated G4 failure before AutoCAD returned the TABLE handle (the TABLE may have been created in the drawing memory and was not saved; call cad_undo or restore a snapshot to remove a partial TABLE)' }
+    }
+    if ($mode -eq 'failnohandleforeign') {
+      # Hidden TABLE + one foreign entity → two unknown appeared handles (ambiguous).
+      $hidden = 'G4X' + [string]$store.tableSeq
+      Store-Add $store $hidden 'table' 'TEXT'
+      Store-Add $store ('G4F' + [string]$store.tableSeq) 'ellipse' 'OUTLINE'
+      Save-Store $store
+      return [ordered]@{ ok = $false; error = 'table chunk failed: simulated G4 failure before AutoCAD returned the TABLE handle (the TABLE may have been created in the drawing memory and was not saved; call cad_undo or restore a snapshot to remove a partial TABLE)' }
+    }
     $data.rows = $rowCount
     $data.columns = $cols
     $data.rowsCompleted = $rowCount
@@ -359,8 +486,14 @@ function Handle-Request($req) {
     $data.layer = 'TEXT'
     $data.insertion = @($a.insertion)
     $data.backup = $null
-    if ($mode -eq 'nohandle') {
+    if ($mode -eq 'nohandle' -or $mode -eq 'nohandlehidden') {
       $data.handle = ''
+      if ($mode -eq 'nohandlehidden') {
+        # Contract failure with an empty handle, but a hidden TABLE really exists.
+        $hidden = 'G4X' + [string]$store.tableSeq
+        Store-Add $store $hidden 'table' 'TEXT'
+        Save-Store $store
+      }
     } else {
       Store-Add $store $handle 'table' 'TEXT'
       Save-Store $store
@@ -440,7 +573,7 @@ writeFileSync(fakeWorker, WORKER_SCRIPT, 'ascii')
 // ------------------------------------------------------- environment isolation
 
 const TOUCHED_ENV = [
-  'DSH_AUTO_CAD_WORKER', 'DSH_FAKE_G4_LOG', 'DSH_FAKE_G4_CONTROL', 'DSH_FAKE_G4_STORE',
+  'DSH_AUTO_CAD_WORKER', 'DSH_FAKE_G4_LOG', 'DSH_FAKE_G4_CONTROL', 'DSH_FAKE_G4_STORE', 'DSH_FAKE_G4_QUERY_COUNTER',
   'DSH_AUTO_CAD_GEAR_PROCESS', 'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
   'DSH_AUTO_CAD_OUTPUT_DIR', 'DSH_AUTO_CAD_TOOLSET', 'DSH_AUTO_CAD_NO_PANEL_DELTA',
   'DSH_AUTO_CAD_NO_PWSH7_NOTICE', 'DSH_AUTO_CAD_NO_DIAGNOSTICS', 'DSH_AUTO_CAD_NO_UNINSTALL_PROMPT',
@@ -453,6 +586,7 @@ Object.assign(process.env, {
   DSH_FAKE_G4_LOG: logPath,
   DSH_FAKE_G4_CONTROL: controlPath,
   DSH_FAKE_G4_STORE: storePath,
+  DSH_FAKE_G4_QUERY_COUNTER: queryCounterPath,
   DSH_AUTO_CAD_NO_PANEL_DELTA: '1',
   DSH_AUTO_CAD_NO_PWSH7_NOTICE: '1',
   DSH_AUTO_CAD_NO_DIAGNOSTICS: '1',
@@ -624,6 +758,7 @@ async function preparedWorkspace(label, task = 'G4-TGT', extra = {}) {
 /** Fresh stateful fake worker state + control for one scenario that owns its workspace. */
 function resetWorker(targetAbs, controlExtra = {}) {
   resetStore()
+  rmSync(queryCounterPath, { force: true })
   clearLog()
   writeControl({ ...fingerprintControl(targetAbs), ...controlExtra })
 }
@@ -810,7 +945,7 @@ console.log('\n# B  G4.1 records and G-R10 no automatic redraw')
   const r2 = mustSucceed(res2, 'B2')
   checkSuccessInvariants('B2', r2)
   checkFalse('B2: new-create result has no redraw field', Object.prototype.hasOwnProperty.call(r2, 'redraw'))
-  checkDeep('B2: ops = fingerprint → draw → bom_table (no query/edit/delete)', opList(), ['fingerprint', 'draw', 'bom_table'])
+  checkDeep('B2: ops = fingerprint → snapshot query → draw → bom_table (no edit/delete)', opList(), ['fingerprint', 'query', 'draw', 'bom_table'])
   report(oldHandles.every(h => storeHas(h)), 'B2: every old handle still exists in the drawing store (nothing deleted)')
   report(r2.handles.every(h => !oldHandles.includes(h)), 'B2: new handles disjoint from old ones')
   st = readState(p.ws)
@@ -880,7 +1015,7 @@ console.log('\n# C  G-R1 cutting → additive text-only')
   check('C: new annotation count (2 texts + table)', r2.annotationHandles.length, 3)
 
   // Worker call sequence: fingerprint → bbox verify → draw(annotations only) → bom_table → edit(old annotations only)
-  checkDeep('C: worker ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+  checkDeep('C: worker ops = fingerprint → bbox query → snapshot query → draw → bom_table → edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
   checkDeep('C: read-only query checks the old handles union', opsOf('query')[0]?.args?.handles, oldHandles)
   check('C: query what bbox', opsOf('query')[0]?.args?.what, 'bbox')
   const drawLog = opsOf('draw')[0]
@@ -964,7 +1099,7 @@ console.log('\n# D  G-R2 cutting → machining geometry-redrawn')
   check('D: handles disjoint from old union', r2.handles.every(h => ![...oldGeometry, ...oldAnnotations].includes(h)), true)
   check('D: new simplified geometry = 3 circles + 2 lines', r2.geometryHandles.length, 5)
 
-  checkDeep('D: worker ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+  checkDeep('D: worker ops = fingerprint → bbox query → snapshot query → draw → bom_table → edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
   const drawEntities = opsOf('draw')[0]?.args?.entities ?? []
   checkDeep('D: redraw draw carries full new entity set', drawEntities.map(e => e.type), ['circle', 'circle', 'circle', 'line', 'line', 'text', 'text'])
   check('D: new simplified draw has no polyline', drawEntities.filter(e => e.type === 'polyline').length, 0)
@@ -1332,7 +1467,7 @@ console.log('\n# J  G-R8 returned-handles fallback')
   check('J: result geometry-redrawn', redraw?.result, 'geometry-redrawn')
   checkDeep('J: actions', redraw?.actions, ['delete-old', 'redraw', 'append-record'])
   checkTrue('J: geometryReused false', redraw?.geometryReused === false)
-  checkDeep('J: worker ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+  checkDeep('J: worker ops = fingerprint → bbox query → snapshot query → draw → bom_table → edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
   checkDeep('J: query checks the given handles', opsOf('query')[0]?.args?.handles, oldHandles)
   checkDeep('J: edit deletes the given old handles', opsOf('edit')[0]?.args?.handles, oldHandles)
   report(oldHandles.every(h => !storeHas(h)), 'J: old handles deleted')
@@ -1518,7 +1653,7 @@ console.log('\n# L  G-R11 redraw failure injection')
     check('L1: compensation status deleted', res.error?.tableHandleCompensation, 'deleted')
     checkIncludes('L1: message says table residue compensated', res.error?.message, '[TABLE_RESIDUE_COMPENSATED]')
     checkFalse('L1: no [CLEANUP_FAILED]', String(res.error?.message ?? '').includes('[CLEANUP_FAILED]'))
-    checkDeep('L1: ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+    checkDeep('L1: ops = fingerprint → bbox query → snapshot query → draw → bom_table → edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
     const editHandles = opsOf('edit')[0]?.args?.handles ?? []
     check('L1: edit = 2 new annotations + parsed table handle', editHandles.length, 3)
     check('L1: parsed table handle is cleaned', editHandles[editHandles.length - 1], 'G4T2')
@@ -1532,9 +1667,10 @@ console.log('\n# L  G-R11 redraw failure injection')
     check('L1: exactly one backupDir on the annotations draw', backupRequests().length, 1)
   }
 
-  // L2: text-only redraw, bom_table top-level error WITHOUT any handle echo →
-  // handle-less table residue is disclosed (never blind-deleted), new annotations
-  // compensated, old graph/record/default intact.
+  // L2 (G4.3 round 2): text-only redraw, bom_table top-level error WITHOUT a
+  // handle echo → diff shows [2 new annotations known] + 1 unknown handle whose
+  // ObjectName is a TABLE → the hidden TABLE is proven and deleted with the new
+  // annotations; old annotations/geometry/record intact.
   {
     const p = await preparedWorkspace('l2-table-nohandle', 'G4-L2')
     internals.resetGearDefaultObservationsForTest()
@@ -1547,17 +1683,23 @@ console.log('\n# L  G-R11 redraw failure injection')
     report(!res.ok, 'L2: rejects (no ok:true)')
     check('L2: classified worker error code preserved', res.error?.code, 'CAD_ERROR')
     checkIncludes('L2: original worker error preserved', res.error?.message, 'table chunk failed: simulated G4 failure before AutoCAD returned the TABLE handle')
-    checkTrue('L2: residualPossible true', res.error?.residualPossible === true)
+    checkTrue('L2: residualCompensated true', res.error?.residualCompensated === true)
+    checkFalse('L2: residualPossible no longer true', res.error?.residualPossible === true)
     check('L2: residualStage redraw-bom_table(text-only)', res.error?.residualStage, 'redraw-bom_table(text-only)')
-    checkIncludes('L2: message [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
-    checkIncludes('L2: message says handle not echoed', res.error?.message, '未回显 TABLE 句柄')
-    checkDeep('L2: ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
-    check('L2: edit cleans only the 2 new annotations', (opsOf('edit')[0]?.args?.handles ?? []).length, 2)
+    checkIncludes('L2: message [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    checkFalse('L2: message has no [RESIDUAL_POSSIBLE]', String(res.error?.message ?? '').includes('[RESIDUAL_POSSIBLE]'))
+    checkDeep('L2: diffHandles = the single hidden TABLE G4X2', res.error?.residualCompensation?.diffHandles, ['G4X2'])
+    check('L2: deletedHandles = 2 new annotations + hidden TABLE', res.error?.residualCompensation?.deletedHandles?.length, 3)
+    check('L2: objectNames include ACAD_TABLE', (res.error?.residualCompensation?.objectNames ?? []).includes('ACAD_TABLE'), true)
+    checkDeep('L2: ops = fingerprint → bbox query → snapshot query → draw → bom_table → after-snapshot query → edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'query', 'edit'])
+    check('L2: ONE edit cleans 2 new annotations + hidden TABLE (3 handles)', opsOf('edit').length, 1)
+    checkDeep('L2: edit handles = residualCompensation.deletedHandles', opsOf('edit')[0]?.args?.handles, res.error?.residualCompensation?.deletedHandles)
+    check('L2: edit never touches an old handle', (opsOf('edit')[0]?.args?.handles ?? []).every(h => !r1.handles.includes(h)), true)
     check('L2: state bytes unchanged', stateText(p.ws), before)
     check('L2: parts still 1 old part', partsOf(p.ws, p.slug, '交付/测试.dwg').length, 1)
     report(r1.handles.every(storeHas), 'L2: all old handles still exist')
-    check('L2: hidden handle-less table G4X2 remains in the store (disclosed)', storeHas('G4X2'), true)
-    check('L2: store = old handles + hidden table only', storeHandles().length, r1.handles.length + 1)
+    check('L2: hidden table G4X2 was deleted from the store', storeHas('G4X2'), false)
+    check('L2: store = old handles only (old annotations + geometry intact)', storeHandles().length, r1.handles.length)
   }
 
   // L3: geometry-redrawn, draw partial → only the newly created (n-1) handles are
@@ -1574,10 +1716,15 @@ console.log('\n# L  G-R11 redraw failure injection')
     report(!res.ok, 'L3: rejects (no ok:true)')
     check('L3: code GEOMETRY_CREATE_FAILED', res.error?.code, 'GEOMETRY_CREATE_FAILED')
     checkIncludes('L3: redraw draw detail', res.error?.message, '本次 redraw draw 未完整成功')
-    checkDeep('L3: ops fingerprint→query→draw→edit', opList(), ['fingerprint', 'query', 'draw', 'edit'])
+    checkTrue('L3: residualCompensated true (diff confirms only the returned handles appeared)', res.error?.residualCompensated === true)
+    checkFalse('L3: residualPossible no longer true', res.error?.residualPossible === true)
+    checkIncludes('L3: message [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    check('L3: diffHandles = the 6 created handles', res.error?.residualCompensation?.diffHandles?.length, 6)
+    checkDeep('L3: ops fingerprint→bbox query→snapshot query→draw→after-snapshot query→edit', opList(), ['fingerprint', 'query', 'query', 'draw', 'query', 'edit'])
     check('L3: no bom_table after failed draw', opsOf('bom_table').length, 0)
     const editHandles = opsOf('edit')[0]?.args?.handles ?? []
     check('L3: edit handles = created (n-1) = 6 new handles', editHandles.length, 6)
+    checkDeep('L3: edit handles = residualCompensation.deletedHandles', editHandles, res.error?.residualCompensation?.deletedHandles)
     check('L3: edit never touches an old handle', editHandles.every(h => !r1.handles.includes(h)), true)
     check('L3: state bytes unchanged', stateText(p.ws), before)
     check('L3: parts still 1 old part', partsOf(p.ws, p.slug, '交付/测试.dwg').length, 1)
@@ -1586,9 +1733,9 @@ console.log('\n# L  G-R11 redraw failure injection')
     check('L3: exactly one backupDir (the failed draw)', backupRequests().length, 1)
   }
 
-  // L4: geometry-redrawn, draw top-level error after the worker already created
-  // entities (no handles returned) → original error kept, residual disclosed, no
-  // delete attempt (nothing addressable), old graph/record untouched.
+  // L4 (G4.3 round 2): geometry-redrawn, draw top-level error after the worker
+  // already created 2 entities (no handles returned) → diff-proven residue is
+  // deleted; old graph/record untouched.
   {
     const p = await preparedWorkspace('l4-draw-residue', 'G4-L4')
     internals.resetGearDefaultObservationsForTest()
@@ -1600,18 +1747,22 @@ console.log('\n# L  G-R11 redraw failure injection')
     const res = await capture(run(p.ws, 'cad_part', cutArgs({ process: 'machining', redrawHandles: r1.handles })))
     report(!res.ok, 'L4: rejects (no ok:true)')
     checkIncludes('L4: original worker error preserved', res.error?.message, 'simulated G4 draw crashed')
-    checkTrue('L4: residualPossible true', res.error?.residualPossible === true)
+    checkTrue('L4: residualCompensated true', res.error?.residualCompensated === true)
+    checkFalse('L4: residualPossible no longer true', res.error?.residualPossible === true)
     check('L4: residualStage redraw-draw', res.error?.residualStage, 'redraw-draw')
-    check('L4: residualAttemptedEntities = 7 placed entities', res.error?.residualAttemptedEntities, 7)
-    checkIncludes('L4: message has [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
-    checkIncludes('L4: message says entities may remain', res.error?.message, '可能残留')
-    checkDeep('L4: ops fingerprint→query→draw (no edit: handles unknown)', opList(), ['fingerprint', 'query', 'draw'])
+    checkIncludes('L4: message has [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    checkFalse('L4: message has no [RESIDUAL_POSSIBLE]', String(res.error?.message ?? '').includes('[RESIDUAL_POSSIBLE]'))
+    check('L4: deletedHandles = 2 diff-proven residue handles', res.error?.residualCompensation?.deletedHandles?.length, 2)
+    report((res.error?.residualCompensation?.deletedHandles ?? []).every(h => String(h).startsWith('G4R')), 'L4: deleted handles are the simulated G4R* residue handles')
+    checkDeep('L4: ops fingerprint→bbox query→snapshot query→draw→after-snapshot query→edit (diff-compensated)', opList(), ['fingerprint', 'query', 'query', 'draw', 'query', 'edit'])
+    checkDeep('L4: edit deletes exactly the 2 residual handles', opsOf('edit')[0]?.args?.handles, res.error?.residualCompensation?.deletedHandles)
+    check('L4: edit never touches an old handle', (opsOf('edit')[0]?.args?.handles ?? []).every(h => !r1.handles.includes(h)), true)
     check('L4: state bytes unchanged', stateText(p.ws), before)
     check('L4: parts still 1 old part', partsOf(p.ws, p.slug, '交付/测试.dwg').length, 1)
     report(r1.handles.every(storeHas), 'L4: all old handles still exist')
     const residue = storeHandles().filter(h => h.startsWith('G4R'))
-    check('L4: the 2 simulated failed-write residue handles remain in the store', residue.length, 2)
-    check('L4: store = old handles + 2 disclosed residue handles', storeHandles().length, r1.handles.length + 2)
+    check('L4: the 2 simulated failed-write residue handles were deleted from the store', residue.length, 0)
+    check('L4: store = old handles only', storeHandles().length, r1.handles.length)
   }
 
   // L5: geometry-redrawn, commit stage fails (foreign workspace.lock → busy) →
@@ -1635,7 +1786,7 @@ console.log('\n# L  G-R11 redraw failure injection')
     }
     report(!res.ok, 'L5: lock-busy commit rejects (no ok:true)')
     check('L5: code WORKSPACE_STATE_BUSY', res.error?.code, 'WORKSPACE_STATE_BUSY')
-    checkDeep('L5: ops fingerprint→query→draw→bom_table→edit(cleanup)', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+    checkDeep('L5: ops fingerprint→bbox query→snapshot query→draw→bom_table→edit(cleanup)', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
     const editHandles = opsOf('edit')[0]?.args?.handles ?? []
     check('L5: cleanup = 8 newly created handles (5 geo + 2 texts + table)', editHandles.length, 8)
     check('L5: cleanup never touches old handles', editHandles.every(h => !r1.handles.includes(h)), true)
@@ -1669,7 +1820,7 @@ console.log('\n# L  G-R11 redraw failure injection')
     }
     report(!res.ok, 'L6: lock-busy commit rejects (no ok:true)')
     check('L6: code WORKSPACE_STATE_BUSY', res.error?.code, 'WORKSPACE_STATE_BUSY')
-    checkDeep('L6: ops fingerprint→query→draw→bom_table→edit(cleanup)', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+    checkDeep('L6: ops fingerprint→bbox query→snapshot query→draw→bom_table→edit(cleanup)', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
     const editHandles = opsOf('edit')[0]?.args?.handles ?? []
     check('L6: cleanup = 2 new annotations + table only', editHandles.length, 3)
     check('L6: cleanup never touches an old handle', editHandles.every(h => !r1.handles.includes(h)), true)
@@ -1712,7 +1863,7 @@ console.log('\n# L  G-R11 redraw failure injection')
     checkIncludes('L7: message discloses the residual old handle', res.error?.message, lastOldAnnotation)
     checkIncludes('L7: message has [CLEANUP_FAILED]', res.error?.message, '[CLEANUP_FAILED]')
     checkIncludes('L7: message says the new record is committed', res.error?.message, '已提交并生效')
-    checkDeep('L7: ops', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
+    checkDeep('L7: ops', opList(), ['fingerprint', 'query', 'query', 'draw', 'bom_table', 'edit'])
     check('L7: exactly one backupDir', backupRequests().length, 1)
     checkDeep('L7: delete attempted all old annotations', opsOf('edit')[0]?.args?.handles, r1.annotationHandles)
     report(r1.geometryHandles.every(storeHas), 'L7: old geometry all still exists')
@@ -1879,7 +2030,7 @@ console.log('\n# N  G4.3 observedTask concurrent current switch')
     const pa = partsOf(ws, slugA, '交付/测试.dwg')[0]
     check('N1: stored part process/source = cutting/task', `${pa?.process}/${pa?.source}`, 'cutting/task')
     check('N1: drawing summary under A follows the part', drawingOf(ws, slugA, '交付/测试.dwg')?.process?.partId, r.partId)
-    checkDeep('N1: ops fingerprint→draw→bom_table', opList(), ['fingerprint', 'draw', 'bom_table'])
+    checkDeep('N1: ops fingerprint→snapshot query→draw→bom_table', opList(), ['fingerprint', 'query', 'draw', 'bom_table'])
   }
 
   // N2: call starts in A (default cutting); current switches to B during the
@@ -1942,8 +2093,9 @@ console.log('\n# N  G4.3 observedTask concurrent current switch')
 
 console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (new create)')
 {
-  // O1: draw top-level error after the fake worker already created 2 entities →
-  // no handles returned, so nothing can be safely deleted; disclose residual.
+  // O1 (G4.3 round 2): draw top-level error after the fake worker already created
+  // 2 entities (no handles returned) → the before/after Model snapshot diff proves
+  // the 2 appeared handles belong to this call → they are deleted.
   {
     const p = await preparedWorkspace('o1-draw-residue', 'G4-O1')
     internals.resetGearDefaultObservationsForTest()
@@ -1956,18 +2108,25 @@ console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (n
     }))
     report(!res.ok, 'O1: rejects (no ok:true)')
     checkIncludes('O1: original worker error preserved', res.error?.message, 'simulated G4 draw crashed')
-    checkTrue('O1: residualPossible true', res.error?.residualPossible === true)
+    checkTrue('O1: residualCompensated true', res.error?.residualCompensated === true)
+    checkFalse('O1: residualPossible no longer true', res.error?.residualPossible === true)
     check('O1: residualStage draw', res.error?.residualStage, 'draw')
-    check('O1: residualAttemptedEntities = 7 placed', res.error?.residualAttemptedEntities, 7)
-    checkIncludes('O1: message [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
-    checkIncludes('O1: message says entities may remain', res.error?.message, '可能残留')
-    checkDeep('O1: only fingerprint + draw (no edit: nothing addressable)', opList(), ['fingerprint', 'draw'])
+    checkIncludes('O1: message [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    checkFalse('O1: message has no [RESIDUAL_POSSIBLE]', String(res.error?.message ?? '').includes('[RESIDUAL_POSSIBLE]'))
+    check('O1: residualCompensation.stage', res.error?.residualCompensation?.stage, 'draw')
+    check('O1: residualCompensation.via', res.error?.residualCompensation?.via, 'snapshot-diff')
+    check('O1: deletedHandles = 2 diff-proven residue handles', res.error?.residualCompensation?.deletedHandles?.length, 2)
+    checkDeep('O1: diffHandles = same 2 handles', res.error?.residualCompensation?.diffHandles, res.error?.residualCompensation?.deletedHandles)
+    checkDeep('O1: objectNames of the 2 circles', res.error?.residualCompensation?.objectNames, ['AcDbCircle', 'AcDbCircle'])
+    checkDeep('O1: ops fingerprint→snapshot query→draw→after-snapshot query→edit (diff-compensated)', opList(), ['fingerprint', 'query', 'draw', 'query', 'edit'])
+    report((res.error?.residualCompensation?.deletedHandles ?? []).every(h => String(h).startsWith('G4R')), 'O1: deleted handles are the simulated G4R* residue handles')
+    check('O1: one edit cleanup call, one delete batch', opsOf('edit').length, 1)
+    checkDeep('O1: edit deletes exactly the 2 residual handles', opsOf('edit')[0]?.args?.handles, res.error?.residualCompensation?.deletedHandles)
     check('O1: one backupDir on the failed draw', backupRequests().length, 1)
     check('O1: state bytes unchanged (no record, remember not applied)', stateText(p.ws), before)
     checkFalse('O1: no drawings written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
     checkFalse('O1: no task.process written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'process'))
-    check('O1: the fake worker really left 2 residual entities', storeHandles().length, 2)
-    check('O1: residual handles are the simulated G4R* ones', storeHandles().every(h => h.startsWith('G4R')), true)
+    check('O1: store is empty after diff compensation (residue really deleted)', storeHandles().length, 0)
   }
 
   // O2: bom_table top-level error WITH echoed handle → exact compensation.
@@ -1988,7 +2147,7 @@ console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (n
     check('O2: compensation status deleted', res.error?.tableHandleCompensation, 'deleted')
     checkIncludes('O2: message names [TABLE_RESIDUE_COMPENSATED]', res.error?.message, '[TABLE_RESIDUE_COMPENSATED]')
     checkFalse('O2: no [CLEANUP_FAILED]', String(res.error?.message ?? '').includes('[CLEANUP_FAILED]'))
-    checkDeep('O2: ops fingerprint→draw→bom_table→edit', opList(), ['fingerprint', 'draw', 'bom_table', 'edit'])
+    checkDeep('O2: ops fingerprint→snapshot query→draw→bom_table→edit', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'edit'])
     const editHandles = opsOf('edit')[0]?.args?.handles ?? []
     check('O2: edit = 7 draw handles + parsed table handle', editHandles.length, 8)
     check('O2: parsed table handle is the last cleanup target', editHandles[editHandles.length - 1], 'G4T1')
@@ -1999,8 +2158,10 @@ console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (n
     check('O2: exactly one backupDir on draw', backupRequests().length, 1)
   }
 
-  // O3: bom_table top-level error WITHOUT a handle echo → handle-less table
-  // residue is honestly disclosed (not blindly deleted), draw handles cleaned.
+  // O3 (G4.3 round 2): bom_table top-level error WITHOUT a handle echo → the
+  // hidden TABLE appears as the single unknown handle in the diff; its ObjectName
+  // is a TABLE name and the diff proves it belongs to this call → known draw
+  // handles + the hidden TABLE are deleted in ONE cleanup batch.
   {
     const p = await preparedWorkspace('o3-table-nohandle', 'G4-O3')
     internals.resetGearDefaultObservationsForTest()
@@ -2014,16 +2175,24 @@ console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (n
     report(!res.ok, 'O3: rejects (no ok:true)')
     check('O3: classified worker error code preserved', res.error?.code, 'CAD_ERROR')
     checkIncludes('O3: original worker error preserved', res.error?.message, 'table chunk failed: simulated G4 failure before AutoCAD returned the TABLE handle')
-    checkTrue('O3: residualPossible true', res.error?.residualPossible === true)
+    checkTrue('O3: residualCompensated true', res.error?.residualCompensated === true)
+    checkFalse('O3: residualPossible no longer true', res.error?.residualPossible === true)
     check('O3: residualStage bom_table', res.error?.residualStage, 'bom_table')
-    checkIncludes('O3: message [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
-    checkIncludes('O3: message says TABLE handle was not echoed', res.error?.message, '未回显 TABLE 句柄')
-    checkDeep('O3: ops fingerprint→draw→bom_table→edit', opList(), ['fingerprint', 'draw', 'bom_table', 'edit'])
-    check('O3: edit cleans only the 7 draw handles', (opsOf('edit')[0]?.args?.handles ?? []).length, 7)
-    check('O3: the hidden handle-less table G4X1 remains in the store (disclosed)', storeHas('G4X1'), true)
-    check('O3: store = hidden table only', storeHandles().length, 1)
+    checkIncludes('O3: message [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    checkFalse('O3: message has no [RESIDUAL_POSSIBLE]', String(res.error?.message ?? '').includes('[RESIDUAL_POSSIBLE]'))
+    check('O3: residualCompensation.stage', res.error?.residualCompensation?.stage, 'bom_table')
+    checkDeep('O3: diffHandles = the single hidden TABLE G4X1', res.error?.residualCompensation?.diffHandles, ['G4X1'])
+    check('O3: deletedHandles = 7 draw handles + hidden TABLE', res.error?.residualCompensation?.deletedHandles?.length, 8)
+    check('O3: hidden TABLE handle is in deletedHandles', (res.error?.residualCompensation?.deletedHandles ?? []).includes('G4X1'), true)
+    check('O3: objectNames include ACAD_TABLE (real worker ObjectName for TABLE)', (res.error?.residualCompensation?.objectNames ?? []).includes('ACAD_TABLE'), true)
+    checkDeep('O3: ops fingerprint→snapshot query→draw→bom_table→after-snapshot query→edit', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'query', 'edit'])
+    check('O3: ONE edit call cleans 7 draw handles + hidden TABLE (no duplicate deletes)', opsOf('edit').length, 1)
+    check('O3: edit handles = 8 (7 draw + G4X1)', (opsOf('edit')[0]?.args?.handles ?? []).length, 8)
+    checkDeep('O3: edit handles = residualCompensation.deletedHandles', opsOf('edit')[0]?.args?.handles, res.error?.residualCompensation?.deletedHandles)
+    check('O3: store is empty after diff compensation (hidden TABLE really deleted)', storeHandles().length, 0)
     check('O3: state bytes unchanged', stateText(p.ws), before)
     checkFalse('O3: no drawings written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+    checkFalse('O3: no task.process written (remember not applied)', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'process'))
   }
 }
 
@@ -2084,7 +2253,7 @@ console.log('\n# P  G4.6 legacy escape hatch and old industrial params')
     const rcut = mustSucceed(res, 'P3-explicit')
     checkSuccessInvariants('P3-explicit', rcut)
     checkFalse('P3: no LEGACY warning for explicit process', codesFromWarnings(rcut.warnings).includes('LEGACY_GEAR_BEHAVIOR'))
-    checkDeep('P3: new path ops fingerprint→draw→bom_table', opList(), ['fingerprint', 'draw', 'bom_table'])
+    checkDeep('P3: new path ops fingerprint→snapshot query→draw→bom_table', opList(), ['fingerprint', 'query', 'draw', 'bom_table'])
     check('P3: new part recorded', partsOf(p.ws, p.slug, '交付/测试.dwg').length, 1)
     check('P3: recorded process cutting/user/profile/fillet', `${rcut.process?.value}/${rcut.process?.source}/${rcut.mode}/${rcut.rootStyle}`, 'cutting/user/profile/fillet')
 
@@ -2198,6 +2367,271 @@ console.log('\n# P  G4.6 legacy escape hatch and old industrial params')
     check('P10: only the new part recorded', d.parts.length, 1)
     checkFalse('P10: record does not mention old handles', d.parts[0].handles.includes('OLDLINE1'))
     check('P10: single-active summary only from the new part', d.process?.partId, r.partId)
+  }
+}
+
+// ============================================================================
+// Q  G4.3 snapshot diff — negative gates, pagination, contract no-handle
+// ============================================================================
+
+console.log('\n# Q  G4.3 snapshot diff — negative gates, pagination, contract no-handle')
+{
+  const newCreateArgs = { type: 'gear', process: 'machining', mode: 'simplified', params: { module: 2, teeth: 20 }, drawing: '交付/测试.dwg' }
+
+  // Q1: before-snapshot unavailable → never blind-delete; disclose residual.
+  {
+    const p = await preparedWorkspace('q1-snapshot-fail', 'G4-Q1')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidue', queryEntities: 'fail' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', { ...newCreateArgs, remember: true }))
+    report(!res.ok, 'Q1: rejects')
+    checkIncludes('Q1: original worker error preserved', res.error?.message, 'simulated G4 draw crashed')
+    checkTrue('Q1: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q1: residualCompensated not claimed', res.error?.residualCompensated === true)
+    check('Q1: residualCompensation unavailable', res.error?.residualCompensation, 'unavailable')
+    check('Q1: residualStage draw', res.error?.residualStage, 'draw')
+    check('Q1: residualAttemptedEntities 7', res.error?.residualAttemptedEntities, 7)
+    checkIncludes('Q1: message [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
+    checkFalse('Q1: message has no [RESIDUAL_COMPENSATED]', String(res.error?.message ?? '').includes('[RESIDUAL_COMPENSATED]'))
+    checkDeep('Q1: ops = fingerprint → snapshot query(fail) → draw; no after-query/edit', opList(), ['fingerprint', 'query', 'draw'])
+    check('Q1: the 2 G4R residue handles remain in the store', storeHandles().filter(h => h.startsWith('G4R')).length, 2)
+    check('Q1: zero edit (nothing blind-deleted)', opsOf('edit').length, 0)
+    check('Q1: state bytes unchanged', stateText(p.ws), before)
+    checkFalse('Q1: no record written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+  }
+
+  // Q2: after-snapshot query fails → unavailable disclosure; residue remains.
+  {
+    const p = await preparedWorkspace('q2-after-fail', 'G4-Q2')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidue', queryEntities: 'failAfterFirst' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q2: rejects')
+    checkTrue('Q2: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q2: residualCompensated not claimed', res.error?.residualCompensated === true)
+    check('Q2: residualCompensation unavailable', res.error?.residualCompensation, 'unavailable')
+    checkIncludes('Q2: message mentions after-snapshot failure', res.error?.message, '写后 Model 句柄快照失败')
+    checkDeep('Q2: ops = fingerprint → before-snapshot query → draw → after-query(fail)', opList(), ['fingerprint', 'query', 'draw', 'query'])
+    check('Q2: zero edit', opsOf('edit').length, 0)
+    check('Q2: the 2 G4R residue handles remain', storeHandles().filter(h => h.startsWith('G4R')).length, 2)
+    check('Q2: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q3: appeared contains a foreign ObjectName (AcDbEllipse not in expected) →
+  // ambiguous; NONE of the appeared handles is deleted.
+  {
+    const p = await preparedWorkspace('q3-foreign-type', 'G4-Q3')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidueForeign' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q3: rejects')
+    check('Q3: residualCompensation ambiguous', res.error?.residualCompensation, 'ambiguous')
+    checkTrue('Q3: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q3: residualCompensated not claimed', res.error?.residualCompensated === true)
+    const residue = storeHandles().sort()
+    check('Q3: 3 residue handles exist (2 attempted-type + 1 foreign ellipse)', residue.length, 3)
+    checkDeep('Q3: residualCandidateHandles = the 3 unproven appeared handles', res.error?.residualCandidateHandles, residue)
+    checkIncludes('Q3: message [RESIDUAL_POSSIBLE]', res.error?.message, '[RESIDUAL_POSSIBLE]')
+    checkFalse('Q3: message has no [RESIDUAL_COMPENSATED]', String(res.error?.message ?? '').includes('[RESIDUAL_COMPENSATED]'))
+    checkDeep('Q3: ops = fingerprint → snapshot query → draw → after-query (no edit)', opList(), ['fingerprint', 'query', 'draw', 'query'])
+    check('Q3: zero edit (nothing deleted)', opsOf('edit').length, 0)
+    checkDeep('Q3: all 3 residue handles remain in the store (none blind-deleted)', storeHandles().sort(), residue)
+    check('Q3: state bytes unchanged', stateText(p.ws), before)
+    checkFalse('Q3: no record written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+  }
+
+  // Q4: appeared count > attempted count → ambiguous; all candidates remain.
+  {
+    const p = await preparedWorkspace('q4-too-many', 'G4-Q4')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidueMany' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q4: rejects')
+    check('Q4: residualCompensation ambiguous', res.error?.residualCompensation, 'ambiguous')
+    checkTrue('Q4: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q4: residualCompensated not claimed', res.error?.residualCompensated === true)
+    const residue = storeHandles().sort()
+    check('Q4: 8 residue handles exist (more than the 7 attempted)', residue.length, 8)
+    checkDeep('Q4: residualCandidateHandles = all 8', res.error?.residualCandidateHandles, residue)
+    checkDeep('Q4: ops = fingerprint → snapshot query → draw → after-query (no edit)', opList(), ['fingerprint', 'query', 'draw', 'query'])
+    check('Q4: zero edit', opsOf('edit').length, 0)
+    checkDeep('Q4: all 8 residue handles remain', storeHandles().sort(), residue)
+    check('Q4: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q5: snapshots always come back empty (inconsistent with the stateful store /
+  // a fake without an entity store) → appeared empty → NOT compensated, no delete.
+  {
+    const p = await preparedWorkspace('q5-empty-snapshot', 'G4-Q5')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidue', queryEntities: 'empty' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q5: rejects')
+    check('Q5: residualCompensation no-appeared-handles', res.error?.residualCompensation, 'no-appeared-handles')
+    checkTrue('Q5: residualPossible true (conservative disclosure)', res.error?.residualPossible === true)
+    checkFalse('Q5: residualCompensated not claimed', res.error?.residualCompensated === true)
+    checkDeep('Q5: ops = fingerprint → snapshot query(empty) → draw → after-query(empty)', opList(), ['fingerprint', 'query', 'draw', 'query'])
+    check('Q5: zero edit', opsOf('edit').length, 0)
+    check('Q5: the 2 G4R residue handles remain in the store', storeHandles().filter(h => h.startsWith('G4R')).length, 2)
+    check('Q5: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q6: table stage, exactly ONE unknown appeared handle but it is a LINE (not a
+  // TABLE) → ambiguous; known draw handles are cleaned, the hidden line is kept
+  // and disclosed as a candidate.
+  {
+    const p = await preparedWorkspace('q6-table-not-table', 'G4-Q6')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { bom_table: 'failNoHandleOnlyLine' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', { ...newCreateArgs, remember: true }))
+    report(!res.ok, 'Q6: rejects')
+    check('Q6: residualCompensation ambiguous', res.error?.residualCompensation, 'ambiguous')
+    checkTrue('Q6: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q6: residualCompensated not claimed', res.error?.residualCompensated === true)
+    const left = storeHandles().sort()
+    check('Q6: only the non-TABLE hidden handle G4F1 remains in the store', JSON.stringify(left), '["G4F1"]')
+    checkDeep('Q6: residualCandidateHandles = the non-TABLE hidden handle', res.error?.residualCandidateHandles, left)
+    checkDeep('Q6: edit cleaned the 7 known draw handles only', opsOf('edit')[0]?.args?.handles?.length, 7)
+    check('Q6: the hidden line handle is not in the edit list', (opsOf('edit')[0]?.args?.handles ?? []).includes('G4F1'), false)
+    checkDeep('Q6: ops = fingerprint → snapshot query → draw → bom_table → after-query → edit', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'query', 'edit'])
+    check('Q6: state bytes unchanged', stateText(p.ws), before)
+    checkFalse('Q6: no record written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+    checkFalse('Q6: remember not applied', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'process'))
+  }
+
+  // Q7: table stage, TWO unknown appeared handles (hidden TABLE + foreign ellipse)
+  // → ambiguous; known draw handles cleaned, both unknown handles remain disclosed.
+  {
+    const p = await preparedWorkspace('q7-table-two-unknown', 'G4-Q7')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { bom_table: 'failNoHandleForeign' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q7: rejects')
+    check('Q7: residualCompensation ambiguous', res.error?.residualCompensation, 'ambiguous')
+    checkTrue('Q7: residualPossible true', res.error?.residualPossible === true)
+    checkFalse('Q7: residualCompensated not claimed', res.error?.residualCompensated === true)
+    const left = storeHandles().sort()
+    check('Q7: 2 unknown handles remain (hidden table G4X1 + foreign G4F1)', left.length, 2)
+    check('Q7: hidden table G4X1 still present', left.includes('G4X1'), true)
+    checkDeep('Q7: residualCandidateHandles = the 2 unknown handles', res.error?.residualCandidateHandles, left)
+    check('Q7: edit cleaned only the known draw handles (7)', (opsOf('edit')[0]?.args?.handles ?? []).length, 7)
+    report((opsOf('edit')[0]?.args?.handles ?? []).every(h => h !== 'G4X1' && h !== 'G4F1'), 'Q7: neither unknown handle is in the edit list')
+    check('Q7: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q8: table contract failure with an EMPTY returned handle but a hidden TABLE
+  // really exists → diff proves the single TABLE → TABLE_CREATE_FAILED + compensated.
+  {
+    const p = await preparedWorkspace('q8-contract-nohandle', 'G4-Q8')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { bom_table: 'noHandleHidden' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q8: rejects')
+    check('Q8: code TABLE_CREATE_FAILED', res.error?.code, 'TABLE_CREATE_FAILED')
+    checkTrue('Q8: residualCompensated true', res.error?.residualCompensated === true)
+    check('Q8: residualCompensation.stage', res.error?.residualCompensation?.stage, 'bom_table-contract-no-handle')
+    checkDeep('Q8: diffHandles = hidden table G4X1', res.error?.residualCompensation?.diffHandles, ['G4X1'])
+    check('Q8: deletedHandles = 8 (7 draw + hidden table)', res.error?.residualCompensation?.deletedHandles?.length, 8)
+    checkIncludes('Q8: message [RESIDUAL_COMPENSATED]', res.error?.message, '[RESIDUAL_COMPENSATED]')
+    checkDeep('Q8: ops = fingerprint → snapshot query → draw → bom_table → after-query → edit', opList(), ['fingerprint', 'query', 'draw', 'bom_table', 'query', 'edit'])
+    check('Q8: ONE edit call with 8 handles', opsOf('edit').length, 1)
+    check('Q8: store empty after compensation', storeHandles().length, 0)
+    check('Q8: state bytes unchanged', stateText(p.ws), before)
+    checkFalse('Q8: no drawings written', Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+  }
+
+  // Q9: pagination: the fake caps each entities page to 2 (control.entityPageLimit)
+  // while the host asks limit 1000 → before snapshot (5 old handles) = 3 pages at
+  // offsets 0,2,4; after snapshot (5 old + 2 residue) = 4 pages at 0,2,4,6.
+  {
+    const p = await preparedWorkspace('q9-pagination', 'G4-Q9')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs)
+    for (const handle of ['OLD1', 'OLD2', 'OLD3', 'OLD4', 'OLD5']) storeAdd(handle, 'circle', 'OUTLINE')
+    writeControl({ ...fingerprintControl(p.targetAbs), draw: 'failResidue', entityPageLimit: 2 })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q9: rejects')
+    checkTrue('Q9: residualCompensated true', res.error?.residualCompensated === true)
+    check('Q9: 2 residue handles deleted', res.error?.residualCompensation?.deletedHandles?.length, 2)
+    const entityQueries = readLog().filter(entry => entry.op === 'query' && entry.args?.what === 'entities')
+    checkDeep('Q9: entity snapshot pages before(3)+after(4) at offsets 0,2,4,0,2,4,6', entityQueries.map(entry => entry.args.offset), [0, 2, 4, 0, 2, 4, 6])
+    check('Q9: entity snapshot requests always ask limit 1000', entityQueries.every(entry => entry.args.limit === 1000), true)
+    check('Q9: every page returned its capped slice in the query log? (log has the requests only)', entityQueries.length, 7)
+    checkDeep('Q9: ops = fingerprint → 3 before-pages → draw → 4 after-pages → edit', opList(), ['fingerprint', 'query', 'query', 'query', 'draw', 'query', 'query', 'query', 'query', 'edit'])
+    checkDeep('Q9: all 5 old handles still exist (residue removed)', storeHandles().sort(), ['OLD1', 'OLD2', 'OLD3', 'OLD4', 'OLD5'])
+    check('Q9: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q10: diff-proven residue cleanup delete partially fails → [CLEANUP_FAILED]
+  // with the residual handles, never residualCompensated / ok:true.
+  {
+    const p = await preparedWorkspace('q10-delete-fails', 'G4-Q10')
+    internals.resetGearDefaultObservationsForTest()
+    resetWorker(p.targetAbs, { draw: 'failResidue', edit: 'partial' })
+    clearLog()
+    const before = stateText(p.ws)
+    const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+    report(!res.ok, 'Q10: rejects (no ok:true)')
+    checkTrue('Q10: cleanupFailed true', res.error?.cleanupFailed === true)
+    checkFalse('Q10: residualCompensated not claimed', res.error?.residualCompensated === true)
+    checkTrue('Q10: residualPossible true', res.error?.residualPossible === true)
+    check('Q10: residualCompensation delete-failed', res.error?.residualCompensation, 'delete-failed')
+    checkIncludes('Q10: message has [CLEANUP_FAILED]', res.error?.message, '[CLEANUP_FAILED]')
+    checkFalse('Q10: message has no [RESIDUAL_COMPENSATED]', String(res.error?.message ?? '').includes('[RESIDUAL_COMPENSATED]'))
+    check('Q10: cleanupResidualHandles = the 2 diff handles (conservative when delete unconfirmed)', res.error?.cleanupResidualHandles?.length, 2)
+    checkDeep('Q10: cleanupResidualHandles = residualCandidateHandles', res.error?.cleanupResidualHandles, res.error?.residualCandidateHandles)
+    checkDeep('Q10: ops = fingerprint → snapshot query → draw → after-query → edit', opList(), ['fingerprint', 'query', 'draw', 'query', 'edit'])
+    check('Q10: ONE edit call with the 2 diff handles', (opsOf('edit')[0]?.args?.handles ?? []).length, 2)
+    check('Q10: the failed (not deleted) residue handle remains in the store', storeHandles().filter(h => h.startsWith('G4R')).length, 1)
+    check('Q10: state bytes unchanged', stateText(p.ws), before)
+  }
+
+  // Q11: incomplete draw responses (partial / empty handle) become diff-proven:
+  // the appeared handles are the returned-valid ones only → one cleanup batch.
+  {
+    for (const mode of ['partial', 'emptyHandle']) {
+      const p = await preparedWorkspace(`q11-${mode}`, `G4-Q11${mode === 'partial' ? 'P' : 'E'}`)
+      internals.resetGearDefaultObservationsForTest()
+      resetWorker(p.targetAbs, { draw: mode })
+      clearLog()
+      const before = stateText(p.ws)
+      const res = await capture(run(p.ws, 'cad_part', newCreateArgs))
+      report(!res.ok, `Q11-${mode}: rejects (no ok:true)`)
+      check(`Q11-${mode}: code GEOMETRY_CREATE_FAILED`, res.error?.code, 'GEOMETRY_CREATE_FAILED')
+      checkTrue(`Q11-${mode}: residualCompensated true`, res.error?.residualCompensated === true)
+      checkFalse(`Q11-${mode}: residualPossible no longer true`, res.error?.residualPossible === true)
+      check(`Q11-${mode}: stage draw-incomplete`, res.error?.residualCompensation?.stage, 'draw-incomplete')
+      if (mode === 'partial') {
+        check('Q11-partial: 6 created handles diff-proven', res.error?.residualCompensation?.deletedHandles?.length, 6)
+      } else {
+        check('Q11-emptyHandle: 7 created handles diff-proven (6 returned + 1 handle-less entity via after-snapshot)', res.error?.residualCompensation?.deletedHandles?.length, 7)
+        check('Q11-emptyHandle: the hidden empty-handle entity G4E7 was located via diff and is in deletedHandles', (res.error?.residualCompensation?.deletedHandles ?? []).includes('G4E7'), true)
+        checkDeep('Q11-emptyHandle: the hidden empty-handle entity is only in diffHandles (not in returned known handles)', res.error?.residualCompensation?.diffHandles?.filter(h => String(h).startsWith('G4E')), ['G4E7'])
+      }
+      checkDeep(`Q11-${mode}: edit deletes the diff handles in ONE call`, opsOf('edit')[0]?.args?.handles, res.error?.residualCompensation?.deletedHandles)
+      checkDeep(`Q11-${mode}: ops = fingerprint → snapshot query → draw → after-query → edit`, opList(), ['fingerprint', 'query', 'draw', 'query', 'edit'])
+      check(`Q11-${mode}: store empty after compensation`, storeHandles().length, 0)
+      check(`Q11-${mode}: state bytes unchanged`, stateText(p.ws), before)
+      checkFalse(`Q11-${mode}: no record written`, Object.prototype.hasOwnProperty.call(readState(p.ws)?.tasks?.[p.slug] ?? {}, 'drawings'))
+    }
   }
 }
 

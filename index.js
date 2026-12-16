@@ -19588,8 +19588,9 @@ function deliverGearLegacyGeometryEvidence(params) {
         if (conflicts.includes('hand')) invalid.push('hand')
         else missing.push('hand')
       } else invalid.push('hand')
-    } else if (hand === 'left' || hand === 'right') {
-      // Straight gear (beta=0) with a hand word is conflicting evidence.
+    } else if (hand === 'left' || hand === 'right' || conflicts.includes('hand')) {
+      // Straight gear (beta=0) with a hand word (or conflicting hand words,
+      // M-1: hand=null + conflicts includes 'hand') is conflicting evidence.
       invalid.push('hand')
     } else {
       hand = null
@@ -19701,7 +19702,10 @@ function deliverGearParseParameters(lines) {
       while ((match = pattern.exec(text)) !== null) modules.add(Number(match[1]))
     }
     const teethPatterns = [
-      /(?:齿数|牙数|teeth|tooth\s*count|number\s*of\s*teeth)\s*(?:[（(]\s*z\s*[）)])?\s*(?:z)?\s*[:：=]?\s*(\d+)(?![0-9.])/gi,
+      // M-3: never read 配对齿数 z2=38 as 齿数=2. The 齿数 keyword must not be
+      // preceded by 配对, an optional bare z must not be followed by an
+      // alphanumeric (z2), and the number must end at a non-digit boundary.
+      /(?<!配对)(?:齿数|牙数|teeth|tooth\s*count|number\s*of\s*teeth)\s*(?:[（(]\s*z\s*[）)])?\s*(?:z(?![A-Za-z0-9]))?\s*[:：=]?\s*(\d+)(?![0-9.])/gi,
       /(?:^|[^A-Za-z0-9_])z\s*[:：=]\s*(\d+)(?![0-9.])/gi,
     ]
     for (const pattern of teethPatterns) {
@@ -19790,17 +19794,20 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
   const labels = []
   const paramSets = new Map()
   const nativeMzKeys = new Set()
+  const nativeGeometryKeys = new Set()
   const addLegacyParams = params => {
     if (!params || params.problem || !(params.m > 0) || !Number.isInteger(params.z) || params.z <= 0) return
     const mzKey = `${params.m}|${params.z}`
-    // A complete native table is the richer evidence and always wins for the
-    // same m|z; legacy TEXT/block rows with that m|z never duplicate it.
-    if (nativeMzKeys.has(mzKey)) return
     const evidence = deliverGearLegacyGeometryEvidence(params)
     if (evidence.complete) {
-      // F-10: legacy TEXT/block evidence counts for range math only when x,
-      // beta, alphaN and (beta>0) hand are explicitly present and legal.
-      const key = `L:${deliverGearGeometryKey(evidence.fields)}`
+      // I-3 (G0 F-10.4): a COMPLETE legacy geometry set is compared with the
+      // native sets by FULL geometry, never by m|z alone. Same full geometry
+      // -> native wins/dedupe. Explicitly different geometry (x/beta/hand/
+      // alphaN, even with the same m|z) -> a second paramSet so process_match
+      // stays unknown and never picks one silently.
+      const geometryKey = deliverGearGeometryKey(evidence.fields)
+      if (nativeGeometryKeys.has(geometryKey)) return
+      const key = `L:${geometryKey}`
       if (!paramSets.has(key)) {
         paramSets.set(key, {
           m: evidence.fields.mn,
@@ -19814,8 +19821,14 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
       }
       return
     }
-    // Legacy rows with only m,z (or incomplete/conflicting geometry) keep the
-    // v0.48 shape: useful for gear evidence/8z heuristics, NOT for range math.
+    // Incomplete legacy evidence (only m,z or conflicting/incomplete geometry)
+    // keeps the v0.48 shape: useful for gear evidence/8z heuristics, NOT for
+    // range math. Same m|z as a complete native table: old compat, don't
+    // duplicate. Different m|z is kept as a second set -> PM unknown. If a
+    // complete legacy/other set with the same m|z appears later, the final
+    // filter (M-2) drops this incomplete duplicate instead of downgrading a
+    // computable warn to unknown.
+    if (nativeMzKeys.has(mzKey)) return
     const key = `L:${mzKey}`
     if (paramSets.has(key)) return
     paramSets.set(key, { m: params.m, z: params.z })
@@ -19837,6 +19850,7 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
       // alphaN stay two different parameter sets (process_match -> unknown).
       const key = deliverGearGeometryKey(item.fields)
       nativeMzKeys.add(`${item.fields.mn}|${item.fields.z}`)
+      nativeGeometryKeys.add(key)
       if (!paramSets.has(key)) {
         paramSets.set(key, {
           m: item.fields.mn,
@@ -19910,7 +19924,15 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
     })
     addLegacyParams(params)
   }
-  return { tables, labels, paramSets: [...paramSets.values()] }
+  // M-2 (F-10.4 compatibility): an incomplete legacy m/z-only row must not
+  // create a second paramSet next to a COMPLETE set with the same m|z (e.g. a
+  // vertical legacy table whose first row has both m and z while sibling rows
+  // supply alphaN/beta/x). Different m|z incomplete rows still stay separate
+  // and keep the conservative unknown.
+  const allParamSets = [...paramSets.values()]
+  const completeMzKeys = new Set(allParamSets.filter(item => item.complete === true).map(item => `${item.m}|${item.z}`))
+  const finalParamSets = allParamSets.filter(item => item.complete === true || !completeMzKeys.has(`${item.m}|${item.z}`))
+  return { tables, labels, paramSets: finalParamSets }
 }
 
 function deliverGearDeclaredMap(rawText, options = {}) {
@@ -20065,21 +20087,23 @@ function deliverGearActiveParts(partsRaw, entityIndex) {
 /**
  * Classify one active part's recorded process (F-02). A legal mode-only record
  * matches EXACTLY process:null + source:null + modeSource:'explicit' + legal
- * mode + legal rootStyle; every other missing/null/unknown process is invalid
- * and makes the process-dependent checks unknown (never guessed as a family).
+ * mode + a rootStyle legal FOR THAT MODE (F-02.4/F-03: simplified -> none only;
+ * profile -> none|fillet|trochoid). A part without its OWN process key is
+ * invalid: F-02.5/F-07.3 make the part's fields authoritative, so
+ * drawing.process.value is never a fallback (the `drawingProcess` parameter is
+ * kept only for call-site/source compatibility and is intentionally ignored).
+ * Every invalid signature makes PM/CC/DF/DC unknown (never guessed as a family).
  * Five-family parts without a valid `source` still classify by process; the
  * source-based check (process_default) reports its own unknown.
  */
 function deliverGearClassifyPart(part, drawingProcess) {
   const own = key => Object.prototype.hasOwnProperty.call(part, key)
-  let rawProcess
-  let processFromPart = false
-  if (own('process') && part.process !== undefined) { rawProcess = part.process; processFromPart = true }
-  else if (drawingProcess && Object.prototype.hasOwnProperty.call(drawingProcess, 'value')) rawProcess = drawingProcess.value
-  else rawProcess = undefined
+  // I-2: only the part's own `process` key is evidence. A missing key or
+  // process===undefined is an invalid record (do NOT read drawing.process).
+  const rawProcess = own('process') && part.process !== undefined ? part.process : undefined
   const processText = typeof rawProcess === 'string' ? rawProcess.trim().toLowerCase() : null
   if (typeof rawProcess === 'string' && DELIVER_GEAR_PROCESSES.has(processText)) {
-    return { kind: 'process', process: processText, modeSource: typeof part.modeSource === 'string' ? part.modeSource : null, fromPart: processFromPart }
+    return { kind: 'process', process: processText, modeSource: typeof part.modeSource === 'string' ? part.modeSource : null, fromPart: true }
   }
   const mode = typeof part.mode === 'string' ? part.mode.trim().toLowerCase() : null
   const rootStyle = typeof part.rootStyle === 'string' ? part.rootStyle.trim().toLowerCase() : null
@@ -20091,6 +20115,12 @@ function deliverGearClassifyPart(part, drawingProcess) {
     if (part.modeSource !== 'explicit') reasons.push("modeSource 必须为 'explicit'")
     if (!modeValid) reasons.push('mode 必须为 simplified/profile')
     if (!rootStyleValid) reasons.push('rootStyle 必须为 none/fillet/trochoid')
+    // I-1 (F-02.4/F-03 §3.2): simplified accepts rootStyle none only; profile
+    // accepts none/fillet/trochoid. A simplified+fillet/trochoid record is a
+    // writer-impossible combination and must not be treated as legal mode-only.
+    if (modeValid && mode === 'simplified' && rootStyleValid && rootStyle !== 'none') {
+      reasons.push("mode-only simplified 只允许 rootStyle 'none'（F-03 ROOT_STYLE_NOT_APPLICABLE）")
+    }
     if (reasons.length === 0) {
       return { kind: 'mode-only', process: null, mode, rootStyle, modeSource: 'explicit', fromPart: true }
     }
@@ -20482,63 +20512,46 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
       ? '当前没有有效活跃 parts[] 记录（老图/旧记录）：按老规则至少要求 1 张合法齿轮参数表，不享受可选豁免'
       : `按记录工艺参数表义务：必需表数量 ${requiredCount}${requiredEntries.length ? `（${requiredEntries.map(entryLabel).join('、')}）` : ''}${advisoryEntries.length ? `；additive 建议项 ${advisoryEntries.map(entryLabel).join('、')}（缺表不阻断，显式声明的表仍须合法）` : ''}${optionalEntries.length ? `；assembly/reference 可选 ${optionalEntries.map(entryLabel).join('、')}（无表可省）` : ''}${invalidEntries.length ? `；存在无效签名记录 ${invalidEntries.map(entryLabel).join('、')}，不豁免，按老规则至少 1 张合法表` : ''}`
 
-    // ---- declared table handles in parts[].annotationHandles (new records)
-    const rawTableByHandle = new Map()
+    // ---- annotation handle visibility (fix round 1 / I-4)
+    // schema §6 annotationHandles has no role metadata. A handle that is not
+    // visible in the current facts may be a deleted technical-requirement TEXT
+    // or a table that readback did not deliver: never turn it into a "deleted
+    // table" error on its own. The count/obligation rules below decide PA.
+    // Only a read-table capability failure PLUS an unresolved annotation handle
+    // makes gear.params unknown (that handle could be a table we failed to
+    // read). Old workers that never reported tables (tablesReported=false) are
+    // not inferred at all (M-4).
+    const visibleTableHandles = new Set()
     for (const table of rawTables) {
       if (!table || typeof table !== 'object') continue
       const handle = String(table.handle ?? '').trim().toUpperCase()
-      if (handle && !rawTableByHandle.has(handle)) rawTableByHandle.set(handle, table)
+      if (handle) visibleTableHandles.add(handle)
     }
-    const nativeItemByHandle = new Map()
-    for (const table of nativeTables) {
-      const handle = String(table.handle ?? '').trim().toUpperCase()
-      if (handle && !nativeItemByHandle.has(handle)) nativeItemByHandle.set(handle, table)
-    }
-    const declaredMissing = []
-    const declaredBroken = []
-    for (const item of entries) {
-      if (item.info.kind === 'invalid') continue
-      const rawAnnotations = Array.isArray(item.part.part.annotationHandles) ? item.part.part.annotationHandles : []
-      const annotations = [...new Set(rawAnnotations
-        .filter(handle => typeof handle === 'string' && handle.trim())
-        .map(handle => handle.trim().toUpperCase()))]
-      for (const handle of annotations) {
-        if (rawTableByHandle.has(handle)) {
-          const native = nativeItemByHandle.get(handle)
-          const raw = rawTableByHandle.get(handle)
-          if (!native) {
-            // The handle points at a real ACAD_TABLE that is not a recognized
-            // gear parameter table: it cannot satisfy a declared table.
-            if (raw.complete === true && String(raw.readError ?? '').trim() === '') {
-              declaredMissing.push(`parts[${item.part.index}] 声明的参数表 handle ${handle} 不是「齿轮参数表」（标题/字段不是齿轮证据）`)
-            } else {
-              declaredBroken.push(`parts[${item.part.index}] 声明的参数表 handle ${handle} 读表失败/不完整`)
-            }
-          } else if (native.complete === true) {
-            // declared table exists and is complete: satisfied
-          } else if (native.readable === true) {
-            declaredMissing.push(`parts[${item.part.index}] 声明的参数表 handle ${handle} 字段不合格`)
-          } else {
-            declaredBroken.push(`parts[${item.part.index}] 声明的参数表 handle ${handle} 读表失败/不完整`)
-          }
-        } else if (entityIndex.has(handle)) {
-          // Existing non-table annotation (technical requirement text/label):
-          // annotationHandles also stores those; they are not table claims.
-        } else {
-          // annotationHandles points at nothing in the drawing: the recorded
-          // table (or another recorded annotation) was deleted. Conservative:
-          // a declared table may be missing, so the obligation is not satisfied.
-          declaredMissing.push(`parts[${item.part.index}] 的 annotationHandles 声明 handle ${handle} 在当前图纸不存在（可能是已删除的参数表；按声明表缺失处理）`)
+    const unresolvedAnnotationHandles = []
+    if (tablesReported) {
+      for (const item of entries) {
+        const rawAnnotations = Array.isArray(item.part.part.annotationHandles) ? item.part.part.annotationHandles : []
+        for (const rawHandle of rawAnnotations) {
+          if (typeof rawHandle !== 'string' || !rawHandle.trim()) continue
+          const handle = rawHandle.trim().toUpperCase()
+          if (visibleTableHandles.has(handle) || entityIndex.has(handle)) continue
+          unresolvedAnnotationHandles.push(`parts[${item.part.index}] ${handle}`)
         }
       }
     }
     if (readFailed) {
-      // Enough complete native tables + no broken declared handle -> continue
-      // with the normal obligation result (bad tables are noted as unused).
-      if (declaredBroken.length > 0) {
+      // F-04 read-table capability failure is judged before any table count:
+      // an annotation handle that does not appear in the facts could be a
+      // parameter table that was truncated/unreadable. Unknown is the only
+      // conservative verdict (not an error claiming the table was deleted,
+      // and not a pass). This also covers summary.truncated (R15).
+      if (unresolvedAnnotationHandles.length > 0) {
+        const uniqueUnresolved = [...new Set(unresolvedAnnotationHandles)]
+        const shown = uniqueUnresolved.slice(0, 4).join('、')
+        const why = drawing.summary?.truncated === true ? '回读被行数上限截断' : '回读存在读表失败/不完整'
         return {
           ok: null,
-          detail: `回读存在读表失败/不完整的表，且${declaredBroken.slice(0, 3).join('；')}；相关 part 声明的参数表是否合法无法确认，gear.params 记为 unknown，不折成 pass。${requirementSummary}。`,
+          detail: `${why}，且 active part 的 annotationHandles 中有当前 facts 不可见的句柄（${shown}${uniqueUnresolved.length > 4 ? '…' : ''}）；schema 无注解角色元数据，不能当缺失表判 error，也无法排除其中包含未读到的参数表，gear.params 记为 unknown，不折成 pass。${requirementSummary}。`,
         }
       }
       // F-04: a broken table may be exactly the table still missing; when the
@@ -20550,12 +20563,6 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
           ok: null,
           detail: `回读发现 ACAD_TABLE 读表失败/回读不完整，当前合法完整原生齿轮参数表 ${validNatives.length} 张，少于按记录工艺所需的必需表 ${requiredCount} 张（${requiredEntries.map(entryLabel).join('、') || '老图/无效签名按老规则至少 1 张'}）；坏表可能正是缺少的那张，无法补足，gear.params 记为 unknown，不折成 pass。`,
         }
-      }
-    }
-    if (declaredMissing.length > 0) {
-      return {
-        ok: false,
-        detail: `按记录工艺参数表义务/声明判定不满足（error）：${declaredMissing.slice(0, 4).join('；')}${declaredMissing.length > 4 ? '…' : ''}；${requirementSummary}。`,
       }
     }
 
@@ -20930,7 +20937,18 @@ const DELIVER_PROCESS_PART_KEYS = ['process', 'source', 'mode', 'rootStyle', 'at
  * authoritative parts[] list. Old snapshots without partId stay compatible.
  */
 function deliverGearSinglePartSnapshot(drawingProcess, part, info) {
-  if (!deliverPlainObject(drawingProcess) || !part || !info || info.kind !== 'process') return {}
+  if (!deliverPlainObject(drawingProcess) || !part || !info) return {}
+  const ownProcess = Object.prototype.hasOwnProperty.call(part, 'process') && part.process !== undefined
+  if (info.kind === 'mode-only') return {}
+  if (ownProcess && info.kind !== 'process') return {}
+  if (!ownProcess) {
+    // I-2 / F-07.3: a record without its own process key is invalid for D5,
+    // but this D6 compatibility summary is not a D5 classification. An old
+    // record without process evidence may still surface a stored five-family
+    // snapshot (the field comparisons below skip part fields that are absent).
+    const legacyValue = typeof drawingProcess.value === 'string' ? drawingProcess.value.trim().toLowerCase() : ''
+    if (!DELIVER_GEAR_PROCESSES.has(legacyValue)) return {}
+  }
   const out = {}
   for (const key of DELIVER_PROCESS_SNAPSHOT_KEYS) {
     const raw = drawingProcess[key]
@@ -21494,29 +21512,286 @@ function gearParseTableHandleFromError(error) {
   return null
 }
 
-/**
- * G4.3: a top-level write failure returns no created handles. Never guess or
- * blind-delete; keep the original error and disclose that entities from this
- * failed write window may remain in the drawing. No record is written and the
- * task default stays untouched (the caller cleans up only handles it knows).
- */
-function annotateGearUnaddressableResidual(error, { stage, attemptedCount, kinds = [], extra = '' }) {
-  const count = Number.isFinite(Number(attemptedCount)) ? Number(attemptedCount) : null
-  const kindText = Array.isArray(kinds) && kinds.length > 0 ? `，类型：${kinds.join('、')}` : ''
-  const note = `；[RESIDUAL_POSSIBLE] 本次 ${stage} 以顶层错误中止，未返回任何已创建句柄，无法通过 edit 精确定位并清理可能已写入的图元${count === null ? '' : `（已尝试创建 ${count} 个图元${kindText}）`}${extra ? `；${extra}` : ''}。若 worker 在报错前已写入部分图元，这些新图元可能残留在图纸中且无法精确定位。本调用未写新记录、未改任务默认，旧图元/旧记录未被删除。请人工检查图纸并删除可能的本次残留。`
-  if (error instanceof Error) {
-    error.residualPossible = true
-    error.residualStage = stage
-    if (count !== null) error.residualAttemptedEntities = count
-    error.message = `${error.message}${note}`
-    return error
+// ---------------------------------------------------------------------------
+// v0.49.0 G4.3 (round 2) — Model handle snapshot + before/after diff recovery
+//
+// Before the FIRST worker write of a gear call (draw or bom_table, new-create
+// and every redraw flavour) we take a read-only snapshot of the target Model
+// space via `query {what:'entities'}` (1000/page, following truncated /
+// nextOffset). If a write then fails at the top level, or a draw response is
+// incomplete (empty/short handle), the handles the response returned may not
+// cover everything the worker already created. After the failure we read the
+// Model space again and attribute `appeared = after − before` to this call only
+// when it is provable: at most the number of entities this call tried to create
+// and an ObjectName multiset contained in the expected one (for a table write:
+// at most one unknown handle and it must be a TABLE `ACAD_TABLE`/`AcDbTable`).
+// Only then are the appeared handles deleted (same `edit delete`, no backup).
+// Snapshot unavailable/inconsistent, extra/foreign entities, count overflow or
+// an unknown spec type → never blind-delete those candidates: clean only the
+// known handles and disclose `[RESIDUAL_POSSIBLE]` (+ residualCandidateHandles).
+// ---------------------------------------------------------------------------
+
+// Spec type → the ObjectName a `query entities` row carries for it. Only the
+// shapes the gear builder emits are mapped; anything unknown is NOT provable.
+// (Real worker: `Convert-DumpRowToEntity` / the dump row objectName switch:
+// line→AcDbLine, circle→AcDbCircle, arc→AcDbArc, LWPOLYLINE→AcDbPolyline,
+// TEXT→AcDbText, MTEXT→AcDbMText, POINT→AcDbPoint, INSERT→AcDbBlockReference,
+// HATCH→AcDbHatch; ACAD_TABLE is not remapped there, so it stays ACAD_TABLE.)
+const GEAR_SPEC_OBJECT_NAMES = Object.freeze({
+  line: 'acdbline',
+  circle: 'acdbcircle',
+  arc: 'acdbarc',
+  polyline: 'acdbpolyline',
+  text: 'acdbtext',
+  mtext: 'acdbmtext',
+  point: 'acdbpoint',
+  block: 'acdbblockreference',
+  hatch: 'acdbhatch',
+})
+const GEAR_TABLE_OBJECT_NAMES = new Set(['acdbtable', 'acad_table'])
+
+function gearObjectNameLower(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+/** Expected ObjectName multiset for draw specs; unknown spec types are NOT provable. */
+function gearExpectedObjectNameCounts(specs) {
+  const counts = new Map()
+  let total = 0
+  const list = Array.isArray(specs) ? specs : []
+  for (const spec of list) {
+    const type = String(spec?.type ?? '').trim().toLowerCase()
+    const name = GEAR_SPEC_OBJECT_NAMES[type]
+    if (!name) return { ok: false, total: 0, counts, unknownType: type || '(missing)' }
+    counts.set(name, (counts.get(name) || 0) + 1)
+    total += 1
   }
-  const wrapped = new Error(`${String(error?.message ?? error ?? '未知错误')}${note}`)
-  if (error && typeof error === 'object' && typeof error.code === 'string') wrapped.code = error.code
-  wrapped.residualPossible = true
-  wrapped.residualStage = stage
-  if (count !== null) wrapped.residualAttemptedEntities = count
-  return wrapped
+  return { ok: true, total, counts, unknownType: '' }
+}
+
+/**
+ * Read-only, paginated snapshot of every Model-space entity (handle + ObjectName)
+ * through the existing worker `query {what:'entities'}` op. Any thrown query,
+ * malformed page, handle-less row, bad nextOffset or exceeding the page cap makes
+ * the snapshot unavailable (ok:false) — callers never let that block generation;
+ * they only lose the ability to prove diff ownership on a later failure.
+ */
+async function readGearModelEntitySnapshot(drawing, exec) {
+  const objectNames = new Map()
+  let offset = 0
+  let pages = 0
+  let reportedTotal = null
+  const maxPages = 250
+  for (;;) {
+    let result
+    try {
+      result = await callCad('query', { what: 'entities', layout: 'Model', limit: 1000, offset, drawing }, exec)
+    } catch (error) {
+      return { ok: false, error: `query entities 失败：${error?.message ?? error}`, handles: new Set(), objectNames, pages }
+    }
+    if (!result || typeof result !== 'object' || !Array.isArray(result.entities)) {
+      return { ok: false, error: 'query entities 未返回 entities 数组', handles: new Set(), objectNames, pages }
+    }
+    pages += 1
+    if (typeof result.total === 'number' && Number.isFinite(result.total)) reportedTotal = result.total
+    for (const item of result.entities) {
+      const handle = normalizeGearHandle(item?.handle)
+      if (!handle) return { ok: false, error: 'query entities 回包含无句柄项，快照不可信', handles: new Set(), objectNames, pages }
+      if (!objectNames.has(handle)) objectNames.set(handle, typeof item?.type === 'string' ? item.type.trim() : '')
+    }
+    if (result.truncated !== true) break
+    const nextRaw = result.nextOffset
+    const next = Number(nextRaw)
+    if (nextRaw === undefined || nextRaw === null || !Number.isFinite(next) || !Number.isInteger(next) || next <= offset) {
+      return { ok: false, error: `query entities 分页 nextOffset 异常（offset=${offset}, nextOffset=${String(nextRaw)}）`, handles: new Set(), objectNames, pages }
+    }
+    if (pages >= maxPages) {
+      return { ok: false, error: `query entities 分页超过上限（${maxPages} 页）`, handles: new Set(), objectNames, pages }
+    }
+    offset = next
+  }
+  // The worker's `total` is the Model main-entity count (attribute rows excluded).
+  // A complete snapshot must have one unique handle per counted entity; fewer
+  // unique handles than `total` means the reply was incomplete → unavailable.
+  if (reportedTotal !== null && objectNames.size < reportedTotal) {
+    return { ok: false, error: `query entities 快照不完整（唯一句柄 ${objectNames.size} < total ${reportedTotal}）`, handles: new Set(), objectNames, pages }
+  }
+  return { ok: true, error: '', handles: new Set(objectNames.keys()), objectNames, pages }
+}
+
+/** Append an honest `[RESIDUAL_POSSIBLE]` disclosure (no deletion was attempted for candidates). */
+function annotateGearResidualDisclosure(error, { stage, compensation = 'unavailable', candidateHandles = [], attemptedCount = null, kinds = [], extraNote = '' }) {
+  let target = error
+  if (!(target instanceof Error)) {
+    target = new Error(String(error?.message ?? error ?? '未知错误'))
+    if (error && typeof error === 'object' && typeof error.code === 'string') target.code = error.code
+  }
+  const count = attemptedCount !== null && attemptedCount !== undefined && Number.isFinite(Number(attemptedCount)) ? Number(attemptedCount) : null
+  const kindText = Array.isArray(kinds) && kinds.length > 0 ? `，类型：${kinds.join('、')}` : ''
+  const candidates = uniqueGearHandles(candidateHandles)
+  target.residualPossible = true
+  target.residualStage = stage
+  target.residualCompensation = typeof compensation === 'string' && compensation ? compensation : 'unavailable'
+  if (count !== null) target.residualAttemptedEntities = count
+  if (candidates.length > 0) target.residualCandidateHandles = candidates
+  const note = `；[RESIDUAL_POSSIBLE] 本次 ${stage} 失败后的 Model 句柄快照差集补偿未能证明/清理全部残留（${target.residualCompensation}）：${extraNote || '未知原因'}${count === null ? '' : `（已尝试创建 ${count} 个图元${kindText}）`}${candidates.length > 0 ? `；差集中尚不能证明属于本次写入的句柄（仅提示，未删除）：${candidates.join(', ')}` : ''}。请人工检查图纸并删除可能的残留；本调用未写新记录、未改任务默认，旧图元/旧记录未被删除。`
+  target.message = `${target.message}${note}`
+  return target
+}
+
+/** Mark a failure whose unknown residue was proven by the snapshot diff and deleted. */
+function annotateGearResidualCompensated(error, { stage, deletedHandles, diffHandles = [], objectNames = [], via = 'snapshot-diff' }) {
+  let target = error
+  if (!(target instanceof Error)) {
+    target = new Error(String(error?.message ?? error ?? '未知错误'))
+    if (error && typeof error === 'object' && typeof error.code === 'string') target.code = error.code
+  }
+  const deleted = uniqueGearHandles(deletedHandles)
+  const diff = uniqueGearHandles(diffHandles)
+  const names = Array.isArray(objectNames) ? objectNames.map(name => String(name ?? '')) : []
+  target.residualCompensated = true
+  target.residualPossible = false
+  target.residualStage = stage
+  target.residualCompensation = { stage, via, deletedHandles: deleted, diffHandles: diff, objectNames: names }
+  delete target.residualCandidateHandles
+  const namesText = names.length > 0 ? `（类型：${names.join(', ')}）` : ''
+  target.message = `${target.message}；[RESIDUAL_COMPENSATED] 已通过写前/写后 Model 句柄快照差集定位并精确删除本次失败写入产生的 ${deleted.length} 个残留句柄：${deleted.join(', ')}${namesText}；未写记录、未改任务默认，旧图/旧记录未被删除。`
+  return target
+}
+
+/**
+ * G4.3 failure recovery after a failed write that may have left entities the
+ * caller holds no handles for (top-level draw/bom_table error or an incomplete
+ * draw response). Cleans the known handles, then uses the before/after Model
+ * snapshot difference to delete appeared handles only when ownership is proven:
+ *   draw stage:  appeared.length ≤ attempted count AND its ObjectName multiset
+ *                is a sub-multiset of the attempted specs' ObjectNames, and
+ *                every known returned handle appears in the diff.
+ *   table stage: every known draw handle appears; unknown appeared ≤ 1 and, when
+ *                present, must be a TABLE ObjectName (one hidden TABLE).
+ * Otherwise only the known handles are deleted; unproven appeared handles are
+ * disclosed (residualCandidateHandles) and never blind-deleted. Never throws.
+ */
+async function recoverGearFailedWriteResidue({ error, stage, drawing, exec, snapshot, attemptedSpecs = [], tableStage = false, knownHandles = [], oldHandleSet = new Set() }) {
+  const oldSet = oldHandleSet instanceof Set ? oldHandleSet : new Set()
+  const known = uniqueGearHandles(knownHandles).filter(handle => !oldSet.has(handle))
+  const knownSet = new Set(known)
+  const attempted = Array.isArray(attemptedSpecs) ? attemptedSpecs : []
+  const drawKinds = [...new Set(attempted.map(spec => String(spec?.type ?? '')))]
+  // A table-stage failure attempted the known draw handles plus at most one table.
+  const attemptedKinds = tableStage ? [...new Set([...drawKinds, 'table'])] : drawKinds
+  const attemptedCount = tableStage ? known.length + 1 : attempted.length
+  const discloseUnavailable = async (why) => {
+    const cleanup = await cleanupGearCreatedHandles(known, drawing, exec)
+    const annotated = annotateGearCleanupFailure(error, cleanup)
+    return annotateGearResidualDisclosure(annotated, {
+      stage, compensation: 'unavailable', candidateHandles: [], attemptedCount,
+      kinds: attemptedKinds, extraNote: why,
+    })
+  }
+  if (!snapshot || snapshot.ok !== true) {
+    return discloseUnavailable(`写前 Model 句柄快照不可用（${snapshot?.error || '未取得'}），无法用写后差集证明未知残留`)
+  }
+  const after = await readGearModelEntitySnapshot(drawing, exec)
+  if (!after || after.ok !== true) {
+    return discloseUnavailable(`写后 Model 句柄快照失败（${after?.error || '未知'}），无法用差集证明未知残留`)
+  }
+  const appeared = []
+  for (const handle of after.handles) {
+    if (!snapshot.handles.has(handle) && !oldSet.has(handle)) appeared.push(handle)
+  }
+  appeared.sort()
+  const appearedNames = appeared.map(handle => after.objectNames.get(handle) ?? '')
+  const knownMissing = known.filter(handle => !after.handles.has(handle))
+
+  let gateOk = false
+  let gateReason = ''
+  let provenNewHandles = []
+  if (appeared.length === 0) {
+    gateReason = 'empty'
+  } else if (knownMissing.length > 0) {
+    gateReason = `已返回/已知的本次句柄未出现在写后差集中（${knownMissing.join(', ')}），快照不一致`
+  } else if (!tableStage) {
+    const expected = gearExpectedObjectNameCounts(attempted)
+    if (!expected.ok) {
+      gateReason = `本次尝试的图元类型含未知 ObjectName 映射（${expected.unknownType}），无法证明类型多重集`
+    } else if (appeared.length > expected.total) {
+      gateReason = `写后新增 ${appeared.length} 个句柄，超过本次尝试的 ${expected.total} 个图元`
+    } else {
+      const seen = new Map()
+      let mismatch = ''
+      for (let index = 0; index < appeared.length; index += 1) {
+        const name = gearObjectNameLower(appearedNames[index])
+        const allowed = expected.counts.get(name) || 0
+        seen.set(name, (seen.get(name) || 0) + 1)
+        if (!name) { mismatch = `新增句柄 ${appeared[index]} 的 ObjectName 为空`; break }
+        if (seen.get(name) > allowed) { mismatch = `ObjectName ${name} 出现 ${seen.get(name)} 次，超过本次期望的 ${allowed} 次`; break }
+      }
+      if (mismatch) gateReason = mismatch
+      else { gateOk = true; provenNewHandles = appeared.slice() }
+    }
+  } else {
+    const unknown = appeared.filter(handle => !knownSet.has(handle))
+    if (unknown.length > 1) {
+      gateReason = `除已知 draw 句柄外写后新增 ${unknown.length} 个句柄，超过最多 1 张隐藏 TABLE 的可能`
+    } else if (unknown.length === 1 && !GEAR_TABLE_OBJECT_NAMES.has(gearObjectNameLower(after.objectNames.get(unknown[0])))) {
+      gateReason = `写后唯一新增句柄 ${unknown[0]} 的 ObjectName 不是 TABLE（实际 ${JSON.stringify(after.objectNames.get(unknown[0]) ?? '')}）`
+    } else {
+      gateOk = true
+      provenNewHandles = unknown.slice()
+    }
+  }
+
+  if (gateOk) {
+    const cleanupSet = uniqueGearHandles([...known, ...appeared])
+    const cleanup = await cleanupGearCreatedHandles(cleanupSet, drawing, exec)
+    if (!cleanup.ok) {
+      const annotated = annotateGearCleanupFailure(error, cleanup)
+      if (annotated instanceof Error) {
+        annotated.residualPossible = true
+        annotated.residualStage = stage
+        annotated.residualCompensation = 'delete-failed'
+        annotated.residualCandidateHandles = [...cleanupSet]
+      }
+      return annotated
+    }
+    // Table stage with unknown === 0: the diff only saw the already-known draw
+    // handles → plain known cleanup, not a diff compensation; nothing unproven remains.
+    if (tableStage && provenNewHandles.length === 0) return error
+    const names = cleanupSet.map(handle => {
+      const name = after.objectNames.get(handle)
+      return typeof name === 'string' ? name : ''
+    })
+    return annotateGearResidualCompensated(error, {
+      stage, deletedHandles: cleanupSet, diffHandles: provenNewHandles, objectNames: names, via: 'snapshot-diff',
+    })
+  }
+
+  // Not provable: clean only the known handles, never the unproven appeared ones.
+  const cleanup = await cleanupGearCreatedHandles(known, drawing, exec)
+  const annotated = annotateGearCleanupFailure(error, cleanup)
+  const candidates = appeared.filter(handle => !knownSet.has(handle))
+  if (appeared.length === 0) {
+    if (known.length > 0) {
+      return annotateGearResidualDisclosure(annotated, {
+        stage, compensation: 'unavailable', candidateHandles: [], attemptedCount,
+        kinds: attemptedKinds, extraNote: `写前/写后差集为空，但本次已返回的 ${known.length} 个句柄未出现在写后快照中，快照不一致，无法证明无残留`,
+      })
+    }
+    return annotateGearResidualDisclosure(annotated, {
+      stage, compensation: 'no-appeared-handles', candidateHandles: [], attemptedCount,
+      kinds: attemptedKinds, extraNote: `写后差集为空（${gateReason === 'empty' ? '未观察到新增句柄' : gateReason}）；若 worker 实际未写入任何图元则无残留，保守披露`,
+    })
+  }
+  if (candidates.length === 0) {
+    // Every appeared handle is a known handle that was cleaned above; nothing
+    // unproven remains even though the strict gate (e.g. type mapping) failed.
+    return annotated
+  }
+  return annotateGearResidualDisclosure(annotated, {
+    stage, compensation: 'ambiguous', candidateHandles: candidates, attemptedCount,
+    kinds: attemptedKinds, extraNote: gateReason || '差集不满足可证归属门',
+  })
 }
 
 /** Parts array for the resolved target drawing (null when absent/malformed → treated as "no record"). */
@@ -21996,6 +22271,12 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
   if (result === 'text-only') {
     // ---- text-only: keep the old geometry; rebuild annotations/table only ----
     const placedAnnotations = placed.slice(geometryCount)
+    // G4.3 (round 2): read-only Model handle snapshot BEFORE the first write of
+    // this redraw (the annotations draw, or the table write when there is no
+    // annotation draw). Read-only — never blocks generation on failure.
+    const textSnapshot = (placedAnnotations.length > 0 || tableEnabled)
+      ? await readGearModelEntitySnapshot(args.drawing, exec)
+      : { ok: true, error: '', handles: new Set(), objectNames: new Map(), pages: 0 }
     let newAnnotationDrawHandles = []
     let drawBackup = null
     if (placedAnnotations.length > 0) {
@@ -22009,11 +22290,11 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
           ...(backupDir ? { backupDir } : {}),
         }, exec)
       } catch (error) {
-        throw annotateGearUnaddressableResidual(error, {
+        throw await recoverGearFailedWriteResidue({
+          error,
           stage: 'redraw-draw(text-only annotations)',
-          attemptedCount: placedAnnotations.length,
-          kinds: [...new Set(placedAnnotations.map(item => String(item?.type ?? '')))],
-          extra: '旧几何/旧注释/旧记录在本调用中尚未删除，保持原样',
+          drawing: args.drawing, exec, snapshot: textSnapshot,
+          attemptedSpecs: placedAnnotations, knownHandles: [], oldHandleSet,
         })
       }
       const created = Array.isArray(draw?.created) ? draw.created : []
@@ -22030,8 +22311,11 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
           + `${unaddressable > 0 ? `，且存在空句柄（${unaddressable} 项无法通过 edit 定位，可能残留，请人工检查）` : ''}`
           + '；已尝试清理本次可定位的新建句柄（旧几何/旧注释/旧记录未动），不写记录、不改任务默认。'
         const error = gearDrawFailedError(detail)
-        const cleanup = await cleanupGearCreatedHandles(newOnly(validCreated), args.drawing, exec)
-        throw annotateGearCleanupFailure(error, cleanup)
+        throw await recoverGearFailedWriteResidue({
+          error, stage: 'redraw-draw-incomplete(text-only annotations)',
+          drawing: args.drawing, exec, snapshot: textSnapshot,
+          attemptedSpecs: placedAnnotations, knownHandles: validCreated, oldHandleSet,
+        })
       }
       newAnnotationDrawHandles = created.map(item => item.handle.trim().toUpperCase())
       drawBackup = draw.backup ?? null
@@ -22052,13 +22336,13 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
         }, exec)
       } catch (error) {
         const parsedTableHandle = gearParseTableHandleFromError(error)
-        const cleanup = await cleanupGearCreatedHandles(
-          newOnly([...newAnnotationDrawHandles, ...(parsedTableHandle ? [parsedTableHandle] : [])]),
-          args.drawing,
-          exec,
-        )
-        const annotated = annotateGearCleanupFailure(error, cleanup)
         if (parsedTableHandle) {
+          const cleanup = await cleanupGearCreatedHandles(
+            newOnly([...newAnnotationDrawHandles, parsedTableHandle]),
+            args.drawing,
+            exec,
+          )
+          const annotated = annotateGearCleanupFailure(error, cleanup)
           if (annotated instanceof Error) {
             annotated.tableHandleCompensated = parsedTableHandle
             annotated.tableHandleCompensation = cleanup.ok ? 'deleted' : 'delete-unconfirmed'
@@ -22066,11 +22350,10 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
           }
           throw annotated
         }
-        throw annotateGearUnaddressableResidual(annotated, {
-          stage: 'redraw-bom_table(text-only)',
-          attemptedCount: 1,
-          kinds: ['table'],
-          extra: 'TABLE 写入以顶层错误中止且错误文本未回显 TABLE 句柄；旧几何/旧注释/旧记录在本调用中尚未删除，保持原样',
+        throw await recoverGearFailedWriteResidue({
+          error, stage: 'redraw-bom_table(text-only)',
+          drawing: args.drawing, exec, snapshot: textSnapshot,
+          attemptedSpecs: [], tableStage: true, knownHandles: newAnnotationDrawHandles, oldHandleSet,
         })
       }
       const writtenHandle = typeof written?.handle === 'string' ? written.handle.trim().toUpperCase() : ''
@@ -22090,8 +22373,15 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
           + `rowsCompleted=${JSON.stringify(written?.rowsCompleted)}，cellsWritten=${JSON.stringify(written?.cellsWritten)}，layer=${JSON.stringify(written?.layer)}`
           + `（期望 handle 非空、rows=${tableRows.length}、columns=3、rowsCompleted=${tableRows.length}、cellsWritten=${tableRows.length * 3}、layer="TEXT"）；已尝试清理本次可定位的新建句柄（旧几何/旧注释/旧记录未动），不写记录、不改任务默认。${tableResidualNote}`,
         )
+        if (writtenHandle === '') {
+          throw await recoverGearFailedWriteResidue({
+            error, stage: 'redraw-bom_table-contract-no-handle(text-only)',
+            drawing: args.drawing, exec, snapshot: textSnapshot,
+            attemptedSpecs: [], tableStage: true, knownHandles: newAnnotationDrawHandles, oldHandleSet,
+          })
+        }
         const cleanup = await cleanupGearCreatedHandles(
-          newOnly([...newAnnotationDrawHandles, ...(writtenHandle ? [writtenHandle] : [])]),
+          newOnly([...newAnnotationDrawHandles, writtenHandle]),
           args.drawing,
           exec,
         )
@@ -22137,6 +22427,8 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
   }
 
   // ---- geometry-redrawn: full new geometry + annotations + table, then replace ----
+  // G4.3 (round 2): read-only Model handle snapshot BEFORE the first write.
+  const geometrySnapshot = await readGearModelEntitySnapshot(args.drawing, exec)
   const backupDir = await resolveBackupDirFor('cad_part', args, exec)
   let draw
   try {
@@ -22147,11 +22439,11 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
       ...(backupDir ? { backupDir } : {}),
     }, exec)
   } catch (error) {
-    throw annotateGearUnaddressableResidual(error, {
+    throw await recoverGearFailedWriteResidue({
+      error,
       stage: 'redraw-draw',
-      attemptedCount: placed.length,
-      kinds: [...new Set(placed.map(item => String(item?.type ?? '')))],
-      extra: '旧几何/旧注释/旧记录在本调用中尚未删除，保持原样',
+      drawing: args.drawing, exec, snapshot: geometrySnapshot,
+      attemptedSpecs: placed, knownHandles: [], oldHandleSet,
     })
   }
   const created = Array.isArray(draw?.created) ? draw.created : []
@@ -22168,8 +22460,11 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
       + `${unaddressable > 0 ? `，且存在空句柄（${unaddressable} 项无法通过 edit 定位，可能残留，请人工检查）` : ''}`
       + '；已尝试清理本次可定位的新建句柄（旧几何/旧注释/旧记录保留），不写记录、不改任务默认。'
     const error = gearDrawFailedError(detail)
-    const cleanup = await cleanupGearCreatedHandles(newOnly(validCreated), args.drawing, exec)
-    throw annotateGearCleanupFailure(error, cleanup)
+    throw await recoverGearFailedWriteResidue({
+      error, stage: 'redraw-draw-incomplete',
+      drawing: args.drawing, exec, snapshot: geometrySnapshot,
+      attemptedSpecs: placed, knownHandles: validCreated, oldHandleSet,
+    })
   }
   const createdRawHandles = created.map(item => item.handle.trim().toUpperCase())
   let tableHandle = null
@@ -22188,13 +22483,13 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
       }, exec)
     } catch (error) {
       const parsedTableHandle = gearParseTableHandleFromError(error)
-      const cleanup = await cleanupGearCreatedHandles(
-        newOnly([...validCreated, ...(parsedTableHandle ? [parsedTableHandle] : [])]),
-        args.drawing,
-        exec,
-      )
-      const annotated = annotateGearCleanupFailure(error, cleanup)
       if (parsedTableHandle) {
+        const cleanup = await cleanupGearCreatedHandles(
+          newOnly([...validCreated, parsedTableHandle]),
+          args.drawing,
+          exec,
+        )
+        const annotated = annotateGearCleanupFailure(error, cleanup)
         if (annotated instanceof Error) {
           annotated.tableHandleCompensated = parsedTableHandle
           annotated.tableHandleCompensation = cleanup.ok ? 'deleted' : 'delete-unconfirmed'
@@ -22202,11 +22497,10 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
         }
         throw annotated
       }
-      throw annotateGearUnaddressableResidual(annotated, {
-        stage: 'redraw-bom_table',
-        attemptedCount: 1,
-        kinds: ['table'],
-        extra: 'TABLE 写入以顶层错误中止且错误文本未回显 TABLE 句柄；旧几何/旧注释/旧记录在本调用中尚未删除，保持原样',
+      throw await recoverGearFailedWriteResidue({
+        error, stage: 'redraw-bom_table',
+        drawing: args.drawing, exec, snapshot: geometrySnapshot,
+        attemptedSpecs: [], tableStage: true, knownHandles: validCreated, oldHandleSet,
       })
     }
     const writtenHandle = typeof written?.handle === 'string' ? written.handle.trim().toUpperCase() : ''
@@ -22226,8 +22520,15 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
         + `rowsCompleted=${JSON.stringify(written?.rowsCompleted)}，cellsWritten=${JSON.stringify(written?.cellsWritten)}，layer=${JSON.stringify(written?.layer)}`
         + `（期望 handle 非空、rows=${tableRows.length}、columns=3、rowsCompleted=${tableRows.length}、cellsWritten=${tableRows.length * 3}、layer="TEXT"）；已尝试清理本次可定位的新建句柄（旧几何/旧注释/旧记录未动），不写记录、不改任务默认。${tableResidualNote}`,
       )
+      if (writtenHandle === '') {
+        throw await recoverGearFailedWriteResidue({
+          error, stage: 'redraw-bom_table-contract-no-handle',
+          drawing: args.drawing, exec, snapshot: geometrySnapshot,
+          attemptedSpecs: [], tableStage: true, knownHandles: validCreated, oldHandleSet,
+        })
+      }
       const cleanup = await cleanupGearCreatedHandles(
-        newOnly([...validCreated, ...(writtenHandle ? [writtenHandle] : [])]),
+        newOnly([...validCreated, writtenHandle]),
         args.drawing,
         exec,
       )
@@ -22339,6 +22640,10 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
     })
   }
 
+  // G4.3 (round 2): read-only Model handle snapshot BEFORE the first write op
+  // (after build/budget/target preflight; read-only so it never blocks creation).
+  const modelSnapshot = await readGearModelEntitySnapshot(args.drawing, exec)
+
   // 7) Exactly one pre-write backup decision, attached ONLY to the first (draw) write op.
   const backupDir = await resolveBackupDirFor('cad_part', args, exec)
   let draw
@@ -22350,12 +22655,12 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
       ...(backupDir ? { backupDir } : {}),
     }, exec)
   } catch (error) {
-    // G4.3: a top-level draw failure returns no created handles. Never blind-
-    // delete; keep the original error and disclose possible residual entities.
-    throw annotateGearUnaddressableResidual(error, {
-      stage: 'draw',
-      attemptedCount: placed.length,
-      kinds: [...new Set(placed.map(item => String(item?.type ?? '')))],
+    // G4.3: top-level draw failure → no handles returned; try the proven
+    // before/after Model snapshot diff, otherwise keep the original error and
+    // disclose possible residual entities (never blind-delete).
+    throw await recoverGearFailedWriteResidue({
+      error, stage: 'draw', drawing: args.drawing, exec, snapshot: modelSnapshot,
+      attemptedSpecs: placed, knownHandles: [], oldHandleSet: new Set(),
     })
   }
 
@@ -22375,8 +22680,10 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
       + `${unaddressable > 0 ? `，且存在空句柄（${unaddressable} 项无法通过 edit 定位，可能残留，请人工检查）` : ''}`
       + '；已尝试清理本次可定位的已创建句柄，不写记录、不改任务默认。'
     const error = gearDrawFailedError(detail)
-    const cleanup = await cleanupGearCreatedHandles(drawCleanupHandles, args.drawing, exec)
-    throw annotateGearCleanupFailure(error, cleanup)
+    throw await recoverGearFailedWriteResidue({
+      error, stage: 'draw-incomplete', drawing: args.drawing, exec, snapshot: modelSnapshot,
+      attemptedSpecs: placed, knownHandles: drawCleanupHandles, oldHandleSet: new Set(),
+    })
   }
   const createdRawHandles = created.map(item => item.handle.trim().toUpperCase())
 
@@ -22403,13 +22710,13 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
       // Without a handle we never guess: keep the original error and disclose
       // the possible handle-less TABLE residue.
       const parsedTableHandle = gearParseTableHandleFromError(error)
-      const cleanup = await cleanupGearCreatedHandles(
-        uniqueGearHandles([...drawCleanupHandles, ...(parsedTableHandle ? [parsedTableHandle] : [])]),
-        args.drawing,
-        exec,
-      )
-      const annotated = annotateGearCleanupFailure(error, cleanup)
       if (parsedTableHandle) {
+        const cleanup = await cleanupGearCreatedHandles(
+          uniqueGearHandles([...drawCleanupHandles, parsedTableHandle]),
+          args.drawing,
+          exec,
+        )
+        const annotated = annotateGearCleanupFailure(error, cleanup)
         if (annotated instanceof Error) {
           annotated.tableHandleCompensated = parsedTableHandle
           annotated.tableHandleCompensation = cleanup.ok ? 'deleted' : 'delete-unconfirmed'
@@ -22417,11 +22724,9 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
         }
         throw annotated
       }
-      throw annotateGearUnaddressableResidual(annotated, {
-        stage: 'bom_table',
-        attemptedCount: 1,
-        kinds: ['table'],
-        extra: 'TABLE 写入以顶层错误中止且错误文本未回显 TABLE 句柄，若 worker 在报错前已创建 TABLE，该表可能残留且无法精确定位',
+      throw await recoverGearFailedWriteResidue({
+        error, stage: 'bom_table', drawing: args.drawing, exec, snapshot: modelSnapshot,
+        attemptedSpecs: [], tableStage: true, knownHandles: drawCleanupHandles, oldHandleSet: new Set(),
       })
     }
     const writtenHandle = typeof written?.handle === 'string' ? written.handle.trim().toUpperCase() : ''
@@ -22441,8 +22746,14 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
         + `rowsCompleted=${JSON.stringify(written?.rowsCompleted)}，cellsWritten=${JSON.stringify(written?.cellsWritten)}，layer=${JSON.stringify(written?.layer)}`
         + `（期望 handle 非空、rows=${tableRows.length}、columns=3、rowsCompleted=${tableRows.length}、cellsWritten=${tableRows.length * 3}、layer="TEXT"）；已尝试清理本次可定位的已创建句柄，不写记录、不改任务默认。${tableResidualNote}`,
       )
+      if (writtenHandle === '') {
+        throw await recoverGearFailedWriteResidue({
+          error, stage: 'bom_table-contract-no-handle', drawing: args.drawing, exec, snapshot: modelSnapshot,
+          attemptedSpecs: [], tableStage: true, knownHandles: drawCleanupHandles, oldHandleSet: new Set(),
+        })
+      }
       const cleanup = await cleanupGearCreatedHandles(
-        [...drawCleanupHandles, ...(writtenHandle ? [writtenHandle] : [])],
+        [...drawCleanupHandles, writtenHandle],
         args.drawing,
         exec,
       )

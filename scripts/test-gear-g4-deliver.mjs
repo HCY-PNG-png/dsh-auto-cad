@@ -462,9 +462,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     'false|error|true|true')
   const noTableDwg = makeDrawing({ tables: [], entities: [polyEntity('GC', denseClosed()), neutralReq()] })
   const noTableRows = gearRows(noTableDwg, okRecord([profilePart]))
-  check('G4.5 AC-F02-4 mode-only profile + deleted table (annotationHandles still names T1) → contour_closed true, gear.params false/error naming T1 as a missing declared table',
-    `${noTableRows['gear.contour_closed'].ok}|${noTableRows['gear.params'].ok}|${noTableRows['gear.params'].severity}|${/T1/.test(noTableRows['gear.params'].detail)}|${/不存在/.test(noTableRows['gear.params'].detail)}`,
-    'true|false|error|true|true')
+  check('G4.5 AC-F02-4/I-4 mode-only profile + deleted table (annotationHandles still names T1) → contour_closed true; gear.params false/error by count (required 1, legal 0: 没有找到齿轮参数表 + 必需表数量 1 + mode-only(profile)); no declared-handle heuristic',
+    `${noTableRows['gear.contour_closed'].ok}|${noTableRows['gear.params'].ok}|${noTableRows['gear.params'].severity}|${/没有找到齿轮参数表/.test(noTableRows['gear.params'].detail)}|${/必需表数量 1/.test(noTableRows['gear.params'].detail)}|${/mode-only\(profile\)/.test(noTableRows['gear.params'].detail)}`,
+    'true|false|error|true|true|true')
   const noTableOldPart = modeOnlyPart({ handles: ['GC'], annotationHandles: [] })
   const noTableOldRows = gearRows(noTableDwg, okRecord([noTableOldPart]))
   check('G4.5 mode-only without annotationHandles and no table at all → gear.params false/error (mode-only table is always REQUIRED), detail keeps 没有找到齿轮参数表 and obligation',
@@ -481,14 +481,20 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     ['modeSource mode-default', modeOnlyPart({ modeSource: 'mode-default' })],
     ['rootStyle invalid', modeOnlyPart({ rootStyle: 'bogus' })],
     ['mode missing', modeOnlyPart({ mode: undefined })],
+    ['simplified+fillet', modeOnlyPart({ mode: 'simplified', rootStyle: 'fillet' })],
+    ['simplified+trochoid', modeOnlyPart({ mode: 'simplified', rootStyle: 'trochoid' })],
   ]
   const badSignatureResults = badSignatures.map(([label, part]) => {
     const rows = gearRows(profileDwg, okRecord([part]))
     return `${label}:${rows['gear.process_match'].ok}|${rows['gear.contour_closed'].ok}|${rows['gear.process_default'].ok}|${rows['gear.process_declared'].ok}|${rows['gear.params'].ok}|${rows['gear.process_unrecorded'].ok}`
   })
-  check('G4.5 F-02.5 incomplete mode-only signature (source non-null / modeSource not explicit / bad rootStyle / missing mode) → PM,CC,DF,DC unknown; params and unrecorded independent true',
+  check('G4.5 F-02.5/I-1 incomplete mode-only signature (source non-null / modeSource not explicit / bad rootStyle / missing mode / simplified+fillet/trochoid) → PM,CC,DF,DC unknown; params and unrecorded independent true',
     badSignatureResults.join(';'),
     badSignatures.map(([label]) => `${label}:null|null|null|null|true|true`).join(';'))
+  const simplifiedFilletRow = gearRows(profileDwg, okRecord([modeOnlyPart({ mode: 'simplified', rootStyle: 'fillet' })]))['gear.process_match']
+  check('G4.5 I-1 (F-02.4/F-03 §3.2): simplified+fillet is rejected as an incomplete mode-only signature with the ROOT_STYLE_NOT_APPLICABLE rule named in the detail',
+    `${/mode-only 签名不完整/.test(simplifiedFilletRow.detail)}|${/simplified 只允许 rootStyle 'none'/.test(simplifiedFilletRow.detail)}|${/ROOT_STYLE_NOT_APPLICABLE/.test(simplifiedFilletRow.detail)}|${simplifiedFilletRow.severity}`,
+    'true|true|true|warn')
 
   // profile CC: two polylines must be error (same single-closed rule as cutting).
   const twoPolyDwg = makeDrawing({
@@ -506,6 +512,26 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
   })
   check('G4.5 F-02: mode-only profile accepts every legal rootStyle (none/fillet/trochoid) → six true',
     rootVariants.join(';'), 'none:true,true,true,true,true,true;fillet:true,true,true,true,true,true;trochoid:true,true,true,true,true,true')
+
+  // I-2 (F-02.5/F-07.3): the part's OWN process field is authoritative.
+  // A missing process key / process===undefined is invalid, even if a tampered
+  // drawing.process snapshot carries a five-family value.
+  const snapshotForMissingProcess = { value: 'machining', source: 'user', mode: 'simplified', rootStyle: 'none', at: AT, partId: 'gear-m1' }
+  const noProcessKeyPart = modeOnlyPart({ mode: 'simplified', rootStyle: 'none' })
+  delete noProcessKeyPart.process
+  const noProcessKeyRows = gearRows(profileDwg, okRecord([noProcessKeyPart], { process: snapshotForMissingProcess }))
+  check('G4.5 I-2: part.process KEY MISSING + tampered drawing.process.value=machining snapshot → NOT classified by snapshot: PM/CC/DF/DC ok:null unknown, PA independent true, UR true',
+    okText(noProcessKeyRows), 'null,null,true,null,null,true')
+  check('G4.5 I-2: missing-process detail reports the invalid process as 缺失/不是五个合法值之一 (no invented family)',
+    `${/缺失/.test(noProcessKeyRows['gear.process_match'].detail)}|${/不是五个合法值之一/.test(noProcessKeyRows['gear.process_match'].detail)}|${!/machining\/assembly 齿轮零件/.test(noProcessKeyRows['gear.process_match'].detail)}`, 'true|true|true')
+  const undefinedProcessPart = modeOnlyPart({ mode: 'simplified', rootStyle: 'none' })
+  undefinedProcessPart.process = undefined
+  const undefinedProcessRows = gearRows(profileDwg, okRecord([undefinedProcessPart], { process: snapshotForMissingProcess }))
+  check('G4.5 I-2: part.process===undefined (own key, undefined value) + snapshot → same invalid outcome UUTUUT, never a fallback to drawing.process',
+    okText(undefinedProcessRows), 'null,null,true,null,null,true')
+  const noProcessNoSnapshotRows = gearRows(profileDwg, okRecord([noProcessKeyPart]))
+  check('G4.5 I-2: part.process key missing without any snapshot is also invalid (PM/CC/DF/DC unknown, PA true, UR true) — the tightening is about the part field, not the snapshot',
+    okText(noProcessNoSnapshotRows), 'null,null,true,null,null,true')
 
   // Mixed machining + legal mode-only: mode-only adds no unknown; CC checks profile.
   const mixedDwg = makeDrawing({
@@ -589,9 +615,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     'true,true,true,true,true,true|error|true|true|true|true|true')
   const machiningDeletedDwg = native([], [circleEntity('GC'), neutralReq()])
   const machiningDeletedRows = gearRows(machiningDeletedDwg, okRecord([machiningPart]))
-  check('G4.5 AC-F04-1 machining + deleted table (record still names T1) → gear.params false/error naming the missing declared table; other rows stay true',
-    `${okText(machiningDeletedRows)}|${/parts\[0\] 的 annotationHandles 声明 handle T1 在当前图纸不存在/.test(machiningDeletedRows['gear.params'].detail)}|${/已删除的参数表/.test(machiningDeletedRows['gear.params'].detail)}`,
-    'true,true,false,true,true,true|true|true')
+  check('G4.5 AC-F04-1/I-4 machining + deleted table (record still names T1) → gear.params false/error by required count (no table at all: 没有找到齿轮参数表 + 必需表数量 1 + 实际合格表 0 张); only the count decides, not the missing annotation handle',
+    `${okText(machiningDeletedRows)}|${/没有找到齿轮参数表/.test(machiningDeletedRows['gear.params'].detail)}|${/必需表数量 1/.test(machiningDeletedRows['gear.params'].detail)}|${/实际合格表 0 张/.test(machiningDeletedRows['gear.params'].detail)}`,
+    'true,true,false,true,true,true|true|true|true')
   const machiningNoTablePart = processPart({ handles: ['GC'], annotationHandles: [] })
   const machiningNoTableRows = gearRows(machiningDeletedDwg, okRecord([machiningNoTablePart]))
   check('G4.5 AC-F04-1 machining without table and without annotation handles → gear.params false/error by count: 必需表数量 1, 实际合格表 0 张, 缺 1 张',
@@ -644,8 +670,8 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
   check('G4.5 AC-F04-2 assembly simplified table:false → six rows true; gear.params detail says table optional/omittable by recorded process',
     `${okText(assemblyNoTableRows)}|${/按记录工艺参数表可省\/可选/.test(assemblyNoTableRows['gear.params'].detail)}|${/assembly/.test(assemblyNoTableRows['gear.params'].detail)}`, 'true,true,true,true,true,true|true|true')
   const assemblyMissingRows = gearRows(native([], [circleEntity('GC'), neutralReq()]), okRecord([processPart({ process: 'assembly', mode: 'simplified', rootStyle: 'none', handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
-  check('G4.5 AC-F04-2 assembly that declares T1 via annotationHandles but T1 is missing → false/error (optional ≠ invisible missing declared table)',
-    `${okText(assemblyMissingRows)}|${/annotationHandles 声明 handle T1/.test(assemblyMissingRows['gear.params'].detail)}`, 'true,true,false,true,true,true|true')
+  check('G4.5 F-04/I-4 assembly optional whose annotationHandles still names a missing T1 (table:false, no readFailed) → gear.params true + 可省/可选; schema has no annotation role metadata, so this is not turned into a missing-table error',
+    `${okText(assemblyMissingRows)}|${/按记录工艺参数表可省\/可选/.test(assemblyMissingRows['gear.params'].detail)}|${/assembly/.test(assemblyMissingRows['gear.params'].detail)}`, 'true,true,true,true,true,true|true|true')
   const assemblyHeadingRows = gearRows(native([nativeTable([['齿轮参数表', '', '']], { handle: 'T1' })], [circleEntity('GC'), neutralReq()]), okRecord([processPart({ process: 'assembly', mode: 'simplified', rootStyle: 'none', handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
   check('G4.5 AC-F04-2 assembly with a damaged (heading-only) declared table → false/error, never optional-pass',
     `${okText(assemblyHeadingRows)}|${/原生 TABLE handle T1/.test(assemblyHeadingRows['gear.params'].detail)}`, 'true,true,false,true,true,true|true')
@@ -657,8 +683,8 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
   check('G4.5 AC-F04-2 reference with a legal table → six rows true and detail cites T1',
     `${okText(referenceTableRows)}|${referenceTableRows['gear.params'].detail.includes('原生 TABLE handle T1')}|${referenceTableRows['gear.params'].detail.includes('核心字段齐全')}`, 'true,true,true,true,true,true|true|true')
   const referenceMissingRows = gearRows(native([], [closedGc(), neutralReq()]), okRecord([processPart({ process: 'reference', mode: 'profile', rootStyle: 'trochoid', handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
-  check('G4.5 AC-F04-2 reference declaring T1 but table deleted → false/error naming T1',
-    `${okText(referenceMissingRows)}|${/annotationHandles 声明 handle T1/.test(referenceMissingRows['gear.params'].detail)}`, 'true,true,false,true,true,true|true')
+  check('G4.5 F-04/I-4 reference optional whose annotationHandles still names a missing T1 → gear.params true + 可省/可选 (no readFailed → unresolved handle is not treated as a deleted table)',
+    `${okText(referenceMissingRows)}|${/按记录工艺参数表可省\/可选/.test(referenceMissingRows['gear.params'].detail)}|${/reference/.test(referenceMissingRows['gear.params'].detail)}`, 'true,true,true,true,true,true|true|true')
 
   // --- mixed machining + additive (AC-F04-3) ---
   const mixedBaseEntities = () => [circleEntity('GC1'), closedGc('GP'), neutralReq()]
@@ -672,9 +698,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     `${okText(bothMixedRows)}|${/必需表数量 1/.test(bothMixedRows['gear.params'].detail)}|${/additive 建议项/.test(bothMixedRows['gear.params'].detail)}|${bothMixedRows['gear.params'].detail.includes('T1')}|${bothMixedRows['gear.params'].detail.includes('T2')}`,
     'true,true,true,true,true,true|true|true|true|true')
   const oneMixedRows = gearRows(native([T1()], mixedBaseEntities()), okRecord(mixedParts()))
-  check('G4.5 AC-F04-3 machining + additive NEW-style: one valid table T1, additive annotationHandles still names deleted T2 → gear.params false/error naming T2 (a missing declared table cannot be hidden)',
-    `${okText(oneMixedRows)}|${oneMixedRows['gear.params'].severity}|${/annotationHandles 声明 handle T2/.test(oneMixedRows['gear.params'].detail)}|${/已删除的参数表/.test(oneMixedRows['gear.params'].detail)}`,
-    'true,true,false,true,true,true|error|true|true')
+  check('G4.5 F-04/I-4 lead ruling for AC-F04-3: machining + additive NEW-style with T2 deleted and only T1 valid → additive is ADVISORY, no readFailed; requiredCount=1 (machining) legalCount=1 → gear.params true; missing T2 annotation is not an error; detail still states additive advisory',
+    `${okText(oneMixedRows)}|${/必需表数量 1/.test(oneMixedRows['gear.params'].detail)}|${/additive 建议项/.test(oneMixedRows['gear.params'].detail)}|${/合格原生表 1 张/.test(oneMixedRows['gear.params'].detail)}|${oneMixedRows['gear.params'].severity}`,
+    'true,true,true,true,true,true|true|true|true|error')
   const mixedHeadingRows = gearRows(native([T1(), nativeTable([['齿轮参数表', '', '']], { handle: 'T2' })], mixedBaseEntities()), okRecord(mixedParts()))
   check('G4.5 AC-F04-3 machining + additive: additive\'s T2 present but readable/incomplete (heading-only) → gear.params false/error (readable-invalid wins)',
     `${okText(mixedHeadingRows)}|${/原生 TABLE handle T2/.test(mixedHeadingRows['gear.params'].detail)}|${/缺失字段/.test(mixedHeadingRows['gear.params'].detail)}`, 'true,true,false,true,true,true|true|true')
@@ -698,8 +724,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     `${okText(oneTableOldParts)}|${/必需表数量 2/.test(oneTableOldParts['gear.params'].detail)}|${/实际合格原生表 1 张/.test(oneTableOldParts['gear.params'].detail)}|${/缺 1 张/.test(oneTableOldParts['gear.params'].detail)}|${oneTableOldParts['gear.params'].severity}`,
     'true,true,false,true,true,true|true|true|true|error')
   const oneTableNewParts = gearRows(native([T1()], twoRequiredEntities()), okRecord(machiningCutParts()))
-  check('G4.5 AC-F04-1 machining + cutting NEW-style with T2 deleted → gear.params false/error naming missing declared T2 (and required count 2)',
-    `${okText(oneTableNewParts)}|${/annotationHandles 声明 handle T2/.test(oneTableNewParts['gear.params'].detail)}`, 'true,true,false,true,true,true|true')
+  check('G4.5 AC-F04-1 machining + cutting NEW-style with T2 deleted → gear.params false/error by count: 必需表数量 2, 实际合格原生表 1 张, 缺 1 张 (count logic only; the missing annotation handle is not the error reason)',
+    `${okText(oneTableNewParts)}|${oneTableNewParts['gear.params'].severity}|${/必需表数量 2/.test(oneTableNewParts['gear.params'].detail)}|${/实际合格原生表 1 张/.test(oneTableNewParts['gear.params'].detail)}|${/缺 1 张/.test(oneTableNewParts['gear.params'].detail)}`,
+    'true,true,false,true,true,true|error|true|true|true')
 
   // two mode-only parts sharing one table only → required count 2 > 1.
   const twoModeDwg = native([T1()], [circleEntity('GC1'), circleEntity('GC2'), neutralReq()])
@@ -832,6 +859,57 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
   check('G4.5 F-04/O-1: additive table:false but an unrelated broken table exists and no valid native table → gear.params stays ok:null unknown (conservative read-failure precedence, never advisory-pass)',
     `${okText(additiveBrokenUnrelatedRows)}|${/读表失败/.test(additiveBrokenUnrelatedRows['gear.params'].detail)}|${/不折成 pass/.test(additiveBrokenUnrelatedRows['gear.params'].detail)}`,
     'true,true,null,true,true,true|true|true')
+
+  // ---- I-4 (fix round 1) negative regressions: a missing annotation handle
+  // is NOT a "deleted table" error; only readFailed + unresolved → unknown.
+  // (a) machining has valid T1; only the technical-requirement TEXT REQ is missing.
+  const noReqMachiningDwg = native([T1()], [circleEntity('GC')]) // REQ intentionally absent
+  const noReqMachiningRows = gearRows(noReqMachiningDwg, okRecord([machiningPart]))
+  check('G4.5 I-4(a) regression: machining with valid T1 and annotationHandles [T1,REQ] where the REQ TEXT is missing → NOT a deleted-table error: six rows true; PA cites T1 + 必需表数量 1',
+    `${okText(noReqMachiningRows)}|${/原生 TABLE handle T1/.test(noReqMachiningRows['gear.params'].detail)}|${/必需表数量 1/.test(noReqMachiningRows['gear.params'].detail)}`,
+    'true,true,true,true,true,true|true|true')
+  // (b) additive / assembly / reference table:false with only REQ missing.
+  const noReqAddDwg = makeDrawing({ tables: [], entities: [closedGc('GC')] })
+  const noReqAddRows = gearRows(noReqAddDwg, okRecord([processPart({ process: 'additive', mode: 'profile', rootStyle: 'fillet', handles: ['GC'], annotationHandles: ['REQ'] })]))
+  check('G4.5 I-4(b) additive table:false with annotationHandles [REQ] and the REQ TEXT missing → gear.params true + 建议项未提供/未满足，不阻断; six rows true',
+    `${okText(noReqAddRows)}|${/按记录工艺参数表为建议项/.test(noReqAddRows['gear.params'].detail)}|${/未提供\/未满足，不阻断/.test(noReqAddRows['gear.params'].detail)}|${/additive/.test(noReqAddRows['gear.params'].detail)}`,
+    'true,true,true,true,true,true|true|true|true')
+  const noReqAsmDwg = makeDrawing({ tables: [], entities: [circleEntity('GC')] })
+  const noReqAsmRows = gearRows(noReqAsmDwg, okRecord([processPart({ process: 'assembly', mode: 'simplified', rootStyle: 'none', handles: ['GC'], annotationHandles: ['REQ'] })]))
+  check('G4.5 I-4(b) assembly table:false with only REQ missing → gear.params true + 可省/可选; six rows true (not a deleted-table error)',
+    `${okText(noReqAsmRows)}|${/按记录工艺参数表可省\/可选/.test(noReqAsmRows['gear.params'].detail)}|${/assembly/.test(noReqAsmRows['gear.params'].detail)}`,
+    'true,true,true,true,true,true|true|true')
+  const noReqRefDwg = makeDrawing({ tables: [], entities: [closedGc('GC')] })
+  const noReqRefRows = gearRows(noReqRefDwg, okRecord([processPart({ process: 'reference', mode: 'profile', rootStyle: 'trochoid', handles: ['GC'], annotationHandles: ['REQ'] })]))
+  check('G4.5 I-4(b) reference table:false with only REQ missing → gear.params true + 可省/可选; six rows true (not a deleted-table error)',
+    `${okText(noReqRefRows)}|${/按记录工艺参数表可省\/可选/.test(noReqRefRows['gear.params'].detail)}|${/reference/.test(noReqRefRows['gear.params'].detail)}`,
+    'true,true,true,true,true,true|true|true')
+  // (c) truncated / read-failed facts + an unresolved annotation handle → unknown
+  // (the handle could be a table that was not read; never an error/pass).
+  const truncatedMissingT2 = makeDrawing({ tables: [T1()], entities: [circleEntity('GC'), neutralReq()], truncated: true })
+  const truncatedMissingRows = gearRows(truncatedMissingT2, okRecord([processPart({ handles: ['GC'], annotationHandles: ['T1', 'T2', 'REQ'] })]))
+  check('G4.5 I-4(c) regression: summary.truncated=true + valid T1 + annotationHandles [T1,T2,REQ] where T2 is not in the facts → gear.params ok:null unknown (read-failure priority: T2 may be an unread table), NOT error/pass; detail says 截断/T2/不能当缺失表判 error/不折成 pass',
+    `${okText(truncatedMissingRows)}|${truncatedMissingRows['gear.params'].severity}|${/截断/.test(truncatedMissingRows['gear.params'].detail)}|${/T2/.test(truncatedMissingRows['gear.params'].detail)}|${/不能当缺失表判 error/.test(truncatedMissingRows['gear.params'].detail)}|${/不折成 pass/.test(truncatedMissingRows['gear.params'].detail)}`,
+    'true,true,null,true,true,true|error|true|true|true|true')
+  const brokenPlusMissingT2 = makeDrawing({
+    tables: [T1(), nativeTable([['明细表', '', ''], ['序号', '名称', '数量']], { handle: 'BOMX', complete: false, readError: 'Rows failed' })],
+    entities: [circleEntity('GC'), neutralReq()],
+    tableReadErrors: ['handle BOMX: Rows failed'],
+  })
+  const brokenPlusMissingRows = gearRows(brokenPlusMissingT2, okRecord([processPart({ handles: ['GC'], annotationHandles: ['T1', 'T2', 'REQ'] })]))
+  check('G4.5 I-4 readFailed (unrelated broken table, T1 valid and enough) + unresolved annotation T2 → gear.params ok:null unknown before the count/pass result; detail says 读表失败/T2/不折成 pass',
+    `${okText(brokenPlusMissingRows)}|${brokenPlusMissingRows['gear.params'].severity}|${/读表失败/.test(brokenPlusMissingRows['gear.params'].detail)}|${/T2/.test(brokenPlusMissingRows['gear.params'].detail)}|${/不能当缺失表判 error/.test(brokenPlusMissingRows['gear.params'].detail)}|${/不折成 pass/.test(brokenPlusMissingRows['gear.params'].detail)}`,
+    'true,true,null,true,true,true|error|true|true|true|true')
+  // M-4: old worker never reported tables → NO unresolved-handle inference.
+  const oldWorkerLegacyText = '齿轮参数表：法向模数 mn=2，齿数 z=20，法向压力角 20°，螺旋角 β=0°，变位系数 x=0'
+  const oldWorkerDwg = makeDrawing({
+    entities: [circleEntity('GC'), textEntity('GT', oldWorkerLegacyText), neutralReq()],
+    tables: [], tablesReported: false,
+  })
+  const oldWorkerRows = gearRows(oldWorkerDwg, okRecord([processPart({ handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
+  check('G4.5 M-4/I-4: old worker facts (tablesReported:false) + new record annotationHandles [T1,REQ] + valid legacy TEXT table → no unresolved-handle inference: gear.params true via legacy path, six rows true',
+    `${okText(oldWorkerRows)}|${/找到 1 个齿轮参数表/.test(oldWorkerRows['gear.params'].detail)}|${/合格表 1 张/.test(oldWorkerRows['gear.params'].detail)}|${/handle GT：m=2, z=20/.test(oldWorkerRows['gear.params'].detail)}`,
+    'true,true,true,true,true,true|true|true|true')
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,6 +1191,28 @@ function centroidAndRadii(points) {
   check('G4.5 F-10 illegal range df≤0 (legacy z=1 with complete other evidence) → process_match ok:null naming df/da not positive, never computed as a pass',
     `${dfBadRows['gear.process_match'].ok}|${/df\/da 非正/.test(dfBadRows['gear.process_match'].detail)}|${/几何输入非法/.test(dfBadRows['gear.process_match'].detail)}`, 'null|true|true')
 
+  // ---- M-1: β=0 with conflicting hand words must invalidate the evidence ----
+  const m1Text = '齿轮参数表：法向模数 mn=2，齿数 z=20，法向压力角 20°，螺旋角 β=0°，变位系数 x=0.3，右旋，左旋'
+  const m1Parsed = __test.deliverGearParseParameters([m1Text])
+  const m1Dwg = makeDrawing({ entities: [textEntity('GT', m1Text), polyEntity('GC', denseClosed()), neutralReq()] })
+  const m1Analysis = __test.deliverGearParameterAnalysis(m1Dwg)
+  const m1Rows = gearRows(m1Dwg, okRecord([processPart({ mode: 'profile', rootStyle: 'fillet', handles: ['GC'], annotationHandles: [] })]))
+  check('G4.5 M-1 legacy β=0 with conflicting hand words (右旋+左旋) → hand=null + conflicts includes hand → evidence invalid/incomplete: paramSets only m,z (not complete); process_match ok:null, never computed from contradictory hand evidence',
+    `${m1Parsed.hand}|${JSON.stringify(m1Parsed.conflicts)}|${m1Analysis.paramSets.length}|${m1Analysis.paramSets[0]?.complete === true}|${m1Rows['gear.process_match'].ok}|${/缺显式 x、β/.test(m1Rows['gear.process_match'].detail)}|${m1Rows['gear.params'].ok}`,
+    'null|["hand"]|1|false|null|true|true')
+
+  // ---- M-3: 配对齿数 z2=38 must never be read as 齿数 z=2 ----
+  const m3a = __test.deliverGearParseParameters(['齿轮参数表：模数 m=2，齿数 z=20，中心距 a=40，配对齿数 z2=38'])
+  const m3b = __test.deliverGearParseParameters(['m=2；配对齿数 z2=38'])
+  const m3c = __test.deliverGearParseParameters(['配对齿数 z2=38，齿数 z=20，模数 m=2'])
+  check('G4.5 M-3 parser: 配对齿数 z2=38 is never read as 齿数 z=2 (z stays 20, no teeth conflict); z2 alone never fabricates z',
+    `${m3a.m}|${m3a.z}|${m3a.problem}|${JSON.stringify(m3a.teethValues)}|${m3b.z}|${/未读出齿数/.test(m3b.problem)}|${m3c.z}|${m3c.problem}`,
+    '2|20||[20]|null|true|20|')
+  const m3Text = '齿轮参数表：法向模数 mn=2，齿数 z=20，法向压力角 20°，螺旋角 β=0°，变位系数 x=0，中心距 a=40，配对齿数 z2=38'
+  const m3Rows = legacyEval(m3Text)
+  check('G4.5 M-3 legacy table containing 配对齿数 z2=38 keeps valid m=2,z=20 evidence (complete geometry) → process_match warn:false with df=35, da=44; PA true',
+    `${okText(m3Rows)}|${m3Rows['gear.process_match'].severity}|${/df=35, da=44/.test(m3Rows['gear.process_match'].detail)}`, 'false,true,true,true,true,true|warn|true')
+
   // ---- multi complete native tables: full geometry key, conflicts stay unknown ----
   const analysisOf = dwg => __test.deliverGearParameterAnalysis(dwg)
   const tableFor = spec => nativeTable(gearCells({ ...spec, d: expectedRange(spec).d, da: expectedRange(spec).da, df: expectedRange(spec).df }), { handle: spec.handle })
@@ -1174,9 +1274,18 @@ function centroidAndRadii(points) {
   })
   const nativePlusDifferentXAnalysis = analysisOf(nativePlusDifferentXLabelDwg)
   const nativePlusDifferentXRows = gearRows(nativePlusDifferentXLabelDwg, okRecord([processPart({ mode: 'profile', rootStyle: 'fillet', handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
-  check('G4.5 F-10: native complete T1 (x=0) + same m|z legacy label claiming x=0.3 → native wins (ONE paramSet, x=0, handle T1); the label never splits the native set',
-    `${nativePlusDifferentXAnalysis.paramSets.length}|${nativePlusDifferentXAnalysis.paramSets[0]?.x}|${nativePlusDifferentXAnalysis.paramSets[0]?.sourceTableHandle}|${nativePlusDifferentXRows['gear.process_match'].ok}|${/x=0, df=35, da=44/.test(nativePlusDifferentXRows['gear.process_match'].detail)}`,
-    '1|0|T1|false|true')
+  check('G4.5 F-10/I-3: native complete T1 (x=0) + same m|z COMPLETE legacy label claiming x=0.3 → full geometry differs → TWO paramSets (native x=0 with handle T1 + complete legacy x=0.3) → process_match ok:null "2 组不同参数集合" (never native-wins)',
+    `${nativePlusDifferentXAnalysis.paramSets.length}|${nativePlusDifferentXAnalysis.paramSets[0]?.x}|${nativePlusDifferentXAnalysis.paramSets[0]?.sourceTableHandle}|${nativePlusDifferentXAnalysis.paramSets.some(item => item.x === 0.3 && item.complete === true && item.sourceTableHandle === undefined)}|${nativePlusDifferentXRows['gear.process_match'].ok}|${/2 组不同参数集合/.test(nativePlusDifferentXRows['gear.process_match'].detail)}`,
+    '2|0|T1|true|null|true')
+  const nativePlusSameGeomLabelDwg = makeDrawing({
+    tables: [tableFor({ ...straightX03, x: 0, handle: 'T1' })],
+    entities: [closedGc('GC'), textEntity('GL', 'm=2 z=20 x=0 β=0 αn=20'), neutralReq()],
+  })
+  const nativePlusSameGeomAnalysis = analysisOf(nativePlusSameGeomLabelDwg)
+  const nativePlusSameGeomRows = gearRows(nativePlusSameGeomLabelDwg, okRecord([processPart({ mode: 'profile', rootStyle: 'fillet', handles: ['GC'], annotationHandles: ['T1', 'REQ'] })]))
+  check('G4.5 F-10/I-3 dedupe: native complete T1 (x=0) + same m|z legacy COMPLETE evidence with the SAME full geometry → still ONE native paramSet (native wins), process_match computed warn:false (only differing full geometry splits the set)',
+    `${nativePlusSameGeomAnalysis.paramSets.length}|${nativePlusSameGeomAnalysis.paramSets[0]?.sourceTableHandle}|${nativePlusSameGeomAnalysis.paramSets[0]?.x}|${nativePlusSameGeomRows['gear.process_match'].ok}|${nativePlusSameGeomRows['gear.process_match'].severity}`,
+    '1|T1|0|false|warn')
 
   // Two complete legacy labels with different geometry → 2 legacy complete sets → unknown.
   const twoLegacyDwg = makeDrawing({
@@ -1191,6 +1300,21 @@ function centroidAndRadii(points) {
   check('G4.5 F-10: two complete legacy annotations with different full geometry → 2 paramSets, process_match ok:null (no picking one)',
     `${twoLegacyAnalysis.paramSets.length}|${twoLegacyAnalysis.paramSets.every(item => item.complete === true)}|${twoLegacyRows['gear.process_match'].ok}|${/2 组不同参数集合/.test(twoLegacyRows['gear.process_match'].detail)}`,
     '2|true|null|true')
+  const verticalLegacyDwg = makeDrawing({
+    entities: [
+      textEntity('H', '齿轮参数表', { x1: 10, y1: 140 }),
+      textEntity('R1', '法向模数 mn=2，齿数 z=20', { x1: 10, y1: 135 }),
+      textEntity('R2', '法向压力角 20°', { x1: 10, y1: 130 }),
+      textEntity('R3', '螺旋角 β=0°', { x1: 10, y1: 125 }),
+      textEntity('R4', '变位系数 x=0', { x1: 10, y1: 120 }),
+      polyEntity('GC', denseClosed()), neutralReq(),
+    ],
+  })
+  const verticalLegacyAnalysis = analysisOf(verticalLegacyDwg)
+  const verticalLegacyRows = gearRows(verticalLegacyDwg, okRecord([processPart({ mode: 'profile', rootStyle: 'fillet', handles: ['GC'], annotationHandles: [] })]))
+  check('G4.5 M-2 legacy vertical table: the incomplete m,z-only row appears first but a complete set with the same m|z exists → final paramSets drops the incomplete duplicate → ONE complete set; process_match computed warn:false (not downgraded to unknown)',
+    `${verticalLegacyAnalysis.paramSets.length}|${verticalLegacyAnalysis.paramSets[0]?.complete === true}|${verticalLegacyAnalysis.paramSets[0]?.x}|${verticalLegacyAnalysis.paramSets[0]?.alphaN}|${verticalLegacyAnalysis.paramSets[0]?.beta}|${verticalLegacyRows['gear.process_match'].ok}|${verticalLegacyRows['gear.process_match'].severity}|${/df=35, da=44/.test(verticalLegacyRows['gear.process_match'].detail)}`,
+    '1|true|0|20|0|false|warn|true')
 
   // ---- illegal native range values / missing hand → readable-invalid params error, PM unknown ----
   const helicalBase = insertAfter(withoutSymbol(withoutSymbol(withValue(cloneCells(STRAIGHT_CELLS), 'beta', '15'), 'Wk'), 'k'), 'beta', ['旋向', 'hand', '右旋'])
@@ -1255,6 +1379,17 @@ function centroidAndRadii(points) {
   check('G4.5 D6 old-record compat: a v0.48 part without id/annotationHandles/paramsHash/modeSource stays listed with its real string fields (no source key invented); legacy summary still tops the single part',
     `${Object.keys(legacyD6Out ?? {}).join(',')}|${Object.keys(legacyD6Out?.parts?.[0] ?? {}).join(',')}|${legacyD6Out?.parts?.[0]?.process}|${legacyD6Out?.source}`,
     'value,source,mode,rootStyle,parts|index,handles,process,mode,rootStyle,at|cutting|user')
+  // I-2: D5 now treats a missing part.process as invalid, but D6's single-part
+  // snapshot helper keeps its legacy display compat (it is not a D5 verdict).
+  const oldMissingProcess = { id: 'old-no-proc', type: 'gear', handles: ['GC'], at: '2026-12-15T00:00:00Z' }
+  const oldMissingSnap = { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', partId: 'old-no-proc' }
+  const oldMissingOut = d6Call(okRecord([oldMissingProcess], { process: oldMissingSnap }), simpleD6Dwg)?.['交付/gear.dwg']
+  check('G4.5 I-2 D6 compat: an old part WITHOUT its own process field + a matching stored five-family snapshot still yields top summary + parts (D5 classifies the record invalid; D6 snapshot display is separate)',
+    `${Object.keys(oldMissingOut ?? {}).join(',')}|${oldMissingOut?.value}|${oldMissingOut?.source}|${oldMissingOut?.parts?.length}|${Object.keys(oldMissingOut?.parts?.[0] ?? {}).join(',')}`,
+    'value,source,mode,rootStyle,parts|cutting|user|1|index,handles,at')
+  const oldMissingBadSnap = d6Call(okRecord([oldMissingProcess], { process: { ...oldMissingSnap, value: 'laser' } }), simpleD6Dwg)?.['交付/gear.dwg']
+  check('G4.5 I-2 D6 compat boundary: an old process-less part only accepts a stored FIVE-FAMILY snapshot value; a bogus snapshot value is omitted (parts only)',
+    `${Object.keys(oldMissingBadSnap ?? {}).join(',')}|${Object.hasOwn(oldMissingBadSnap ?? {}, 'value')}|${oldMissingBadSnap?.parts?.length}`, 'parts|false|1')
 
   const tamperedValueOut = d6Call(okRecord([processPart({ id: 'p1', handles: ['GC'], annotationHandles: ['REQ'], process: 'machining', source: 'user', mode: 'simplified', rootStyle: 'none' })], { process: { value: 'cutting', source: 'user', mode: 'simplified', rootStyle: 'none', partId: 'p1' } }), simpleD6Dwg)?.['交付/gear.dwg']
   check('G4.5 D6 tampered summary: snapshot value disagrees with the single active part → top-level value/source/mode/rootStyle omitted; parts still list the authoritative machining record',

@@ -213,6 +213,14 @@ function Handle-Request($req) {
       $data.bboxes = @()
       $data.missing = @($missing)
       $data.count = 0
+    } elseif ($what -eq 'entities') {
+      # G4.3 round 2: no entity store in this fake → the read-only Model handle
+      # snapshot is an empty, complete list (never blocks generation).
+      $data.entities = @()
+      $data.returned = 0
+      $data.total = 0
+      $data.offset = 0
+      $data.truncated = $false
     } else {
       return [ordered]@{ ok = $false; error = ('unsupported fake G1 query: ' + $what) }
     }
