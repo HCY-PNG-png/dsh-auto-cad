@@ -51,6 +51,7 @@ const temp = mkdtempSync(path.join(os.tmpdir(), 'dsh-g1-control-'))
 const fakeWorker = path.join(temp, 'g1-fake-worker.ps1')
 const logPath = path.join(temp, 'requests.ndjson')
 const failDrawMarker = path.join(temp, 'fail-draw.flag')
+const partialDrawMarker = path.join(temp, 'partial-draw.flag')
 
 writeFileSync(fakeWorker, String.raw`param([switch]$Server, [string]$RequestFile)
 $ErrorActionPreference = 'Stop'
@@ -80,6 +81,8 @@ function Handle-Request($req) {
     }
     $data.created = $items
     $data.failed = @()
+    $partialMarker = [string]$env:DSH_FAKE_G1_PARTIAL_DRAW
+    if ($partialMarker -and [System.IO.File]::Exists($partialMarker)) { $data.failed = @([ordered]@{ index = 0; error = 'simulated partial entity failure' }) }
     $data.action = 'draw'
     $data.backup = $null
   } elseif ($op -eq 'status') {
@@ -113,6 +116,7 @@ while ($true) {
 process.env.DSH_AUTO_CAD_WORKER = fakeWorker
 process.env.DSH_FAKE_G1_LOG = logPath
 process.env.DSH_FAKE_G1_FAIL_DRAW = failDrawMarker
+process.env.DSH_FAKE_G1_PARTIAL_DRAW = partialDrawMarker
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 delete process.env.DSH_AUTO_CAD_NO_DAEMON
 delete process.env.DSH_AUTO_CAD_NO_BACKUP
@@ -520,6 +524,17 @@ try {
     check('remember failure: later success writes additive', taskEntry(ws).task.process.value, 'additive')
     check('remember failure: later success keeps source user', taskEntry(ws).task.process.source, 'user')
     check('remember failure: only successful call echo is additive', retry.process.value, 'additive')
+    writeFileSync(partialDrawMarker, 'partial', 'ascii')
+    try {
+      const partial = await run('cad_part', { type: 'gear', process: 'cutting', remember: true, params: { module: 2, teeth: 20 } })
+      checkTrue('M1 regression: partial entity failure carries [GEOMETRY_CREATE_FAILED] warning',
+        (partial.warnings ?? []).some(w => w.startsWith('[GEOMETRY_CREATE_FAILED] ')))
+      check('M1 regression: GEOMETRY_CREATE_FAILED is in meta.warningCodes', codes(partial).includes('GEOMETRY_CREATE_FAILED'), true)
+      checkTrue('M1 regression: every warning on a new-path result starts with [CODE]', (partial.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
+      check('M1 regression: partial entity failure does not rewrite the task default', taskEntry(ws).task.process.value, 'additive')
+    } finally {
+      rmSync(partialDrawMarker, { force: true })
+    }
   }
 
   // -------------------------------------------------------- status + append + cad_workspace semantics
@@ -700,11 +715,13 @@ try {
   console.error(`FAIL - unexpected: ${error?.stack ?? error}`)
 } finally {
   try { rmSync(failDrawMarker, { force: true }) } catch { /* best effort */ }
+  try { rmSync(partialDrawMarker, { force: true }) } catch { /* best effort */ }
   try { __test?.stopDaemon() } catch { /* best effort */ }
   await new Promise(resolve => setTimeout(resolve, 400))
   delete process.env.DSH_AUTO_CAD_WORKER
   delete process.env.DSH_FAKE_G1_LOG
   delete process.env.DSH_FAKE_G1_FAIL_DRAW
+  delete process.env.DSH_FAKE_G1_PARTIAL_DRAW
   delete process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE
   delete process.env.DSH_AUTO_CAD_NO_BACKUP
   delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
