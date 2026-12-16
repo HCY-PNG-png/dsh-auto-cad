@@ -9748,7 +9748,10 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   })
   const d5GearDrawing = (options = {}) => {
     const list = []
-    if (options.table !== false) list.push(d5Text('GT', options.tableText ?? '齿轮参数表：模数 m=2，齿数 z=20', { x1: 10, y1: 120, height: 4 }))
+    // G4.5/F-10: the default legacy table carries complete explicit geometry
+    // evidence (x, beta, alphaN) so range-math positives stay positives; the
+    // m,z-only form remains covered as an explicit unknown negative below.
+    if (options.table !== false) list.push(d5Text('GT', options.tableText ?? '齿轮参数表：法向模数 mn=2，齿数 z=20，法向压力角 20°，螺旋角 β=0°，变位系数 x=0', { x1: 10, y1: 120, height: 4 }))
     list.push(...(options.entities ?? []))
     if (options.tech !== undefined) list.push(d5Req(options.tech))
     return d5Drawing(list)
@@ -9867,12 +9870,20 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   const d5MatchReference = d5GearRows(d5DenseDwg, d5GearRecord('reference', { handles: ['GC'], mode: 'profile', rootStyle: 'trochoid' }))['gear.process_match']
   check('D5.3 process_match: reference with true profile is allowed', `${d5MatchReference.ok}|${/不触发/.test(d5MatchReference.detail)}`, 'true|true')
   const d5NotationDwg = d5GearDrawing({
-    tableText: '齿轮参数表：法向模数 mn=2，齿数 z=20',
+    tableText: '齿轮参数表：法向模数 mn=2，齿数 z=20，压力角 αn=20°，螺旋角 β=0°，变位系数 x=0',
     entities: [d5ProfilePolyline('GC', d5DenseProfile)],
   })
   const d5NotationMatch = d5GearRows(d5NotationDwg, d5GearRecord('machining', { handles: ['GC'] }))['gear.process_match']
-  check('D5.3 review M3: true-profile machining conflict is resolved to warn:false with 法向模数 mn=2 notation instead of unknown',
-    `${d5NotationMatch.ok}|${d5NotationMatch.severity}|${/168 个顶点 > 8z=160/.test(d5NotationMatch.detail)}`, 'false|warn|true')
+  check('D5.3 review M3 (G4.5): true-profile machining conflict is resolved to warn:false with complete legacy notation (法向模数 mn=2 + x/β/αn) instead of unknown',
+    `${d5NotationMatch.ok}|${d5NotationMatch.severity}|${/168 个顶点 > 8z=160/.test(d5NotationMatch.detail)}|${/x=0, df=35, da=44/.test(d5NotationMatch.detail)}`, 'false|warn|true|true')
+  const d5MzOnlyDwg = d5GearDrawing({
+    tableText: '齿轮参数表：法向模数 mn=2，齿数 z=20',
+    entities: [d5ProfilePolyline('GC', d5DenseProfile)],
+  })
+  const d5MzOnlyRows = d5GearRows(d5MzOnlyDwg, d5GearRecord('machining', { handles: ['GC'] }))
+  check('G4.5 F-10: legacy m,z-only table lacks explicit x/β/αn → process_match ok:null naming missing evidence; gear.params stays independent (legacy m,z valid)',
+    `${d5MzOnlyRows['gear.process_match'].ok}|${/缺显式 x、β/.test(d5MzOnlyRows['gear.process_match'].detail)}|${d5MzOnlyRows['gear.params'].ok}|${/m=2, z=20/.test(d5MzOnlyRows['gear.params'].detail)}`,
+    'null|true|true|true')
   const d5ExplodedPoints = d5ProfilePoints(2, 20, 168, (index, _count, inner, outer) => (index % 2 === 0 ? outer - 0.5 : inner + 1))
   const d5ExplodedLines = d5ExplodedPoints.map((point, index) => d5Entity('LINE', {
     handle: `EL${index}`, x1: point[0], y1: point[1],

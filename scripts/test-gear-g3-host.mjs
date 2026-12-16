@@ -307,6 +307,25 @@ function Handle-Request($req) {
     return [ordered]@{ ok = $true; data = $data }
   }
 
+  if ($op -eq 'query') {
+    # G4.4: the redraw fallback asks the read-only bbox query whether the given
+    # handles exist. This fake has no entity store, so every requested handle is
+    # reported missing (which must make the host refuse with REDRAW_UNAVAILABLE).
+    $what = ([string]$a.what).Trim().ToLowerInvariant()
+    if ($what -eq 'bbox') {
+      $missing = @()
+      foreach ($h in @($a.handles)) {
+        $text = ([string]$h).Trim()
+        if ($text) { $missing += $text.ToUpperInvariant() }
+      }
+      $data.bboxes = @()
+      $data.missing = @($missing)
+      $data.count = 0
+      return [ordered]@{ ok = $true; data = $data }
+    }
+    return [ordered]@{ ok = $false; error = ('unsupported fake G3 query: ' + $what) }
+  }
+
   if ($op -eq 'edit') {
     $mode = ''
     if ($null -ne $ctl) { $mode = Mode-Of $ctl.edit }
@@ -1240,13 +1259,21 @@ console.log('\n# K  validation / build error preflight (zero worker)')
   await expectPreflight('K-root-transition-infeasible', { type: 'gear', process: 'cutting', mode: 'profile', rootStyle: 'fillet', params: { module: 2, teeth: 30, profileShift: 0.3, pressureAngle: 25 } }, 'INVALID_ARGUMENT', 'ROOT_TRANSITION_INFEASIBLE', 'ROOT_TRANSITION_INFEASIBLE')
   await expectPreflight('K-profile-vertex-limit', { type: 'gear', process: 'cutting', mode: 'profile', rootStyle: 'fillet', params: { module: 2, teeth: 120, pointsPerFlank: 16 } }, 'INVALID_ARGUMENT', 'PROFILE_VERTEX_LIMIT_EXCEEDED', 'PROFILE_VERTEX_LIMIT_EXCEEDED')
 
-  // redrawHandles: passes resolve/validate then REDRAW_UNAVAILABLE — no fingerprint/draw/backup/state write.
+  // redrawHandles (G4 contract): passes resolve/validate → target preflight
+  // fingerprint (read-only) → no matching parts record → fallback read-only
+  // bbox query → this fake reports the handles missing → REDRAW_UNAVAILABLE,
+  // zero draw/backup/state write (only read-only worker calls happened).
   clearLog()
   const redraw = await capture(run(p.ws, 'cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 }, redrawHandles: ['A1'], drawing: '交付/测试.dwg' }))
   report(!redraw.ok, 'K-redraw: throws')
   check('K-redraw: error.code', redraw.error?.code, 'REDRAW_UNAVAILABLE')
   checkIncludes('K-redraw: message prefix', redraw.error?.message, '[REDRAW_UNAVAILABLE]')
-  check('K-redraw: zero worker calls (no fingerprint)', readLog().length, 0)
+  checkDeep('K-redraw: only read-only fingerprint + query calls', readLog().map(e => e.op), ['fingerprint', 'query'])
+  const redrawQuery = readLog().find(e => e.op === 'query')
+  check('K-redraw: query is bbox over the requested handle', `${redrawQuery?.args?.what}/${JSON.stringify(redrawQuery?.args?.handles)}`, 'bbox/["A1"]')
+  check('K-redraw: zero draw calls', readLog().filter(e => e.op === 'draw').length, 0)
+  check('K-redraw: zero bom_table calls', readLog().filter(e => e.op === 'bom_table').length, 0)
+  check('K-redraw: zero backupDir requests', backupRequests().length, 0)
   check('K-redraw: state bytes unchanged', stateText(p.ws), beforeState)
   checkDeep('K-redraw: workspace tree unchanged', listTree(p.ws), beforeTree)
 

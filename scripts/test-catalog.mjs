@@ -475,9 +475,12 @@ checkTrue('D5.3: all six gear rows are wired inside evaluateDeliverGear with fro
   source.includes("['gear.process_declared', evaluateProcessDeclared()]") &&
   source.includes("['gear.process_unrecorded', evaluateProcessUnrecorded()]") &&
   !/DELIVER_CHECK_SEVERITY\.set/.test(source))
-checkTrue('D5.3: true profile rule is > 8z vertices with all radii inside df–da; machining/assembly conflict is warn-only and missing/invalid evidence is unknown',
-  source.includes('df = m * (z - 2.5)') &&
-  source.includes('da = m * (z + 2)') &&
+checkTrue('G4.5/F-10: true profile rule is > 8z vertices with all radii inside df–da recomputed by the reader from mn/z/αn/β/hand/x; machining/assembly conflict is warn-only and missing/invalid evidence is unknown',
+  source.includes('function deliverGearRangeFromEvidence(params)') &&
+  source.includes('const mt = mn / cosBeta') &&
+  source.includes('const da = d + 2 * mn * (1 + x)') &&
+  source.includes('const df = d - 2 * mn * (1.25 - x)') &&
+  source.includes('const range = paramSet.complete === true ? deliverGearRangeFromEvidence(paramSet) : null') &&
   source.includes('if (points.length <= 8 * z) continue') &&
   source.includes('if (radius < df / 2 - tolerance || radius > da / 2 + tolerance)') &&
   source.includes('有 ${violation.vertices} 个顶点 > 8z=') &&
@@ -600,14 +603,16 @@ checkTrue('D6.2: out target guard refuses symlinks/directories/outside paths bef
   && source.includes('out 不能经路径别名指向任务清单 交付/delivery.json')
   && source.includes("receipt = { kind: 'out', ok: false, path: options.out, error: deliverManifestErrorText(error) }")
   && source.includes("receipt = { kind: 'manifest', ok: false, path: DELIVERY_JSON_RELATIVE, error: deliverManifestErrorText(error) }"))
-checkTrue('D6.2: process output comes only from the D5 per-drawing gear record contexts, never the task-level process default',
+checkTrue('G4.5/D6.2: process output shares the D5 active-part rule (replaces retired/stale dropped), keeps a summary only for one consistent active part and never reads the task-level process default',
   source.includes('function deliverRecordedProcesses(files, gearRecords, factsByPath = {})')
   && source.includes('const context = gearRecords?.get?.(file.path)')
   && source.includes("if (!context || context.status !== 'ok'")
   && source.includes('if (!deliverPlainObject(factDrawing)) continue')
   && source.includes('const entityIndex = deliverGearEntityIndex(factDrawing)')
-  && source.includes('if (!lookup.some(handle => entityIndex.has(handle))) continue')
+  && source.includes('const active = deliverGearActiveParts(rawParts, entityIndex)')
   && source.includes('if (invalid || activeParts.length === 0) continue')
+  && source.includes('function deliverGearSinglePartSnapshot(drawingProcess, part, info)')
+  && source.includes("const DELIVER_PROCESS_PART_KEYS = ['process', 'source', 'mode', 'rootStyle', 'at', 'modeSource']")
   && source.includes('const processRecords = deliverRecordedProcesses(files, gearRecords, factsResult.byPath)')
   && source.includes('...(processRecords !== undefined ? { process: processRecords } : {}),')
   && !/task\.process|tasks\?\.\[|state\.tasks/.test(source.slice(source.indexOf('function deliverRecordedProcesses(files, gearRecords, factsByPath = {})'), source.indexOf('// Test-only seam for simulating atomic write failures'))))
@@ -3776,6 +3781,19 @@ check('B6: tool count is unchanged', tools.length, 39)
 checkTrue('G3: gear output builder suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-output.mjs'))
 checkTrue('G3: deliver-readback suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-deliver-readback.mjs'))
 checkTrue('G3: gear G3 host suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-g3-host.mjs'))
+
+// v0.49.0 G4: the read-side alignment suite and the write-side (record/redraw/
+// atomicity/legacy) host suite join the same offline chain after the G3 suites.
+checkTrue('G4: gear deliver alignment suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-g4-deliver.mjs'))
+checkTrue('G4: gear G4 host suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-g4-host.mjs'))
+checkTrue('G4: redrawHandles is wired (no REDRAW_UNAVAILABLE placeholder throw left in cad_part)',
+  source.includes('executeGearRedrawV3(') && source.includes('function executeGearRedrawV3(') && !source.includes("本阶段（G1）尚未实现显式重画"))
+checkTrue('G4: D6 copies modeSource into delivery process parts and keeps replaces out of the schema §6 part shape',
+  source.includes("const DELIVER_PROCESS_PART_KEYS = ['process', 'source', 'mode', 'rootStyle', 'at', 'modeSource']")
+  && source.includes('function deliverGearSinglePartSnapshot(drawingProcess, part, info)'))
+checkTrue('G4: reader active-part/replaces logic is shared by D5 and D6 (one helper, no generation-kernel import)',
+  source.includes('function deliverGearActiveParts(') && source.includes('const active = deliverGearActiveParts(rawParts, entityIndex)')
+  && !/involute/.test(source))
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

@@ -661,9 +661,14 @@ try {
       const ws2 = freshWorkspace('redraw-g1')
       const beforeState = existsSync(path.join(ws2, 'CAD输出'))
       clearLog()
-      await expectError('G1 redraw: valid handles explicitly rejected', () => run('cad_part', { type: 'gear', process: 'cutting', redrawHandles: ['2a1', '2A1', '2a2'], params: { module: 2, teeth: 20 } }), 'REDRAW_UNAVAILABLE')
-      check('G1 redraw: zero draw', draws().length, 0)
-      check('G1 redraw: zero state/backup write', existsSync(path.join(ws2, 'CAD输出')), beforeState)
+      // G4.4: valid redrawHandles now enters the real new gear path instead of the
+      // G1 placeholder refusal. With no workspace state/task/saved target the
+      // read-only target preflight rejects before any worker/draw/state write, so
+      // the G1 zero-write guarantee still holds (locatable targets are covered by
+      // scripts/test-gear-g4-host.mjs).
+      await expectError('G1→G4 redraw: no task state → target unresolved (zero writes)', () => run('cad_part', { type: 'gear', process: 'cutting', redrawHandles: ['2a1', '2A1', '2a2'], params: { module: 2, teeth: 20 } }), 'GEAR_RECORD_TARGET_UNRESOLVED')
+      check('G1→G4 redraw: zero draw', draws().length, 0)
+      check('G1→G4 redraw: zero state/backup write', existsSync(path.join(ws2, 'CAD输出')), beforeState)
     } finally {
       if (savedEnv === undefined) delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
       else process.env.DSH_AUTO_CAD_GEAR_PROCESS = savedEnv

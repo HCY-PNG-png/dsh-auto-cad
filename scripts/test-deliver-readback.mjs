@@ -757,7 +757,14 @@ const rawNativeTable = (cells, overrides = {}) => ({
   const badRowsValue = __test.normalizeDeliverDrawingFacts(rawFacts({ tables: [{ handle: 'X', rows: '3', columns: 2, readError: '', complete: true, cells: [] }] }))
   check('G3.5 normalize: non-integer rows/columns fall back to 0 and complete=false', `${badRowsValue.tables[0].rows}|${badRowsValue.tables[0].columns}|${badRowsValue.tables[0].complete}`, '0|0|false')
   const badErrors = __test.normalizeDeliverDrawingFacts(rawFacts({ tables: [], tableReadErrors: 'not-an-array' }))
-  check('G3.5 normalize: missing/non-array tableReadErrors becomes []', JSON.stringify(badErrors.tableReadErrors), '[]')
+  check('G4.5 T1-M1 normalize: non-array tableReadErrors with a non-empty value is preserved as a diagnostic + malformed flag (never silently [])',
+    `${badErrors.tableReadErrors.length}|${badErrors.tableReadErrors[0]?.includes('tableReadErrors 字段不是字符串数组')}|${badErrors.tableReadErrors[0]?.includes('not-an-array')}|${badErrors.tableReadErrorsMalformed}`,
+    '1|true|true|true')
+  const nullErrors = __test.normalizeDeliverDrawingFacts(rawFacts({ tables: [], tableReadErrors: null }))
+  const absentErrors = __test.normalizeDeliverDrawingFacts(rawFacts({ tables: [] }))
+  check('G4.5 T1-M1 normalize: null/absent tableReadErrors stay [] with malformed=false (valid normal input unchanged)',
+    `${JSON.stringify(nullErrors.tableReadErrors)}|${nullErrors.tableReadErrorsMalformed}|${JSON.stringify(absentErrors.tableReadErrors)}|${absentErrors.tableReadErrorsMalformed}`,
+    '[]|false|[]|false')
 
   let threwNull = false
   try { __test.normalizeDeliverDrawingFacts(rawFacts({ tables: null })) } catch (error) { threwNull = /tables/.test(error.message) }

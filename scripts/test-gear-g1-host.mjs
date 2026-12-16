@@ -199,6 +199,23 @@ function Handle-Request($req) {
     $data.layer = 'TEXT'
     $data.insertion = @($a.insertion)
     $data.backup = $null
+  } elseif ($op -eq 'query') {
+    # G4.4: the redraw fallback asks the read-only bbox query whether the given
+    # handles exist. This fake has no entity store, so every requested handle is
+    # reported missing.
+    $what = ([string]$a.what).Trim().ToLowerInvariant()
+    if ($what -eq 'bbox') {
+      $missing = @()
+      foreach ($h in @($a.handles)) {
+        $text = ([string]$h).Trim()
+        if ($text) { $missing += $text.ToUpperInvariant() }
+      }
+      $data.bboxes = @()
+      $data.missing = @($missing)
+      $data.count = 0
+    } else {
+      return [ordered]@{ ok = $false; error = ('unsupported fake G1 query: ' + $what) }
+    }
   } elseif ($op -eq 'edit') {
     $handles = @($a.handles)
     $data.action = [string]$a.action
@@ -1342,28 +1359,34 @@ try {
       check(`F: env value ${JSON.stringify(value)} state unchanged`, stateText(wsF), bytesFRemember)
     }
 
-    // Exact legacy + explicit process + valid redrawHandles → new logic, G1 explicitly refuses REDRAW_UNAVAILABLE.
+    // Exact legacy + explicit process + valid redrawHandles → new logic; G4.4 target
+    // lookup finds no matching part for 2A1, then the read-only fallback query reports
+    // it missing → REDRAW_UNAVAILABLE with zero draw/backup/state change (only the
+    // read-only fingerprint + query worker calls happen).
     process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'cutting', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }))
-    checkThrows('F: valid redrawHandles + explicit process throws (G1 not implemented)', resF)
+    checkThrows('F: valid redrawHandles + explicit process throws (unlocatable → REDRAW_UNAVAILABLE)', resF)
     check('F: valid redrawHandles error.code REDRAW_UNAVAILABLE', resF.error?.code, 'REDRAW_UNAVAILABLE')
     checkTrue('F: REDRAW_UNAVAILABLE message has the code prefix', String(resF.error?.message ?? '').startsWith('[REDRAW_UNAVAILABLE]'))
+    checkIncludes('F: REDRAW_UNAVAILABLE gives the manual-delete hint', String(resF.error?.message ?? ''), '请手动删除旧图元后重新调用 cad_part 生成')
     check('F: REDRAW_UNAVAILABLE zero draw', drawCount(), 0)
-    check('F: REDRAW_UNAVAILABLE zero worker requests', readLog().length, 0)
+    checkDeep('F: REDRAW_UNAVAILABLE only read-only fingerprint+query', readLog().map(e => e.op), ['fingerprint', 'query'])
     check('F: REDRAW_UNAVAILABLE state unchanged', stateText(wsF), bytesFRemember)
 
-    // Without legacy, normalized handles (trim/lower/dedupe) still reach the G1 gate.
+    // Without legacy, normalized handles (trim/lower/dedupe) still reach the G4.4 gate.
     delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'cutting', redrawHandles: [' 2a1 ', '2A1', '3B2'], params: { module: 2, teeth: 20 } }))
     check('F: normalized valid redrawHandles in normal env → REDRAW_UNAVAILABLE', resF.ok ? 'NO_ERROR' : resF.error?.code, 'REDRAW_UNAVAILABLE')
     check('F: normalized redrawHandles zero draw', drawCount(), 0)
+    checkDeep('F: normalized redraw query handles are uppercase/deduped', readLog().find(e => e.op === 'query')?.args?.handles, ['2A1', '3B2'])
     check('F: normalized redrawHandles state unchanged', stateText(wsF), bytesFRemember)
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'cutting', redrawHandles: Array.from({ length: 500 }, (_, index) => `H${index}`), params: { module: 2, teeth: 20 } }))
     check('F: 500 valid redrawHandles passes schema and → REDRAW_UNAVAILABLE', resF.ok ? 'NO_ERROR' : resF.error?.code, 'REDRAW_UNAVAILABLE')
     check('F: 500 valid redrawHandles zero draw', drawCount(), 0)
+    check('F: 500 valid redrawHandles are sent as one read-only bbox query chunk', readLog().find(e => e.op === 'query')?.args?.handles?.length, 500)
 
     // Invalid redrawHandles shapes → INVALID_ARGUMENT INVALID_REDRAW_HANDLES at the host entry, zero worker.
     clearLog()
