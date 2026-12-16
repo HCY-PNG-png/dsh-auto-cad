@@ -44,6 +44,7 @@ import { checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { detectFilesystemTemplateDirs, installGbTemplates } from './gb-templates.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
+import { gearParamsHash } from './parts/gear-record.js'
 import {
   GEAR_ONLY_ARGUMENTS,
   GEAR_MODES,
@@ -57,9 +58,11 @@ import {
 import {
   WORKSPACE_STATE_FILE,
   appendDrawingPart,
+  appendDrawingPartAndRemember,
   countGearDrawings,
   emptyWorkspaceState,
   inspectWorkspaceState,
+  isValidDrawingKey,
   isValidTaskProcess,
   pickNewerProcess,
   readWorkspaceState,
@@ -13096,6 +13099,16 @@ function bomTableColumnWidths(rows, count) {
   return widths
 }
 
+/**
+ * Single internal entry point for the existing worker `bom_table` op.
+ * `cad_bom action=write-table` and the v0.49.0 G3 gear parameter table share
+ * this call; callers keep their own backup/layer policy (`runBomWriteTable`
+ * passes its backupDir, the gear path never does).
+ */
+async function writeNativeBomTable(payload, exec) {
+  return callCad('bom_table', payload, exec)
+}
+
 /** Create a real AutoCAD TABLE from a BOM CSV/XLSX. */
 async function runBomWriteTable(args, exec) {
   const sourceRaw = typeof args.csv === 'string' && args.csv.trim()
@@ -13157,7 +13170,7 @@ async function runBomWriteTable(args, exec) {
       }, exec)
     } catch { /* the TABLE layer assignment will report if missing */ }
   }
-  const written = await callCad('bom_table', {
+  const written = await writeNativeBomTable({
     rows,
     insertion,
     rowHeight,
@@ -20540,6 +20553,507 @@ async function runDeliver(args, exec) {
   return result
 }
 
+// ---------------------------------------------------------------------------
+// v0.49.0 G3.7 — cad_part new gear path helpers
+//
+// New gear calls (type=gear, not the env legacy escape hatch) go through
+// executeGearPartV3(): pure resolve/validate/build first, then the planned
+// entity limit, then the read-only record-target preflight, then one backup +
+// one draw, one internal `bom_table` write (no backupDir), and finally ONE
+// workspace.lock transaction that appends the real parts[] record and the
+// optional remembered task default together. Any failure after entities exist
+// cleans up only the handles created by this call through the internal worker
+// `edit` op (never cad_edit/cad_undo, never a second backupDir).
+// ---------------------------------------------------------------------------
+
+const GEAR_ENTITY_LIMIT = 3000
+
+/** Planned entities for one new-path gear call: builder entities + the TABLE (when enabled). */
+function gearPlannedEntityCount(built) {
+  const entities = Array.isArray(built?.entities) ? built.entities.length : 0
+  return entities + (built?.table && built.table.enabled === true ? 1 : 0)
+}
+
+function gearEntityLimitError(plannedCount) {
+  const error = new Error(`[INVALID_ARGUMENT] GEAR_ENTITY_LIMIT_EXCEEDED: 本次 cad_part 计划创建 ${plannedCount} 个实体（几何+注释+参数表），超过上限 ${GEAR_ENTITY_LIMIT}；未绘图、未备份、未写记录。请减少齿数/每齿点数，或按工艺允许范围关闭非必需注释。`)
+  error.code = 'INVALID_ARGUMENT'
+  error.reason = 'GEAR_ENTITY_LIMIT_EXCEEDED'
+  return error
+}
+
+/** Pure gate exposed through __test: <= 3000 passes and returns the count; > 3000 throws the frozen R6 error. */
+function assertGearEntityLimit(plannedCount) {
+  const count = Number(plannedCount)
+  if (!Number.isFinite(count)) throw gearEntityLimitError(plannedCount)
+  if (count > GEAR_ENTITY_LIMIT) throw gearEntityLimitError(count)
+  return count
+}
+
+function normalizeGearHandle(value) {
+  return typeof value === 'string' ? value.trim().toUpperCase() : ''
+}
+
+/** Normalize handle lists (trim + uppercase + non-empty + de-dupe, order preserved). */
+function uniqueGearHandles(values) {
+  const out = []
+  for (const raw of Array.isArray(values) ? values : []) {
+    const handle = normalizeGearHandle(raw)
+    if (!handle || out.includes(handle)) continue
+    out.push(handle)
+  }
+  return out
+}
+
+function gearDrawFailedError(detail) {
+  const error = new Error(`[GEOMETRY_CREATE_FAILED] ${detail}`)
+  error.code = 'GEOMETRY_CREATE_FAILED'
+  return error
+}
+
+function gearTableWriteFailedError(detail) {
+  const error = new Error(`[TABLE_CREATE_FAILED] ${detail}`)
+  error.code = 'TABLE_CREATE_FAILED'
+  return error
+}
+
+function gearRecordTargetUnresolvedError(detail) {
+  const error = new Error(`[GEAR_RECORD_TARGET_UNRESOLVED] ${detail}`)
+  error.code = 'GEAR_RECORD_TARGET_UNRESOLVED'
+  return error
+}
+
+/**
+ * R7 read-only target qualification. Confirms (from the real state file and the
+ * read-only worker `fingerprint`) that the active drawing is saved, lives in the
+ * current task's real 交付/ subtree and yields a valid POSIX key relative to the
+ * task dir. Never creates a task, directory, backup or record; any failure is a
+ * GEAR_RECORD_TARGET_UNRESOLVED error thrown before draw/backup/state writes.
+ */
+async function resolveGearRecordTarget({ root, exec, drawing }) {
+  const inspected = inspectWorkspaceState(root)
+  if (inspected.status !== 'ok' || !inspected.state) {
+    const why = inspected.status === 'missing'
+      ? '当前工作区没有任务状态（状态文件不存在）'
+      : `当前任务状态不可读（${inspected.error ?? '状态文件损坏'}）`
+    throw gearRecordTargetUnresolvedError(`${why}；无法确定当前任务与 交付/ 目录。请先用 cad_workspace begin 建立任务，并将目标图纸保存到该任务的 交付/ 目录。未绘图、未备份、未写记录。`)
+  }
+  const state = inspected.state
+  const current = typeof state.current === 'string' ? state.current : ''
+  if (!current) {
+    throw gearRecordTargetUnresolvedError('当前没有活动任务（state.current 为空）；无法确定记录目标任务的 交付/ 目录。请先 cad_workspace begin 建立任务并保存图纸。未绘图、未备份、未写记录。')
+  }
+  if (current === '.' || current === '..' || current.includes('/') || current.includes('\\') || path.basename(current) !== current) {
+    throw gearRecordTargetUnresolvedError(`状态里的当前任务名不是合法目录名：${JSON.stringify(current)}；未绘图、未备份、未写记录。`)
+  }
+  const currentEntry = Object.hasOwn(state.tasks, current) ? state.tasks[current] : null
+  if (!currentEntry || typeof currentEntry !== 'object' || Array.isArray(currentEntry)) {
+    throw gearRecordTargetUnresolvedError(`当前任务「${current}」在状态中不存在；无法确定记录目标。请先 cad_workspace begin 建立任务。未绘图、未备份、未写记录。`)
+  }
+  let realRoot
+  let realTaskDir
+  let realDeliverDir
+  try {
+    realRoot = realpathSync(root)
+  } catch {
+    throw gearRecordTargetUnresolvedError('当前工作区的 CAD 输出根目录不存在或不可读；无法确定任务目录。未绘图、未备份、未写记录。')
+  }
+  const taskDir = path.join(root, current)
+  try {
+    realTaskDir = realpathSync(taskDir)
+    if (!statSync(realTaskDir).isDirectory()) throw new Error('not a directory')
+  } catch {
+    throw gearRecordTargetUnresolvedError(`当前任务「${current}」的目录不存在或不可读：${taskDir}；未绘图、未备份、未写记录。`)
+  }
+  if (!pathInside(realRoot, realTaskDir)) {
+    throw gearRecordTargetUnresolvedError(`当前任务「${current}」的目录不是工作区 CAD 输出根的真实子目录；未绘图、未备份、未写记录。`)
+  }
+  try {
+    realDeliverDir = realpathSync(path.join(taskDir, '交付'))
+    if (!statSync(realDeliverDir).isDirectory()) throw new Error('not a directory')
+  } catch {
+    throw gearRecordTargetUnresolvedError(`当前任务「${current}」的 交付/ 目录不存在或不可读；未绘图、未备份、未写记录。`)
+  }
+  if (path.basename(realDeliverDir) !== '交付' || !pathInside(realTaskDir, realDeliverDir)) {
+    throw gearRecordTargetUnresolvedError(`当前任务「${current}」的 交付 不是该任务下的真实子目录（可能是指向别处的链接或别名）；未绘图、未备份、未写记录。`)
+  }
+
+  let fingerprint
+  try {
+    fingerprint = await readDrawingFingerprint(exec, drawing)
+  } catch (error) {
+    throw gearRecordTargetUnresolvedError(`只读 fingerprint 调用失败，无法确认目标图纸的保存状态与真实路径（${error?.message ?? error}）；未绘图、未备份、未写记录。`)
+  }
+  if (!fingerprint || typeof fingerprint !== 'object') {
+    throw gearRecordTargetUnresolvedError('只读 fingerprint 没有返回可用结果，无法确认目标图纸的保存状态与真实路径；未绘图、未备份、未写记录。')
+  }
+  if (fingerprint.saved === undefined && fingerprint.path === undefined) {
+    throw gearRecordTargetUnresolvedError('只读 fingerprint 没有返回可用结果（缺少 saved 与 path），无法确认目标图纸的保存状态与真实路径；未绘图、未备份、未写记录。')
+  }
+  if (fingerprint.saved !== true) {
+    throw gearRecordTargetUnresolvedError(`目标图纸尚未保存（fingerprint.saved=${JSON.stringify(fingerprint.saved)}）；只有保存到当前任务「${current}」的 交付/ 目录内的 .dwg/.dxf 才能写入 parts 记录。请先保存图纸再调用 cad_part。未绘图、未备份、未写记录。`)
+  }
+  const rawPath = typeof fingerprint.path === 'string' ? fingerprint.path.trim() : ''
+  if (!rawPath) {
+    throw gearRecordTargetUnresolvedError('取不到目标图纸的真实路径（fingerprint.path 为空）；无法确认它位于当前任务的 交付/ 目录内。未绘图、未备份、未写记录。')
+  }
+  if (!path.isAbsolute(rawPath)) {
+    throw gearRecordTargetUnresolvedError(`目标图纸路径不是绝对路径：${rawPath}；无法确认它位于当前任务的 交付/ 目录内。未绘图、未备份、未写记录。`)
+  }
+  if (rawPath.split(/[\\/]+/).includes('..')) {
+    throw gearRecordTargetUnresolvedError(`目标图纸路径含 '..' 回溯段（禁止用 .. 别名定位记录目标）：${rawPath}；未绘图、未备份、未写记录。`)
+  }
+  let realFile
+  try {
+    realFile = realpathSync(rawPath)
+    if (!statSync(realFile).isFile()) throw new Error('not a file')
+  } catch (error) {
+    throw gearRecordTargetUnresolvedError(`目标图纸文件不存在或无法解析真实路径：${rawPath}（${error?.code ?? error?.message ?? error}）；未绘图、未备份、未写记录。`)
+  }
+  const extension = path.extname(realFile).toLowerCase()
+  if (extension !== '.dwg' && extension !== '.dxf') {
+    throw gearRecordTargetUnresolvedError(`目标文件不是 .dwg/.dxf：${rawPath}；未绘图、未备份、未写记录。`)
+  }
+  if (!pathInside(realDeliverDir, realFile)) {
+    const relativeToTask = path.relative(realTaskDir, realFile)
+    const outsideTask = path.isAbsolute(relativeToTask) || relativeToTask === '..' || relativeToTask.startsWith(`..${path.sep}`)
+    const where = outsideTask
+      ? '不在当前任务目录内'
+      : `不在当前任务「${current}」的 交付/ 目录内（相对任务：${relativeToTask.split(path.sep).join('/') || '.'}）`
+    throw gearRecordTargetUnresolvedError(`目标图纸${where}：${rawPath}。只有当前任务 交付/ 目录内已保存的 .dwg/.dxf 允许写入 parts 记录（中间/、其他任务或任务外路径均不行）。未绘图、未备份、未写记录。`)
+  }
+  const key = path.relative(realTaskDir, realFile).split(path.sep).join('/')
+  if (!key.startsWith('交付/') || !isValidDrawingKey(key)) {
+    throw gearRecordTargetUnresolvedError(`无法把目标图纸规范化为当前任务的 交付/ 相对 key（实际：${JSON.stringify(key)}）；未绘图、未备份、未写记录。`)
+  }
+  return { task: current, key, path: realFile }
+}
+
+/**
+ * Best-effort deletion of ONLY the handles this call created, through the
+ * internal worker `edit` op (no backupDir, no cad_edit/cad_undo tool layer).
+ * Never throws: returns {ok, handles, detail} so the caller can annotate the
+ * original error without masking it when cleanup itself fails.
+ */
+async function cleanupGearCreatedHandles(handles, drawing, exec) {
+  const list = uniqueGearHandles(handles)
+  if (list.length === 0) return { ok: true, handles: [], detail: '' }
+  try {
+    const result = await callCad('edit', { action: 'delete', handles: list, drawing }, exec)
+    const failedCount = result?.failedCount === undefined || result?.failedCount === null ? 0 : Number(result.failedCount)
+    const okCount = result?.okCount === undefined || result?.okCount === null ? null : Number(result.okCount)
+    const incomplete = (Number.isFinite(failedCount) && failedCount > 0)
+      || (okCount !== null && Number.isFinite(okCount) && okCount < list.length)
+    if (!incomplete) return { ok: true, handles: list, detail: '' }
+    return {
+      ok: false,
+      handles: list,
+      detail: `worker edit 清理未全部成功（okCount=${String(result?.okCount ?? '?')}, failedCount=${String(result?.failedCount ?? '?')}）`,
+    }
+  } catch (error) {
+    return { ok: false, handles: list, detail: `worker edit 清理调用失败：${error?.message ?? error}` }
+  }
+}
+
+/** Keep the original error code/message; append an explicit cleanup-failure note with possible residual handles. */
+function annotateGearCleanupFailure(error, cleanup) {
+  if (!cleanup || cleanup.ok !== false) return error
+  const handlesText = cleanup.handles.join(', ')
+  const note = `；[CLEANUP_FAILED] 本次创建的句柄清理失败（${cleanup.detail || '未知原因'}），可能残留以下句柄，请人工检查并删除：${handlesText}`
+  if (error instanceof Error) {
+    error.cleanupFailed = true
+    error.cleanupResidualHandles = [...cleanup.handles]
+    error.cleanupError = cleanup.detail || ''
+    error.message = `${error.message}${note}`
+    return error
+  }
+  const wrapped = new Error(`${String(error?.message ?? error ?? '未知错误')}${note}`)
+  if (error && typeof error === 'object' && typeof error.code === 'string') wrapped.code = error.code
+  wrapped.cleanupFailed = true
+  wrapped.cleanupResidualHandles = [...cleanup.handles]
+  return wrapped
+}
+
+/**
+ * The whole new-path body of cad_part for type=gear (non-legacy).
+ * Called only after G1 normalize/resolve/re-validate/redraw gate succeeded.
+ */
+async function executeGearPartV3({ args, params, position, rotation, scaleFactor, resolution, preValidated, gearRoot, observedTask, exec }) {
+  const round3 = value => Math.round(value * 1000) / 1000
+
+  // 1) Pure G2/G3 build: every parameter/geometry/table-obligation/profile limit
+  //    error surfaces here, before any worker call, backup or state write.
+  const built = await buildPart('gear', params, {
+    gear: {
+      process: resolution.process.value,
+      mode: resolution.process.mode,
+      rootStyle: resolution.process.rootStyle,
+    },
+  })
+
+  // 2) R6 planned entity limit (geometry + annotations + TABLE when enabled) —
+  //    still before the read-only fingerprint worker call and any write.
+  const plannedCount = gearPlannedEntityCount(built)
+  assertGearEntityLimit(plannedCount)
+
+  // 3) R7 target preflight: read-only state + read-only worker fingerprint.
+  const target = await resolveGearRecordTarget({ root: gearRoot, exec, drawing: args.drawing })
+
+  // 4) Pure placement / derived echo / hash (all before backup + draw).
+  const geometryCount = built.geometryEntityCount
+  const localGeometry = built.entities.slice(0, geometryCount)
+  const localBox = bounds(localGeometry)
+  const placed = placeEntities(built.entities, { position, rotation, scale: scaleFactor })
+  const placedGeometry = placed.slice(0, geometryCount)
+  const geomBox = bounds(placedGeometry)
+  if (!geomBox) throw gearArgumentError('GEAR_PLACEMENT_EMPTY', '放置后的齿轮几何为空，无法计算参数表默认位置；未绘图。')
+
+  const mode = built.mode
+  const effectiveRootStyle = built.rootStyle
+  const processEcho = { ...resolution.process, rootStyle: effectiveRootStyle }
+  const paramsHash = gearParamsHash(params, {
+    mode: built.mode,
+    rootStyle: effectiveRootStyle,
+    process: resolution.process.value,
+  })
+  const partId = `gear-${Date.now()}-${randomBytes(3).toString('hex')}`
+
+  // 5) Warnings: G1 process warnings (resolution order + changed elsewhere) →
+  //    builder warnings (G2 core order → G3 accuracy/table/hub/bore/clamp).
+  const processWarnings = Array.isArray(resolution.warnings)
+    ? resolution.warnings.filter(item => typeof item === 'string' && item.trim())
+    : []
+  if (processEcho.inherited && processEcho.setAt && gearRoot && observedTask) {
+    const previousSetAt = rememberedGearDefaultSetAt(gearRoot, observedTask)
+    if (previousSetAt !== undefined && previousSetAt !== processEcho.setAt) {
+      processWarnings.push(`[PROCESS_CHANGED_ELSEWHERE] 任务默认工艺已在其他窗口更新为 ${processEcho.value}（${processEcho.source}）；本次已采用新默认，旧图记录不变。`)
+    }
+  }
+  const builderWarnings = Array.isArray(built.warnings)
+    ? built.warnings.filter(item => typeof item === 'string' && item.trim())
+    : []
+  const warnings = [...processWarnings, ...builderWarnings]
+  const warningCodes = []
+  for (const warning of warnings) {
+    const match = /^\[([A-Za-z0-9_]+)\] /.exec(warning)
+    if (match && !warningCodes.includes(match[1])) warningCodes.push(match[1])
+  }
+
+  // 6) Parameter table request (pure): absolute tablePosition wins over the
+  //    placed-geometry default [maxX + 5, maxY] (no transform, no A3 risk claim).
+  const tableEnabled = built?.table?.enabled === true
+  const tableRows = tableEnabled ? built.table.rows : null
+  let insertion = null
+  let columnWidths = null
+  if (tableEnabled) {
+    columnWidths = bomTableColumnWidths(tableRows, 3)
+    const explicitPosition = Array.isArray(preValidated?.tablePosition)
+      && preValidated.tablePosition.length === 2
+      && Number.isFinite(preValidated.tablePosition[0])
+      && Number.isFinite(preValidated.tablePosition[1])
+      ? [preValidated.tablePosition[0], preValidated.tablePosition[1]]
+      : null
+    insertion = explicitPosition ?? [geomBox.maxX + 5, geomBox.maxY]
+  }
+
+  // 7) Exactly one pre-write backup decision, attached ONLY to the first (draw) write op.
+  const backupDir = await resolveBackupDirFor('cad_part', args, exec)
+  const draw = await callCad('draw', {
+    entities: placed,
+    layout: 'Model',
+    drawing: args.drawing,
+    ...(backupDir ? { backupDir } : {}),
+  }, exec)
+
+  // 8) Validate the draw response strictly. Partial creation is a hard failure:
+  //    clean up every valid handle from this draw response, then throw.
+  const created = Array.isArray(draw?.created) ? draw.created : []
+  const failed = Array.isArray(draw?.failed) ? draw.failed : []
+  const drawCleanupHandles = uniqueGearHandles(created.map(item => (item && typeof item === 'object' ? item.handle : null)))
+  const drawComplete = created.length === placed.length
+    && failed.length === 0
+    && created.every(item => typeof item?.handle === 'string' && item.handle.trim() !== '')
+  if (!drawComplete) {
+    const unaddressable = created.filter((item, index) => index < placed.length
+      && (typeof item?.handle !== 'string' || item.handle.trim() === '')).length
+    const detail = `本次 draw 未完整成功：created=${created.length}/${placed.length}，failed=${failed.length}`
+      + `${failed.length > 0 ? `（${JSON.stringify(failed.slice(0, 3)).slice(0, 300)}）` : ''}`
+      + `${unaddressable > 0 ? `，且存在空句柄（${unaddressable} 项无法通过 edit 定位，可能残留，请人工检查）` : ''}`
+      + '；已尝试清理本次可定位的已创建句柄，不写记录、不改任务默认。'
+    const error = gearDrawFailedError(detail)
+    const cleanup = await cleanupGearCreatedHandles(drawCleanupHandles, args.drawing, exec)
+    throw annotateGearCleanupFailure(error, cleanup)
+  }
+  const createdRawHandles = created.map(item => item.handle.trim().toUpperCase())
+
+  // 9) Native TABLE (only when enabled): one internal bom_table call, NEVER a
+  //    backupDir, strict echo validation; a failure cleans the draw handles and
+  //    any table handle already returned.
+  let tableHandle = null
+  let tablePositionUsed = null
+  if (tableEnabled) {
+    let written
+    try {
+      written = await writeNativeBomTable({
+        rows: tableRows,
+        insertion,
+        rowHeight: 8,
+        columnWidths,
+        colWidth: 30,
+        layer: 'TEXT',
+        drawing: args.drawing,
+      }, exec)
+    } catch (error) {
+      const cleanup = await cleanupGearCreatedHandles(drawCleanupHandles, args.drawing, exec)
+      throw annotateGearCleanupFailure(error, cleanup)
+    }
+    const writtenHandle = typeof written?.handle === 'string' ? written.handle.trim().toUpperCase() : ''
+    const writtenInsertion = written?.insertion
+    const contractOk = writtenHandle !== ''
+      && written.rows === tableRows.length
+      && written.columns === 3
+      && written.rowsCompleted === tableRows.length
+      && written.cellsWritten === tableRows.length * 3
+      && written.layer === 'TEXT'
+    if (!contractOk) {
+      const tableResidualNote = writtenHandle === ''
+        ? ' TABLE 未返回可用句柄，无法通过 edit 清理该表，可能残留，请人工检查。'
+        : ''
+      const error = gearTableWriteFailedError(
+        `本次参数表写入回读不完整：handle=${JSON.stringify(written?.handle ?? null)}，rows=${JSON.stringify(written?.rows)}，columns=${JSON.stringify(written?.columns)}，`
+        + `rowsCompleted=${JSON.stringify(written?.rowsCompleted)}，cellsWritten=${JSON.stringify(written?.cellsWritten)}，layer=${JSON.stringify(written?.layer)}`
+        + `（期望 handle 非空、rows=${tableRows.length}、columns=3、rowsCompleted=${tableRows.length}、cellsWritten=${tableRows.length * 3}、layer="TEXT"）；已尝试清理本次可定位的已创建句柄，不写记录、不改任务默认。${tableResidualNote}`,
+      )
+      const cleanup = await cleanupGearCreatedHandles(
+        [...drawCleanupHandles, ...(writtenHandle ? [writtenHandle] : [])],
+        args.drawing,
+        exec,
+      )
+      throw annotateGearCleanupFailure(error, cleanup)
+    }
+    tableHandle = writtenHandle
+    tablePositionUsed = Array.isArray(writtenInsertion) && writtenInsertion.length === 2
+      && typeof writtenInsertion[0] === 'number' && Number.isFinite(writtenInsertion[0])
+      && typeof writtenInsertion[1] === 'number' && Number.isFinite(writtenInsertion[1])
+      ? [writtenInsertion[0], writtenInsertion[1]]
+      : [insertion[0], insertion[1]]
+  }
+
+  // 10) Handle buckets: geometry = first geometryEntityCount created handles;
+  //     annotations = remaining draw handles + TABLE handle (uppercase, unique,
+  //     disjoint from geometry). Anything inconsistent is a hard failure + cleanup.
+  const geometryHandles = uniqueGearHandles(createdRawHandles.slice(0, geometryCount))
+  const annotationHandles = uniqueGearHandles([
+    ...createdRawHandles.slice(geometryCount),
+    ...(tableHandle ? [tableHandle] : []),
+  ])
+  const geometrySet = new Set(geometryHandles)
+  const overlap = annotationHandles.filter(handle => geometrySet.has(handle))
+  const handles = [...geometryHandles, ...annotationHandles]
+  if (geometryHandles.length === 0 || overlap.length > 0 || handles.length !== plannedCount) {
+    const why = geometryHandles.length === 0
+      ? '未返回任何几何句柄'
+      : overlap.length > 0
+        ? `注释句柄与几何句柄重叠（${overlap.join(', ')}）`
+        : `创建句柄总数不符（期望 ${plannedCount}，实际唯一句柄 ${handles.length}）`
+    const error = gearDrawFailedError(`${why}，无法形成合法的 parts 记录；已清理本次已创建句柄，不写记录、不改任务默认。`)
+    const cleanup = await cleanupGearCreatedHandles(handles, args.drawing, exec)
+    throw annotateGearCleanupFailure(error, cleanup)
+  }
+
+  // 11) ONE workspace.lock transaction: append the real part + optional remember.
+  //     On any failure clean up every handle created by this call (TABLE included).
+  const at = new Date().toISOString()
+  const recordPart = {
+    id: partId,
+    type: 'gear',
+    handles: geometryHandles,
+    annotationHandles,
+    paramsHash,
+    process: resolution.process.value ?? null,
+    source: resolution.process.source ?? null,
+    mode,
+    rootStyle: effectiveRootStyle,
+    modeSource: resolution.process.modeSource,
+    at,
+  }
+  const remember = resolution.rememberDefault
+    ? { value: resolution.rememberDefault.value, source: resolution.rememberDefault.source }
+    : null
+  let committed
+  try {
+    committed = appendDrawingPartAndRemember(gearRoot, {
+      task: target.task,
+      key: target.key,
+      part: recordPart,
+      ...(remember ? { remember } : {}),
+      now: at,
+    })
+  } catch (error) {
+    const cleanup = await cleanupGearCreatedHandles(handles, args.drawing, exec)
+    throw annotateGearCleanupFailure(error, cleanup)
+  }
+  // The real stored default from the same transaction drives the in-memory
+  // observation window (remember success or inherited observation).
+  const storedProcess = committed && isValidTaskProcess(committed.process) ? committed.process : null
+  if (remember) {
+    if (storedProcess) rememberGearDefaultObserved(gearRoot, target.task, storedProcess)
+  } else if (processEcho.inherited) {
+    if (storedProcess) {
+      rememberGearDefaultObserved(gearRoot, target.task, storedProcess)
+    } else if (processEcho.setAt && observedTask) {
+      rememberGearDefaultObserved(gearRoot, observedTask, {
+        value: processEcho.value,
+        source: processEcho.source === 'default' ? 'default' : 'user',
+        setAt: processEcho.setAt,
+      })
+    }
+  }
+
+  // 12) Nothing after the commit may fail: build the success value and return.
+  const meta = {
+    ...built.meta,
+    mode,
+    rootStyle: effectiveRootStyle,
+    rootStyleRequested: built.rootStyleRequested,
+    degradedFromTrochoid: built.degradedFromTrochoid,
+    table: tableEnabled,
+    entityCount: handles.length,
+    warningCodes,
+  }
+  if (tableEnabled) {
+    meta.tableHandle = tableHandle
+    meta.tablePositionUsed = tablePositionUsed
+  } else {
+    delete meta.tableHandle
+    delete meta.tablePositionUsed
+  }
+  const value = {
+    ok: true,
+    type: 'gear',
+    params,
+    position,
+    rotation,
+    scale: scaleFactor,
+    entities: handles.length,
+    failed: [],
+    handles,
+    geometryHandles,
+    annotationHandles,
+    partId,
+    recorded: true,
+    record: { task: target.task, key: target.key, partId },
+    paramsHash,
+    process: processEcho,
+    mode,
+    rootStyle: effectiveRootStyle,
+    meta,
+    localBounds: localBox ? { width: round3(localBox.width), height: round3(localBox.height) } : null,
+    backup: draw.backup ?? null,
+  }
+  if (warnings.length > 0) value.warnings = warnings
+  return value
+}
+
 const tools = [
   {
     name: 'cad_connect',
@@ -22884,18 +23398,18 @@ const tools = [
       const scaleFactor = Number.isFinite(args.scale) ? Number(args.scale) : 1
       if (scaleFactor < 0.01 || scaleFactor > 100) throw new Error('scale 必须在 0.01-100 之间。')
 
-      // v0.49.0 G1: resolve/validate the gear process BEFORE building or touching
-      // the worker/backup/workspace. G1 lands the control plane only; the new
-      // involute geometry/table/records are G3/G4. Until then a valid new call
-      // uses the existing builder, and redrawHandles is explicitly rejected
-      // instead of pretending to redraw.
+      // v0.49.0 G1/G3: resolve/validate the gear process BEFORE building or
+      // touching the worker/backup/workspace. Non-legacy gear calls then enter
+      // executeGearPartV3() (pure build → entity limit → target preflight →
+      // one backup + draw → one native table → atomic record + remember).
+      // The code below is the unchanged legacy-gear / non-gear flow.
       let invocation = null
       let resolution = null
       let legacyGear = false
       let gearWorkspaceDir = null
       let gearRoot = null
       let observedTask = null
-      let rememberTask = null
+      let preValidated = null
       if (type === 'gear') {
         invocation = normalizeGearInvocation(args, type)
         gearWorkspaceDir = resolveWorkspaceDir(exec)
@@ -22917,40 +23431,39 @@ const tools = [
         if (!legacyGear) {
           // Re-check with the resolved effective process/mode so table obligations
           // are enforced for explicit, mode-only, default and inherited paths.
-          validateGearParams(params, { process: resolution.process.value, mode: resolution.process.mode })
+          preValidated = validateGearParams(params, { process: resolution.process.value, mode: resolution.process.mode })
           if (invocation.redrawHandles) {
             const error = new Error('[REDRAW_UNAVAILABLE] 本阶段（G1）尚未实现显式重画：未定位/删除/新建任何旧图元，也不会自动猜测。请手动删除旧图元后重新调用 cad_part 生成。')
             error.code = 'REDRAW_UNAVAILABLE'
             throw error
           }
-          // Capture the task that this call belongs to BEFORE drawing. Another
-          // window may switch current while the worker runs; remember must still
-          // commit to the task whose default was observed for this call.
-          if (resolution.rememberDefault) {
-            rememberTask = await currentTask(gearWorkspaceDir, exec)
-          }
+          // G3: the new gear path owns build/placement/table/record/remember.
+          // Nothing has touched the worker, backup or workspace state yet.
+          return await executeGearPartV3({
+            args,
+            params,
+            position,
+            rotation,
+            scaleFactor,
+            resolution,
+            preValidated,
+            gearRoot,
+            observedTask,
+            exec,
+          })
         }
       }
 
+      // Non-gear parts and the env legacy gear escape hatch keep the old
+      // v0.48 builder / output shape (no table, no technical notes, no record,
+      // no new process/mode/rootStyle/part fields). Only the non-legacy gear
+      // path above uses the G3 helpers.
       const built = await buildPart(type, params)
-      // Parts builders report simplifications (e.g. 101–120 teeth drawn without
-      // tooth profile) through `warnings`; the tool must pass them through so the
-      // documented warning behaviour is real (P3 cross-task with parts/).
-      let builderWarnings = Array.isArray(built.warnings)
+      // Parts builders report simplifications (e.g. legacy z>100) through
+      // `warnings`; the tool passes them through unchanged for this old path.
+      const builderWarnings = Array.isArray(built.warnings)
         ? built.warnings.filter(item => typeof item === 'string' && item.trim())
         : []
-      if (type === 'gear' && !legacyGear) {
-        // G1 keeps the existing builder as a temporary control-plane backend.
-        // F-09 already freezes that the old pressureAngle-only warning is gone;
-        // hubWidth gets its stable v0.49 code. Remaining builder disclosures
-        // (e.g. z>100 still using the old drawing) stay visible until G3.
-        builderWarnings = builderWarnings.flatMap((warning) => {
-          if (/^pressureAngle=/.test(warning) && warning.includes('只记录')) return []
-          if (/^hubWidth=/.test(warning)) return [`[HUB_WIDTH_NOT_DRAWN] ${warning}`]
-          if (/^齿数 z=/.test(warning) && warning.includes('超过')) return [`[TEETH_NOT_DRAWN] ${warning}`]
-          return [warning]
-        })
-      }
       if (built.entities.length > 3000) {
         throw new Error(`图元过多（${built.entities.length}），请减少齿数/圈数等参数。`)
       }
@@ -22966,21 +23479,7 @@ const tools = [
       }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
       const failed = Array.isArray(draw.failed) ? draw.failed : []
-      const processEcho = type === 'gear' && !legacyGear ? resolution.process : null
-      const processWarnings = []
-      if (type === 'gear') {
-        if (legacyGear) {
-          processWarnings.push(...(Array.isArray(resolution.warnings) ? resolution.warnings : []))
-        } else {
-          processWarnings.push(...(Array.isArray(resolution.warnings) ? resolution.warnings : []))
-          if (processEcho.inherited && processEcho.setAt && gearRoot && observedTask) {
-            const previousSetAt = rememberedGearDefaultSetAt(gearRoot, observedTask)
-            if (previousSetAt !== undefined && previousSetAt !== processEcho.setAt) {
-              processWarnings.push(`[PROCESS_CHANGED_ELSEWHERE] 任务默认工艺已在其他窗口更新为 ${processEcho.value}（${processEcho.source}）；本次已采用新默认，旧图记录不变。`)
-            }
-          }
-        }
-      }
+      const processWarnings = type === 'gear' && Array.isArray(resolution?.warnings) ? resolution.warnings : []
       const value = {
         ok: true,
         type,
@@ -22995,69 +23494,14 @@ const tools = [
         localBounds: localBox ? { width: round3(localBox.width), height: round3(localBox.height) } : null,
         backup: draw.backup ?? null,
       }
-      if (processEcho) {
-        value.process = processEcho
-        value.mode = processEcho.mode
-        value.rootStyle = processEcho.rootStyle
-        value.stageNotice = 'G1 阶段：仅工艺决策/校验/回显/默认写回已落地；图形仍由旧构建器生成，新渐开线几何、参数表、技术要求、真实 parts 记录与重画留 G3/G4，请勿作为交付依据。'
-      }
       const warnings = []
       if (failed.length > 0) {
         const failureText = `有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`
-        warnings.push(type === 'gear' && !legacyGear ? `[GEOMETRY_CREATE_FAILED] ${failureText}` : failureText)
+        warnings.push(failureText)
       }
       if (type === 'gear') warnings.push(...processWarnings)
       warnings.push(...builderWarnings)
       if (warnings.length > 0) value.warnings = warnings
-      if (type === 'gear' && !legacyGear) {
-        const warningCodes = []
-        for (const warning of warnings) {
-          const match = /^\[([A-Za-z0-9_]+)\] /.exec(warning)
-          if (match && !warningCodes.includes(match[1])) warningCodes.push(match[1])
-        }
-        value.meta = {
-          ...built.meta,
-          mode: processEcho.mode,
-          rootStyle: processEcho.rootStyle,
-          warningCodes,
-          stage: 'G1-control-plane',
-          geometryBuilder: 'existing-pre-v0.49-builder',
-          geometryPending: true,
-        }
-      }
-
-      // `remember` is committed only after the whole draw call returned without
-      // failed entities. Geometry/table/record atomicity beyond the default is
-      // completed in G3/G4; this transaction already preserves other tasks and
-      // drawings and never writes a default when cad_draw failed.
-      if (type === 'gear' && !legacyGear && failed.length === 0) {
-        if (resolution.rememberDefault) {
-          const task = rememberTask ?? await currentTask(gearWorkspaceDir ?? resolveWorkspaceDir(exec), exec)
-          const stored = withWorkspaceTransaction(task.root, (state, { now }) => {
-            const entry = state.tasks[task.task]
-            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-              throw gearArgumentError('WORKSPACE_TASK_UNRESOLVED', `无法在任务「${task.task}」下记录工艺默认；未写入任何默认。`)
-            }
-            const incoming = {
-              value: resolution.rememberDefault.value,
-              source: resolution.rememberDefault.source,
-              setAt: now,
-            }
-            const next = pickNewerProcess(entry.process, incoming) ?? incoming
-            entry.process = next
-            entry.updatedAt = now
-            updateCurrentToNewest(state, task.task)
-            return next
-          })
-          rememberGearDefaultObserved(task.root, task.task, stored)
-        } else if (processEcho.inherited && processEcho.setAt && gearRoot && observedTask) {
-          rememberGearDefaultObserved(gearRoot, observedTask, {
-            value: processEcho.value,
-            source: processEcho.source === 'default' ? 'default' : 'user',
-            setAt: processEcho.setAt,
-          })
-        }
-      }
       return value
     },
   },
@@ -25167,6 +25611,7 @@ export const __test = {
   stateFilePath,
   withWorkspaceTransaction,
   appendDrawingPart,
+  appendDrawingPartAndRemember,
   countGearDrawings,
   isValidTaskProcess,
   pickNewerProcess,
@@ -25181,6 +25626,10 @@ export const __test = {
   validateGearParams,
   processUnspecifiedPayload,
   gearArgumentError,
+  // v0.49.0 G3.7: pure planned-entity budget gate (geometry + annotations + TABLE).
+  gearPlannedEntityCount,
+  assertGearEntityLimit,
+  gearEntityLimit: () => GEAR_ENTITY_LIMIT,
   validateCadPartArgs,
   validateCadWorkspaceArgs,
   textBoundingBox,
