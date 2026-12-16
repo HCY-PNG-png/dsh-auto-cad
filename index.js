@@ -16420,6 +16420,40 @@ function normalizeDeliverEntity(raw) {
 }
 
 /**
+ * Copy one native ACAD_TABLE readback entry into fresh facts. The cell matrix
+ * is always rebuilt as rows x columns string arrays (so a caller cannot mutate
+ * the facts through a shared cells reference), but a malformed/partial matrix
+ * can never be upgraded to complete: only an explicit worker complete:true
+ * with the exact declared shape and no readError stays complete.
+ */
+function normalizeDeliverTable(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const declaredShapeOk = Number.isInteger(src.rows) && src.rows >= 0 && Number.isInteger(src.columns) && src.columns >= 0
+  const rows = declaredShapeOk ? src.rows : 0
+  const columns = declaredShapeOk ? src.columns : 0
+  const readError = typeof src.readError === 'string' ? src.readError : ''
+  const rawCells = Array.isArray(src.cells) ? src.cells : []
+  const shapeOk = rawCells.length === rows
+    && rawCells.every(row => Array.isArray(row) && row.length === columns)
+  const cells = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: columns }, (_, c) => {
+      const value = Array.isArray(rawCells[r]) ? rawCells[r][c] : undefined
+      return value === null || value === undefined ? '' : String(value)
+    }))
+  return {
+    ...src,
+    handle: String(src.handle ?? ''),
+    containerKind: String(src.containerKind ?? ''),
+    containerName: String(src.containerName ?? ''),
+    rows,
+    columns,
+    readError,
+    cells,
+    complete: src.complete === true && declaredShapeOk && shapeOk && readError === '',
+  }
+}
+
+/**
  * Normalise worker readback data into the facts D3–D5 consume. Pure; throws on
  * an unexpected shape so a malformed worker payload can never look like facts.
  */
@@ -16435,6 +16469,13 @@ function normalizeDeliverDrawingFacts(raw) {
     ...block,
     entities: (Array.isArray(block.entities) ? block.entities : []).map(normalizeDeliverEntity),
   }))
+  // v0.49.0 G3.5: an old raw payload without its own `tables` key was produced
+  // by a worker that never read ACAD_TABLE cells: keep tablesReported=false so
+  // D5 can tell "not reported" apart from "reported zero tables".
+  const hasTablesField = Object.prototype.hasOwnProperty.call(raw, 'tables') && raw.tables !== undefined
+  if (hasTablesField && !Array.isArray(raw.tables)) throw new Error('回读结果 tables 字段不是数组')
+  const tables = hasTablesField ? raw.tables.map(normalizeDeliverTable) : []
+  const tableReadErrors = Array.isArray(raw.tableReadErrors) ? raw.tableReadErrors.map(String) : []
   return {
     schema: raw.schema,
     format: typeof raw.format === 'string' ? raw.format : '',
@@ -16454,6 +16495,9 @@ function normalizeDeliverDrawingFacts(raw) {
     layoutMetaError: typeof raw.layoutMetaError === 'string' ? raw.layoutMetaError : '',
     cleanup: raw.cleanup && typeof raw.cleanup === 'object' ? { ...raw.cleanup } : null,
     timings: raw.timings && typeof raw.timings === 'object' ? { ...raw.timings } : {},
+    tables,
+    tableReadErrors,
+    tablesReported: hasTablesField,
   }
 }
 
@@ -19118,6 +19162,244 @@ const DELIVER_GEAR_PROCESS_LABEL = Object.freeze({
 const DELIVER_GEAR_FREEFORM_TYPES = new Set(['SPLINE', 'ELLIPSE', 'REGION', '3DSOLID', 'BODY', 'MESH'])
 const DELIVER_GEAR_PARAM_BLOCK_RE = /齿轮参数|齿轮数据|齿轮基本参数|gear[\s_-]*param|gear[\s_-]*data/i
 const DELIVER_GEAR_PARAM_HEADING_RE = /齿轮参数(?:表)?|齿轮数据(?:表)?|齿轮基本参数|圆柱齿轮参数|直齿圆柱齿轮参数|gear\s*(?:parameters?|data|table)/i
+// v0.49.0 G3.5 native ACAD_TABLE gear parameter evidence. Fields come ONLY from
+// the real readback cells; the legacy TEXT/block parsers never fill them in.
+const DELIVER_GEAR_NATIVE_FIELDS = Object.freeze([
+  'mn', 'z', 'alphaN', 'beta', 'hand', 'x', 'accuracyGrade', 'da', 'd', 'df', 'Wk', 'k', 'centerDistance', 'mateTeeth',
+])
+const DELIVER_GEAR_NATIVE_CORE_FIELDS = Object.freeze(['mn', 'z', 'alphaN', 'beta', 'x', 'da', 'd', 'df'])
+const DELIVER_GEAR_NATIVE_SYMBOL_FIELDS = new Map(Object.entries({
+  mn: 'mn', z: 'z', alphan: 'alphaN', beta: 'beta', hand: 'hand', x: 'x',
+  grade: 'accuracyGrade', da: 'da', d: 'd', df: 'df', wk: 'Wk', k: 'k',
+  a: 'centerDistance', z2: 'mateTeeth',
+}))
+const DELIVER_GEAR_NATIVE_NAME_FIELDS = new Map(Object.entries({
+  法向模数: 'mn', 齿数: 'z', 法向压力角: 'alphaN', 螺旋角: 'beta', 旋向: 'hand', 变位系数: 'x',
+  精度等级: 'accuracyGrade', 齿顶圆直径: 'da', 分度圆直径: 'd', 齿根圆直径: 'df',
+  公法线长度: 'Wk', 跨齿数: 'k', 中心距: 'centerDistance', 配对齿数: 'mateTeeth',
+}))
+const DELIVER_GEAR_NATIVE_FIELD_ALIAS = Object.freeze({
+  alphaN: 'alpha_n', accuracyGrade: 'grade', centerDistance: 'a', mateTeeth: 'z2',
+})
+const DELIVER_GEAR_NATIVE_GRADE_RE = /^(?:[1-9]|1[0-2])(?:-(?:[1-9]|1[0-2])){0,2}(?:\s+GB\/T\s*10095(?:\.\d)?)?$/
+
+/** True when the facts claim ACAD_TABLE readback coverage (new worker/normalized facts). */
+function deliverTablesReported(drawing) {
+  if (!drawing || typeof drawing !== 'object') return false
+  if (typeof drawing.tablesReported === 'boolean') return drawing.tablesReported
+  // Hand-built fixtures that predate normalize() carry no tablesReported flag;
+  // an explicit tables array still means the caller is reporting tables.
+  return Array.isArray(drawing.tables)
+}
+
+function deliverGearNativeFieldLabel(field) {
+  const alias = DELIVER_GEAR_NATIVE_FIELD_ALIAS[field]
+  return alias ? `${field}（${alias}）` : field
+}
+
+function deliverGearNativeNumber(raw) {
+  let text = deliverFoldText(deliverPlainCadText(String(raw ?? ''))).replace(/\s+/g, '')
+  if (!text) return null
+  // NFKC already folds full-width digits/signs; normalize the Unicode minus /
+  // dash variants so "-0.2" written with U+2212 is still a plain negative value.
+  text = text.replace(/[\u2212\u2013\u2014\uFE63]/g, '-')
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return null
+  const value = Number(text)
+  return Number.isFinite(value) ? value : null
+}
+
+function deliverGearNativeHand(raw) {
+  const text = deliverFoldText(deliverPlainCadText(String(raw ?? ''))).replace(/\s+/g, '').toLowerCase()
+  if (text === '右旋' || text === 'right') return 'right'
+  if (text === '左旋' || text === 'left') return 'left'
+  return null
+}
+
+function deliverGearNativeGrade(raw) {
+  const text = deliverFoldText(deliverPlainCadText(String(raw ?? '')))
+  if (!text || text.length > 40) return null
+  return DELIVER_GEAR_NATIVE_GRADE_RE.test(text) ? text : null
+}
+
+function deliverGearNativeParseValue(field, raw) {
+  const number = () => deliverGearNativeNumber(raw)
+  let value = null
+  let ok = false
+  switch (field) {
+    case 'mn': value = number(); ok = value !== null && value > 0; break
+    case 'z': value = number(); ok = value !== null && Number.isInteger(value) && value >= 6 && value <= 120; break
+    case 'alphaN': value = number(); ok = value !== null && value >= 10 && value <= 45; break
+    case 'beta': value = number(); ok = value !== null && value >= 0 && value <= 45; break
+    case 'hand': value = deliverGearNativeHand(raw); ok = value !== null; break
+    case 'x': value = number(); ok = value !== null && value >= -1 && value <= 1; break
+    case 'accuracyGrade': value = deliverGearNativeGrade(raw); ok = value !== null; break
+    case 'da': value = number(); ok = value !== null && value > 0; break
+    case 'd': value = number(); ok = value !== null && value > 0; break
+    case 'df': value = number(); ok = value !== null && value > 0; break
+    case 'Wk': value = number(); ok = value !== null && value > 0; break
+    case 'k': value = number(); ok = value !== null && Number.isInteger(value) && value >= 1; break
+    case 'centerDistance': value = number(); ok = value !== null && value > 0; break
+    case 'mateTeeth': value = number(); ok = value !== null && Number.isInteger(value) && value >= 6 && value <= 120; break
+    default: break
+  }
+  return { ok, value: ok ? value : null }
+}
+
+function deliverGearNativeTableTitle(table) {
+  const first = Array.isArray(table?.cells?.[0]) ? table.cells[0][0] : ''
+  // Whitespace is folded away so "齿轮 参数表" / a line break inside the title
+  // cell still identifies the table; only cells[0][0] is ever considered.
+  return deliverFoldText(deliverPlainCadText(String(first ?? ''))).replace(/\s+/g, '')
+}
+
+function deliverGearNativeFieldOfRow(row) {
+  const cells = Array.isArray(row) ? row : []
+  const symbolText = deliverFoldText(String(cells[1] ?? '')).replace(/[\s_]+/g, '')
+  if (symbolText) return DELIVER_GEAR_NATIVE_SYMBOL_FIELDS.get(symbolText.toLowerCase()) ?? ''
+  const nameText = deliverFoldText(String(cells[0] ?? '')).replace(/\s+/g, '')
+  return DELIVER_GEAR_NATIVE_NAME_FIELDS.get(nameText) ?? ''
+}
+
+/**
+ * Parse the 14 gear fields from one native table's real cells (title row 0,
+ * optional header rows are simply unrecognized and ignored). Every field is
+ * null unless a valid value was read; missingFields/invalidFields use the
+ * fixed 14-key field names in schema order.
+ */
+function deliverGearParseNativeFields(table) {
+  const cells = Array.isArray(table?.cells) ? table.cells : []
+  const fields = {}
+  for (const key of DELIVER_GEAR_NATIVE_FIELDS) fields[key] = null
+  const seen = new Map()
+  const conflicts = new Set()
+  const appeared = new Set()
+  const rowAppeared = new Set()
+  for (let r = 1; r < cells.length; r += 1) {
+    const row = Array.isArray(cells[r]) ? cells[r] : []
+    const field = deliverGearNativeFieldOfRow(row)
+    if (!field) continue
+    rowAppeared.add(field)
+    const valueText = deliverFoldText(deliverPlainCadText(String(row[2] ?? '')))
+    if (!valueText) continue // blank: missing if required, absent if optional
+    appeared.add(field)
+    const parsed = deliverGearNativeParseValue(field, row[2])
+    if (seen.has(field)) {
+      const first = seen.get(field)
+      if (first.ok && parsed.ok && first.value === parsed.value) continue
+      conflicts.add(field)
+      continue
+    }
+    seen.set(field, parsed)
+  }
+  const invalidSet = new Set()
+  for (const key of DELIVER_GEAR_NATIVE_FIELDS) {
+    if (conflicts.has(key)) { invalidSet.add(key); continue }
+    if (!seen.has(key)) continue
+    const item = seen.get(key)
+    if (item.ok) fields[key] = item.value
+    else invalidSet.add(key)
+  }
+  const missingSet = new Set()
+  for (const key of DELIVER_GEAR_NATIVE_CORE_FIELDS) {
+    if (fields[key] === null && !invalidSet.has(key)) missingSet.add(key)
+  }
+  // Conditional requirements only make sense once beta itself is valid.
+  if (fields.beta !== null) {
+    if (fields.beta > 0) {
+      if (fields.hand === null && !invalidSet.has('hand')) missingSet.add('hand')
+      // Helical gears may omit Wk/k together, but a half-present pair or an
+      // invalid member is not a complete table.
+      const wkAppears = appeared.has('Wk')
+      const kAppears = appeared.has('k')
+      if (wkAppears && !kAppears) missingSet.add('k')
+      if (kAppears && !wkAppears) missingSet.add('Wk')
+    } else {
+      // Straight gear: a hand row must not appear; Wk and k are required.
+      if (rowAppeared.has('hand')) { invalidSet.add('hand'); fields.hand = null }
+      if (fields.Wk === null && !invalidSet.has('Wk')) missingSet.add('Wk')
+      if (fields.k === null && !invalidSet.has('k')) missingSet.add('k')
+    }
+  }
+  return {
+    fields,
+    missingFields: DELIVER_GEAR_NATIVE_FIELDS.filter(key => missingSet.has(key)),
+    invalidFields: DELIVER_GEAR_NATIVE_FIELDS.filter(key => invalidSet.has(key)),
+  }
+}
+
+function deliverGearNativeProblem(missingFields, invalidFields) {
+  const parts = []
+  if (missingFields.length > 0) parts.push(`缺少字段：${missingFields.map(deliverGearNativeFieldLabel).join('、')}`)
+  if (invalidFields.length > 0) parts.push(`非法字段：${invalidFields.map(deliverGearNativeFieldLabel).join('、')}`)
+  return parts.join('；')
+}
+
+function deliverGearNativeTableLayout(drawing, table) {
+  const kind = String(table?.containerKind ?? '')
+  const name = String(table?.containerName ?? '')
+  if (kind !== 'model' && kind !== 'layout') return null
+  const layouts = Array.isArray(drawing?.layouts) ? drawing.layouts : []
+  return layouts.find(layout => layout && typeof layout === 'object' && String(layout.name ?? '') === name) ?? null
+}
+
+/** Readback completeness of one native table (never inferred from its cells). */
+function deliverGearNativeTableReadable(table, tableReadErrors) {
+  const readError = typeof table?.readError === 'string' ? table.readError.trim() : ''
+  const handle = String(table?.handle ?? '').trim()
+  let relatedErrors = []
+  if (handle) {
+    const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const pattern = new RegExp(`(?:^|[^A-Za-z0-9_])handle\\s+${escaped}(?![A-Za-z0-9_])`, 'i')
+    relatedErrors = tableReadErrors.filter(message => pattern.test(String(message ?? '')))
+  } else {
+    relatedErrors = tableReadErrors.slice()
+  }
+  return {
+    readable: table?.complete !== false && readError === '' && relatedErrors.length === 0,
+    readError,
+    relatedErrors,
+    handle,
+  }
+}
+
+function deliverGearNativeTableItem(drawing, table, tableReadErrors) {
+  const parsed = deliverGearParseNativeFields(table)
+  const status = deliverGearNativeTableReadable(table, tableReadErrors)
+  const containerKind = String(table?.containerKind ?? '')
+  const containerName = String(table?.containerName ?? '')
+  const lines = []
+  for (const row of Array.isArray(table?.cells) ? table.cells : []) {
+    const parts = (Array.isArray(row) ? row : [])
+      .map(cell => deliverPlainCadText(String(cell ?? '')))
+      .filter(Boolean)
+    if (parts.length > 0) lines.push(parts.join(' '))
+  }
+  const complete = status.readable && parsed.missingFields.length === 0 && parsed.invalidFields.length === 0
+  return {
+    source: 'table',
+    native: true,
+    handle: status.handle,
+    layout: deliverGearNativeTableLayout(drawing, table),
+    layoutName: containerName,
+    blockName: '',
+    containerKind,
+    containerName,
+    rows: table?.rows,
+    columns: table?.columns,
+    readError: status.readError,
+    readable: status.readable,
+    readComplete: status.readable,
+    lines,
+    m: parsed.fields.mn,
+    z: parsed.fields.z,
+    problem: deliverGearNativeProblem(parsed.missingFields, parsed.invalidFields),
+    validParams: complete,
+    fields: parsed.fields,
+    missingFields: parsed.missingFields,
+    invalidFields: parsed.invalidFields,
+    complete,
+  }
+}
 
 function deliverGearEntityIndex(drawing) {
   const map = new Map()
@@ -19252,15 +19534,46 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
   const tables = []
   const labels = []
   const paramSets = new Map()
-  const addParams = params => {
+  const addLegacyParams = params => {
     if (!params || params.problem || !(params.m > 0) || !Number.isInteger(params.z) || params.z <= 0) return
-    paramSets.set(`${params.m}|${params.z}`, { m: params.m, z: params.z })
+    const key = `${params.m}|${params.z}`
+    // Native complete entries are registered first and always win; legacy
+    // labels/tables with the same m|z never duplicate or override them.
+    if (paramSets.has(key)) return
+    paramSets.set(key, { m: params.m, z: params.z })
+  }
+  // 0) Native ACAD_TABLE gear parameter tables: only real readback cells of
+  // drawing.tables count. A recognized title makes the table a candidate; the
+  // fields still come exclusively from its own cells (never TEXT/labels).
+  const tablesReported = deliverTablesReported(drawing)
+  const drawingTables = tablesReported && Array.isArray(drawing?.tables) ? drawing.tables : []
+  const tableReadErrors = Array.isArray(drawing?.tableReadErrors) ? drawing.tableReadErrors.map(String) : []
+  for (const table of drawingTables) {
+    if (!table || typeof table !== 'object') continue
+    if (!deliverGearNativeTableTitle(table).includes('齿轮参数表')) continue
+    const item = deliverGearNativeTableItem(drawing, table, tableReadErrors)
+    tables.push(item)
+    if (item.complete === true) {
+      const key = `${item.fields.mn}|${item.fields.z}`
+      if (!paramSets.has(key)) {
+        paramSets.set(key, {
+          m: item.fields.mn,
+          z: item.fields.z,
+          alphaN: item.fields.alphaN,
+          beta: item.fields.beta,
+          hand: item.fields.hand,
+          x: item.fields.x,
+          sourceTableHandle: item.handle,
+          complete: true,
+        })
+      }
+    }
   }
   for (const node of nodes.filter(item => item.kind === 'text')) {
     const params = deliverGearParseParameters([node.text])
     if (!params.problem) {
       labels.push({ handle: node.handle, layout: node.layout, m: params.m, z: params.z, text: node.text })
-      addParams(params)
+      addLegacyParams(params)
     }
   }
   // 1) Parameter blocks: gear-parameter block with M/MODULE/模数 and Z/TEETH/齿数 attributes.
@@ -19282,7 +19595,7 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
       source: 'block', layout, layoutName: String(layout?.name ?? ''), handle: String(entity.handle ?? '').trim(),
       blockName: names.trim(), lines, m: params.m, z: params.z, problem: params.problem, validParams: !params.problem,
     })
-    addParams(params)
+    addLegacyParams(params)
   }
   // 2) Text tables: explicit gear-parameter heading, plus contiguous rows below it.
   const textNodes = nodes.filter(item => item.kind === 'text')
@@ -19309,7 +19622,7 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
       source: 'heading', layout: node.layout, layoutName: String(node.layout?.name ?? ''), handle: node.handle,
       blockName: '', lines, m: params.m, z: params.z, problem: params.problem, validParams: !params.problem,
     })
-    addParams(params)
+    addLegacyParams(params)
   }
   return { tables, labels, paramSets: [...paramSets.values()] }
 }
@@ -19666,15 +19979,91 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
   }
 
   const evaluateParams = () => {
+    // G3.5: parameter/table evidence layer only (process obligations, table
+    // counts and per-part rules stay in G4.5). Native ACAD_TABLE rows are
+    // judged strictly from their real cells; legacy TEXT/block rows keep the
+    // old compatibility path and can never fill a native field.
+    const tablesReported = deliverTablesReported(drawing)
+    const rawTables = tablesReported && Array.isArray(drawing.tables) ? drawing.tables : []
+    const tableReadErrors = Array.isArray(drawing.tableReadErrors) ? drawing.tableReadErrors.map(String) : []
+    const nativeTables = parameterAnalysis.tables.filter(table => table.native === true)
+    const legacyTables = parameterAnalysis.tables.filter(table => table.native !== true)
+    const brokenRaw = rawTables.filter(table => !table || typeof table !== 'object'
+      || table.complete === false || String(table.readError ?? '').trim() !== '')
+    const readFailed = tablesReported && (brokenRaw.length > 0 || tableReadErrors.length > 0 || drawing.summary?.truncated === true)
+    const validNatives = nativeTables.filter(table => table.complete === true)
+    const readableInvalid = nativeTables.filter(table => table.readable === true && table.complete !== true)
+    const place = table => `原生 TABLE handle ${table.handle || '（空句柄）'}`
+    const describeFields = table => {
+      const bits = []
+      if (table.missingFields.length > 0) bits.push(`缺失字段 ${table.missingFields.map(deliverGearNativeFieldLabel).join('、')}`)
+      if (table.invalidFields.length > 0) bits.push(`非法字段 ${table.invalidFields.map(deliverGearNativeFieldLabel).join('、')}`)
+      return bits.join('；') || '字段不合格'
+    }
+    if (readableInvalid.length > 0) {
+      const details = readableInvalid.slice(0, 4).map(table => `${place(table)}：${describeFields(table)}`).join('；')
+      return {
+        ok: false,
+        detail: `原生 ACAD_TABLE 齿轮参数表参数行不完整或非法（字段校验失败，error）：${details}${readableInvalid.length > 4 ? '…' : ''}。原生表必须从真实单元格读出全部核心字段（缺 core/条件必填或出现非法值均不通过）；原生表缺失字段不能由旧 TEXT 标注/块属性补足。`,
+      }
+    }
+    if (readFailed && validNatives.length === 0) {
+      const evidence = []
+      for (const table of brokenRaw) {
+        const handle = String(table?.handle ?? '').trim()
+        const why = String(table?.readError ?? '').trim()
+        evidence.push(`handle ${handle || '（空）'}${why ? `：${why}` : ''}`)
+      }
+      for (const message of tableReadErrors) {
+        const text = String(message ?? '').trim()
+        if (text) evidence.push(text.startsWith('handle ') ? text : `handle ${text}`)
+      }
+      if (drawing.summary?.truncated === true) evidence.push('回读被行数上限截断，可能有表未读全')
+      const shown = [...new Set(evidence)].slice(0, 4).join('；')
+      return {
+        ok: null,
+        detail: `回读发现 ACAD_TABLE 读表失败/回读不完整${shown ? `（${shown}）` : ''}；没有可用的完整合法原生齿轮参数表可补足，无法排除齿轮参数表读取失败，gear.params 记为 unknown，不折成 pass。`,
+      }
+    }
     if (!gearPresent) return { ok: true, detail: noGear }
-    if (parameterAnalysis.tables.length > 0) {
-      const summaries = parameterAnalysis.tables.slice(0, 4).map(table => {
+    if (nativeTables.length > 0) {
+      // Native path: legacy TEXT/block tables never take part in pass/fail.
+      const summaries = validNatives.slice(0, 4).map(table => {
+        const f = table.fields
+        const values = [`mn=${f.mn}`, `z=${f.z}`, `alpha_n=${f.alphaN}`, `beta=${f.beta}`, `x=${f.x}`, `da=${f.da}`, `d=${f.d}`, `df=${f.df}`]
+        if (f.hand !== null) values.push(`hand=${f.hand === 'right' ? '右旋' : '左旋'}`)
+        if (f.Wk !== null) values.push(`Wk=${f.Wk}`)
+        if (f.k !== null) values.push(`k=${f.k}`)
+        if (f.accuracyGrade !== null) values.push(`grade=${f.accuracyGrade}`)
+        if (f.centerDistance !== null) values.push(`a=${f.centerDistance}`)
+        if (f.mateTeeth !== null) values.push(`z2=${f.mateTeeth}`)
+        return `${place(table)}（${table.containerName || table.layoutName || '未知容器'}）核心字段齐全：${values.join(', ')}`
+      }).join('；')
+      let note = ''
+      if (readFailed || nativeTables.some(table => table.readable !== true)) {
+        const unused = [...new Set(brokenRaw.map(table => `handle ${String(table?.handle ?? '').trim() || '（空）'}`))].slice(0, 4).join('、')
+        note = `；另有回读不完整/读表失败的表${unused ? `（${unused}）` : ''}未采用，不以坏表补字段或作为通过依据`
+      }
+      return {
+        ok: true,
+        detail: `有齿轮实体/记录，原生 ACAD_TABLE 齿轮参数表校验通过：${summaries}${validNatives.length > 4 ? '…' : ''}${note}。`,
+      }
+    }
+    // Legacy TEXT heading/block compatibility path (no native gear table was read).
+    if (legacyTables.length > 0) {
+      const summaries = legacyTables.slice(0, 4).map(table => {
         const place = table.handle ? `handle ${table.handle}` : (table.blockName || '未命名')
         return table.validParams
           ? `${place}：m=${table.m}, z=${table.z}`
           : `${place}：参数行不完整或冲突（${table.problem}）`
       }).join('；')
-      return { ok: true, detail: `有齿轮实体/记录，找到 ${parameterAnalysis.tables.length} 个齿轮参数表（显式表头或齿轮参数块）：${summaries}${parameterAnalysis.tables.length > 4 ? '…' : ''}。` }
+      if (legacyTables.some(table => table.validParams === true)) {
+        return { ok: true, detail: `有齿轮实体/记录，找到 ${legacyTables.length} 个齿轮参数表（显式表头或齿轮参数块）：${summaries}${legacyTables.length > 4 ? '…' : ''}。` }
+      }
+      return {
+        ok: false,
+        detail: `有齿轮实体/记录，找到 ${legacyTables.length} 个遗留齿轮参数表（显式表头或齿轮参数块），但全部参数行不完整或冲突：${summaries}${legacyTables.length > 4 ? '…' : ''}；没有任何一张解析出合法 m>0、z 正整数 的参数表，gear.params 判 error。`,
+      }
     }
     return {
       ok: false,

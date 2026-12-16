@@ -7431,6 +7431,8 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   let d2ModelError = ''
   try { __test.normalizeDeliverDrawingFacts(d2RawFacts({ layouts: [{ name: '布局1', isModel: false, entities: [] }] })) } catch (error) { d2ModelError = /模型空间/.test(error.message) ? 'model' : error.message }
   check('D2 normalize: missing model space is rejected', d2ModelError, 'model')
+  check('G3.5 D2 normalize: old raw facts without a tables key carry tables:[], tableReadErrors:[], tablesReported:false',
+    `${JSON.stringify(d2Normalized.tables)}|${JSON.stringify(d2Normalized.tableReadErrors)}|${d2Normalized.tablesReported}`, '[]|[]|false')
 
   // ---- PDF facts: real analyzePdfContent on generated PDFs
   const d2PdfTools = await import('../pdf-tools.js')
@@ -9845,9 +9847,9 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
     d5GearDrawing({ tableText: '齿轮参数表', entities: [d5ProfilePolyline('GC', d5ProfilePoints(2, 20, 168))] }),
     d5GearRecord('machining', { handles: ['GC'] }),
   )
-  check('D5.3 gear.params: an empty parameter table still counts as a table, but process_match cannot judge 8z/df–da without m,z and stays unknown',
+  check('D5.3 gear.params (G3.5): a heading-only parameter table has no valid m,z, so gear.params is now an error; process_match still cannot judge 8z/df–da without m,z and stays unknown',
     `${d5HeadingOnlyDense['gear.params'].ok}|${d5HeadingOnlyDense['gear.process_match'].ok}|${/没有可用的 m、z/.test(d5HeadingOnlyDense['gear.process_match'].detail)}|${d5HeadingOnlyDense['gear.params'].detail.includes('参数行不完整')}`,
-    'true|null|true|true')
+    'false|null|true|true')
 
   // ---- gear.process_match: per-drawing record, true tooth profile criterion
   const d5DenseProfile = d5ProfilePoints(2, 20, 168, (index, _count, inner, outer) => (index % 2 === 0 ? outer - 0.5 : inner + 1))

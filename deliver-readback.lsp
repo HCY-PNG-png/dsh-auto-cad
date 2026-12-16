@@ -34,8 +34,22 @@
 ;; LAYER columns: name, color, linetype, lineweight, flags, plot.
 ;; DIMSTYLE columns: name, handle, code=value, code=value, ...
 ;; SUMMARY columns: ENT count, skipped(entget nil), truncated(0/1), ATTR count.
+;;
+;; v0.49.0 G3.5 append-only ACAD_TABLE records (never change ENT/ATTR counts):
+;;   TABLE columns: handle, containerKind(model|layout|block), containerName,
+;;                  rows, columns, readError (7 columns).
+;;   TCELL columns: tableHandle, row(0-based), column(0-based), text.
+;;   TABLECELLERR columns: tableHandle, row(0-based), column(0-based), message.
+;; A TABLE row is written right after the table's ENT row, followed by one
+;; TCELL or TABLECELLERR row per declared cell in row-major order. Cell text
+;; and messages are scrubbed by dsh-rb-text (no tab/CR/LF). TABLE/TCELL/
+;; TABLECELLERR rows count against dsh-rb-row-limit through *dsh-rb-aux-count*
+;; together with ENT rows (ATTR rows stay outside the budget as before); when
+;; the budget is exhausted the remainder of the table is omitted and
+;; *dsh-rb-truncated* is set, so a partial table can never look complete.
 
-(setq *dsh-rb-count* 0 *dsh-rb-attr-count* 0 *dsh-rb-skipped* 0 *dsh-rb-truncated* nil)
+(setq *dsh-rb-count* 0 *dsh-rb-attr-count* 0 *dsh-rb-aux-count* 0
+      *dsh-rb-skipped* 0 *dsh-rb-truncated* nil *dsh-rb-table-row-written* nil)
 
 (defun dsh-rb-num (v)
   (if (numberp v) (vl-princ-to-string v) "")
@@ -82,6 +96,29 @@
     ((numberp s) (vl-princ-to-string s))
     ((= (type s) 'ENAME) "")
     (t (dsh-rb-text (vl-princ-to-string s)))
+  )
+)
+
+;; True when the shared ENT + auxiliary (TABLE/TCELL/TABLECELLERR) row budget
+;; is exhausted. ATTR rows do not take part, matching the pre-G3.5 behavior.
+(defun dsh-rb-full-p ()
+  (>= (+ *dsh-rb-count* *dsh-rb-aux-count*) dsh-rb-row-limit)
+)
+
+;; Writes one auxiliary (TABLE/TCELL/TABLECELLERR) row if the budget allows.
+;; Returns T when the row was written, nil when the budget was already full
+;; (and marks the dump truncated so a half-read table is never complete).
+(defun dsh-rb-emit-aux (line)
+  (if (dsh-rb-full-p)
+    (progn
+      (setq *dsh-rb-truncated* T)
+      nil
+    )
+    (progn
+      (write-line line *dsh-rb-f*)
+      (setq *dsh-rb-aux-count* (1+ *dsh-rb-aux-count*))
+      T
+    )
   )
 )
 
@@ -369,25 +406,149 @@
   (setq *dsh-rb-count* (1+ *dsh-rb-count*))
 )
 
+;; Writes the TABLE/TCELL/TABLECELLERR rows for one ACAD_TABLE entity.
+;; EN is the table entity, HND its handle, KIND model|layout|block and CNAME
+;; the container name (already scrubbed). Object/Rows/Columns failures are
+;; reported as a TABLE row with rows=0, columns=0 and a non-empty readError;
+;; a failing GetText becomes a TABLECELLERR row (never a silent empty cell).
+;; Only the shared row budget may cut the cell loop short, and that always
+;; sets *dsh-rb-truncated*. Never touches *dsh-rb-count* or ATTR counters.
+(defun dsh-rb-write-acadtable (en hnd kind cname / obj rows cols rerr r c val msg cut)
+  (if (dsh-rb-full-p)
+    (setq *dsh-rb-truncated* T)
+    (progn
+      (setq rows 0 cols 0 rerr "")
+      (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list en)))
+      (if (or (vl-catch-all-error-p obj) (null obj))
+        (setq rerr (if (vl-catch-all-error-p obj)
+                     (vl-catch-all-error-message obj)
+                     "ACAD_TABLE is not accessible as an ActiveX object"))
+        (progn
+          (setq rows (vl-catch-all-apply 'vla-get-Rows (list obj)))
+          (if (vl-catch-all-error-p rows)
+            (progn (setq rerr (vl-catch-all-error-message rows) rows 0))
+            (if (or (not (numberp rows)) (< rows 0) (/= rows (fix rows)))
+              (progn (setq rerr "ACAD_TABLE Rows is not a non-negative integer" rows 0))
+            )
+          )
+          (setq cols (vl-catch-all-apply 'vla-get-Columns (list obj)))
+          (if (vl-catch-all-error-p cols)
+            (progn
+              (if (= rerr "") (setq rerr (vl-catch-all-error-message cols)))
+              (setq cols 0)
+            )
+            (if (or (not (numberp cols)) (< cols 0) (/= cols (fix cols)))
+              (progn
+                (if (= rerr "") (setq rerr "ACAD_TABLE Columns is not a non-negative integer"))
+                (setq cols 0)
+              )
+            )
+          )
+        )
+      )
+      ;; Any object/Rows/Columns failure is reported as an unreadable table:
+      ;; never pair a guessed row/column count with a readError.
+      (if (/= rerr "") (setq rows 0 cols 0))
+      (setq rows (fix rows) cols (fix cols))
+      (if (dsh-rb-full-p)
+        (setq *dsh-rb-truncated* T)
+        (progn
+          ;; Mark the TABLE row as written before emitting it: if write-line
+          ;; fails, the wrapper must not emit a second TABLE for this handle.
+          (setq *dsh-rb-table-row-written* T)
+          (dsh-rb-emit-aux
+            (strcat "TABLE" (chr 9) hnd (chr 9) kind (chr 9) cname (chr 9)
+                    (itoa rows) (chr 9) (itoa cols) (chr 9) (dsh-rb-text rerr)))
+          (if (= rerr "")
+            (progn
+              (setq r 0 cut nil)
+              (while (and (< r rows) (not cut))
+                (setq c 0)
+                (while (and (< c cols) (not cut))
+                  (if (dsh-rb-full-p)
+                    (setq cut T)
+                    (progn
+                      (setq val (vl-catch-all-apply 'vla-gettext (list obj r c)))
+                      (if (vl-catch-all-error-p val)
+                        (progn
+                          (setq msg (vl-catch-all-error-message val))
+                          (if (or (null msg) (= msg "")) (setq msg "GetText failed"))
+                          (dsh-rb-emit-aux
+                            (strcat "TABLECELLERR" (chr 9) hnd (chr 9) (itoa r) (chr 9) (itoa c) (chr 9)
+                                    (dsh-rb-text msg)))
+                        )
+                        (dsh-rb-emit-aux
+                          (strcat "TCELL" (chr 9) hnd (chr 9) (itoa r) (chr 9) (itoa c) (chr 9)
+                                  (dsh-rb-text val)))
+                      )
+                      (setq c (1+ c))
+                    )
+                  )
+                )
+                (if (not cut) (setq r (1+ r)))
+              )
+              (if cut (setq *dsh-rb-truncated* T))
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+;; Runs the ACAD_TABLE writer inside a catch-all so one unreadable table never
+;; aborts the whole container walk (which would lose every later record). If
+;; the failure happened before the TABLE row was emitted, a TABLE row with
+;; rows=0, columns=0 and the error message is still written when budget allows.
+(defun dsh-rb-table-safe (en hnd kind cname / err)
+  (setq *dsh-rb-table-row-written* nil)
+  (setq err (vl-catch-all-apply 'dsh-rb-write-acadtable (list en hnd kind cname)))
+  (if (vl-catch-all-error-p err)
+    (progn
+      (setq *dsh-rb-truncated* T)
+      (if (not *dsh-rb-table-row-written*)
+        (if (not (dsh-rb-full-p))
+          (progn
+            (setq *dsh-rb-table-row-written* T)
+            (dsh-rb-emit-aux
+              (strcat "TABLE" (chr 9) hnd (chr 9) kind (chr 9) cname (chr 9) "0" (chr 9) "0" (chr 9)
+                      (dsh-rb-text (vl-catch-all-error-message err))))
+          )
+          nil
+        )
+        nil
+      )
+      nil
+    )
+    err
+  )
+)
+
 ;; Walks one container (model space, a layout block or a block definition).
 ;; The declared count is the container's Count property at walk start; the
 ;; worker compares it with the ENT rows actually written.
-(defun dsh-rb-walk (container kind name handle / declared obj en ed)
+(defun dsh-rb-walk (container kind name handle / declared obj en ed typ)
   (setq declared (vl-catch-all-apply 'vla-get-Count (list container)))
   (if (vl-catch-all-error-p declared) (setq declared ""))
   (write-line (strcat "SPACE" (chr 9) kind (chr 9) (dsh-rb-text name) (chr 9)
                       (dsh-rb-text handle) (chr 9) (if (= declared "") "" (itoa declared)))
               *dsh-rb-f*)
   (vlax-for obj container
-    (if (>= *dsh-rb-count* dsh-rb-row-limit)
+    (if (dsh-rb-full-p)
       (setq *dsh-rb-truncated* T)
       (progn
         (setq en (vlax-vla-object->ename obj))
         (if (setq ed (entget en))
           (progn
             (dsh-rb-write-ent en ed)
-            (if (= (dsh-rb-text (cdr (assoc 0 ed))) "INSERT")
+            (setq typ (dsh-rb-text (cdr (assoc 0 ed))))
+            (if (= typ "INSERT")
               (dsh-rb-write-attrs en)
+            )
+            ;; G3.5: native tables also keep their regular ENT row above; the
+            ;; cell rows below are appended records sharing the row budget.
+            (if (= typ "ACAD_TABLE")
+              (dsh-rb-table-safe en (dsh-rb-text (cdr (assoc 5 ed))) kind (dsh-rb-text name))
             )
           )
           (setq *dsh-rb-skipped* (1+ *dsh-rb-skipped*))

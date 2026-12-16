@@ -15051,6 +15051,12 @@ function ConvertFrom-DeliverReadbackDump {
     $summary = $null
     $entRows = 0
     $attrRows = 0
+    # G3.5: native ACAD_TABLE rows (TABLE/TCELL/TABLECELLERR) are auxiliary
+    # records. They never count as ENT/ATTR rows or in a section's rowCount.
+    $tables = New-Object System.Collections.Generic.List[object]
+    $tableByHandle = @{}
+    $tableReadErrors = New-Object System.Collections.Generic.List[string]
+    $tableOrphanRows = 0
     foreach ($line in [System.IO.File]::ReadAllLines($Path, $script:AnsiEncoding)) {
         if (-not $line) { continue }
         $fields = $line.Split([char]9)
@@ -15092,6 +15098,137 @@ function ConvertFrom-DeliverReadbackDump {
                     textStyleName = [string]$fields[11]
                 })
                 $attrRows += 1
+            }
+            'TABLE' {
+                if ($fields.Count -lt 7) { throw ('malformed TABLE row in the deliver readback dump: expected 7 tab-separated fields, got ' + $fields.Count) }
+                $tableHandle = [string]$fields[1]
+                if (-not $tableHandle) { throw 'malformed TABLE row in the deliver readback dump: empty handle' }
+                if ($tableByHandle.ContainsKey($tableHandle)) { throw ('duplicate TABLE row in the deliver readback dump for handle ' + $tableHandle) }
+                $tableRows = Convert-DeliverReadbackInt $fields[4]
+                $tableCols = Convert-DeliverReadbackInt $fields[5]
+                if ($null -eq $tableRows -or $null -eq $tableCols -or [int]$tableRows -lt 0 -or [int]$tableCols -lt 0) {
+                    throw ('malformed TABLE row in the deliver readback dump for handle ' + $tableHandle + ': rows/columns must be non-negative integers')
+                }
+                $tableEntry = [ordered]@{
+                    handle        = $tableHandle
+                    containerKind = [string]$fields[2]
+                    containerName = [string]$fields[3]
+                    rows          = [int]$tableRows
+                    columns       = [int]$tableCols
+                    readError     = [string]$fields[6]
+                    _cells        = @{}
+                    _cellErrors   = @{}
+                    _errorCount   = 0
+                }
+                $tables.Add($tableEntry)
+                $tableByHandle[$tableHandle] = $tableEntry
+            }
+            'TCELL' {
+                $cellHandle = ''
+                if ($fields.Count -ge 2) { $cellHandle = [string]$fields[1] }
+                $cellTable = $null
+                if ($cellHandle -and $tableByHandle.ContainsKey($cellHandle)) { $cellTable = $tableByHandle[$cellHandle] }
+                $cellRow = $null
+                $cellCol = $null
+                $shapeError = ''
+                if ($fields.Count -lt 5) {
+                    $shapeError = ('malformed TCELL row: expected at least 5 tab-separated fields, got ' + $fields.Count)
+                } else {
+                    $cellRow = Convert-DeliverReadbackInt $fields[2]
+                    $cellCol = Convert-DeliverReadbackInt $fields[3]
+                    if ($null -eq $cellRow -or $null -eq $cellCol -or [int]$cellRow -lt 0 -or [int]$cellCol -lt 0) {
+                        $shapeError = 'malformed TCELL row: row/column must be non-negative integers'
+                    }
+                }
+                if ($shapeError) {
+                    $rawRow = ''
+                    $rawCol = ''
+                    if ($fields.Count -ge 3) { $rawRow = [string]$fields[2] }
+                    if ($fields.Count -ge 4) { $rawCol = [string]$fields[3] }
+                    if ($null -eq $cellTable) {
+                        $tableOrphanRows += 1
+                        $tableReadErrors.Add(('handle ' + $cellHandle + ' row ' + $rawRow + ' col ' + $rawCol + ': ' + $shapeError + ' (no TABLE row)'))
+                    } else {
+                        $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                        $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + $rawRow + ' col ' + $rawCol + ': ' + $shapeError))
+                    }
+                    continue
+                }
+                if ($null -eq $cellTable) {
+                    $tableOrphanRows += 1
+                    $tableReadErrors.Add(('handle ' + $cellHandle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': TCELL without TABLE row'))
+                    continue
+                }
+                if ([int]$cellRow -ge [int]$cellTable.rows -or [int]$cellCol -ge [int]$cellTable.columns) {
+                    $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                    $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': cell outside declared rows x columns (' + [int]$cellTable.rows + ' x ' + [int]$cellTable.columns + ')'))
+                    continue
+                }
+                $cellKey = ([string][int]$cellRow) + ':' + ([string][int]$cellCol)
+                if ($cellTable._cells.ContainsKey($cellKey)) {
+                    $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                    $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': duplicate TCELL'))
+                    continue
+                }
+                $cellText = [string](($fields[4..($fields.Count - 1)] -join ' '))
+                $cellText = $cellText.Replace("`t", ' ').Replace("`r", ' ').Replace("`n", ' ')
+                $cellTable._cells[$cellKey] = $cellText
+            }
+            'TABLECELLERR' {
+                $cellHandle = ''
+                if ($fields.Count -ge 2) { $cellHandle = [string]$fields[1] }
+                $cellTable = $null
+                if ($cellHandle -and $tableByHandle.ContainsKey($cellHandle)) { $cellTable = $tableByHandle[$cellHandle] }
+                $cellMessage = 'GetText failed'
+                if ($fields.Count -gt 4) {
+                    $cellMessage = [string](($fields[4..($fields.Count - 1)] -join ' '))
+                }
+                $cellMessage = $cellMessage.Replace("`t", ' ').Replace("`r", ' ').Replace("`n", ' ')
+                if (-not $cellMessage.Trim()) { $cellMessage = 'GetText failed' }
+                $cellRow = $null
+                $cellCol = $null
+                $shapeError = ''
+                if ($fields.Count -lt 5) {
+                    $shapeError = ('malformed TABLECELLERR row: expected at least 5 tab-separated fields, got ' + $fields.Count)
+                } else {
+                    $cellRow = Convert-DeliverReadbackInt $fields[2]
+                    $cellCol = Convert-DeliverReadbackInt $fields[3]
+                    if ($null -eq $cellRow -or $null -eq $cellCol -or [int]$cellRow -lt 0 -or [int]$cellCol -lt 0) {
+                        $shapeError = 'malformed TABLECELLERR row: row/column must be non-negative integers'
+                    }
+                }
+                $rawRow = ''
+                $rawCol = ''
+                if ($fields.Count -ge 3) { $rawRow = [string]$fields[2] }
+                if ($fields.Count -ge 4) { $rawCol = [string]$fields[3] }
+                if ($null -eq $cellTable) {
+                    $tableOrphanRows += 1
+                    if ($shapeError) {
+                        $tableReadErrors.Add(('handle ' + $cellHandle + ' row ' + $rawRow + ' col ' + $rawCol + ': ' + $shapeError + ': ' + $cellMessage + ' (no TABLE row)'))
+                    } else {
+                        $tableReadErrors.Add(('handle ' + $cellHandle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': ' + $cellMessage + ' (no TABLE row)'))
+                    }
+                    continue
+                }
+                if ($shapeError) {
+                    $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                    $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + $rawRow + ' col ' + $rawCol + ': ' + $shapeError + ': ' + $cellMessage))
+                    continue
+                }
+                if ([int]$cellRow -ge [int]$cellTable.rows -or [int]$cellCol -ge [int]$cellTable.columns) {
+                    $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                    $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': ' + $cellMessage + '; cell outside declared rows x columns (' + [int]$cellTable.rows + ' x ' + [int]$cellTable.columns + ')'))
+                    continue
+                }
+                $cellKey = ([string][int]$cellRow) + ':' + ([string][int]$cellCol)
+                if ($cellTable._cellErrors.ContainsKey($cellKey)) {
+                    $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                    $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': ' + $cellMessage + ' (repeated TABLECELLERR)'))
+                    continue
+                }
+                $cellTable._cellErrors[$cellKey] = $cellMessage
+                $cellTable._errorCount = [int]$cellTable._errorCount + 1
+                $tableReadErrors.Add(('handle ' + [string]$cellTable.handle + ' row ' + [int]$cellRow + ' col ' + [int]$cellCol + ': ' + $cellMessage))
             }
             'LAYER' {
                 if ($fields.Count -lt 7) { throw 'malformed LAYER row in the deliver readback dump' }
@@ -15139,6 +15276,87 @@ function ConvertFrom-DeliverReadbackDump {
         }
     }
     if ($null -eq $summary) { throw 'the deliver readback dump has no SUMMARY row (the LISP dump did not complete)' }
+    # G3.5: finish native ACAD_TABLE cells. A table is complete only when its
+    # TABLE row had no readError, every declared cell was read exactly once and
+    # no TCELL/TABLECELLERR/duplicate/out-of-range row was left unexplained.
+    # Missing cells stay "" in the rows x columns matrix but are tracked and
+    # reported, so a missing/failed cell is never mistaken for a clean empty one.
+    $finishedTables = New-Object System.Collections.Generic.List[object]
+    $maxTableCells = 500000
+    $maxTableSide = 100000
+    foreach ($table in $tables) {
+        $tableHandle = [string]$table.handle
+        $tableRows = [int]$table.rows
+        $tableCols = [int]$table.columns
+        $declaredError = [string]$table.readError
+        $issueCount = [int]$table._errorCount
+        $totalCells = [long]$tableRows * [long]$tableCols
+        $tooLarge = ($tableRows -gt $maxTableSide) -or ($tableCols -gt $maxTableSide) -or ($totalCells -gt $maxTableCells)
+        if ($declaredError -ne '') {
+            $tableReadErrors.Add(('handle ' + $tableHandle + ': ' + $declaredError))
+        }
+        $missingCount = 0
+        $matrix = New-Object System.Collections.Generic.List[object]
+        if ($tooLarge) {
+            $issueCount += 1
+            $tableReadErrors.Add(('handle ' + $tableHandle + ': declared rows/columns too large to materialize (' + $tableRows + ' x ' + $tableCols + ')'))
+        } else {
+            $firstMissingRow = -1
+            $firstMissingCol = -1
+            for ($rowIndex = 0; $rowIndex -lt $tableRows; $rowIndex++) {
+                $rowValues = New-Object 'string[]' $tableCols
+                for ($colIndex = 0; $colIndex -lt $tableCols; $colIndex++) {
+                    $cellKey = ([string]$rowIndex) + ':' + ([string]$colIndex)
+                    if ($table._cells.ContainsKey($cellKey)) {
+                        $rowValues[$colIndex] = [string]$table._cells[$cellKey]
+                    } else {
+                        $rowValues[$colIndex] = ''
+                        $missingCount += 1
+                        if ($firstMissingRow -lt 0) { $firstMissingRow = $rowIndex; $firstMissingCol = $colIndex }
+                        # A TABLECELLERR cell was already reported with its own
+                        # message; every other absent cell gets a bounded detail.
+                        if (-not $table._cellErrors.ContainsKey($cellKey)) {
+                            if ($missingCount -le 5) {
+                                $tableReadErrors.Add(('handle ' + $tableHandle + ' row ' + $rowIndex + ' col ' + $colIndex + ': missing TCELL'))
+                            }
+                        }
+                    }
+                }
+                $matrix.Add($rowValues)
+            }
+            if ($missingCount -gt 0) {
+                $tableReadErrors.Add(('handle ' + $tableHandle + ': missing ' + $missingCount + ' of ' + $totalCells + ' cells (first row ' + $firstMissingRow + ' col ' + $firstMissingCol + ')'))
+            }
+        }
+        $isComplete = ($declaredError -eq '') -and ($issueCount -eq 0) -and ($missingCount -eq 0)
+        $finalError = $declaredError
+        if (-not $isComplete -and $finalError -eq '') {
+            if ($tooLarge) {
+                $finalError = 'declared rows/columns too large'
+            } else {
+                $reasons = New-Object System.Collections.Generic.List[string]
+                if ($missingCount -gt 0) { $reasons.Add(('missing ' + $missingCount + ' of ' + $totalCells + ' cells')) }
+                if ($issueCount -gt 0) { $reasons.Add(('' + $issueCount + ' cell read error(s)')) }
+                if ($reasons.Count -gt 0) { $finalError = ($reasons -join '; ') }
+            }
+            if ($finalError -eq '') { $finalError = 'table readback incomplete' }
+        }
+        $finishedTables.Add([ordered]@{
+            handle        = $tableHandle
+            containerKind = [string]$table.containerKind
+            containerName = [string]$table.containerName
+            rows          = $tableRows
+            columns       = $tableCols
+            readError     = $finalError
+            complete      = $isComplete
+            cells         = $matrix.ToArray()
+        })
+    }
+    $allTablesComplete = $true
+    foreach ($finishedTable in $finishedTables) {
+        if ($finishedTable.complete -ne $true) { $allTablesComplete = $false }
+    }
+    $tablesComplete = $allTablesComplete -and ($tableReadErrors.Count -eq 0) -and ($tableOrphanRows -eq 0)
     # Attach attribute instances to their owning INSERTs (handles are unique in
     # a drawing database, so one lookup table serves every section).
     foreach ($section in $sections) {
@@ -15162,6 +15380,9 @@ function ConvertFrom-DeliverReadbackDump {
         entRows       = $entRows
         attrRows      = $attrRows
         pendingAttributes = $pendingAttributes
+        tables        = $finishedTables.ToArray()
+        tableReadErrors = $tableReadErrors.ToArray()
+        tablesComplete = $tablesComplete
     }
 }
 
@@ -15451,7 +15672,9 @@ function Op-DeliverReadback {
                 }
             }
         }
-        $complete = ($dump.sectionErrors.Count -eq 0) -and ($dump.summary.truncated -ne $true) -and ([int]$dump.summary.skipped -eq 0) -and ($rowMismatches.Count -eq 0) -and $coverageOk
+        # G3.5: a table read error, missing cell or truncated table also makes
+        # the whole readback incomplete (D5 then stays unknown rather than pass).
+        $complete = ($dump.sectionErrors.Count -eq 0) -and ($dump.summary.truncated -ne $true) -and ([int]$dump.summary.skipped -eq 0) -and ($rowMismatches.Count -eq 0) -and $coverageOk -and ($dump.tablesComplete -eq $true)
 
         # Small aggregate counters for the host checks.
         $counts = [ordered]@{
@@ -15465,6 +15688,7 @@ function Op-DeliverReadback {
             paperDimensions = 0
             blockDimensions = 0
             texts          = 0
+            tables         = @($dump.tables).Count
         }
         foreach ($section in $dump.sections) {
             foreach ($entity in $section.entities) {
@@ -15497,6 +15721,8 @@ function Op-DeliverReadback {
             sectionErrors     = $dump.sectionErrors
             rowMismatches     = $rowMismatches.ToArray()
             layoutMetaError   = $layoutMetaError
+            tables            = @($dump.tables)
+            tableReadErrors   = @($dump.tableReadErrors)
         }
     } catch {
         $failure = $_
