@@ -394,6 +394,27 @@ function workspacePaths(workspaceDir, taskName) {
 }
 
 /**
+ * Point `state.current` at the task with the greatest updatedAt, preferring
+ * `preferSlug` on an exact timestamp tie (the task just written). Used after
+ * every state mutation that advances a task timestamp (ensureTask, remember,
+ * appendDrawingPart in the state module) so `current` stays truthful.
+ */
+function updateCurrentToNewest(state, preferSlug = null) {
+  let bestSlug = null
+  let bestAt = -Infinity
+  for (const [slug, entry] of Object.entries(state.tasks ?? {})) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const at = Date.parse(entry.updatedAt ?? '')
+    if (!Number.isFinite(at)) continue
+    if (at > bestAt || (at === bestAt && slug === preferSlug)) {
+      bestSlug = slug
+      bestAt = at
+    }
+  }
+  if (bestSlug !== null) state.current = bestSlug
+}
+
+/**
  * Create (or reuse) one task folder with its 交付 / 中间 children and make it current.
  * Every read-modify-write runs inside the workspace transaction lock, so two
  * processes switching tasks cannot erase the other's task/default/drawings.
@@ -443,18 +464,11 @@ function ensureTask(workspaceDir, taskName, options = {}) {
       entry.process = pickNewerProcess(prior?.process, incoming) ?? incoming
     }
     state.version = 1
-    // `current` follows the task with the newest updatedAt. In normal serialized
-    // calls this is simply the task being begun; the explicit comparison also
-    // keeps a concurrently written newer task current if clocks/timestamps are
-    // supplied out of order.
-    const previousCurrent = typeof state.current === 'string' ? state.current : null
-    const currentEntry = previousCurrent && previousCurrent !== paths.task ? state.tasks[previousCurrent] : null
-    const currentAt = currentEntry ? Date.parse(currentEntry.updatedAt ?? '') : NaN
-    const incomingAt = Date.parse(now)
-    state.current = Number.isFinite(currentAt) && Number.isFinite(incomingAt) && currentAt > incomingAt
-      ? previousCurrent
-      : paths.task
     state.tasks[paths.task] = entry
+    // `current` follows the task with the newest updatedAt. In normal serialized
+    // calls this is the task being begun; the explicit comparison also keeps a
+    // concurrently written newer task current if timestamps are out of order.
+    updateCurrentToNewest(state, paths.task)
     return {
       paths,
       existed,
@@ -22485,6 +22499,7 @@ const tools = [
       let gearWorkspaceDir = null
       let gearRoot = null
       let observedTask = null
+      let rememberTask = null
       if (type === 'gear') {
         invocation = normalizeGearInvocation(args, type)
         gearWorkspaceDir = resolveWorkspaceDir(exec)
@@ -22512,6 +22527,12 @@ const tools = [
             error.code = 'REDRAW_UNAVAILABLE'
             throw error
           }
+          // Capture the task that this call belongs to BEFORE drawing. Another
+          // window may switch current while the worker runs; remember must still
+          // commit to the task whose default was observed for this call.
+          if (resolution.rememberDefault) {
+            rememberTask = await currentTask(gearWorkspaceDir, exec)
+          }
         }
       }
 
@@ -22530,6 +22551,7 @@ const tools = [
         builderWarnings = builderWarnings.flatMap((warning) => {
           if (/^pressureAngle=/.test(warning) && warning.includes('只记录')) return []
           if (/^hubWidth=/.test(warning)) return [`[HUB_WIDTH_NOT_DRAWN] ${warning}`]
+          if (/^齿数 z=/.test(warning) && warning.includes('超过')) return [`[TEETH_NOT_DRAWN] ${warning}`]
           return [warning]
         })
       }
@@ -22581,9 +22603,13 @@ const tools = [
         value.process = processEcho
         value.mode = processEcho.mode
         value.rootStyle = processEcho.rootStyle
+        value.stageNotice = 'G1 阶段：仅工艺决策/校验/回显/默认写回已落地；图形仍由旧构建器生成，新渐开线几何、参数表、技术要求、真实 parts 记录与重画留 G3/G4，请勿作为交付依据。'
       }
       const warnings = []
-      if (failed.length > 0) warnings.push(`有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`)
+      if (failed.length > 0) {
+        const failureText = `有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`
+        warnings.push(type === 'gear' && !legacyGear ? `[GEOMETRY_CREATE_FAILED] ${failureText}` : failureText)
+      }
       if (type === 'gear') warnings.push(...processWarnings)
       warnings.push(...builderWarnings)
       if (warnings.length > 0) value.warnings = warnings
@@ -22598,6 +22624,9 @@ const tools = [
           mode: processEcho.mode,
           rootStyle: processEcho.rootStyle,
           warningCodes,
+          stage: 'G1-control-plane',
+          geometryBuilder: 'existing-pre-v0.49-builder',
+          geometryPending: true,
         }
       }
 
@@ -22607,8 +22636,7 @@ const tools = [
       // drawings and never writes a default when cad_draw failed.
       if (type === 'gear' && !legacyGear && failed.length === 0) {
         if (resolution.rememberDefault) {
-          const workspaceDir = gearWorkspaceDir ?? resolveWorkspaceDir(exec)
-          const task = await currentTask(workspaceDir, exec)
+          const task = rememberTask ?? await currentTask(gearWorkspaceDir ?? resolveWorkspaceDir(exec), exec)
           const stored = withWorkspaceTransaction(task.root, (state, { now }) => {
             const entry = state.tasks[task.task]
             if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
@@ -22622,6 +22650,7 @@ const tools = [
             const next = pickNewerProcess(entry.process, incoming) ?? incoming
             entry.process = next
             entry.updatedAt = now
+            updateCurrentToNewest(state, task.task)
             return next
           })
           rememberGearDefaultObserved(task.root, task.task, stored)

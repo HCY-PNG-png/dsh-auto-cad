@@ -819,16 +819,18 @@ try {
     processEcho('cutting', 'user', 'profile', 'fillet'))
   await explicitCase('modeSource/rootStyleSource when both explicit', { process: 'cutting', mode: 'profile', rootStyle: 'trochoid' },
     processEcho('cutting', 'user', 'profile', 'trochoid', { modeSource: 'explicit', rootStyleSource: 'explicit' }))
-  // explicit mode + explicit process omitted rootStyle: modeSource explicit, rootStyleSource derived
-  // Frozen pseudocode (schema §2): when mode is explicit and rootStyle is omitted, rootStyle is
-  // derived from mode (profile -> fillet) and rootStyleSource is 'mode-default'.
+  // explicit mode + explicit process omitted rootStyle: modeSource explicit, rootStyle
+  // defaults to the chosen PROCESS's default (F-03/G1.4 ruling; schema §2's mode-first
+  // pseudocode is superseded for this cell). For cutting profile that is still fillet.
   await explicitCase('cutting + explicit mode profile (rootStyle omitted)', { process: 'cutting', mode: 'profile' },
-    processEcho('cutting', 'user', 'profile', 'fillet', { modeSource: 'explicit', rootStyleSource: 'mode-default' }))
+    processEcho('cutting', 'user', 'profile', 'fillet', { modeSource: 'explicit', rootStyleSource: 'process-default' }))
   // explicit process omitted mode + explicit rootStyle: modeSource derived, rootStyleSource explicit
   await explicitCase('cutting + explicit rootStyle none (mode omitted) warns ROOT_STYLE_NONE', { process: 'cutting', rootStyle: 'none' },
     processEcho('cutting', 'user', 'profile', 'none', { modeSource: 'process-default', rootStyleSource: 'explicit' }), 'ROOT_STYLE_NONE')
   await explicitCase('machining + explicit mode profile (rootStyle omitted) warns PROCESS_MODE_OVERRIDE', { process: 'machining', mode: 'profile' },
-    processEcho('machining', 'user', 'profile', 'fillet', { modeSource: 'explicit', rootStyleSource: 'mode-default' }), 'PROCESS_MODE_OVERRIDE')
+    processEcho('machining', 'user', 'profile', 'none', { modeSource: 'explicit', rootStyleSource: 'process-default' }), 'PROCESS_MODE_OVERRIDE')
+  await explicitCase('reference + explicit mode profile (rootStyle omitted) defaults to trochoid', { process: 'reference', mode: 'profile' },
+    processEcho('reference', 'user', 'profile', 'trochoid', { modeSource: 'explicit', rootStyleSource: 'process-default' }))
   await explicitCase('machining + profile + explicit rootStyle fillet warns PROCESS_MODE_OVERRIDE', { process: 'machining', mode: 'profile', rootStyle: 'fillet' },
     processEcho('machining', 'user', 'profile', 'fillet', { modeSource: 'explicit', rootStyleSource: 'explicit' }), 'PROCESS_MODE_OVERRIDE')
   await explicitCase('cutting + profile + explicit rootStyle none warns ROOT_STYLE_NONE', { process: 'cutting', mode: 'profile', rootStyle: 'none' },

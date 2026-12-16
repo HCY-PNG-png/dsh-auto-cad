@@ -16,7 +16,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -255,6 +255,9 @@ try {
     checkTrue('AC-F01-2: warnings include PROCESS_DEFAULT_USED', (fallback.warnings ?? []).some(w => w.startsWith('[PROCESS_DEFAULT_USED] ')))
     checkTrue('AC-F01-2: meta.warningCodes include PROCESS_DEFAULT_USED', codes(fallback).includes('PROCESS_DEFAULT_USED'))
     check('AC-F01-2: top-level mode/rootStyle echo', `${fallback.mode}/${fallback.rootStyle}`, 'simplified/none')
+    checkTrue('G1 transition marker: explicit stageNotice and meta flags disclose the temporary old builder',
+      typeof fallback.stageNotice === 'string' && fallback.stageNotice.includes('G3/G4') && fallback.meta?.geometryPending === true
+      && fallback.meta?.stage === 'G1-control-plane' && fallback.meta?.geometryBuilder === 'existing-pre-v0.49-builder')
     const fallbackState = taskEntry(ws)
     check('AC-F01-2: defaultProcess without remember does not write task default', fallbackState.task.process, undefined)
     checkTrue('AC-F01-2: no parts record in G1', !fallbackState.task.drawings)
@@ -376,6 +379,11 @@ try {
       check(`F-03 default derivation ${process}`, `${result.process.mode}/${result.process.rootStyle}`, `${mode}/${rootStyle}`)
       checkJson(`F-03 default derivation ${process}: no warnings`, codes(result), [])
     }
+    const overOldLimit = await run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 110 } })
+    checkTrue('M1 regression: G1 z>100 builder disclosure is carried under a stable [TEETH_NOT_DRAWN] code',
+      (overOldLimit.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN] ')))
+    checkTrue('M1 regression: z>100 warningCodes match every coded warning', codes(overOldLimit).includes('TEETH_NOT_DRAWN')
+      && (overOldLimit.warnings ?? []).every(w => /^\[[A-Z0-9_]+\] /.test(w)))
   }
 
   // -------------------------------------------------------- inheritance / switch / cross-window / deleted state
@@ -420,6 +428,31 @@ try {
     check('G-C04: no draw on missing state', draws().length, 0)
     const restarted = await run('cad_workspace', { action: 'begin', task: 'C', process: 'reference' })
     check('G-C04: begin works again after state deletion', restarted.process.value, 'reference')
+  }
+
+  // -------------------------------------------------------- H2: append to an older task moves current to the newest updatedAt
+  {
+    const ws = freshWorkspace('current-newest')
+    await run('cad_workspace', { action: 'begin', task: 'A', process: 'cutting' })
+    await run('cad_workspace', { action: 'begin', task: 'B', process: 'additive' })
+    const before = stateOf(ws)
+    const newerTime = new Date(Math.max(Date.parse(before.tasks.A.updatedAt), Date.parse(before.tasks.B.updatedAt)) + 1).toISOString()
+    __test.appendDrawingPart(path.join(ws, 'CAD输出'), {
+      task: 'A', key: '交付/a.dwg', part: makePart('gear-h2-a'), now: newerTime,
+    })
+    const after = stateOf(ws)
+    check('H2 regression: append advances target updatedAt', after.tasks.A.updatedAt, newerTime)
+    check('H2 regression: current follows the task with the newest updatedAt', after.current, 'A')
+    check('H2 regression: other task preserved', after.tasks.B.process.value, 'additive')
+    let rememberAfterSwitch = null
+    await new Promise(resolve => setTimeout(resolve, 5))
+    await run('cad_workspace', { action: 'begin', task: 'C' })
+    rememberAfterSwitch = await run('cad_part', { type: 'gear', process: 'reference', remember: true, mode: 'profile', params: { module: 2, teeth: 20 } })
+    const afterRemember = stateOf(ws)
+    check('H2 regression: remember writes the task it resolved for', rememberAfterSwitch.process.value, 'reference')
+    check('H2 regression: remember leaves current at the task just updated', afterRemember.current, 'C')
+    check('H2 regression: current has the max updatedAt after remember',
+      Date.parse(afterRemember.tasks[afterRemember.current].updatedAt), Math.max(...Object.values(afterRemember.tasks).map(entry => Date.parse(entry.updatedAt))))
   }
 
   // -------------------------------------------------------- legacy + G1 redraw rejection
@@ -608,6 +641,59 @@ try {
       checkTrue('G-C01: current is one of the newest updatedAt tasks', Boolean(final.tasks[final.current]) && Date.parse(final.tasks[final.current].updatedAt) === maxUpdated)
       check('G-C01: workspace.lock released', existsSync(path.join(ws, 'CAD输出', 'workspace.lock')), false)
     }
+  }
+
+  // -------------------------------------------------------- M2: stale lock reclaim is serialized by the O_EXCL guard
+  {
+    const ws = freshWorkspace('reclaim-race')
+    const stateRoot = path.join(ws, 'CAD输出')
+    mkdirSync(stateRoot, { recursive: true })
+    const staleMain = path.join(stateRoot, 'workspace.lock')
+    writeFileSync(staleMain, `${JSON.stringify({ pid: 999999, at: '2020-01-01T00:00:00.000Z' })}\n`, 'utf8')
+    const oldTime = new Date(Date.now() - 60000)
+    utimesSync(staleMain, oldTime, oldTime)
+    const moduleUrl = pathToFileURL(path.join(root, 'lib', 'workspace-state.js')).href
+    const childScript = path.join(temp, 'g1-reclaim-child.mjs')
+    writeFileSync(childScript, [
+      `import { withWorkspaceTransaction } from ${JSON.stringify(moduleUrl)}`,
+      'const root = process.argv[2]',
+      'const side = process.argv[3]',
+      "withWorkspaceTransaction(root, (state, { now }) => { state.version = 1; state.tasks[side] = { dir: side, raw: side, createdAt: now, updatedAt: now }; state.current = side })",
+      '',
+    ].join('\n'), 'utf8')
+    const runChild = side => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [childScript, stateRoot, side], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      let stderr = ''
+      child.stderr.on('data', chunk => { stderr += chunk })
+      child.on('error', reject)
+      child.on('exit', code => code === 0 ? resolve() : reject(new Error(`${side} child exit ${code}: ${stderr}`)))
+    })
+    let childError = null
+    try { await Promise.all([runChild('R1'), runChild('R2')]) } catch (error) { childError = error }
+    checkTrue('M2 regression: both stale-lock waiters completed', !childError)
+    if (!childError) {
+      const final = JSON.parse(readFileSync(path.join(stateRoot, '.dsh-cad-workspace.json'), 'utf8'))
+      checkTrue('M2 regression: both waiter tasks survived the stale takeover', Boolean(final.tasks.R1) && Boolean(final.tasks.R2))
+      check('M2 regression: no primary lock left', existsSync(staleMain), false)
+      check('M2 regression: no reclaim guard left', existsSync(path.join(stateRoot, 'workspace.lock.reclaim')), false)
+    }
+    // A crashed reclaimer's guard is itself stale-reclaimable.
+    const staleGuard = path.join(stateRoot, 'workspace.lock.reclaim')
+    writeFileSync(staleMain, `${JSON.stringify({ pid: 999999, at: '2020-01-01T00:00:00.000Z' })}\n`, 'utf8')
+    writeFileSync(staleGuard, `${JSON.stringify({ pid: 999998, at: '2020-01-01T00:00:00.000Z' })}\n`, 'utf8')
+    utimesSync(staleMain, oldTime, oldTime)
+    utimesSync(staleGuard, oldTime, oldTime)
+    let reclaimed = null
+    try {
+      reclaimed = __test.withWorkspaceTransaction(stateRoot, (state, { now }) => {
+        state.tasks.R3 = { dir: 'R3', raw: 'R3', createdAt: now, updatedAt: now }
+        return 'ok'
+      })
+    } catch (error) { reclaimed = `error:${error?.code}:${error?.message}` }
+    check('M2 regression: stale main lock + stale guard are both reclaimed', reclaimed, 'ok')
+    check('M2 regression: no lock or guard remains after guarded reclaim',
+      existsSync(staleMain) || existsSync(staleGuard), false)
+    check('M2 regression: state committed after guarded reclaim', stateOf(ws).tasks.R3?.raw, 'R3')
   }
 } catch (error) {
   failures.push('unexpected')

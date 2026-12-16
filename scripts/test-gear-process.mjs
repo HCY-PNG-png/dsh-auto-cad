@@ -586,30 +586,65 @@ test('默认派生② process → rootStyle：仅显式 process 时取工艺默�
   }
 })
 
-test('默认派生③ mode → rootStyle：显式 mode 缺省 rootStyle（含 process+显式 mode）→ simplified none / profile fillet，rootStyleSource=mode-default', () => {
+test('默认派生③ mode-only：仅显式 mode 缺省 rootStyle → simplified none / profile fillet，rootStyleSource=mode-default', () => {
   assert.equal(decide({ mode: 'simplified' }).process.rootStyle, 'none')
   assert.equal(decide({ mode: 'simplified' }).process.rootStyleSource, 'mode-default')
   assert.equal(decide({ mode: 'profile' }).process.rootStyle, 'fillet')
   assert.equal(decide({ mode: 'profile' }).process.rootStyleSource, 'mode-default')
-  const pairs = [
-    ['machining', 'simplified', 'none', []],
-    ['machining', 'profile', 'fillet', ['PROCESS_MODE_OVERRIDE']],
-    ['cutting', 'profile', 'fillet', []],
-    ['additive', 'profile', 'fillet', []],
-    ['assembly', 'simplified', 'none', []],
-    ['reference', 'profile', 'fillet', []],
+  assert.equal(decide({ mode: 'simplified', rootStyle: 'none' }).process.rootStyleSource, 'explicit')
+  assert.equal(decide({ mode: 'profile', rootStyle: 'trochoid' }).process.rootStyleSource, 'explicit')
+  assert.equal(decide({ mode: 'profile' }).process.rootStyleSource, 'mode-default')
+})
+
+test('默认派生④ 显式 process+显式 mode 省略 rootStyle：按 F-03/G1.4 取该工艺默认 rootStyle（process-default），不是 mode 派生', () => {
+  // [process, mode, allow|reject, 默认 rootStyle(reject 时用工艺默认推导矩阵), 期望告警, 期望 rootStyleSource]
+  const derived = [
+    ['machining', 'simplified', 'allow', 'none', [], 'process-default'],
+    ['machining', 'profile', 'allow', 'none', ['PROCESS_MODE_OVERRIDE'], 'process-default'],
+    ['cutting', 'simplified', 'reject', null, [], null],
+    ['cutting', 'profile', 'allow', 'fillet', [], 'process-default'],
+    ['additive', 'simplified', 'reject', null, [], null],
+    ['additive', 'profile', 'allow', 'fillet', [], 'process-default'],
+    ['assembly', 'simplified', 'allow', 'none', [], 'process-default'],
+    ['assembly', 'profile', 'reject', null, [], null],
+    ['reference', 'simplified', 'reject', null, [], null],
+    ['reference', 'profile', 'allow', 'trochoid', [], 'process-default'],
   ]
-  for (const [process, mode, rootStyle, expectedWarnings] of pairs) {
+  assert.equal(derived.length, GEAR_PROCESSES.length * GEAR_MODES.length)
+  for (const [process, mode, verdict, expectedRoot, expectedWarnings, expectedSource] of derived) {
+    if (verdict === 'reject') {
+      expectInvalid(() => decide({ process, mode }), 'PROCESS_MODE_INCOMPATIBLE')
+      continue
+    }
     const result = decide({ process, mode })
+    assert.equal(result.process.value, process)
+    assert.equal(result.process.source, 'user')
     assert.equal(result.process.mode, mode)
-    assert.equal(result.process.rootStyle, rootStyle, `${process}+${mode} 的 mode 派生 rootStyle`)
     assert.equal(result.process.modeSource, 'explicit')
-    assert.equal(result.process.rootStyleSource, 'mode-default')
+    assert.equal(result.process.rootStyle, expectedRoot, `${process}+${mode} 省略 rootStyle 应取工艺默认 ${expectedRoot}`)
+    assert.equal(result.process.rootStyleSource, expectedSource)
+    assert.equal(result.process.inherited, false)
     assert.deepEqual(result.warningCodes, expectedWarnings)
+    assert.equal(result.warnings.length, expectedWarnings.length)
   }
-  // reference+显式 mode:profile 时用 mode 默认 fillet，而不是 process 默认 trochoid
+  // B1 回归点：machining+profile 省略 rootStyle 得 none（不是 fillet）；reference+profile 得 trochoid（不是 fillet）
+  assert.equal(decide({ process: 'machining', mode: 'profile' }).process.rootStyle, 'none')
+  assert.equal(decide({ process: 'machining', mode: 'profile' }).process.rootStyleSource, 'process-default')
+  assert.equal(decide({ process: 'reference', mode: 'profile' }).process.rootStyle, 'trochoid')
+  assert.equal(decide({ process: 'reference', mode: 'profile' }).process.rootStyleSource, 'process-default')
+  // 仅显式 process 与仅 mode-only 两条路径保持原派生
   assert.equal(decide({ process: 'reference' }).process.rootStyle, 'trochoid')
-  assert.equal(decide({ process: 'reference', mode: 'profile' }).process.rootStyle, 'fillet')
+  assert.equal(decide({ mode: 'profile' }).process.rootStyle, 'fillet')
+  assert.equal(decide({ mode: 'profile' }).process.rootStyleSource, 'mode-default')
+  // 显式 rootStyle 仍然优先于工艺默认
+  const explicit = decide({ process: 'machining', mode: 'profile', rootStyle: 'trochoid' })
+  assert.equal(explicit.process.rootStyle, 'trochoid')
+  assert.equal(explicit.process.rootStyleSource, 'explicit')
+  assert.deepEqual(explicit.warningCodes, ['PROCESS_MODE_OVERRIDE'])
+  const refExplicit = decide({ process: 'reference', mode: 'profile', rootStyle: 'fillet' })
+  assert.equal(refExplicit.process.rootStyle, 'fillet')
+  assert.equal(refExplicit.process.rootStyleSource, 'explicit')
+  assert.deepEqual(refExplicit.warningCodes, [])
 })
 
 test('显式 process 只给 rootStyle：缺省 mode 取工艺默认、rootStyleSource=explicit，并按矩阵校验/告警', () => {

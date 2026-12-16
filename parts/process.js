@@ -27,6 +27,10 @@
  *    新信号（F-09 的 legacy 排除清单不含 rootStyle），该值会被 legacy 路径忽略。
  *  - 任务默认继承：显式 rootStyle 覆盖继承的默认 rootStyle（F-03「显式值优先」），
  *    rootStyleSource 记 'explicit'，并按矩阵校验/告警；未显式时用该工艺默认。
+ *  - 显式 process + 显式 mode 且省略 rootStyle：按 F-03/G1.4 取该 process 的默认
+ *    rootStyle（如 machining+profile→none、reference+profile→trochoid、cutting/additive+profile→fillet），
+ *    rootStyleSource 记 'process-default'；只有 mode-only（无 process）才按 mode 派生
+ *    （simplified→none、profile→fillet，rootStyleSource='mode-default'）。
  *  - validateGearParams：
  *      · rawParams 省略/null → {}；数组、标量、非普通对象 → INVALID_GEAR_PARAMS。
  *      · 所有“提供”的字段中，null 均视为显式提供的非法值（不当作省略）；undefined 才是省略。
@@ -536,13 +540,14 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
   // 2) 显式 mode 最优先；mode-only 时不读任务默认、不伪造 process。
   if (modeArg !== undefined) {
     const mode = modeArg
-    const rootStyle = rootStyleArg !== undefined
-      ? rootStyleArg
-      : (mode === 'simplified' ? 'none' : 'fillet')
     const modeSource = 'explicit'
-    const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'mode-default'
     if (processArg !== undefined) {
-      // process + mode 都显式：两者都生效，process 记为 user。
+      // process + mode 都显式：两者都生效，process 记为 user。rootStyle 省略时按
+      // F-03/G1.4 取该工艺的默认值（process 默认优先于 mode 派生），来源记 process-default。
+      const spec = processSpec(processArg)
+      if (!spec) throw invalidProcessError()
+      const rootStyle = rootStyleArg !== undefined ? rootStyleArg : spec.rootStyle
+      const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'process-default'
       const matrix = assertProcessCombination(processArg, mode, rootStyle)
       return finalize({
         value: processArg,
@@ -556,6 +561,11 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
         matrixWarningCodes: matrix.warningCodes,
       })
     }
+    // 仅显式 mode（mode-only，process 未定）：rootStyle 按 mode 派生。
+    const rootStyle = rootStyleArg !== undefined
+      ? rootStyleArg
+      : (mode === 'simplified' ? 'none' : 'fillet')
+    const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'mode-default'
     const matrix = assertProcessCombination(null, mode, rootStyle)
     return finalize({
       value: null,
