@@ -156,8 +156,8 @@ check('D1: per-kind plans are dwg 18, dxf 18, pdf 2, xlsx 1',
   'dwg:18,dxf:18,pdf:2,xlsx:1')
 const deliverFace = String(deliverEntry?.description ?? '').length + Number(deliverEntry?.schemaChars ?? 0)
 check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
-check('D1: 39-tool face is 33,397 <= 33,500', totalDescription + totalSchema, 33397)
-check('D1: trimmed descriptions still sum to 4,272 chars', totalDescription, 4272)
+check('G1: 39-tool face after G0.5 wording is 33,425 <= 33,500', totalDescription + totalSchema, 33425)
+check('G1: trimmed descriptions after G0.5 wording sum to 3,836 chars', totalDescription, 3836)
 checkTrue('D1: trimmed safety/negative descriptions remain present',
   deliverTool.description.includes('unknown')
   && finalizeEntry.description.includes('[DELIVERY_BLOCKED]')

@@ -44,6 +44,32 @@ import { checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { detectFilesystemTemplateDirs, installGbTemplates } from './gb-templates.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
+import {
+  GEAR_ONLY_ARGUMENTS,
+  GEAR_MODES,
+  GEAR_PROCESSES,
+  GEAR_ROOT_STYLES,
+  normalizeGearInvocation,
+  processUnspecifiedPayload,
+  resolveGearProcess,
+  validateGearParams,
+} from './parts/process.js'
+import {
+  WORKSPACE_STATE_FILE,
+  appendDrawingPart,
+  countGearDrawings,
+  emptyWorkspaceState,
+  inspectWorkspaceState,
+  isValidTaskProcess,
+  pickNewerProcess,
+  readWorkspaceState,
+  releaseWorkspaceLock,
+  acquireWorkspaceLock,
+  stateFilePath,
+  withWorkspaceTransaction,
+  workspaceTasks,
+  writeWorkspaceState,
+} from './lib/workspace-state.js'
 
 export const name = 'dsh-auto-cad'
 export const inject = ['tools']
@@ -279,7 +305,6 @@ const MAX_TEXT = 12000
 // Deliverables and scratch drawings land in <session workspace>/<root>/<task>/
 // so a drawing session never scatters files across the project directory.
 
-const WORKSPACE_STATE_FILE = '.dsh-cad-workspace.json'
 const DELIVERABLE_SUBDIR = '交付'
 const TEST_SUBDIR = '中间'
 
@@ -368,95 +393,117 @@ function workspacePaths(workspaceDir, taskName) {
   }
 }
 
-function stateFilePath(root) {
-  return path.join(root, WORKSPACE_STATE_FILE)
-}
-
-/** Fresh workspace state whose task map cannot be poisoned by "__proto__". */
-function emptyWorkspaceState() {
-  return { version: 1, current: null, tasks: Object.create(null) }
-}
-
-/**
- * Normalized `tasks` map. A null-prototype object means a task literally named
- * "__proto__" is stored as an own property instead of changing the prototype of
- * the map (audit low #3); the copy also drops non-object task tables.
- */
-function workspaceTasks(state) {
-  const tasks = Object.create(null)
-  const source = state && typeof state.tasks === 'object' && state.tasks !== null && !Array.isArray(state.tasks)
-    ? state.tasks
-    : null
-  if (source) {
-    for (const [key, value] of Object.entries(source)) tasks[key] = value
-  }
-  return tasks
-}
-
-/**
- * Read the workspace state file. A valid JSON scalar/array is not a workspace
- * state: returning it used to make ensureTask throw a TypeError or silently drop
- * the task table (audit low #9). Corrupt/non-object content is reported as null.
- */
-function readWorkspaceState(root) {
-  let parsed = null
-  try { parsed = JSON.parse(readFileSync(stateFilePath(root), 'utf8')) } catch { return null }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-  return {
-    version: Number.isInteger(parsed.version) ? parsed.version : 1,
-    current: typeof parsed.current === 'string' && parsed.current ? parsed.current : null,
-    tasks: workspaceTasks(parsed),
-  }
-}
-
-function writeWorkspaceState(root, state) {
-  mkdirSync(root, { recursive: true })
-  const payload = {
-    version: 1,
-    current: typeof state?.current === 'string' && state.current ? state.current : null,
-    tasks: workspaceTasks(state),
-  }
-  const target = stateFilePath(root)
-  // Atomic replace: a crash mid-write must not leave a truncated state file that
-  // the next read would treat as "no tasks" (audit low #9).
-  const temporary = `${target}.${process.pid}.${Date.now().toString(36)}.tmp`
-  writeFileSync(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-  renameSync(temporary, target)
-}
-
 /**
  * Create (or reuse) one task folder with its 交付 / 中间 children and make it current.
+ * Every read-modify-write runs inside the workspace transaction lock, so two
+ * processes switching tasks cannot erase the other's task/default/drawings.
+ * A `process` option records the user's explicit task default without dropping
+ * existing notes/drawings when a later begin omits it (G1.1/G1.2).
  * @returns the resolved paths plus whether the folder already existed.
  */
-function ensureTask(workspaceDir, taskName) {
+function ensureTask(workspaceDir, taskName, options = {}) {
   const rawName = String(taskName ?? '').trim() || '任务'
   const base = workspacePaths(workspaceDir, rawName)
-  const state = readWorkspaceState(base.root) ?? emptyWorkspaceState()
-  // Two different names can collapse to the same folder name ("a/b" vs "a_b"):
-  // reuse an existing entry only when it was created from the same raw name,
-  // otherwise append -2/-3 so distinct tasks never silently share one folder
-  // (audit low #7). Legacy entries carry no `raw` and are kept as-is.
-  let slug = base.task
-  for (let index = 2; state.tasks[slug] && state.tasks[slug].raw !== undefined
-    && String(state.tasks[slug].raw) !== rawName; index += 1) {
-    slug = `${base.task}-${index}`
+  mkdirSync(base.root, { recursive: true })
+  const transactionOptions = options.now !== undefined
+    ? { now: options.now }
+    : {}
+  const outcome = withWorkspaceTransaction(base.root, (state, { now }) => {
+    // Two different names can collapse to the same folder name ("a/b" vs "a_b"):
+    // reuse an existing entry only when it was created from the same raw name,
+    // otherwise append -2/-3 so distinct tasks never silently share one folder
+    // (audit low #7). Legacy entries carry no `raw` and are kept as-is.
+    let slug = base.task
+    for (let index = 2; state.tasks[slug] && state.tasks[slug].raw !== undefined
+      && String(state.tasks[slug].raw) !== rawName; index += 1) {
+      slug = `${base.task}-${index}`
+    }
+    const paths = slug === base.task ? base : workspacePaths(workspaceDir, slug)
+    const existed = existsSync(paths.taskDir)
+    mkdirSync(paths.deliverableDir, { recursive: true })
+    mkdirSync(paths.testDir, { recursive: true })
+    const previous = state.tasks[paths.task]
+    const prior = previous && typeof previous === 'object' && !Array.isArray(previous) ? previous : null
+    const entry = {
+      ...(prior ?? {}),
+      dir: paths.task,
+      raw: rawName,
+      createdAt: prior?.createdAt ?? now,
+      updatedAt: now,
+    }
+    if (typeof options.process === 'string' && options.process) {
+      const incoming = {
+        value: options.process,
+        source: 'user',
+        setAt: now,
+        ...(typeof options.processNote === 'string' && options.processNote.trim()
+          ? { note: options.processNote.trim() }
+          : {}),
+      }
+      entry.process = pickNewerProcess(prior?.process, incoming) ?? incoming
+    }
+    state.version = 1
+    // `current` follows the task with the newest updatedAt. In normal serialized
+    // calls this is simply the task being begun; the explicit comparison also
+    // keeps a concurrently written newer task current if clocks/timestamps are
+    // supplied out of order.
+    const previousCurrent = typeof state.current === 'string' ? state.current : null
+    const currentEntry = previousCurrent && previousCurrent !== paths.task ? state.tasks[previousCurrent] : null
+    const currentAt = currentEntry ? Date.parse(currentEntry.updatedAt ?? '') : NaN
+    const incomingAt = Date.parse(now)
+    state.current = Number.isFinite(currentAt) && Number.isFinite(incomingAt) && currentAt > incomingAt
+      ? previousCurrent
+      : paths.task
+    state.tasks[paths.task] = entry
+    return {
+      paths,
+      existed,
+      process: isValidTaskProcess(entry.process) ? entry.process : null,
+    }
+  }, transactionOptions)
+  return {
+    ...outcome.paths,
+    workspace: workspaceDir,
+    created: !outcome.existed,
+    taskName: rawName,
+    process: outcome.process,
   }
-  const paths = slug === base.task ? base : workspacePaths(workspaceDir, slug)
-  const existed = existsSync(paths.taskDir)
-  mkdirSync(paths.deliverableDir, { recursive: true })
-  mkdirSync(paths.testDir, { recursive: true })
-  const now = new Date().toISOString()
-  const previous = state.tasks[paths.task]
-  state.version = 1
-  state.current = paths.task
-  state.tasks[paths.task] = {
-    dir: paths.task,
-    raw: rawName,
-    createdAt: previous?.createdAt ?? now,
-    updatedAt: now,
-  }
-  writeWorkspaceState(paths.root, state)
-  return { ...paths, workspace: workspaceDir, created: !existed, taskName: rawName }
+}
+
+// v0.49.0 G1: a process-local window remembers the task-default setAt it last
+// saw. If another window changes the default, the next inherited gear call in
+// this window adopts the new default and warns once with
+// [PROCESS_CHANGED_ELSEWHERE]; older task-level history is never rewritten.
+const gearDefaultObservations = new Map()
+function gearObservationKey(root, task) {
+  return `${path.resolve(root).toLowerCase()}\u0000${task}`
+}
+function rememberGearDefaultObserved(root, task, processValue) {
+  if (typeof root !== 'string' || typeof task !== 'string' || !task) return
+  if (!isValidTaskProcess(processValue)) return
+  gearDefaultObservations.set(gearObservationKey(root, task), processValue.setAt)
+}
+function rememberedGearDefaultSetAt(root, task) {
+  if (typeof root !== 'string' || typeof task !== 'string' || !task) return undefined
+  return gearDefaultObservations.get(gearObservationKey(root, task))
+}
+function resetGearDefaultObservationsForTest() {
+  gearDefaultObservations.clear()
+}
+
+/**
+ * Clear the persisted current pointer under the same workspace lock as every
+ * other state write. `expectedTask` limits the clear to the task whose folder
+ * the panel just deleted; tasks/drawings/process are never removed.
+ */
+function clearWorkspaceCurrent(root, expectedTask = null) {
+  if (!existsSync(stateFilePath(root))) return false
+  return withWorkspaceTransaction(root, (state) => {
+    if (expectedTask !== null && state.current !== expectedTask) return false
+    if (state.current === null) return false
+    state.current = null
+    return true
+  })
 }
 
 /** Count regular files in a folder; 0 when it does not exist. */
@@ -5272,10 +5319,7 @@ async function panelTaskDeleteResponse(taskName, deleteFiles, state = panelState
   if (workspace) {
     try {
       const root = path.join(workspace, outputRootName())
-      const workspaceState = readWorkspaceState(root)
-      if (workspaceState && workspaceState.current === task) {
-        writeWorkspaceState(root, { ...workspaceState, current: null })
-      }
+      clearWorkspaceCurrent(root, task)
     } catch (error) {
       warnings.push(`工作区当前任务没有清除：${error.message}`)
     }
@@ -8969,6 +9013,76 @@ function validatePlotOverflowArgs(name, args) {
   }
 }
 
+function gearArgumentError(reason, detail) {
+  const error = new Error(`[INVALID_ARGUMENT] ${reason}: ${detail}`)
+  error.code = 'INVALID_ARGUMENT'
+  error.reason = reason
+  return error
+}
+
+/** True only for the one-release legacy escape hatch (exact env value + no new gear signal). */
+function gearLegacyEligible(args, invocation) {
+  if (process.env.DSH_AUTO_CAD_GEAR_PROCESS !== 'legacy') return false
+  return invocation.process === undefined
+    && invocation.mode === undefined
+    && invocation.remember !== true
+    && invocation.defaultProcess !== true
+    && !invocation.redrawHandles
+}
+
+/**
+ * v0.49.0 G1 cad_part arguments. Top-level enums/booleans are validated for every
+ * call; new gear params are validated here (before any worker/backup/state
+ * access) whenever the strict new path applies. The legacy escape hatch keeps
+ * v0.48 parameter semantics for old calls. Table obligations that depend on an
+ * inherited task default are re-checked after process resolution in execute().
+ */
+function validateCadPartArgs(args) {
+  const type = String(args.type ?? '').trim().toLowerCase()
+  const invocation = normalizeGearInvocation(args, type)
+  if (type !== 'gear' || !invocation) return
+  if (gearLegacyEligible(args, invocation)) return
+  let context = {}
+  if (invocation.defaultProcess === true) context = { process: 'machining', mode: 'simplified' }
+  else if (invocation.mode !== undefined) context = { process: invocation.process ?? null, mode: invocation.mode }
+  else if (invocation.process !== undefined) context = { process: invocation.process }
+  validateGearParams(args.params, context)
+}
+
+/**
+ * v0.49.0 G1 cad_workspace arguments: process is begin-only and processNote
+ * requires process; note is trimmed to 1–200 chars and never used for decisions.
+ */
+function validateCadWorkspaceArgs(args) {
+  const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : args.action
+  const hasProcess = args.process !== undefined
+  const hasNote = args.processNote !== undefined
+  if (action !== 'begin' && (hasProcess || hasNote)) {
+    if (hasNote && !hasProcess) {
+      throw gearArgumentError('PROCESS_NOTE_REQUIRES_PROCESS', 'processNote 只能与 begin 的 process 一起使用；仅记录、不参与判定。')
+    }
+    throw gearArgumentError('PROCESS_ONLY_BEGIN', 'process 只在 cad_workspace action="begin" 时可传；current/list/forget 只读或仅清当前标记。')
+  }
+  if (hasNote && !hasProcess) {
+    throw gearArgumentError('PROCESS_NOTE_REQUIRES_PROCESS', 'processNote 只能与 process 一起传；单独备注无法作为任务默认工艺。')
+  }
+  let processValue
+  if (hasProcess) {
+    processValue = normalizeGearInvocation({ process: args.process }, 'gear').process
+  }
+  let processNote
+  if (hasNote) {
+    if (typeof args.processNote !== 'string') {
+      throw gearArgumentError('INVALID_PROCESS_NOTE', `processNote 必须是字符串（收到 ${describeValue(args.processNote)}）。`)
+    }
+    processNote = args.processNote.trim()
+    if (processNote.length < 1 || processNote.length > 200) {
+      throw gearArgumentError('INVALID_PROCESS_NOTE', `processNote 去除首尾空白后必须为 1–200 个字符（收到 ${processNote.length} 个）。`)
+    }
+  }
+  return { action, process: processValue, processNote }
+}
+
 function validateToolArgs(name, args) {
   if (args === undefined || args === null) args = {}
   if (typeof args !== 'object' || Array.isArray(args)) {
@@ -9040,6 +9154,11 @@ function validateToolArgs(name, args) {
     case 'cad_part': {
       validatePositionalArrayArgs('cad_part', args, 'position', 'position', 2)
       if (args.scale !== undefined) assertNumberRange(args.scale, 'cad_part scale', 0.01, 100)
+      validateCadPartArgs(args)
+      break
+    }
+    case 'cad_workspace': {
+      validateCadWorkspaceArgs(args)
       break
     }
     case 'cad_layout': {
@@ -20014,7 +20133,7 @@ async function runDeliver(args, exec) {
 const tools = [
   {
     name: 'cad_connect',
-    description: '连接/附着本机 AutoCAD 2026；其他 cad_* 工具要求已连接。start=true 未运行时启动（约 20-40 秒）；recover=true 按 Esc/Enter 解卡并对比前后图元数（返回 documentDirty）。',
+    description: '连接本机 AutoCAD 2026；其他 cad_* 需已连接。start=true 启动（约 20-40 秒）；recover=true 解卡并对比图元数（documentDirty）。',
     parameters: {
       start: {
         type: 'boolean',
@@ -20081,7 +20200,7 @@ const tools = [
   },
   {
     name: 'cad_status',
-        description: '只读查看 AutoCAD 状态与环境自检：版本、当前图纸/布局、图元与命名对象统计、已打开图纸、常用变量、图形范围、GB 模板状态；未连接或未安装时返回 connected=false 与处理建议。',
+        description: '只读查看 AutoCAD 状态与环境：版本、图纸/布局、图元/命名对象统计、已打开图纸、变量、范围、GB 模板、任务工艺默认与齿轮图数；未连接返回 connected=false。',
     parameters: {},
     output,
     timeoutMs: 60000,
@@ -20093,9 +20212,20 @@ const tools = [
       const root = path.join(workspaceDir, outputRootName())
       const state = readWorkspaceState(root)
       const current = typeof state?.current === 'string' ? state.current : null
+      const currentEntry = current ? state?.tasks?.[current] : null
+      const storedProcess = currentEntry && isValidTaskProcess(currentEntry.process) ? currentEntry.process : null
+      const taskProcess = storedProcess
+        ? {
+            value: storedProcess.value,
+            source: storedProcess.source,
+            setAt: storedProcess.setAt,
+            ...(typeof storedProcess.note === 'string' ? { note: storedProcess.note } : {}),
+          }
+        : null
+      const gearDrawings = currentEntry ? countGearDrawings(currentEntry) : 0
       const workspace = current
-        ? { dir: workspaceDir, ...workspacePaths(workspaceDir, current) }
-        : { dir: workspaceDir, root, current: null }
+        ? { dir: workspaceDir, ...workspacePaths(workspaceDir, current), current, process: taskProcess, gearDrawings }
+        : { dir: workspaceDir, root, current: null, process: null, gearDrawings: 0 }
       const disconnected = { ok: true, connected: false, environment: mergeEnvironment(null, host), workspace, gbTemplates: gbTemplatesSummary() }
       if (!host.ok) return disconnected
       try {
@@ -20121,7 +20251,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸内容；what 见参数枚举，entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
+        description: '只读读取图纸：what 见枚举；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
     parameters: {
       what: {
         type: 'string',
@@ -20144,7 +20274,7 @@ const tools = [
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=variables 的系统变量名；省略读常用变量。',
+        description: 'what=variables 的系统变量名（省略读常用）。',
       },
       handles: {
         type: 'array',
@@ -20162,7 +20292,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '只返回与窗口 [x0,y0,x1,y1] 相交的图元（mm），自动带 bbox。',
+        description: '只返回与窗口 [x0,y0,x1,y1] 相交图元（mm），自动带 bbox。',
       },
       layout: {
         type: 'string',
@@ -20227,7 +20357,7 @@ const tools = [
   },
   {
     name: 'cad_draw',
-        description: '批量创建图元，返回句柄；单个图元失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim；通用可带 layer/color/linetype/lineweight，可用 layout 画到纸空间；arc 的 angleUnit 支持 rad/deg。',
+        description: '批量创建图元并返回句柄；单项失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim；可带 layer/color/linetype/lineweight/layout；arc 的 angleUnit 支持 rad/deg。',
     parameters: {
       entities: {
         type: 'array',
@@ -20235,7 +20365,7 @@ const tools = [
         items: { type: 'object' },
         minItems: 1,
         maxItems: 1000,
-        description: '图元数组，每项含 type；arc 的 angleUnit 支持 rad/deg（默认弧度）；最多 1000 个。',
+        description: '图元数组（每项 type；arc 的 angleUnit 可 rad/deg，默认弧度；≤1000）。',
       },
       layout: {
         type: 'string',
@@ -20258,7 +20388,7 @@ const tools = [
   },
   {
     name: 'cad_command',
-        description: '向 AutoCAD 发送命令并等 CMDACTIVE 归零；自动预检交互命令/对话框并给出替代方案。只读命令免备份，variables 临时改变量。多步逻辑用 cad_lisp，优先 cad_draw/cad_file。',
+        description: '向 AutoCAD 发送命令并等 CMDACTIVE 归零；自动预检交互命令并给替代。只读免备份，variables 临时变量。多步用 cad_lisp/cad_draw。',
     parameters: {
       commands: {
         type: 'array',
@@ -20272,13 +20402,13 @@ const tools = [
       },
       noBackup: {
         type: 'boolean',
-        description: 'true 时本次不建 DWG 备份（默认 false；只读命令自动跳过）。',
+        description: 'true 不建 DWG 备份（默认 false；只读自动跳过）。',
       },
       timeoutSeconds: {
         type: 'integer',
         minimum: 5,
         maximum: 90,
-        description: '等待上限，默认 20 秒（5-90）；硬上限 +15 秒，超时 Esc 取消并报错。',
+        description: '等待上限，默认 20 秒（5-90）；超时 Esc 取消并报错。',
       },      drawing: {
         type: 'string',
       },
@@ -20313,11 +20443,11 @@ const tools = [
   },
   {
     name: 'cad_lisp',
-        description: '执行 AutoLISP（code 或 file=.lsp）并取回结果；SECURELOAD=0、vl-catch-all-apply 包裹；返回 acadMs。多步绘图/批量改属性一次做完；不要调用需要交互输入的命令。',
+        description: '执行 AutoLISP（code 或 file=.lsp）并取回结果；SECURELOAD=0、vl-catch-all-apply 包裹；返回 acadMs。多步一次做完；勿调用交互命令。',
     parameters: {
       code: {
         type: 'string',
-        description: 'AutoLISP 源码，可含多个顶层表达式；最后表达式的值作为 result。与 file 二选一。',
+        description: 'AutoLISP 源码，可多个顶层表达式；末值即 result。与 file 二选一。',
       },
       file: {
         type: 'string',
@@ -20333,7 +20463,7 @@ const tools = [
       },
       noBackup: {
         type: 'boolean',
-        description: 'true 时本次不建 DWG 备份（默认 false：先备份磁盘上一版）。',
+        description: 'true 不建 DWG 备份（默认 false：先备份上一版）。',
       },
     },
     output,
@@ -20369,12 +20499,12 @@ const tools = [
   },
   {
     name: 'cad_preview',
-        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display，window 局部裁切，size=auto/preview/hd/fhd/qhd/4k/8k；返回 extents/scale/origin 便于换算。只读。',
+        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display/limits，window 裁切，size 档位见参数；返回 extents/scale/origin 便于换算。只读。',
     parameters: {
       view: {
         type: 'string',
         enum: ['extents', 'display', 'limits'],
-        description: 'extents（默认）、display、limits（仅模型空间）。',
+        description: 'extents（默认）、display、limits（仅模型）。',
       },
       layout: {
         type: 'string',
@@ -20383,23 +20513,23 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'PNG 输出路径（可选）；不以 .png 结尾自动补；window 裁切只写 .png。',
+        description: 'PNG 输出路径（可省）；自动补 .png；window 裁切只写 .png。',
       },
       window: {
         type: 'array',
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '只渲染模型空间窗口 [x0,y0,x1,y1]（mm，x1>x0、y1>y0）；仅 rotation=0。',
+        description: '模型空间窗口 [x0,y0,x1,y1]（mm，x1>x0、y1>y0）；仅 rotation=0。',
       },
       size: {
         type: 'string',
         enum: ['auto', 'preview', 'hd', 'fhd', 'qhd', '4k', '8k'],
-        description: '分辨率档位，默认 auto（<=320mm hd、<=500mm fhd、更大 4k）。',
+        description: '分辨率档位，默认 auto（≤320mm hd、≤500mm fhd、更大 4k）。',
       },
       media: {
         type: 'string',
-        description: 'AutoCAD canonical media 名（高级用法，优先 size）。',
+        description: 'AutoCAD 规范 media 名（高级用法；优先 size）。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -20415,7 +20545,7 @@ const tools = [
       },
       refresh: {
         type: 'boolean',
-        description: '为 true 时跳过缓存，强制重新渲染（默认 false）。',
+        description: 'true 跳过缓存重新渲染（默认 false）。',
       },
     },
     output,
@@ -20557,7 +20687,7 @@ const tools = [
   },
   {
     name: 'cad_edit',
-        description: '编辑/删除已有图元：action=set/delete/move/copy/rotate/scale/mirror；用 handles 或 filter={layer,type,limit}。一次调用合并为一个撤销步并自动备份；set 属性见参数。',
+        description: '编辑/删除图元：action=set/delete/move/copy/rotate/scale/mirror；handles 或 filter={layer,type,limit}。一次调用一步撤销并自动备份；属性见参数。',
     parameters: {
       action: {
         type: 'string',
@@ -20569,7 +20699,7 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '要编辑的句柄（来自 cad_query/cad_inspect），最多 500；与 filter 二选一。',
+        description: '编辑句柄（cad_query/cad_inspect），最多 500；与 filter 二选一。',
       },
       filter: {
         type: 'object',
@@ -20611,7 +20741,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'rotate/scale 基点 [x,y]，默认 [0,0]。',
+        description: '旋转/缩放基点 [x,y]，默认 [0,0]。',
       },
       angle: {
         type: 'number',
@@ -20650,7 +20780,7 @@ const tools = [
   },
   {
     name: 'cad_layer',
-        description: '图层管理：list；create/update 用 layers 批量改颜色/线宽/线型/冻结/锁定/关闭/打印；move 把 from 层对象整体迁到 to 层（handles 限定、dryRun 预览）。修改前备份，不自动保存。',
+        description: '图层管理：list；create/update 改颜色/线宽/线型/冻结/锁定/关闭/打印；move 按 from→to 迁层（handles 限定、dryRun 预览）。改前备份，不自动保存。',
     parameters: {
       action: {
         type: 'string',
@@ -20684,7 +20814,7 @@ const tools = [
       },
       createMissing: {
         type: 'boolean',
-        description: 'update 时图层不存在是否自动新建，默认 false（报错）。',
+        description: 'update 时图层不存在是否新建，默认 false（报错）。',
       },
       from: {
         type: 'string',
@@ -20750,7 +20880,7 @@ const tools = [
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: '标注句柄（来自 cad_dim list 或 cad_query）。',
+        description: '标注句柄（cad_dim list/cad_query）。',
       },
       text: {
         type: 'string',
@@ -20810,7 +20940,7 @@ const tools = [
   },
   {
     name: 'cad_title',
-        description: '识别标题栏图名：优先块属性，其次按标签/关键词/字高/位置给 TEXT/MTEXT 打分；返回 title、titleSource、titleCandidates；titleFromTitleBlock 复用。',
+        description: '识别标题栏图名：块属性优先，其次按标签/关键词/字高/位置给文字打分；返回 title/titleSource/titleCandidates；titleFromTitleBlock 复用。',
     parameters: {
       drawing: {
         type: 'string',
@@ -20952,7 +21082,7 @@ const tools = [
       },
       verbose: {
         type: 'boolean',
-        description: 'true 时返回 info 提示（默认 false 折叠）。',
+        description: 'true 返回 info 提示（默认折叠）。',
       },
       refresh: {
         type: 'boolean',
@@ -21067,7 +21197,7 @@ const tools = [
   },
   {
     name: 'cad_batch_plot',
-        description: '批量出图：对已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大一号图幅并按图形范围裁白边，合并成带书签 PDF（返回 finalPdf）。在临时副本上操作。',
+        description: '批量出图：已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大图幅并裁白边，合并为带书签 PDF（返回 finalPdf）。在临时副本操作。',
     parameters: {
       drawing: {
         type: 'string',
@@ -21077,20 +21207,20 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '已打开图纸名；与 paths 合计最多 500 张（layouts 200 张）。',
+        description: '已打开图纸名；与 paths 合计≤500（layouts≤200）。',
       },
       paths: {
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 路径；与 drawings 合计最多 500 张（layouts 200 张）。',
+        description: 'DWG 路径；与 drawings 合计≤500（layouts≤200）。',
       },
       name: {
         type: 'string',
       },
       merge: {
         type: 'boolean',
-        description: '是否合并为一份 PDF，默认 true；false 只输出单张裁切 PDF 到 交付/。',
+        description: '合并成一份 PDF（默认 true）；false 只输出单张裁切 PDF 到 交付/。',
       },
       marginMm: {
         type: 'number',
@@ -21099,7 +21229,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: '强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)），覆盖自动选图幅。',
+        description: '强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)）。',
       },
       layout: {
         type: 'string',
@@ -21107,11 +21237,11 @@ const tools = [
       layouts: {
         type: 'array',
         items: { type: 'string' },
-        description: '["all"] 或布局名数组；每布局一页，书签「图纸名 - 布局名」；与模型模式互斥。',
+        description: '["all"] 或布局名数组；每布局一页，书签「图纸名 - 布局名」；与模型互斥。',
       },
       scale: {
         type: 'string',
-        description: 'layouts 比例，默认 1:1；模型模式仅 1:1，其它值报错（DSH_AUTO_CAD_BATCH_SCALE=warn 降级）。',
+        description: 'layouts 比例默认 1:1；模型仅 1:1，其它报错（DSH_AUTO_CAD_BATCH_SCALE=warn 降级）。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -21123,7 +21253,7 @@ const tools = [
       },
       plotStyle: {
         type: 'string',
-        description: '模型模式样式表名（如 monochrome.ctb）；省略逐张跟随布局；"." 表示无。',
+        description: '模型模式样式表（如 monochrome.ctb）；省略随布局；"."=无。',
       },
       previewPng: {
         type: 'boolean',
@@ -21143,11 +21273,11 @@ const tools = [
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从临时副本识别图名（默认 false；先块属性再文字启发式；读不到回退文件名）。',
+        description: '是否从临时副本识别图名（默认 false；块属性→文字→文件名）。',
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock=true 的属性 tag（如 TITLE）；省略自动识别。',
+        description: 'titleFromTitleBlock=true 的 tag（如 TITLE）；省略自动识别。',
       },
     },
     output,
@@ -21394,7 +21524,7 @@ const tools = [
   },
   {
     name: 'cad_selftest',
-        description: '在临时图纸上跑插件自检（新建/绘图/查询/编辑/撤销/LISP/预览/可选另存），返回逐步 ok/detail；不碰你的图纸，临时文件用完删除。本版 AutoCAD 新建图约 30 秒，整轮 30–40 秒。',
+        description: '临时图纸自检（新建/绘图/查询/编辑/撤销/LISP/预览/可选另存），返回逐步 ok/detail；不碰你的图纸，用完删除。新建图约 30 秒，整轮 30–40 秒。',
     parameters: {
       includePreview: {
         type: 'boolean',
@@ -21444,7 +21574,7 @@ const tools = [
   },
   {
     name: 'cad_frame',
-        description: '生成 GB 图框+标题栏（A0–A4、横/纵），按 scale 换算模型尺寸，标题栏可填图名/图号/设计/日期/比例/审核/材料等；已有标题栏默认跳过，force=true 再画。只新增，不改已有图元。',
+        description: '生成 GB 图框+标题栏（A0–A4、横/纵），按 scale 换算模型尺寸；标题栏可填图名/图号/设计/日期/比例/审核/材料等；已有标题栏默认跳过，force=true 再画。',
     parameters: {
       force: {
         type: 'boolean',
@@ -21456,7 +21586,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: '打印比例，如 1:1、1:2；模型尺寸 = 图纸尺寸 × 分母/分子。',
+        description: '打印比例，如 1:1、1:2；模型尺寸=图纸尺寸×分母/分子。',
       },
       insertion: {
         type: 'array',
@@ -21467,7 +21597,7 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: '是否横向；默认 A0–A3 横、A4 纵（同内置模板）。',
+        description: '是否横向；默认 A0–A3 横、A4 纵。',
       },
       titleBlock: {
         type: 'boolean',
@@ -21539,7 +21669,7 @@ const tools = [
   },
   {
     name: 'cad_diff',
-        description: '对比两版 DWG 的新增/删除/修改（按句柄）；layout=Model/布局名/all，before/after 也可传目录按文件配对；report=true 出 HTML 报告，mark=true 生成差异标记 DWG。只读，在副本上比较。',
+        description: '对比两版 DWG 新增/删除/修改（按句柄）；layout=Model/布局/all，before/after 可传目录配对；report 出 HTML，mark 生成差异标记 DWG。只读，副本比较。',
     parameters: {
       before: {
         type: 'string',
@@ -21560,7 +21690,7 @@ const tools = [
       },
       reportName: {
         type: 'string',
-        description: 'HTML 报告文件名（落任务 中间/），默认 差异报告-<时间>.html。',
+        description: 'HTML 报告名（落 中间/），默认 差异报告-<时间>.html。',
       },
       mark: {
         type: 'boolean',
@@ -21808,7 +21938,7 @@ const tools = [
   },
   {
     name: 'cad_layout',
-        description: '管理图纸空间布局：list 查看布局/设备；create 按 A0–A4 新建；viewport 建视口；export 按 1:1 出 PDF（越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换大图幅再裁回）。预览只支持模型空间。',
+        description: '管理图纸空间：list 查布局/设备；create 按 A0–A4 新建；viewport 建视口；export 按 1:1 出 PDF（越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 裁回）。预览仅模型空间。',
     parameters: {
       action: {
         type: 'string',
@@ -21833,7 +21963,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: 'viewport 比例：1:1、1:2、1:5、2:1 等，默认 1:1。',
+        description: 'viewport 比例（如 1:1、1:2、2:1），默认 1:1。',
       },
       bounds: {
         type: 'array',
@@ -21864,7 +21994,7 @@ const tools = [
       },
       paperSize: {
         type: 'string',
-        description: 'export 图纸名，默认沿用布局设置，如 ISO_A3_(420.00_x_297.00_MM)。',
+        description: 'export 图纸名，默认用布局设置（如 ISO_A3_(420.00_x_297.00_MM)）。',
       },
       plotScale: {
         type: 'string',
@@ -21872,7 +22002,7 @@ const tools = [
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export 越界：true=换大图幅裁回；省略/false=报 PLOT_CONTENT_CLIPPED。',
+        description: 'export 越界：true=换大图幅裁回；否则报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
@@ -21946,7 +22076,7 @@ const tools = [
   },
   {
     name: 'cad_rename',
-        description: '批量重命名：scope=drawing 改图层/块/样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。用 mapping 或 rule（替换/前后缀）；默认 dryRun=true。',
+        description: '批量重命名：scope=drawing 改图层/块/样式/布局名；scope=files 改 DWG/DXF/PDF 文件名。mapping 或 rule；默认 dryRun=true。',
     parameters: {
       scope: {
         type: 'string',
@@ -21981,7 +22111,7 @@ const tools = [
       extensions: {
         type: 'array',
         items: { type: 'string' },
-        description: 'scope=files 扩展名过滤，默认 ["dwg","dxf","pdf"]。',
+        description: 'scope=files 扩展名过滤（默认 dwg/dxf/pdf）。',
       },
       recursive: {
         type: 'boolean',
@@ -22018,7 +22148,7 @@ const tools = [
   },
   {
     name: 'cad_clean',
-        description: '清理模型空间：删完全重复图元、零长线、零半径圆/弧、空文字，再 PURGE+AUDIT。默认直接清理并保存（自动备份）；dryRun=true 只统计；重复判定严格。',
+        description: '清理模型空间：删完全重复图元、零长线、零半径圆/弧、空文字，再 PURGE+AUDIT。默认直接清理并保存（自动备份）；dryRun=true 只统计。',
     parameters: {
       steps: {
         type: 'array',
@@ -22047,7 +22177,7 @@ const tools = [
   },
   {
     name: 'cad_hatch',
-        description: '创建剖面线/填充：point=[x,y] 内部点自动识别闭合边界（含孤岛），或 boundary=[句柄]；pattern 默认 ANSI31，solid=true 实体填充；可设 scale/angle/layer/color。',
+        description: '创建填充：point=[x,y] 或 boundary=[句柄] 自动识别闭合边界；pattern 默认 ANSI31，solid=true 实心；可设 scale/angle/layer/color。',
     parameters: {
       point: {
         type: 'array',
@@ -22160,7 +22290,7 @@ const tools = [
       variant: {
         type: 'string',
         enum: ['removed', 'basic', 'none'],
-        description: 'removed 去除材料（默认）、basic 基本符号、none 不去除。',
+        description: 'removed 去除材料（默认）、basic 基本、none 不去除。',
       },
       annotate: {
         type: 'boolean',
@@ -22269,24 +22399,24 @@ const tools = [
   },
   {
     name: 'cad_part',
-        description: '参数化零件（GB 简化画法）：gear、shaft、bolt/nut/washer/key/pin 标准件、bearing、spring；params 按类型，position/rotation/scale 定位。',
+        description: '参数化零件（GB）：gear、shaft、bolt/nut/washer/key/pin、bearing、spring；gear 须给 process/mode 或经同意的 defaultProcess；params 按类型。',
     parameters: {
       type: {
         type: 'string',
         required: true,
         enum: PART_TYPES,
-        description: '零件类型：gear/shaft/bolt/nut/washer/key/pin/bearing/spring。',
+        description: '零件类型；gear 工艺见 process/mode。',
       },
       params: {
         type: 'object',
-        description: '类型参数对象（见工具说明）；省略用各类型默认值。',
+        description: '类型参数对象（省略用默认值）。',
       },
       position: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '插入点 [x,y]，默认 [0,0]（零件局部原点）。',
+        description: '插入点 [x,y]，默认 [0,0]。',
       },
       rotation: {
         type: 'number',
@@ -22295,9 +22425,39 @@ const tools = [
         type: 'number',
         minimum: 0.01,
         maximum: 100,
-        description: '整体缩放比例，默认 1，范围 0.01-100。',
+        description: '整体缩放，默认 1（0.01-100）。',
       },
       drawing: { type: 'string' },
+      process: {
+        type: 'string',
+        enum: ['machining', 'cutting', 'additive', 'assembly', 'reference'],
+        description: '齿轮五族工艺。',
+      },
+      mode: {
+        type: 'string',
+        enum: ['simplified', 'profile'],
+        description: '齿轮画法。',
+      },
+      rootStyle: {
+        type: 'string',
+        enum: ['none', 'fillet', 'trochoid'],
+        description: '齿根过渡，仅 profile 可非 none。',
+      },
+      remember: {
+        type: 'boolean',
+        description: '成功后写回任务默认。',
+      },
+      defaultProcess: {
+        type: 'boolean',
+        description: '用户明说随便/你定时 true：machining+source=default。',
+      },
+      redrawHandles: {
+        type: 'array',
+        items: { type: 'string' },
+        minItems: 1,
+        maxItems: 500,
+        description: '显式重画：旧几何句柄。',
+      },
     },
     output,
     timeoutMs: 300000,
@@ -22313,13 +22473,66 @@ const tools = [
       const rotation = Number.isFinite(args.rotation) ? Number(args.rotation) : 0
       const scaleFactor = Number.isFinite(args.scale) ? Number(args.scale) : 1
       if (scaleFactor < 0.01 || scaleFactor > 100) throw new Error('scale 必须在 0.01-100 之间。')
+
+      // v0.49.0 G1: resolve/validate the gear process BEFORE building or touching
+      // the worker/backup/workspace. G1 lands the control plane only; the new
+      // involute geometry/table/records are G3/G4. Until then a valid new call
+      // uses the existing builder, and redrawHandles is explicitly rejected
+      // instead of pretending to redraw.
+      let invocation = null
+      let resolution = null
+      let legacyGear = false
+      let gearWorkspaceDir = null
+      let gearRoot = null
+      let observedTask = null
+      if (type === 'gear') {
+        invocation = normalizeGearInvocation(args, type)
+        gearWorkspaceDir = resolveWorkspaceDir(exec)
+        gearRoot = path.join(gearWorkspaceDir, outputRootName())
+        const state = readWorkspaceState(gearRoot)
+        const current = typeof state?.current === 'string' && state.current ? state.current : ''
+        const entry = current && state?.tasks ? state.tasks[current] : null
+        const taskProcess = current && entry && existsSync(path.join(gearRoot, current))
+          && isValidTaskProcess(entry.process)
+          ? entry.process
+          : null
+        observedTask = current || null
+        resolution = resolveGearProcess({
+          invocation,
+          taskProcess,
+          envLegacy: process.env.DSH_AUTO_CAD_GEAR_PROCESS === 'legacy',
+        })
+        legacyGear = resolution.legacy === true
+        if (!legacyGear) {
+          // Re-check with the resolved effective process/mode so table obligations
+          // are enforced for explicit, mode-only, default and inherited paths.
+          validateGearParams(params, { process: resolution.process.value, mode: resolution.process.mode })
+          if (invocation.redrawHandles) {
+            const error = new Error('[REDRAW_UNAVAILABLE] 本阶段（G1）尚未实现显式重画：未定位/删除/新建任何旧图元，也不会自动猜测。请手动删除旧图元后重新调用 cad_part 生成。')
+            error.code = 'REDRAW_UNAVAILABLE'
+            throw error
+          }
+        }
+      }
+
       const built = await buildPart(type, params)
       // Parts builders report simplifications (e.g. 101–120 teeth drawn without
       // tooth profile) through `warnings`; the tool must pass them through so the
       // documented warning behaviour is real (P3 cross-task with parts/).
-      const builderWarnings = Array.isArray(built.warnings)
+      let builderWarnings = Array.isArray(built.warnings)
         ? built.warnings.filter(item => typeof item === 'string' && item.trim())
         : []
+      if (type === 'gear' && !legacyGear) {
+        // G1 keeps the existing builder as a temporary control-plane backend.
+        // F-09 already freezes that the old pressureAngle-only warning is gone;
+        // hubWidth gets its stable v0.49 code. Remaining builder disclosures
+        // (e.g. z>100 still using the old drawing) stay visible until G3.
+        builderWarnings = builderWarnings.flatMap((warning) => {
+          if (/^pressureAngle=/.test(warning) && warning.includes('只记录')) return []
+          if (/^hubWidth=/.test(warning)) return [`[HUB_WIDTH_NOT_DRAWN] ${warning}`]
+          return [warning]
+        })
+      }
       if (built.entities.length > 3000) {
         throw new Error(`图元过多（${built.entities.length}），请减少齿数/圈数等参数。`)
       }
@@ -22335,6 +22548,21 @@ const tools = [
       }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
       const failed = Array.isArray(draw.failed) ? draw.failed : []
+      const processEcho = type === 'gear' && !legacyGear ? resolution.process : null
+      const processWarnings = []
+      if (type === 'gear') {
+        if (legacyGear) {
+          processWarnings.push(...(Array.isArray(resolution.warnings) ? resolution.warnings : []))
+        } else {
+          processWarnings.push(...(Array.isArray(resolution.warnings) ? resolution.warnings : []))
+          if (processEcho.inherited && processEcho.setAt && gearRoot && observedTask) {
+            const previousSetAt = rememberedGearDefaultSetAt(gearRoot, observedTask)
+            if (previousSetAt !== undefined && previousSetAt !== processEcho.setAt) {
+              processWarnings.push(`[PROCESS_CHANGED_ELSEWHERE] 任务默认工艺已在其他窗口更新为 ${processEcho.value}（${processEcho.source}）；本次已采用新默认，旧图记录不变。`)
+            }
+          }
+        }
+      }
       const value = {
         ok: true,
         type,
@@ -22349,10 +22577,62 @@ const tools = [
         localBounds: localBox ? { width: round3(localBox.width), height: round3(localBox.height) } : null,
         backup: draw.backup ?? null,
       }
+      if (processEcho) {
+        value.process = processEcho
+        value.mode = processEcho.mode
+        value.rootStyle = processEcho.rootStyle
+      }
       const warnings = []
       if (failed.length > 0) warnings.push(`有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`)
+      if (type === 'gear') warnings.push(...processWarnings)
       warnings.push(...builderWarnings)
       if (warnings.length > 0) value.warnings = warnings
+      if (type === 'gear' && !legacyGear) {
+        const warningCodes = []
+        for (const warning of warnings) {
+          const match = /^\[([A-Za-z0-9_]+)\] /.exec(warning)
+          if (match && !warningCodes.includes(match[1])) warningCodes.push(match[1])
+        }
+        value.meta = {
+          ...built.meta,
+          mode: processEcho.mode,
+          rootStyle: processEcho.rootStyle,
+          warningCodes,
+        }
+      }
+
+      // `remember` is committed only after the whole draw call returned without
+      // failed entities. Geometry/table/record atomicity beyond the default is
+      // completed in G3/G4; this transaction already preserves other tasks and
+      // drawings and never writes a default when cad_draw failed.
+      if (type === 'gear' && !legacyGear && failed.length === 0) {
+        if (resolution.rememberDefault) {
+          const workspaceDir = gearWorkspaceDir ?? resolveWorkspaceDir(exec)
+          const task = await currentTask(workspaceDir, exec)
+          const stored = withWorkspaceTransaction(task.root, (state, { now }) => {
+            const entry = state.tasks[task.task]
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+              throw gearArgumentError('WORKSPACE_TASK_UNRESOLVED', `无法在任务「${task.task}」下记录工艺默认；未写入任何默认。`)
+            }
+            const incoming = {
+              value: resolution.rememberDefault.value,
+              source: resolution.rememberDefault.source,
+              setAt: now,
+            }
+            const next = pickNewerProcess(entry.process, incoming) ?? incoming
+            entry.process = next
+            entry.updatedAt = now
+            return next
+          })
+          rememberGearDefaultObserved(task.root, task.task, stored)
+        } else if (processEcho.inherited && processEcho.setAt && gearRoot && observedTask) {
+          rememberGearDefaultObserved(gearRoot, observedTask, {
+            value: processEcho.value,
+            source: processEcho.source === 'default' ? 'default' : 'user',
+            setAt: processEcho.setAt,
+          })
+        }
+      }
       return value
     },
   },
@@ -22380,7 +22660,7 @@ const tools = [
       },
       targetDir: {
         type: 'string',
-        description: 'pack 目标文件夹（相对会话工作区）；省略用 参照/。',
+        description: 'pack 目标文件夹（相对工作区）；省略 参照/。',
       },
       save: {
         type: 'boolean',
@@ -22413,13 +22693,13 @@ const tools = [
   },
   {
     name: 'cad_bench',
-        description: '只读性能基准：文档信息、整图 LISP dump、逐图元 COM 采样 N 个、缓存命中后的 query entities 100/500 与 query count，返回分阶段毫秒、readPath 与瓶颈提示；sample 可调 50–5000。',
+        description: '只读性能基准：文档信息、整图 LISP dump、逐图元 COM 采样、缓存后 query/count；返回分阶段毫秒、readPath、瓶颈提示。',
     parameters: {
       sample: {
         type: 'integer',
         minimum: 50,
         maximum: 5000,
-        description: '逐图元扫描的样本数，默认 500，范围 50–5000。',
+        description: '采样样本数，默认 500。',
       },
       drawing: {
         type: 'string',
@@ -22486,11 +22766,11 @@ const tools = [
   },
   {
     name: 'cad_fonts',
-        description: '检查文字样式字体是否本机存在（SHX/TrueType/默认、缺失引用数）；fix=true 可替换缺失字体（mapping 或自动回退 SHX→simplex/txt、大字体→gbcbig、TrueType→simsun）；改前备份。',
+        description: '检查字体是否存在（SHX/TrueType/默认、缺失数）；fix=true 按 mapping 或回退替换缺失字体；改前备份。',
     parameters: {
       fix: {
         type: 'boolean',
-        description: '默认 false（只检查）；true 时按 mapping 或内置回退替换缺失字体。',
+        description: '默认 false 只查；true 按 mapping 或内置回退替换缺失字体。',
       },
       save: {
         type: 'boolean',
@@ -22513,7 +22793,7 @@ const tools = [
   },
   {
     name: 'cad_batch_attr',
-        description: '批量修改多张 DWG 的标题栏/明细表块属性：paths/drawings、attributes={tag:值}，支持文件名/日期等占位符（见参数）；block 可限定；默认 dryRun=true。',
+        description: '批量改 DWG 标题栏/明细表块属性：paths/drawings、attributes={tag:值}，支持 {filename}/{date} 占位；block 限定；默认 dryRun=true。',
     parameters: {
       paths: {
         type: 'array',
@@ -22530,7 +22810,7 @@ const tools = [
         type: 'object',
         required: true,
         minProperties: 1,
-        description: '{tag: 新值}，值支持 {filename}/{date} 等占位符。',
+        description: '{tag: 新值}；支持 {filename}/{date} 等占位符。',
       },
       dryRun: {
         type: 'boolean',
@@ -22573,7 +22853,7 @@ const tools = [
   },
   {
     name: 'cad_text',
-        description: '批量查找/替换文字（TEXT/MTEXT/ATTRIB）：find 字面或正则（regex=true，可用 $1 分组），replace 替换；可统一 height/style；paths 批量开图保存/关闭；默认 dryRun=true。',
+        description: '批量替换文字（TEXT/MTEXT/ATTRIB）：find 字面或正则（regex=true，$1 分组），replace；可统一 height/style；paths 批量开图；默认 dryRun=true。',
     parameters: {
       find: {
         type: 'string',
@@ -22663,7 +22943,7 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS PDF 工具：info/merge/extract/split/rotate/reorder/stamp/cover/render（某页渲成 PNG）；输入 path/paths，输出 name（落 交付/）；书签/水印/页码等见参数。',
+        description: '纯 JS PDF：info/merge/extract/split/rotate/reorder/stamp/cover/render（页→PNG）；输入 path/paths，输出 name（交付/）。',
     parameters: {
       action: {
         type: 'string',
@@ -22909,7 +23189,7 @@ const tools = [
   },
   {
     name: 'cad_bom',
-        description: '明细表：extract 把属性块/TABLE 导出为 CSV/XLSX（block/tags 过滤、template=gb）；writeback 用 CSV/XLSX 回写块属性（按句柄或 key，识别表头/合并单元格）；write-table 写成 AutoCAD TABLE。写操作默认 dryRun=true。',
+        description: '明细表：extract 导出属性块/TABLE 为 CSV/XLSX（block/tags、template=gb）；writeback 回写块属性（句柄/key、表头/合并单元格）；write-table 写 AutoCAD TABLE。写操作默认 dryRun=true。',
     parameters: {
       action: {
         type: 'string',
@@ -22925,7 +23205,7 @@ const tools = [
       },
       includeTables: {
         type: 'boolean',
-        description: 'extract：同时导出 AutoCAD TABLE，默认 true。',
+        description: 'extract 同时导出 AutoCAD TABLE（默认 true）。',
       },
       format: {
         type: 'string',
@@ -22963,7 +23243,7 @@ const tools = [
       },
       colWidth: {
         type: 'number',
-        description: 'write-table：列宽（mm），默认 30；columnWidths 覆盖。',
+        description: 'write-table 列宽（mm），默认 30；columnWidths 覆盖。',
       },
       columnWidths: {
         type: 'array',
@@ -22987,7 +23267,7 @@ const tools = [
       sheetIndex: {
         type: 'integer',
         minimum: 1,
-        description: 'writeback/write-table：工作表序号（1 起）；sheet 优先。',
+        description: 'writeback/write-table 工作表序号（1 起）；sheet 优先。',
       },
       headerRow: {
         type: 'integer',
@@ -23110,7 +23390,7 @@ const tools = [
   },
   {
     name: 'cad_standard',
-        description: 'GB 机械制图模板：check 只检查；apply 套用/修复图层（FRAME 等 8 层颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；默认保存。',
+        description: 'GB 制图模板：check 只查；apply 套用/修复图层（FRAME 等 8 层颜色线宽）、标注样式（scale 支持 1:2 等）与文字样式（GB/SONG）；默认保存。',
     parameters: {
       action: {
         type: 'string',
@@ -23159,7 +23439,7 @@ const tools = [
         required: true,
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 路径（最多 500）；必须是存在的 .dwg（目录会被拒绝）。重名自动加序号。',
+        description: 'DWG 路径（≤500，须存在；目录拒绝），重名自动加序号。',
       },
       name: {
         type: 'string',
@@ -23188,11 +23468,11 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先于标题栏。',
+        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先标题栏。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从标题栏识别图名，默认 true；读不到回退 titles/titleMap/文件名。',
+        description: '从标题栏识别图名（默认 true）；读不到回退 titles/titleMap/文件名。',
       },
       titleTag: {
         type: 'string',
@@ -23200,7 +23480,7 @@ const tools = [
       },
       watermark: {
         type: 'string',
-        description: '最终 PDF 每页水印文字（仅英文/数字等 Latin-1）。',
+        description: '最终 PDF 每页水印（仅 Latin-1 英文/数字）。',
       },
       pageNumbers: {
         type: 'boolean',
@@ -23311,7 +23591,7 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 越界报 PLOT_CONTENT_CLIPPED，autoFitPaper 换图幅裁回；支持预览、DWG 版本与 close 的 path/all/discard。',
+        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 越界报 PLOT_CONTENT_CLIPPED（autoFitPaper 裁回）；支持预览、DWG 版本与 close 范围。',
     parameters: {
       action: {
         type: 'string',
@@ -23338,7 +23618,7 @@ const tools = [
       },
       paperSize: {
         type: 'string',
-        description: 'export_pdf 图纸名，须为 DWG To PDF.pc3 的规范名称。',
+        description: 'export_pdf 图纸名（DWG To PDF.pc3 规范名）。',
       },
       scale: {
         type: 'string',
@@ -23351,7 +23631,7 @@ const tools = [
       plotArea: {
         type: 'string',
         enum: ['extents', 'display', 'limits', 'layout'],
-        description: '打印范围，默认 extents；仅模型空间；layout 用布局设置。',
+        description: '打印范围，默认 extents；仅模型；layout 用布局设置。',
       },
       rotation: {
         type: 'integer',
@@ -23362,7 +23642,7 @@ const tools = [
       },
       plotConfig: {
         type: 'string',
-        description: 'export_pdf 的打印设备，默认 DWG To PDF.pc3。',
+        description: 'export_pdf 打印设备，默认 DWG To PDF.pc3。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -23374,11 +23654,11 @@ const tools = [
       },
       plotStyle: {
         type: 'string',
-        description: 'export_pdf 样式表名（monochrome.ctb）；省略跟随布局；"." 表示无。',
+        description: 'export_pdf 样式表（如 monochrome.ctb）；省略跟随布局；"."=无。',
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export_pdf 越界：true=换大图幅裁回；省略/false=硬报 PLOT_CONTENT_CLIPPED。',
+        description: 'export_pdf 越界：true=换大图幅裁回；否则硬报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
@@ -23400,7 +23680,7 @@ const tools = [
       },
       template: {
         type: 'string',
-        description: 'new 的国标模板："GB-A3"/"A3"/.dwt；省略普通新建。',
+        description: 'new 国标模板："GB-A3"/"A3"/.dwt；省略普通新建。',
       },
       drawing: {
         type: 'string',
@@ -23499,7 +23779,7 @@ const tools = [
   },
   {
     name: 'cad_workspace',
-        description: '管理输出目录：begin 新建/切换任务（交付/ 与 中间/），current 查看，list 列任务，forget 清标记；cad_file 相对路径自动落到任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。',
+        description: '管理输出目录：begin 新建/切换任务（交付/ 与 中间/，可带 process/processNote），current/list/forget；相对路径落任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。',
     parameters: {
       action: {
         type: 'string',
@@ -23511,15 +23791,37 @@ const tools = [
         type: 'string',
         description: 'begin 任务名（作文件夹名，清理非法字符）；省略用图纸名或"任务"。',
       },
+      process: {
+        type: 'string',
+        enum: ['machining', 'cutting', 'additive', 'assembly', 'reference'],
+        description: 'begin 可选：任务默认工艺。',
+      },
+      processNote: {
+        type: 'string',
+        description: 'begin 可选：工艺备注，不参与判定。',
+      },
     },
     output,
     timeoutMs: 30000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
+      const request = validateCadWorkspaceArgs(args)
+      const action = request.action
+      if (!['begin', 'current', 'list', 'forget'].includes(action)) {
+        throw gearArgumentError('INVALID_WORKSPACE_ACTION', 'action 必须是 begin/current/list/forget 之一。')
+      }
       const workspaceDir = resolveWorkspaceDir(exec)
       const root = path.join(workspaceDir, outputRootName())
-      if (args.action === 'begin') {
-        const task = ensureTask(workspaceDir, args.task ? String(args.task) : await deriveTaskName(exec))
+      if (action === 'begin') {
+        const task = ensureTask(
+          workspaceDir,
+          args.task ? String(args.task) : await deriveTaskName(exec),
+          {
+            ...(request.process !== undefined ? { process: request.process } : {}),
+            ...(request.processNote !== undefined ? { processNote: request.processNote } : {}),
+          },
+        )
+        rememberGearDefaultObserved(root, task.task, task.process)
         setPanelCurrentTask(task.task, workspaceDir)
         recordPanelOperation('workspace', args, true, 0, { ok: true, task: task.task }, null, exec)
         return {
@@ -23531,19 +23833,16 @@ const tools = [
           deliverableDir: task.deliverableDir,
           testDir: task.testDir,
           created: task.created,
+          process: task.process ?? null,
         }
       }
-      if (args.action === 'forget') {
-        const state = readWorkspaceState(root)
-        if (state) {
-          state.current = null
-          writeWorkspaceState(root, state)
-        }
+      if (action === 'forget') {
+        clearWorkspaceCurrent(root)
         setPanelCurrentTask(null)
         return { action: 'forget', workspace: workspaceDir, root, current: null }
       }
       const state = readWorkspaceState(root)
-      if (args.action === 'current') {
+      if (action === 'current') {
         const current = typeof state?.current === 'string' ? state.current : null
         if (!current) return { action: 'current', workspace: workspaceDir, root, current: null }
         const paths = workspacePaths(workspaceDir, current)
@@ -23579,7 +23878,7 @@ const tools = [
   },
   {
     name: 'cad_snapshot',
-        description: '版本快照：写操作前自动备份 DWG 到 中间/备份/ 并写 .json 元数据；list 列历史、capture 立即拍、restore 还原（默认 dryRun）、prune 每图留最近 N 份。快照是磁盘上最后保存的版本。',
+        description: '版本快照：写操作前自动备份 DWG 到 中间/备份/ 并写 .json；list 历史、capture 立即拍、restore 还原（默认 dryRun）、prune 每图留最近 N 份。快照是最后保存版本。',
     parameters: {
       action: {
         type: 'string',
@@ -23593,13 +23892,13 @@ const tools = [
       },
       target: {
         type: 'string',
-        description: 'restore 的目标 DWG（相对会话工作区）；省略用快照记录的源路径。',
+        description: 'restore 目标 DWG（相对工作区）；省略用记录源路径。',
       },
       keep: {
         type: 'integer',
         minimum: 0,
         maximum: 200,
-        description: 'prune 时每图保留最近几份，默认 20（0–200）。',
+        description: 'prune 每图保留最近几份，默认 20（0–200）。',
       },
       label: {
         type: 'string',
@@ -23607,11 +23906,11 @@ const tools = [
       },
       force: {
         type: 'boolean',
-        description: 'capture 时即使无变化也再拍一份（默认 false，未变化时跳过）。',
+        description: 'capture 时无变化也再拍（默认 false 跳过）。',
       },
       includeManual: {
         type: 'boolean',
-        description: 'prune 时是否连 manual 快照一起淘汰；默认 false（manual 全留）。',
+        description: 'prune 时连 manual 快照一起淘汰（默认 false，全留）。',
       },
       dryRun: {
         type: 'boolean',
@@ -24439,6 +24738,26 @@ export const __test = {
   ensureTask,
   readWorkspaceState,
   writeWorkspaceState,
+  inspectWorkspaceState,
+  stateFilePath,
+  withWorkspaceTransaction,
+  appendDrawingPart,
+  countGearDrawings,
+  isValidTaskProcess,
+  pickNewerProcess,
+  acquireWorkspaceLock,
+  releaseWorkspaceLock,
+  clearWorkspaceCurrent,
+  resetGearDefaultObservationsForTest,
+  gearDefaultObservationsForTest: () => new Map(gearDefaultObservations),
+  // v0.49.0 G1: pure process/parameter contract exposed for offline gates.
+  normalizeGearInvocation,
+  resolveGearProcess,
+  validateGearParams,
+  processUnspecifiedPayload,
+  gearArgumentError,
+  validateCadPartArgs,
+  validateCadWorkspaceArgs,
   textBoundingBox,
   buildFileRenamePlan,
   normalizeBatchAttrValues,

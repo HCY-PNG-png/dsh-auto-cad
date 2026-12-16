@@ -2491,7 +2491,7 @@ try {
     ['cad_clean', 'clean', { dryRun: true, drawing: 'B.dwg' }],
     ['cad_hatch', 'hatch', { point: [0, 0], drawing: 'B.dwg' }],
     ['cad_symbol', 'draw', { type: 'roughness', drawing: 'B.dwg' }],
-    ['cad_part', 'draw', { type: 'gear', params: { m: 2, z: 20 }, drawing: 'B.dwg' }],
+    ['cad_part', 'draw', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 }, drawing: 'B.dwg' }],
     ['cad_fonts', 'fonts', { drawing: 'B.dwg' }],
     ['cad_plot_style', 'plot_style', { action: 'check', drawing: 'B.dwg' }],
   ]
