@@ -2777,6 +2777,32 @@ try {
     Object.assign(c4Live, c4SavedPanel)
     try { rmSync(c4Ws, { recursive: true, force: true }) } catch { /* best effort */ }
   }
+
+  // ------------------------------------------- v0.49.0 G1 anchor (full G1 gate: test-gear-g1-*)
+  {
+    const g1AnchorWs = mkdtempSync(path.join(tempDir, 'g1-anchor-'))
+    const g1Exec = { workspaceDir: g1AnchorWs, signal: undefined }
+    try {
+      const g1Run = (name, args) => internals.runTool(internals.findTool(name), args, g1Exec)
+      let g1Conflict = ''
+      try {
+        await g1Run('cad_part', { type: 'gear', defaultProcess: true, process: 'machining', params: {} })
+      } catch (error) { g1Conflict = error?.reason ?? '' }
+      check('G1 anchor: defaultProcess conflict rejected before draw', g1Conflict, 'CONFLICTING_PROCESS_SIGNAL')
+      const g1Begin = await g1Run('cad_workspace', { action: 'begin', task: 'G1锚点', process: ' cutting ', processNote: '线切割' })
+      check('G1 anchor: cad_workspace stores normalized process and note', `${g1Begin.process?.value}/${g1Begin.process?.note}`, 'cutting/线切割')
+      clearLog()
+      const g1Inherited = await g1Run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
+      check('G1 anchor: task default inherited with source task',
+        `${g1Inherited.process?.value}/${g1Inherited.process?.source}/${g1Inherited.process?.inherited}`, 'cutting/task/true')
+      check('G1 anchor: inherited gear call reaches fake worker draw once', requestsOf(readLog(), 'draw').length, 1)
+      const g1State = internals.readWorkspaceState(path.join(g1AnchorWs, 'CAD输出'))
+      check('G1 anchor: task default survives the generated drawing', g1State?.tasks?.[g1Begin.task]?.process?.value, 'cutting')
+      check('G1 anchor: G1 new path writes no parts record (G4 scope)', g1State?.tasks?.[g1Begin.task]?.drawings, undefined)
+    } finally {
+      try { rmSync(g1AnchorWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* best effort */ }
+    }
+  }
 } catch (error) {
   failures += 1
   console.error(`FAIL - unexpected error: ${error?.stack ?? error}`)
