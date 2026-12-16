@@ -20000,13 +20000,13 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
       if (table.invalidFields.length > 0) bits.push(`非法字段 ${table.invalidFields.map(deliverGearNativeFieldLabel).join('、')}`)
       return bits.join('；') || '字段不合格'
     }
-    if (readableInvalid.length > 0) {
-      const details = readableInvalid.slice(0, 4).map(table => `${place(table)}：${describeFields(table)}`).join('；')
-      return {
-        ok: false,
-        detail: `原生 ACAD_TABLE 齿轮参数表参数行不完整或非法（字段校验失败，error）：${details}${readableInvalid.length > 4 ? '…' : ''}。原生表必须从真实单元格读出全部核心字段（缺 core/条件必填或出现非法值均不通过）；原生表缺失字段不能由旧 TEXT 标注/块属性补足。`,
-      }
-    }
+    // G3.5 / F-04 / AC-F04-6 (analysis §3.5 order): read-table capability failure
+    // is judged BEFORE readable-invalid tables. A broken table could itself be a
+    // gear table, so when readFailed is true and no complete valid native table
+    // can compensate, gear.params must stay unknown even if another readable
+    // table is already known to be invalid. A readable-invalid table still
+    // yields false/error whenever there is no unresolved read failure, and also
+    // when a complete valid native table exists alongside the broken table.
     if (readFailed && validNatives.length === 0) {
       const evidence = []
       for (const table of brokenRaw) {
@@ -20023,6 +20023,13 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
       return {
         ok: null,
         detail: `回读发现 ACAD_TABLE 读表失败/回读不完整${shown ? `（${shown}）` : ''}；没有可用的完整合法原生齿轮参数表可补足，无法排除齿轮参数表读取失败，gear.params 记为 unknown，不折成 pass。`,
+      }
+    }
+    if (readableInvalid.length > 0) {
+      const details = readableInvalid.slice(0, 4).map(table => `${place(table)}：${describeFields(table)}`).join('；')
+      return {
+        ok: false,
+        detail: `原生 ACAD_TABLE 齿轮参数表参数行不完整或非法（字段校验失败，error）：${details}${readableInvalid.length > 4 ? '…' : ''}。原生表必须从真实单元格读出全部核心字段（缺 core/条件必填或出现非法值均不通过）；原生表缺失字段不能由旧 TEXT 标注/块属性补足。`,
       }
     }
     if (!gearPresent) return { ok: true, detail: noGear }

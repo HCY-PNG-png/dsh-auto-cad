@@ -1311,13 +1311,56 @@ const baseNormalized = __test.normalizeDeliverDrawingFacts(rawFacts({
   check('G3.5 gear.params: broken native table + only a valid legacy TEXT table → unknown (legacy cannot compensate)',
     `${brokenPlusLegacyParams.ok}|${brokenPlusLegacyParams.detail.includes('handle 2B')}`, 'null|true')
 
-  // readable-invalid native + broken table (no valid complete table) → error (readable-invalid wins)
+  // Fix round 1 (reviewer Important 1 / F-04:164 / AC-F04-6:176 / analysis §3.5):
+  // readable-invalid native + broken table + NO complete valid native table →
+  // ok:null unknown. Read-table capability failure is judged BEFORE the
+  // readable-invalid field error: the broken table could itself be the gear table.
   const invalidPlusBroken = nativeDrawing([
     nativeTable(withoutSymbol(straightDumpCells, 'x'), { handle: '2X' }),
     nativeTable(cloneCells(straightDumpCells), { handle: '2Y', complete: false, readError: 'GetText failed' }),
   ], { tableReadErrors: ['handle 2Y: GetText failed'] })
-  check('G3.5 gear.params: readable-invalid native + broken native (no valid table) → false/error on the readable table',
-    `${paramsOf(invalidPlusBroken).ok}|${paramsOf(invalidPlusBroken).detail.includes('原生 TABLE handle 2X')}`, 'false|true')
+  const invalidPlusBrokenAnalysis = analysisOf(invalidPlusBroken).tables
+  const invalidPlusBrokenParams = paramsOf(invalidPlusBroken)
+  check('G3.5 fix1 repro: 2X readable/missing-x + 2Y complete=false/GetText failed + no valid complete table → gear.params ok:null (not false/error)',
+    `${invalidPlusBrokenParams.ok}|${invalidPlusBrokenParams.severity}`, 'null|error')
+  check('G3.5 fix1 repro: the two-table setup really is one readable-invalid native table (2X) + one unreadable native table (2Y)',
+    `${invalidPlusBrokenAnalysis.length}|${invalidPlusBrokenAnalysis[0]?.handle}|${invalidPlusBrokenAnalysis[0]?.readable}|${invalidPlusBrokenAnalysis[0]?.complete}|${JSON.stringify(invalidPlusBrokenAnalysis[0]?.missingFields)}|${invalidPlusBrokenAnalysis[1]?.handle}|${invalidPlusBrokenAnalysis[1]?.readable}|${invalidPlusBrokenAnalysis[1]?.complete}|${JSON.stringify(invalidPlusBrokenAnalysis[1]?.missingFields)}`,
+    '2|2X|true|false|["x"]|2Y|false|false|[]')
+  check('G3.5 fix1 repro: unknown detail names broken handle 2Y and says read failed/incomplete, not a field-validation error on 2X',
+    `${invalidPlusBrokenParams.detail.includes('handle 2Y')}|${invalidPlusBrokenParams.detail.includes('读表失败')}|${invalidPlusBrokenParams.detail.includes('回读不完整')}|${invalidPlusBrokenParams.detail.includes('不折成 pass')}|${invalidPlusBrokenParams.detail.includes('字段校验失败')}`,
+    'true|true|true|true|false')
+
+  // No read failure at all: a readable-invalid native table alone still fails
+  // with false/error naming its handle and missing field.
+  const readableInvalidOnly = nativeDrawing([nativeTable(withoutSymbol(straightDumpCells, 'x'), { handle: '2X' })])
+  const readableInvalidOnlyParams = paramsOf(readableInvalidOnly)
+  check('G3.5 fix1: readable-invalid native without any read failure remains false/error naming handle 2X and missing x',
+    `${readableInvalidOnlyParams.ok}|${readableInvalidOnlyParams.severity}|${readableInvalidOnlyParams.detail.includes('原生 TABLE handle 2X')}|${readableInvalidOnlyParams.detail.includes('缺失字段 x')}`,
+    'false|error|true|true')
+
+  // A complete valid native table exists alongside readable-invalid + broken:
+  // the read failure no longer blocks (validNatives>0), and the readable-invalid
+  // table still makes the row false/error (brief: any readable invalid → error).
+  const invalidPlusBrokenPlusValid = nativeDrawing([
+    nativeTable(withoutSymbol(straightDumpCells, 'x'), { handle: '2X' }),
+    nativeTable(cloneCells(straightDumpCells), { handle: '2Y', complete: false, readError: 'GetText failed' }),
+    nativeTable(cloneCells(straightDumpCells), { handle: '2Z', complete: true, readError: '' }),
+  ], { tableReadErrors: ['handle 2Y: GetText failed'] })
+  const mixedValidParams = paramsOf(invalidPlusBrokenPlusValid)
+  check('G3.5 fix1 mix: readable-invalid 2X + broken 2Y + complete valid 2Z → false/error on readable-invalid 2X (valid table does not mask it)',
+    `${mixedValidParams.ok}|${mixedValidParams.severity}|${mixedValidParams.detail.includes('原生 TABLE handle 2X')}|${mixedValidParams.detail.includes('缺失字段 x')}|${mixedValidParams.detail.includes('字段校验失败')}`,
+    'false|error|true|true|true')
+
+  // Only a complete valid native table + a broken table → still true with the
+  // bad table explicitly marked unused (also for a broken non-gear table).
+  const validPlusBrokenNonGear = nativeDrawing([
+    nativeTable(cloneCells(straightDumpCells), { handle: '2Z' }),
+    nativeTable([['明细表', '', ''], ['序号', '名称', '数量']], { handle: 'BOMX', complete: false, readError: 'Rows failed' }),
+  ], { tableReadErrors: ['handle BOMX: Rows failed'] })
+  const validPlusBrokenNonGearParams = paramsOf(validPlusBrokenNonGear)
+  check('G3.5 fix1 mix: complete valid native 2Z + unrelated broken BOMX (no readable-invalid) → true, bad table marked unused',
+    `${validPlusBrokenNonGearParams.ok}|${validPlusBrokenNonGearParams.detail.includes('原生 TABLE handle 2Z')}|${validPlusBrokenNonGearParams.detail.includes('未采用')}|${validPlusBrokenNonGearParams.detail.includes('handle BOMX')}`,
+    'true|true|true|true')
 }
 
 // ---------------------------------------------------------------------------
