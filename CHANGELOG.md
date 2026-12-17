@@ -4,6 +4,8 @@
 
 ## v0.50.1 AutoCAD 2027 兼容
 
+> 发布状态（2026-12-17）：**已发布**（用户授权「发v0.50.1吧」后执行 `node scripts/release.mjs patch --yes --no-npm --verify-download` exit 0）。tag **`v0.50.1`**（annotated tag 对象 `11cfefdeab3b4ee8f6be4dc246b966d1c1d1a18f`）→ 发布提交 **`3239325394bfb977d2e749549a0d9d16fa597b81`**（`chore: v0.50.1`；功能提交 `7c65972`，发布说明准备 `68d62cb`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.50.1.tgz` **2,329,293 字节**，SHA-256 `4116E4D09D8D27CA909BDA48B9B67669F96550DB44E3DE96C1DC8D056A85FFA6`，双端下载回读一致；GitHub Actions `publish` run **50089472924** success（Trusted Publishing/OIDC，`@hcykksk/dsh-auto-cad@0.50.1` 为 npm **`latest`**，117 文件 / 8,024,364 B unpacked / shasum `d4513f18734dba5a3586ad37394551f6775639ba` / integrity `sha512-IN5vGDR60I5ddwzmOBTiwsTO4madrLns+RPKWwMXCGOL7BkXOIPK7nK6zvfQ9lKcX/1+GK5EqkymdhtdifF5kA==`，registry publish 时间 `2026-12-17T15:38:27.445Z`；workflow 完成时提示正在处理，数分钟后 `npm view` 可见）。CI：发版提交 run **50089457380** 首轮在 GitHub Windows runner 上因 `test-host-safety` 的 exclusive lock helper 未就绪失败 6 项、功能提交 run **50083622253** 首轮因并发子进程夹具失败 3 项（中间的发布说明提交 run **50089007785** success）；两次失败均用 `gh run rerun --failed` 重跑后 success，最终 `ci` 与 `publish` 全绿。GitHub Release：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.50.1 。npm 包内 README 已回读版本标记 v0.50.1 与 AutoCAD 2026/2027 徽章。
+
 - **支持范围**：在 AutoCAD 2026（`R25.1`）之外，新增 **AutoCAD 2027（`R26.0`，`ACADVER 26.0s`）** 支持声明。2027 的可用性依据用户朋友的实际测试反馈；本次修改所在机器只有 AutoCAD 2026，因此仓库内仍不把 2027 写成已完成的本机真机验收。
 - **附着与环境识别**：worker 的候选 ProgID 增加 `AutoCAD.Application.26.0` / `AutoCAD.Application.26`（并保留 `AutoCAD.Application.25.1` / `.25`）；`autocad-version` 校验同时接受 `R26.0` 与 `R25.1`，不再把 2027 报成不受支持。
 - **GB 模板与配置定位**：模板目录注册表/文件系统回退、打印样式目录候选覆盖 AutoCAD 2027 的 `R26.0` 目录（`Autodesk\AutoCAD 2027\R26.0\...`），并保留 2026 / 2025 旧路径。
