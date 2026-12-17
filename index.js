@@ -20052,9 +20052,11 @@ function deliverReadGearRecordContexts(taskPaths, files) {
 /**
  * v0.49.0 G4.5 — shared active-gear-part rule for D5 and D6 (F-07).
  * - only type.trim().toLowerCase() === 'gear' parts are considered;
- * - any part's non-empty `replaces` pointing at another id retires that id
- *   (same semantics as lib/workspace-state.js activeGearParts; self-reference
- *   is ignored);
+ * - only a *later* gear part's non-empty `replaces` pointing at an *earlier*
+ *   gear part's id retires that id (same semantics as
+ *   lib/workspace-state.js activeGearParts and gearActivePartList).
+ *   Self-reference, backwards pointers (lower index -> later id) and non-gear
+ *   records never retire a part (G6.2 M-1 hardening; F-07 "较新的 part");
  * - retired parts are ignored even if their handles still exist;
  * - remaining parts without valid handles are record errors; a part whose
  *   handles are all missing from the drawing is stale append-only history;
@@ -20067,9 +20069,17 @@ function deliverGearActiveParts(partsRaw, entityIndex) {
   const replacedParts = []
   const recordErrors = []
   const replacedIds = new Set()
-  for (const part of parts) {
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
     if (!deliverPlainObject(part)) continue
-    if (typeof part.replaces === 'string' && part.replaces !== '' && part.replaces !== part.id) replacedIds.add(part.replaces)
+    if (String(part.type ?? '').trim().toLowerCase() !== 'gear') continue
+    if (typeof part.replaces !== 'string' || part.replaces === '' || part.replaces === part.id) continue
+    for (let earlierIndex = 0; earlierIndex < index; earlierIndex += 1) {
+      const earlier = parts[earlierIndex]
+      if (!deliverPlainObject(earlier)) continue
+      if (String(earlier.type ?? '').trim().toLowerCase() !== 'gear') continue
+      if (earlier.id === part.replaces) { replacedIds.add(part.replaces); break }
+    }
   }
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
@@ -21925,13 +21935,20 @@ function gearDrawingPartsForRedraw(root, task, key) {
   return drawing.parts
 }
 
-/** Same active-set rule as lib/workspace-state.js activeGearParts (a later part's `replaces` retires an id). */
+/** Same active-set rule as lib/workspace-state.js activeGearParts: only a later gear part's `replaces` retires an earlier gear part id; self/backwards/non-gear never retire. */
 function gearActivePartList(parts) {
   if (!Array.isArray(parts)) return []
   const replaced = new Set()
-  for (const part of parts) {
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
     if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
-    if (typeof part.replaces === 'string' && part.replaces !== '' && part.replaces !== part.id) replaced.add(part.replaces)
+    if (part.type !== 'gear') continue
+    if (typeof part.replaces !== 'string' || part.replaces === '' || part.replaces === part.id) continue
+    for (let earlierIndex = 0; earlierIndex < index; earlierIndex += 1) {
+      const earlier = parts[earlierIndex]
+      if (earlier === null || typeof earlier !== 'object' || Array.isArray(earlier)) continue
+      if (earlier.type === 'gear' && earlier.id === part.replaces) { replaced.add(part.replaces); break }
+    }
   }
   const active = []
   for (const part of parts) {

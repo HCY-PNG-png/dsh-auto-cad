@@ -331,8 +331,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     `${GEAR_IDS.map(id => chainRows[id].ok).join(',')}|${/仅作测绘参考|测绘/.test(chainRows['gear.process_declared'].detail)}|${/2 条记录被较新记录 replaces 替代/.test(chainRows['gear.process_unrecorded'].detail)}`,
     'true,true,true,true,true,true|true|true')
 
-  // Malformed direction (earlier index points at later id): mirror G1
-  // activeGearParts — ANY part's replaces retires the referenced id.
+  // G6.2 M-1 hardening: only a LATER gear part's replaces retires an EARLIER
+  // gear part id. A backwards pointer (earlier index points at a later id)
+  // must NOT retire the later gear part (F-07 "较新的 part").
   const backwardDwg = makeDrawing({
     tables: [T1()],
     entities: [circleEntity('GC'), neutralReq()],
@@ -342,16 +343,37 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
     processPart({ id: 'B', handles: ['GC'], annotationHandles: ['T1', 'REQ'], process: 'cutting', mode: 'profile', rootStyle: 'fillet' }),
   ]
   const backwardRows = gearRows(backwardDwg, okRecord(backwardParts))
-  check('G4.5 replaces (malformed order): a part at a lower index replacing a later id still retires that id; only A (machining simplified) drives the six checks',
-    `${GEAR_IDS.map(id => backwardRows[id].ok).join(',')}|${/machining/.test(backwardRows['gear.process_match'].detail)}`, 'true,true,true,true,true,true|true')
+  check('G6.2 M-1 replaces order: a lower-index part pointing at a later id does NOT retire it; both A (machining simplified) and B (cutting profile, no contour) stay active → CC error + PA error (2 required vs 1 table), rest true',
+    GEAR_IDS.map(id => backwardRows[id].ok).join(','), 'true,false,false,true,true,true')
   const backwardD6 = __test.deliverRecordedProcesses(
     [{ path: '交付/gear.dwg', kind: 'dwg' }],
     new Map([['交付/gear.dwg', okRecord(backwardParts)]]),
     { '交付/gear.dwg': { ok: true, complete: true, drawing: backwardDwg } },
   )
-  check('G4.5 replaces (malformed order): D6 lists only A at index 0 (B retired even though its handles exist)',
-    `${backwardD6?.['交付/gear.dwg']?.parts?.length}|${backwardD6?.['交付/gear.dwg']?.parts?.[0]?.index}|${backwardD6?.['交付/gear.dwg']?.parts?.[0]?.process}|${backwardD6?.['交付/gear.dwg']?.value}`,
-    '1|0|machining|undefined')
+  check('G6.2 M-1 replaces order: D6 lists BOTH active parts (index 0 machining, index 1 cutting), no single-part summary',
+    `${backwardD6?.['交付/gear.dwg']?.parts?.length}|${backwardD6?.['交付/gear.dwg']?.parts?.map(part => part.index).join(',')}|${backwardD6?.['交付/gear.dwg']?.parts?.map(part => part.process).join(',')}|${backwardD6?.['交付/gear.dwg']?.value}`,
+    '2|0,1|machining,cutting|undefined')
+
+  // G6.2 M-1 hardening: a non-gear record's replaces must not retire a gear part.
+  const nonGearReplacesDwg = makeDrawing({
+    tables: [T1()],
+    entities: [polyline('GP', [[0, 0], [10, 0], [10, 10]], false), neutralReq()],
+  })
+  const nonGearReplacesParts = [
+    processPart({ id: 'B', handles: ['GP'], annotationHandles: ['T1', 'REQ'], process: 'cutting', mode: 'profile', rootStyle: 'fillet' }),
+    { id: 'S1', type: 'shaft', replaces: 'B', handles: ['H1'] },
+  ]
+  const nonGearReplacesRows = gearRows(nonGearReplacesDwg, okRecord(nonGearReplacesParts))
+  check('G6.2 M-1 replaces type: a non-gear (shaft) record replacing a gear id does NOT retire the gear part → open cutting contour still CC error; PA true (1 required / 1 valid); UR true',
+    GEAR_IDS.map(id => nonGearReplacesRows[id].ok).join(','), 'true,false,true,true,true,true')
+  const nonGearReplacesD6 = __test.deliverRecordedProcesses(
+    [{ path: '交付/gear.dwg', kind: 'dwg' }],
+    new Map([['交付/gear.dwg', okRecord(nonGearReplacesParts)]]),
+    { '交付/gear.dwg': { ok: true, complete: true, drawing: nonGearReplacesDwg } },
+  )
+  check('G6.2 M-1 replaces type: D6 still lists the gear part (not retired by the later shaft record)',
+    `${nonGearReplacesD6?.['交付/gear.dwg']?.parts?.length}|${nonGearReplacesD6?.['交付/gear.dwg']?.parts?.[0]?.process}|${nonGearReplacesD6?.['交付/gear.dwg']?.parts?.[1]?.type ?? 'absent'}`,
+    '1|cutting|absent')
 
   // replaces pointing at itself never retires the part.
   const selfDwg = makeDrawing({ tables: [T1()], entities: [circleEntity('GC'), neutralReq()] })
