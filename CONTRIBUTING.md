@@ -20,7 +20,7 @@
 | `gb-templates.js` | GB/T 14689 A1–A4 图框模板的安装与卸载 |
 | `pdf-tools.js` / `png-tools.js` / `bom-tools.js` | PDF、PNG 渲染与 Excel 明细表的纯 JS 实现 |
 | `lib/standards.json` | `cad_deliver` 半交付校验冻结词表（材料 30 / 配合 40 / Ra 14 / 热处理 15，随包发布） |
-| `locale/`、`templates/`、`parts/` | 界面文案、模板和参数化零件 |
+| `locale/`、`templates/`、`parts/` | 界面文案、模板和参数化零件；`parts/involute.js`（零 CAD 依赖的渐开线内核）、`parts/gear-record.js`（`paramsHash` 规范对象）、`parts/process.js`（五族工艺决策/矩阵/参数校验）、`parts/gear.js`（新路径 `buildGearV2` 与仅 legacy 可用的旧构建器） |
 | `docs/` | 使用指南、限制清单、图层配色、架构页 |
 | `scripts/` | 离线测试、集成测试、发版脚本与 `cad-deliver.mjs`（交付回读 CLI，退出码 0 pass / 1 fail / 2 unknown） |
 
@@ -40,6 +40,7 @@ $env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026
 ```
 
 - 离线测试覆盖工具目录、worker 协议、PDF / PNG / BOM、发版脚本和文档一致性；CI 会在 Node 20 与 22 上各跑一遍。
+- `npm run test:offline` 当前为 **25** 个入口（`test-gb-templates` marker-only，其余 24 个计数套件 12,972 项）；v0.49.0 齿轮相关新增/更新集中在 `test-gear-involute`、`test-gear-output`、`test-gear-g1-*`、`test-gear-g3-host`、`test-gear-g4-*`、`test-gear-g5` 与 `test-deliver-readback`。测试不得依赖 `中间/`（证据目录 gitignored、本地留存）。
 - 只跑交付回读 CLI：`node scripts/cad-deliver.mjs --help`（与工具共用 `runCadDeliver`，见 `docs/guide.md` 的「交付回读」节）。
 - 集成测试在**临时图纸**上跑完整链路，不会碰你的图纸；出图步骤可能让系统 PDF 阅读器打开测试文件，无人值守时可加 `DSH_AUTO_CAD_IT_NO_PLOT=1`。
 - 提交前至少跑 `npm test`；改了 worker 或出图逻辑时再跑集成测试。
