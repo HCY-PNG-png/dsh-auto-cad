@@ -4,7 +4,7 @@
 
 ## v0.50.0 齿轮 · 内齿/齿条
 
-> 状态（2026-12-17）：H0–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已加固并复核关闭）；H6.4 最终树门禁已通过（离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、ASCII 0、pack 116 条、面 33,461、契约哈希一致）；版本号、tag、双远端 Release 与 npm 发布须用户明确授权；**`package.json` 仍为 `0.49.0`，本条不代表已发布**。发布回读与最终实测见 [docs/verification/v0500-gear-internal-rack.md](docs/verification/v0500-gear-internal-rack.md)（发版后回填）。本版在 v0.49.0 外啮合直/斜齿之上新增**直齿内齿轮 `internalGear`** 与**直齿条 `rack`**，并按 v0.49.0 约定期限完成 **breaking：legacy 回退开关与旧梯形齿轮路径到期删除**。
+> 状态（2026-12-17）：H0–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已加固并复核关闭）；H6.4 最终树门禁已通过（离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、ASCII 0、pack 116 条、面 33,461、契约哈希一致）；用户已明确授权发版，正在执行 v0.50.0 版本提交、tag、双远端 Release 与 npm Trusted Publishing 发布；**发布回读完成前不标已发布**，实际结果回填于验收记录与本条状态。发布回读与最终实测见 [docs/verification/v0500-gear-internal-rack.md](docs/verification/v0500-gear-internal-rack.md)（发版后回填）。本版在 v0.49.0 外啮合直/斜齿之上新增**直齿内齿轮 `internalGear`** 与**直齿条 `rack`**，并按 v0.49.0 约定期限完成 **breaking：legacy 回退开关与旧梯形齿轮路径到期删除**。
 
 ### 新增：直齿内齿轮与直齿条（同一族工艺 / 表 / 记录 / 重画 / 六项检查）
 

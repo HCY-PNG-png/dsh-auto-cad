@@ -532,7 +532,7 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 
 ## v0.50.0 到期清理与迁移（H4，开发中未发版）
 
-> 状态（2026-12-17）：H4 已完成，H5 真机/总验收已完成；H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已修复并复核关闭），H6.4 最终树门禁已通过（离线 33/13,386/0、集成 exit0、双 AST 0、ASCII 0、pack 116、面 33,461、契约哈希一致），版本/标签/发布待用户明确授权；发布前 `package.json` 仍 `0.49.0`，**未发版**（发布状态以 [CHANGELOG.md](../CHANGELOG.md) 与 [README.md](../README.md) 为准）。本段保留 H4 的 breaking 行为与迁移；v0.50.0 内齿/齿条能力边界见下一节。
+> 状态（2026-12-17）：H4 已完成，H5 真机/总验收已完成；H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已修复并复核关闭），H6.4 最终树门禁已通过（离线 33/13,386/0、集成 exit0、双 AST 0、ASCII 0、pack 116、面 33,461、契约哈希一致），用户已明确授权版本/标签/发布，正在执行发布；发布回读完成前 `package.json` 仍 `0.49.0`，**未完成发版**（发布状态以 [CHANGELOG.md](../CHANGELOG.md) 与 [README.md](../README.md) 为准）。本段保留 H4 的 breaking 行为与迁移；v0.50.0 内齿/齿条能力边界见下一节。
 
 - **Breaking（按 v0.49.0 约定期限到期）**：已删除 `DSH_AUTO_CAD_GEAR_PROCESS=legacy` 旧回退开关、旧梯形齿轮构建/分流路径及其专属告警；**没有新回退开关，不续期**。把环境变量设为 `legacy`/`LEGACY`/任意值都不会恢复旧图，也不会改变显式 `process`/`mode`/`defaultProcess:true`/任务默认的新路径判定。
 - **无信号时只问不猜**：`cad_part {type:"gear"}` 缺 `process`/`mode`/`defaultProcess:true` 且任务无默认工艺时始终 `[PROCESS_UNSPECIFIED]`（含 z=20、z=110），零图元/零原生表/零技术要求/零 `parts[]`/零默认。旧简化齿形（每齿 3 段直线、z101–120 只画圆）、隐式 10 mm 轴孔、无表无技术要求无记录的产出不再存在；新路径也不会用外齿默认值或新参数悄悄兜底。需要轴孔请显式 `bore:10`。
@@ -541,7 +541,7 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 
 ## v0.50.0 内齿轮与齿条（能力、行为变化与已接受边界；待发版）
 
-> 状态（2026-12-17）：H1–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**；唯一 Medium H6-M-01 已按最小安全改法加固并复核关闭）；H6.4 最终门禁已通过（§10 验收记录：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、worker/LISP ASCII 0、pack 116 条、面 33,461、契约哈希一致），版本/标签/发布待用户明确授权；`package.json` 在发版前仍为 `0.49.0`，**当前源码的 v0.50.0 待发版**。最终发布态、回读结果以 [CHANGELOG.md](../CHANGELOG.md)、[README.md](../README.md) 与 [docs/verification/v0500-gear-internal-rack.md](verification/v0500-gear-internal-rack.md) 为准。本段是 v0.50.0 两型新齿型的完整边界说明；v0.49.0 外齿外部放置等既有限制仍适用。
+> 状态（2026-12-17）：H1–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**；唯一 Medium H6-M-01 已按最小安全改法加固并复核关闭）；H6.4 最终门禁已通过（§10 验收记录：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、worker/LISP ASCII 0、pack 116 条、面 33,461、契约哈希一致），用户已明确授权版本/标签/发布，正在执行发布；`package.json` 在发布提交前仍为 `0.49.0`，**发布回读完成前保持待发布回读**。最终发布态、回读结果以 [CHANGELOG.md](../CHANGELOG.md)、[README.md](../README.md) 与 [docs/verification/v0500-gear-internal-rack.md](verification/v0500-gear-internal-rack.md) 为准。本段是 v0.50.0 两型新齿型的完整边界说明；v0.49.0 外齿外部放置等既有限制仍适用。
 
 ### 范围与版本口径
 
