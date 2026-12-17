@@ -1,7 +1,7 @@
-# v0.50.0 齿轮 · 内齿/齿条 · 验收记录（H6.1–H6.3 完成，独立复审 Approve；H6.4 最终门禁通过，已获授权发布）
+# v0.50.0 齿轮 · 内齿/齿条 · 验收记录（H0–H6.4 完成；2026-12-17 已发布）
 
-> 日期：**2026-12-17**　｜　范围：**H0–H6**（H0–H5 已完成；H6.1–H6.3 已完成；H6.4 最终门禁通过）
-> 状态：**H6.1–H6.3 完成，H6.4 最终门禁通过；用户已明确授权发版，正在执行版本 commit/tag/推送/双远端 Release/npm 发布，发布回读完成后追加 §11 并更新发布态**。H0–H5 已完成（H0 5/5、H1 7/7、H2 6/6、H3 8/8、H4 3/3、H5 6/6）；H6.1/H6.2 文档已定稿，H6.3 两位独立只读复审完成：主复审最终 **Approve（Blocker 0 / High 0 / Medium 0 / 新增 Low 0 / Info 3）**，唯一 Medium H6-M-01（原 H5-OBS-01，readback 迟到 ghost）已按最小安全改法加固并复核关闭；独立文档/对抗审计 3 项文档发现全部修复并复核 ADDRESSED、无产品 Blocker/High/Medium。H6.4 最终树门禁（§10）**全过**：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、ASCII 0、pack 116 条、面 33,461、契约哈希一致。当前 `package.json` 在发版前仍为 **`0.49.0`**，**v0.50.0 待发版 / 未发版**（未获发版授权，未改版本号、未打 tag、未发布）。
+> 日期：**2026-12-17**　｜　范围：**H0–H6.4 全部完成**
+> 状态：**v0.50.0 已发布（2026-12-17）**。用户明确授权后执行 `node scripts/release.mjs minor --yes --no-npm --verify-download` exit0：tag **`v0.50.0`**（tag 对象 `313a68af6c29536964fe7bd0cb53b3db6ba4a258`）→ 提交 **`5e404023802bd4d16335f96d9092ce508013062e`**（`chore: v0.50.0`）；GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.50.0.tgz` **2,320,940 B**，SHA-256 `493E9CF932CE487392431941347C0EBE15C979503252C489DA091AB0C900E229`，双端独立下载回读一致；GitHub Actions `publish` run **50071038349** success（Trusted Publishing/OIDC + provenance），npm `@hcykksk/dsh-auto-cad@0.50.0` 已为 **`latest`**（tarball 116 文件 / 2,312,956 B / SHA-256 `4A09E2BE…AF1DA` / unpacked 8,000,568 B）；发布回读见 **§11**。发布后 tag CI 因测试读取被忽略的 `中间/` 失败，仅测试夹具修复 **`bb6b465`**（随库冻结 H0 hash 向量）后 CI run **50072126507** success（Node 20/22 + PowerShell syntax），运行代码在 tag 后零改动；详见 §11.4。H0–H5 已完成（H0 5/5、H1 7/7、H2 6/6、H3 8/8、H4 3/3、H5 6/6）；H6.1/H6.2 文档已定稿，H6.3 两位独立只读复审完成：主复审最终 **Approve（Blocker 0 / High 0 / Medium 0 / 新增 Low 0 / Info 3）**，唯一 Medium H6-M-01（原 H5-OBS-01，readback 迟到 ghost）已按最小安全改法加固并复核关闭；独立文档/对抗审计 3 项文档发现全部修复并复核 ADDRESSED、无产品 Blocker/High/Medium。H6.4 最终树门禁（§10）**全过**：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、ASCII 0、pack 116 条、面 33,461、契约哈希一致。当前 `package.json` 在发版前仍为 **`0.49.0`**，**v0.50.0 待发版 / 未发版**（未获发版授权，未改版本号、未打 tag、未发布）。
 > 时点：本稿中全部实测数字来自 **H5 最终树**（HEAD `d610845`，H5.6 归档时点，2026-12-17）；H6 文档加入后 `npm pack` 条目数、离线检查数等可能变化，**H6 最终门禁以 H6.3/H6.4 在最终树上的复跑为准**，本稿不把 H5 数字冒称最终门禁。
 > 依据：[v0.50.0 任务清单](../../v0.50.0-齿轮内齿齿条-任务清单.md)、H0 冻结（[口径冻结](../../中间/v0.50.0-h0/口径冻结.md)、[schema 冻结](../../中间/v0.50.0-h0/schema冻结.md)、[schema-freeze.json](../../中间/v0.50.0-h0/schema-freeze.json)）、[H5 总览](../../中间/v0.50.0-h5/H5总览.md)、[H5 台账核对与证据](../../中间/v0.50.0-h5/H5台账核对与证据.md)、[final-evidence.json](../../中间/v0.50.0-h5/final-evidence.json)。`中间/` 为 gitignored 本地证据（不入 git/发布包），本文只引用其中可复核的数字与相对路径。
 
@@ -12,7 +12,7 @@
 - **到期删除（Breaking）**：H4 按 v0.49.0 的期限删除 `DSH_AUTO_CAD_GEAR_PROCESS=legacy` 旧回退与旧梯形齿轮构建/分流及其专属告警；`legacy`/任意值均不再生效，**无新回退开关、不续期**；无工艺信号仍 `PROCESS_UNSPECIFIED` 零写入，旧图无 `parts[]` 仍 `gear.process_unrecorded`，不自动补记录/猜工艺。
 - **不在本版**：斜内齿/斜齿条；啮合线（本版两型均不画）；三维实体/剖视/齿条拉伸；界面（双工作面、面板路由、工艺 chip、输入框，归 v0.53.0）；其他齿型（直齿锥、蜗杆、蜗轮等，v1.1）；v0.51.0/v0.52.0 相邻版本；不新增独立齿轮工具、不上调 33,500 工具面上限、不新增 CAD 依赖、不把六项 `gear.*` 同步进 `cad_finalize`。
 - **证据性质**：H1–H4 的纯函数/合成回读/假 worker 证据是**离线合同证据，不是真机**；真机证据仅来自 H5 的真实 AutoCAD 2026 三段脚本（positive/delivery/redraw）与独立 Node 真实 CLI。真机 DXF typed 正例未做（见 §6 B-11）；不把离线/合成 facts 写成真机。
-- **发版状态**：H6.1–H6.3 已完成，H6.4 最终树门禁已通过（§10）；**用户已明确授权发版，正在执行版本 bump/tag/推送/Release/npm 发布**；发布回读完成前保持「待发布回读」，实际结果追加 §11。H6.3 独立复审结论已回填（§7）并关闭全部 Medium；本文当前不是发布完成公告。
+- **发版状态**：**H0–H6.4 全部完成，v0.50.0 已于 2026-12-17 发布**：tag `v0.50.0` → `5e40402`；GitHub/CNB Release 附件 2,320,940 B / SHA-256 `493E9C…E229` 双端独立下载一致；npm `latest` 0.50.0，publish run 50071038349 success；发布后仅测试夹具修复 `bb6b465` 后 CI run 50072126507 success。实际回读、数字与失败修复见 **§11**。H6.3 独立复审结论已回填（§7）并关闭全部 Medium。
 
 ## 2. 计数总表（H5 最终树）
 
@@ -39,7 +39,7 @@
 | **H3** 记录、重画、类型化读取与交付（8/8） | 三型 `parts[]`/paramsHash/`replaces` 活跃集；显式重画 text-only/geometry-redrawn/跨型；`lib/gear-read-typed.js` 零 import 独立读取；三新套件 **171+135+16=322** 全过；离线 **31 入口 / 13,386 / 0**；最终 `finalize` 零改动；P-50-001 reference 基圆进出几何重画 | 独立只读复审终态 **Approve（B/H/M/L 均 0）**；复审期 P1–P6 全闭环；独立扫 796 个合法 builder 轮廓正向全命中 | [H3总览](../../中间/v0.50.0-h3/H3总览.md)、[H3复核与边界发现](../../中间/v0.50.0-h3/H3复核与边界发现.md)、[final-evidence.json](../../中间/v0.50.0-h3/final-evidence.json) |
 | **H4** 到期清理与迁移（3/3） | 删除 legacy 环境变量/旧梯形构建/专属告警，无新开关；`test-gear-h4` **10/10**（静态+反向）；离线 **32 入口 / 13,382 / 0**（旧行为断言删改并换更强反证，较 H3 净减 4）；迁移文档更新 | 独立复审首轮 1 Medium（CONTRIBUTING 旧口径/计数）+2 Low；M1/L1 修复关闭，L2（纯函数 `buildGearV2` 直调默认 control）为已接受 Low；终态 **Approve，0 B/H/M** | [H4总览](../../中间/v0.50.0-h4/H4总览.md)、[h4-evidence.json](../../中间/v0.50.0-h4/h4-evidence.json)、[after.log](../../中间/v0.50.0-h4/after.log) |
 | **H5** 离线、真机与安全总验收（6/6） | 离线 **33 入口 / 13,386 / 0**；真机 **46 场景 / 4,775 断言 / 0 FAIL**；真实 CLI 正例 pass/exit0、无 AutoCAD unknown/exit2；真实 `test:integration` exit 0；静态 42/42；pack 115；修复 H5.5-DEF-01 并加 4 条回归 | 独立只读 static-auditor R2 **42/42 PASS**（仅静态/发布物，不替代 H6.3）；真机由 H5 验收脚本与 raw 留证 | [H5总览](../../中间/v0.50.0-h5/H5总览.md)、[H5台账核对与证据](../../中间/v0.50.0-h5/H5台账核对与证据.md)、[final-evidence.json](../../中间/v0.50.0-h5/final-evidence.json)、[static-gate-report.md](../../中间/v0.50.0-h5/static/static-gate-report.md) |
-| **H6** 文档、独立复审与发版（H6.1–H6.3 完成；H6.4 待办） | H6.1/H6.2 文档定稿（guide/limits/CHANGELOG/README/README.en/CONTRIBUTING/architecture/验收记录）；两位独立只读复审完成：主复审 **Approve（B0/H0/M0/新增Low0/Info3）**、独立离线 33 入口/13,386/0、真实 AutoCAD 链 7 场景/392 断言/0 FAIL、静态 42/42、pack 116；唯一 Medium H6-M-01（readback 迟到 ghost）按最小安全改法加固并复核关闭；文档审计 3 项发现修复并 ADDRESSED。**H6.4 最终门禁与授权发版待执行**；`package.json` 仍 0.49.0 | 独立主复审 `h6-reviewer` 与独立审计 `h6-auditor` 证据见 §7；H6-M-01 修复后离线/真机复核全绿 | 任务清单 §4 H6.1–H6.3 勾选、H6.4 待授权；`中间/v0.50.0-h6/review/` 原件；最终门禁结果见 §10（门禁后追加） |
+| **H6** 文档、独立复审与发版（**全部完成，2026-12-17 已发布**） | H6.1/H6.2 文档定稿；两位独立只读复审完成：主复审 **Approve（B0/H0/M0/新增Low0/Info3）**、独立离线 33 入口/13,386/0、真实 AutoCAD 链 7 场景/392 断言/0 FAIL、静态 42/42、pack 116；唯一 Medium H6-M-01（readback 迟到 ghost）按最小安全改法加固并复核关闭；文档审计 3 项发现修复并 ADDRESSED。H6.4 最终门禁 allPass=true（离线 33/13,386/0、真实 integration exit0、双 AST 0、ASCII 0、pack 116、面 33,461、契约哈希一致）；用户授权后发布 **tag `v0.50.0` → `5e40402`**、双端 Release 附件 2,320,940 B/SHA-256 `493E9C…E229`、npm latest 0.50.0、publish success；发布后仅测试夹具修复 `bb6b465`，CI success | 独立主复审 `h6-reviewer` 与独立审计 `h6-auditor` 见 §7；最终门禁 §10；发布回读与 CI 修复 §11 | 任务清单 §4 H6 全部勾选；`中间/v0.50.0-h6/review/`、`final-evidence.json`、`release-evidence.json`、`release.log`、`publish-run-50071038349.json`、`ci-*` |
 
 ## 4. H5 最终门禁（离线 / 静态 / 真实集成）
 
@@ -138,6 +138,8 @@
 | B-12 | **旧失败 run / 重试留档**：positive run1；delivery run1/run2；redraw run1–3；H6 主复审自写 real-chain run1 的 13 条断言写错（留档，run2 392/392）；H1/H2 首次全量受并发探针影响的历史日志（`offline-first.log`）；H5 修复前 32 入口 `offline-before-h5fix.log`；H6-M-01 修复前成功链留档 `real-chain.before-h6m01.json`。旧失败不以最终值覆盖，不作通过证据；最终证据为各 run2/run3/run4 与 H6 复核全绿 | H5总览 §1/§4/§7、H1/H2总览、H6 `review/main/review.md` §8/§11、`results/*-run*.json`、`static/archive/` |
 | B-13 | **H6 残余 Low（已登记，无未关闭 Medium+）**：① H6-M-01 的 **4s 有界清扫窗口**（迟到 Open 超过放弃点 4s 后才完成仍可能残留只读 ghost；重启 AutoCAD 即清）；② `$found` 非空但 FullName 复核失败（极少见）或 sweep 关闭确认仍失败时走既有 Warn+host safety-cleanup 保守暴露；③ 确定性“Open 抛瞬态后迟到成功”未在真实 AutoCAD 注入（只读复审不能注入 COM 故障；以 21/21 逻辑审计+正常路径真实回归验证）；④ COM 瞬态本身仍可能存在（读回缺证安全 unknown/not_checked，不假通过）；承袭已接受 Low：generic 非数字 rotation、直调 buildGearV2 默认 control、旧外齿 accuracyGrade 宽空白、内齿极小/次正规模数与不公开测试钩子、scale=1、合法可选 table:false→contour unknown、真机 DXF typed 正例未做、旧 gear 并发双赢家边界 | [review.md](../../中间/v0.50.0-h6/review/main/review.md) §6.2/§11.4、[audit.md](../../中间/v0.50.0-h6/review/audit/audit.md)、[re-review.md](../../中间/v0.50.0-h6/review/audit/re-review.md)、[limits.md](../limits.md) v0.50.0 段 |
 
+| B-14 | **发布后 tag CI 失败（测试夹具依赖被忽略的 `中间/`）→ 仅测试修复 `bb6b465` 后 CI success**：tag 提交 `5e40402` 的 CI run `50071026705` 在 Node 20/22 失败于 `scripts/test-gear-h3.mjs:59` 读取 `中间/v0.50.0-h0/schema-freeze.json`（CI checkout 无 `中间/`）；此前本地因该文件存在未暴露。修复仅：新增随库 `scripts/fixtures/v0500-h0-hash-vectors.json`（`vectors` 与 `oldSecondVector` 与 H0 冻结逐字节一致）并让 H3 纯测读它，不改产品/运行时/行为；推双远端后 CI run `50072126507` **success**（Node 20/22 + PowerShell syntax）；本地无 `中间/` 的干净 clone `npm test` exit0/97.981 s。`v0.50.0` tag/Release 附件/npm tarball 仍是修复前快照（不含该夹具；npm 包内测试脚本仍依赖 `中间/`，运行不受影响），`master` 已含修复 | [ci-tag-run-50071026705.json](../../中间/v0.50.0-h6/ci-tag-run-50071026705.json)、[ci-tag-failed.log](../../中间/v0.50.0-h6/ci-tag-failed.log)、[ci-fixed-run-50072126507.json](../../中间/v0.50.0-h6/ci-fixed-run-50072126507.json)、[ci-local-clean-clone.log](../../中间/v0.50.0-h6/ci-local-clean-clone.log)、[release-evidence.json](../../中间/v0.50.0-h6/release-evidence.json)、提交 `bb6b465` |
+
 - **其它已接受/遗留 Low（不阻断）**：H4 的 L2——直调纯函数 `buildGearV2(params)` 默认 `control={}` 为 v0.49 冻结单测契约，公开 `buildPart`/宿主/`cad_part` 不可绕过（[H4总览](../../中间/v0.50.0-h4/H4总览.md) §5）；旧外齿 `accuracyGrade` 的宽松空白行为保留（仅两新类型在 H2 收口 `INVALID_ACCURACY_GRADE`，E-50-H2-01）；旧 gear 极端并发「同旧件两次重画同时提交」的既有锁内活跃校验边界 H3 未扩大解决、未宣称强并发重画原子性（[H3复核与边界发现](../../中间/v0.50.0-h3/H3复核与边界发现.md) §3）。H0 示例笔误 `meta.ha`（2.25→规范/实测 3）与 `localBounds`（127.5→135.15）已留档，交 H6 文档定稿同步（E-50-H1-01、E-50-H2-02）。
 
 ## 7. H6.3 独立只读复审（2026-12-17；最终 Approve）
@@ -175,16 +177,16 @@
 | H4 | `h4-reviewer` 首轮 Changes requested（M1 + L1/L2）→ M1/L1 修复关闭，L2 为已接受 Low；复核 **Approve，0 B/H/M**；独立复跑 `test-gear-h4` 10/10 等 | [H4总览](../../中间/v0.50.0-h4/H4总览.md) §5 |
 | H5 | 独立只读 **static-auditor** 最终 R2 **42/42 PASS**（首轮发现并修复 H5.5-DEF-01）；仅静态/发布物，未操作 AutoCAD、未跑 test:offline/test:integration，**不构成 H6.3 复审** | [static-gate-report.md](../../中间/v0.50.0-h5/static/static-gate-report.md)、[H5总览](../../中间/v0.50.0-h5/H5总览.md) |
 
-## 8. H6 文档、复审与发版状态（H6.3 完成后；H6.4 待最终门禁与授权）
+## 8. H6 文档、复审与发版状态（全部完成；2026-12-17 已发布）
 
 | H6 项 | 状态 | 说明 |
 |---|---|---|
 | H6.1 使用文档与限制 | **已完成文档定稿** | `docs/guide.md` 增补内齿轮/齿条参数、60 格工艺适用、公式/轮廓/出图、范成干涉、原生表与技术要求、记录/重画/六项读取与示例；`docs/limits.md` 增补 v0.50.0 完整能力/已接受边界；P-50-002 修正 H0 示例 `ha=3`、`localBounds=135.15` |
 | H6.2 变更与项目文档 | **已完成文档定稿** | `CHANGELOG.md` v0.50.0 段（功能、测试数字、加粗 breaking、迁移）、`README.md`/`README.en.md` 近期版本、`CONTRIBUTING.md` 33 入口/13,386 与 H5 回归、`docs/architecture.html` 齿轮子系统/源文件说明（版本标记仍随 `package.json` 0.49.0）、本验收记录；发版后按实际回填 |
 | H6.3 独立只读复审 | **已完成（最终 Approve）** | 主复审 `h6-reviewer` 最终 Approve（B0/H0/M0/新增 Low0/Info3）；H6-M-01 修复关闭；独立文档/对抗审计 3 项文档发现 ADDRESSED、无产品 B/H/M。详见 §7，原件 `中间/v0.50.0-h6/review/` |
-| H6.4 最终门禁与发版 | **最终门禁通过；已获授权发布（回读待回填）** | 最终树（含 H6-M-01 worker 修复与文档回填）已复跑：离线 33 入口/13,386/0、真实 integration exit0、双 AST 0、ASCII 0、pack 116 条、工具面 33,461、契约哈希一致（§10）。**用户已明确授权发版，正在执行版本 bump/tag/推送/双远端 Release/npm 发布**；发布回读结果追加 §11 |
+| H6.4 最终门禁与发版 | **已完成（2026-12-17 已发布）** | 最终树门禁 allPass=true（§10）；用户授权后 `release.mjs minor --yes --no-npm --verify-download` exit0；tag `v0.50.0` → 发布提交 `5e40402`；GitHub/CNB Release 附件 2,320,940 B / SHA-256 `493E9C…E229` 双端独立下载一致；publish run 50071038349 success，npm `latest=0.50.0`；发布后仅测试夹具修复 `bb6b465` 并推双远端，CI run 50072126507 success；实际回读见 §11 |
 
-- **当前版本状态**：`package.json.version` 仍 `0.49.0`；门禁时 `HEAD` 为 `d610845101fde87e5f48758705017ae254152c6d`（`v0.49.0` tag `a0ef07f` 之后），无 `v0.50.0` tag；H1–H6.4 的工作树改动（含 H6-M-01 worker 修复与文档回填）待发布准备提交。**v0.50.0 待发版 / 未发版**；未获发版授权。
+- **当前版本状态（回读后）**：`package.json.version = 0.50.0`；tag `v0.50.0` → 发布提交 `5e404023802bd4d16335f96d9092ce508013062e`（`chore: v0.50.0`），已推 GitHub/CNB；发布后在 `master` 追加仅测试夹具修复 `bb6b465`（两远端已推，CI success）。**v0.50.0 已发布**；本验收记录的回填提交为发布后文档更新，不改变 tag 指向的软件版本。
 - **最终门禁口径**：§2–§5 的 H5 数字（离线 33 入口/13,386、H5 pack 115、工具面 33,461/余 39、静态 42/42 等）是 H5 最终树时点；H6 文档与 worker 修复后的最终树数字在 §10 回填并以 H6.4 实测为准。H6-M-01 修复改变 worker SHA-256 与 pack 字节数（主复审实测 pack 116 条 / unpacked 8,086,186 B），不改变工具面/契约哈希/测试计数。
 
 ## 9. 证据索引（`中间/` 为 gitignored 本地证据）
@@ -200,7 +202,8 @@
 - **H5 真机/原始**：[real-positive.mjs](../../中间/v0.50.0-h5/real-positive.mjs)、[real-delivery.mjs](../../中间/v0.50.0-h5/real-delivery.mjs)、[real-redraw.mjs](../../中间/v0.50.0-h5/real-redraw.mjs)、`h5-common.mjs`、`h5-measure.mjs`；[results/positive.json](../../中间/v0.50.0-h5/results/positive.json)/`positive.log`/`positive.meta.json`；[results/delivery.json](../../中间/v0.50.0-h5/results/delivery.json)/`delivery.log`/`delivery.meta.json`；[results/redraw.json](../../中间/v0.50.0-h5/results/redraw.json)/`redraw.log`/`redraw.meta.json`；`results/raw/`（各场景 raw/facts/manifest/CLI 输出，含 `REAL-CLEAN-IG-cli.stdout.json`、`REAL-CLEAN-RK-cli.stdout.json`、`NO-AUTOCAD-cli.stdout.json`）；`results/raw/*-run*.json` 与 `results/redraw-run3.json` 等旧失败留档；`real-workspace/`（真机 DWG、备份、任务状态、`交付/delivery.json` 等）。
 - **H5 静态**：[static/static-gate-report.md](../../中间/v0.50.0-h5/static/static-gate-report.md)、[static/static-audit.json](../../中间/v0.50.0-h5/static/static-audit.json)、`static/MANIFEST.sha256`、`static/npm-pack-dry-run.json`、`static/pack-audit.json`、`static/node-check.json`、`static/ast-pwsh7.json`、`static/ast-winps51.json`、`static/ascii-audit.json`、`static/contract-hash-audit.json`、`static/toolface-audit.json`；历史归档 `static/archive/pre-packfix-d610845/`（R0 缺包失败）、`static/archive/pre-h5-regression-d610845/`（R1）。
 - **H6.3 独立复审**：`中间/v0.50.0-h6/review/main/review.md`（最终 Approve，SHA-256 `ba0a781e…e5a4`）、`review/main/logs/offline-review.log(.meta.json)`、`logs/offline-after-h6m01.log(.meta.json)`、`out/offline-analysis.json`、`out/h6m01-logic-audit.json`、`out/recheck-h6m01.json`、`out/summary.json`、`scripts/real-chain.mjs`、`scripts/h6m01-logic-audit.mjs`、`out/real-chain.json`（392/392）、`logs/real-chain.console.log`、`out/adversarial-probe.json`、`out/static-probe.json`、`out/real-chain.before-h6m01.json`（修复前留档）；`review/snapshot/cad-worker.pre-h6m01.ps1`、`cad-worker-h6m01.diff`、`pre-review-sha256.txt`；`review/audit/audit.md`、`re-review.md`、`audit-manifest.sha256`、`probes/`、`raw/`、`logs/`。
-- **H6.4 最终门禁（跑后追加）**：`中间/v0.50.0-h6/final-evidence.json`、`offline-final.log(.meta.json)`、`integration-final.log(.meta.json)`、`static/node-check.json`、`static/ast-pwsh7.json`、`static/ast-winps51.json`、`static/ast-summary.json`、`static/ascii-audit.json`、`static/npm-pack-dry-run.json(.meta.json)`、`static/pack-audit.json`、`static/toolface.json`、`static/contract-hash.json`、`static/docs-gates.json`、`static/git-diff-check.json`、`run-final-gate.mjs`（结果与哈希在 §10 完成后回填）。
+- **H6.4 最终门禁**：`中间/v0.50.0-h6/final-evidence.json`、`offline-final.log(.meta.json)`、`integration-final.log(.meta.json)`、`static/node-check.json`、`static/ast-pwsh7.json`、`static/ast-winps51.json`、`static/ast-summary.json`、`static/ascii-audit.json`、`static/npm-pack-dry-run.json(.meta.json)`、`static/pack-audit.json`、`static/toolface.json`、`static/contract-hash.json`、`static/docs-gates.json`、`static/git-diff-check.json`、`run-final-gate.mjs`（结果与哈希见 §10）。
+- **H6.4 发布回读**：`release.log`/`release.meta.json`（SHA-256 `16d600fe…d7d4`，783,936 B，exit0）、`release-evidence.json`、`github-release-meta.json`、`github-tag-ref.json`、`github-release-asset/hcykksk-dsh-auto-cad-0.50.0.tgz`、`cnb-release-asset/hcykksk-dsh-auto-cad-0.50.0.tgz`、`npm-registry-0.50.0.json`、`npm-pack-0.50.0.tgz`、`publish-run-50071038349.json`/`.log`、`ci-tag-run-50071026705.json`、`ci-tag-failed.log`、`ci-fixed-run-50072126507.json`、`ci-local-clean-clone.log`。
 - **文档/对照**：[docs/guide.md](../guide.md)、[docs/limits.md](../limits.md)、[CHANGELOG.md](../../CHANGELOG.md)、[README.md](../../README.md)、[CONTRIBUTING.md](../../CONTRIBUTING.md)、[v0.50.0 任务清单](../../v0.50.0-齿轮内齿齿条-任务清单.md)、[v0.49.0 验收记录](v0490-gear-spur-helical.md)（历史对照）。
 
 ### 9.1 H5 关键原件哈希（时点 2026-12-17）
@@ -220,7 +223,7 @@
 | `results/redraw.json` | 127,572 | `08102157d3fb55c81c717af1082a164a20e2817dbfd440057dbdecb4a4c3f7a6` |
 | `package.json`（H5 时点） | 3,355 | `a867fbb0ad620273bc5df8aa5aff6f4c64eded32623c6c7aad6504229f816b3a` |
 
-## 10. H6.4 最终门禁实测（2026-12-17；最终树；发版待授权）
+## 10. H6.4 最终门禁实测（2026-12-17；最终树；授权发布前）
 
 > 时点：H6.1/H6.2 文档定稿、审计发现的 3 项文档问题已修复、H6-M-01 worker 加固已复核关闭、第 7 节回填完成后。源码/文档位于 `HEAD d610845` 之上的未提交工作树；`package.json.version` 仍 **0.49.0**。运行命令：`node 中间/v0.50.0-h6/run-final-gate.mjs`（本地 gitignored 证据，顺序真实运行后汇总到 `中间/v0.50.0-h6/final-evidence.json`）。**版本 bump、tag、推送、双远端 Release、npm 发布均未执行，须用户明确授权。**
 
@@ -239,4 +242,47 @@
 
 - **最终门禁判定**：`offlinePass=true`, `integrationPass=true`, `staticPass=true`, `allPass=true`（`final-evidence.json.verdict`）。这是 H6.4 的**最终树门禁通过**证据；不是发布回读，不代表已发布。
 - **与 H5 时点的差异**：H6-M-01 仅改 `cad-worker.ps1` 的失败路径迟到清理（+76 行、0 删改），因此 worker SHA、packed/unpacked 字节与条目数（H5 115 → H6 116，新增验收文档）变化；工具面、测试计数、契约哈希与 H5/冻结值一致。
-- **发布（已获用户明确授权）**：按既有 `node scripts/release.mjs minor --yes --no-npm --verify-download`/Trusted Publishing 流程执行版本提交、tag、双远端 Release 附件回读与 npm 发布结果核验，并在本记录追加发布回读（§11）与任务清单/升级方案回填。**回读通过前保持「发布执行中/待发布回读」，不提前标「已发布」。**
+- **发布（已于授权后执行并回读通过）**：用户 2026-12-17 明确授权后按既有 `node scripts/release.mjs minor --yes --no-npm --verify-download`/Trusted Publishing 流程执行版本提交、tag、双远端 Release 附件回读与 npm 发布；实际结果见 **§11**，发布后仅测试夹具 `bb6b465` 修复并转 CI 绿。
+
+## 11. 发布回读（2026-12-17，v0.50.0 已发布）
+
+> **授权**：主代理在 ask_user_question 中明确询问是否授权升版/提交/tag/推送/双远端 Release/npm 发布，用户选择「**授权发版 v0.50.0（推荐）**」（记录于 2026-12-17 22:01:55 +08:00）。**结果：v0.50.0 已发布，全部渠道回读通过；发布后 CI 测试夹具失败已单独修复并验证，运行代码在 tag 后零改动。**
+
+### 11.1 发版命令与提交/标签
+
+| 项目 | 实测 |
+|---|---|
+| 命令 | `node scripts/release.mjs minor --yes --no-npm --verify-download`（`--no-npm` 仅本地跳过 npm，由 tag 触发的 GitHub Actions Trusted Publishing/OIDC 发布） |
+| 结果/耗时 | **exit 0**，220.169 s（22:02:30.685 → 22:06:10.860 +08:00）；原始日志 `中间/v0.50.0-h6/release.log` **783,936 B**，SHA-256 `16d600feb761b8e0d7a546ee41bbf12d0274e252335d9bdb82ac5856d9e1d7d4`；日志内先执行的升版后离线测试全绿 |
+| 发布线 | 发布前 `master=02b46fd`（功能/文档 `1c7bfe2` + 授权状态文档 `02b46fd`）→ 升版提交 **`5e404023802bd4d16335f96d9092ce508013062e`**（`chore: v0.50.0`，仅 `package.json` 0.49.0→0.50.0、README.md 3 处版本标记、architecture.html 4 处版本标记）；annotated tag **`v0.50.0`** 对象 `313a68af6c29536964fe7bd0cb53b3db6ba4a258` → 上述提交；GitHub/CNB tag ref 均为 `313a68af…` |
+| 双远端 | `git push` CNB `edge-avoidance/dsh-auto-cad` master + tag、GitHub `HCY-PNG-png/dsh-auto-cad` master + tag 均成功；发版后 `master` 另有仅测试夹具修复 `bb6b465` 已推双远端（见 §11.4），tag 仍指向 `5e40402` |
+
+### 11.2 GitHub / CNB Release 附件回读
+
+| 渠道 | Release / 附件 | 回读结果 |
+|---|---|---|
+| GitHub | Release `https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.50.0`（非 draft/非 prerelease，published `2026-12-17T14:04:46Z`）；附件 `https://github.com/HCY-PNG-png/dsh-auto-cad/releases/download/v0.50.0/hcykksk-dsh-auto-cad-0.50.0.tgz` | 附件 **2,320,940 B**，SHA-256 **`493E9CF932CE487392431941347C0EBE15C979503252C489DA091AB0C900E229`**；release 脚本上传后下载回读一致；主代理再用 `gh release download` 独立下载复算一致；`github-release-meta.json` 中 GitHub 自报 digest `sha256:493e9cf9…e229`、size 2320940 相符 |
+| CNB | Release id `2133564030769504256`，`https://cnb.cool/edge-avoidance/dsh-auto-cad/-/releases`；附件 `https://cnb.cool/edge-avoidance/dsh-auto-cad/-/releases/download/v0.50.0/hcykksk-dsh-auto-cad-0.50.0.tgz` | 附件 **2,320,940 B**，SHA-256 **`493E9CF932CE487392431941347C0EBE15C979503252C489DA091AB0C900E229`**；release 脚本上传下载校验通过；主代理以公开 URL 独立下载到 `cnb-release-asset/` 复算一致 |
+
+两端附件是同一份本地 pack 字节（Windows 工作树 LF/CRLF 按发布时实际文件打包）。完整下载件与哈希留档 `中间/v0.50.0-h6/github-release-asset/`、`cnb-release-asset/`、`release-evidence.json`。
+
+### 11.3 npm Trusted Publishing/OIDC 发布回读
+
+- **publish workflow**：GitHub Actions run **`50071038349`**（`publish`，tag `v0.50.0`，head `5e40402`）**completed / success**（2026-12-17T14:04:38Z→14:04:55Z，https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/50071038349）；日志确认 OIDC 下 `npm publish --access public` 输出 `+ @hcykksk/dsh-auto-cad@0.50.0`、provenance 签名/透明日志 `https://search.sigstore.dev/?logIndex=4449552040`。原始 `publish-run-50071038349.log`（50,493 B）归档。
+- **registry 生效**：发布后 npm 提示“being processed and may take a few minutes”；约 **7 分钟**后 registry 更新（`time.modified` `2026-12-17T14:12:03Z`，主代理 22:12:08 +08 实测 `npm view` / 官方 registry 均显示 **`latest: 0.50.0`**，早期查询仍为 0.49.0 已如实经历）。当前 `@hcykksk/dsh-auto-cad` 版本 **0.50.0**，`dist-tags.latest=0.50.0`。
+- **npm tarball**：`https://registry.npmjs.org/@hcykksk/dsh-auto-cad/-/dsh-auto-cad-0.50.0.tgz`；`dist.shasum = 34abe85af2661fd71b9d4559ce339e6c25249d09`；`dist.integrity = sha512-nEDCzAuM/yikoSPgu+chpgbyUBVyXxPgWB1X6TpB/ro6fiTODQa9iGJN32wCWiMRpPBu+rNHzlBI7g17VtWpfw==`；`fileCount=116`、`unpackedSize=8,000,568 B`。主代理独立下载 `npm-pack-0.50.0.tgz` **2,312,956 B**，SHA-256 **`4A09E2BED395C8F4A479B9AFA99D1038041780305B960455D4116085560AF1DA`**，116 个 tar 条目，与 workflow 日志中的 shasum/integrity/文件数一致。元数据存 `npm-registry-0.50.0.json`、`release-evidence.json`。
+- **npm 包安装后首加载 smoke**：在 `%TEMP%` 解压 npm tarball（116 文件），`package.json.version=0.50.0`、`lib/gear-read-typed.js` 存在；以绝对路径动态 import `index.js` 成功，`__test.toolList()` **39** 工具、`__test.finalizeChecks().checkOrder.length=13`，无 `ERR_MODULE_NOT_FOUND`。
+- **tarball 与 Release 附件差异说明**：Release 附件由本地 Windows 工作树 pack（2,320,940 B / `493E9C…`）；npm tarball 由 Ubuntu CI 从 tag `5e40402` 重新 pack（行尾 LF 等导致 2,312,956 B / `34abe85a…`）。两者都是 116 文件，分别回读而非要求同一 SHA。**npm tarball 是 tag `5e40402` 快照**：包含 H6-M-01 worker 修复与功能代码，但不含发布后仅测试夹具 `bb6b465`；包内测试脚本 `scripts/test-gear-h3.mjs` 仍读取被忽略的 `中间/`（用户不运行它时不影响运行；`master` 已修）。包内 README/CHANGELOG/验收记录为发布前/执行中快照（部分状态仍写“已获授权发布/发布执行中”），当前发布态以本页/仓库 master 为准。
+
+### 11.4 发布后 CI 失败、根因与修复（已闭环）
+
+- **tag CI 失败（如实留档）**：tag 提交 `5e40402` 触发 CI run **`50071026705`**，`powershell-syntax` 通过，但 `offline-tests (20)` 与 `offline-tests (22)` 均在 `scripts/test-gear-h3.mjs:59` 抛 `ENOENT: no such file or directory, open 'D:\a\dsh-auto-cad\dsh-auto-cad\中间\v0.50.0-h0\schema-freeze.json'`（失败于 2026-12-17T14:05:32Z）。根因：H3 纯测直接读取本地 gitignored 证据文件 `schema-freeze.json`（H1–H6 本地都因该文件存在而绿），违反「测试不依赖 `中间/`」约定；`publish` workflow 不跑测试所以 npm 发布已成功，与 CI 失败互不矛盾。失败日志 `ci-tag-failed.log`（141,604 B）与 `ci-tag-run-50071026705.json` 归档。
+- **修复 `bb6b465`（仅测试夹具）**：新增随库 `scripts/fixtures/v0500-h0-hash-vectors.json`（`vectors` 6 条与 `oldSecondVector` 与 H0 `schema-freeze.json.paramsHash` 对应内容逐字节一致；测试只使用这两项），`scripts/test-gear-h3.mjs` 改读该随库夹具；不修改产品代码、运行时、几何/读取/构建行为，也不改变冻结向量的期望值（H3 仍 171/171）。本地验证：无 `中间/` 的干净 clone（`git clone` → `%TEMP%\dsh-h6-ci-sim`）`npm test` **exit 0 / 97.981 s**、日志 780,708 B（`ci-local-clean-clone.log`）；提交并推 GitHub/CNB 两远端。
+- **修复后 CI 通过**：run **`50072126507`**（`ci`，head `bb6b465d13518f2b434db61a6ee811dd1fb320e8`）**completed / success**（14:09:57Z→14:12:17Z，https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/50072126507）：`powershell-syntax` success、`offline-tests (20)` success、`offline-tests (22)` success、`autocad-integration` skipped（CI 设计）。保存 `ci-fixed-run-50072126507.json`。
+- **影响范围声明**：`v0.50.0` tag/Release 附件/npm tarball 是 `5e40402` 快照，不含后续仅测试夹具 `bb6b465`；**产品运行代码在 tag 后零改动**，CI 修复后 master 绿。发布后本验收记录/CHANGELOG/README/任务清单/升级方案的状态回填是文档提交，不改变已发布的 tag 内容。这延续 v0.49.0「tag 后仅夹具修复再转 CI 绿」的历史处理方式。
+
+### 11.5 最终状态
+
+- **H0–H6.4 全部完成；v0.50.0 已于 2026-12-17 发布**：tag `v0.50.0` → `5e40402`；GitHub/CNB Release 附件 2,320,940 B / SHA-256 `493E9C…E229` 回读一致；npm `latest=0.50.0`、publish run 50071038349 success、tarball 116 文件可解压首加载；发布后测试夹具修复 `bb6b465` 后 CI run 50072126507 success。
+- **已知边界/残余 Low** 不因发布消失：H6-M-01 的 4s 有界清扫窗口、未做确定性 COM 故障注入、COM 瞬态仍可能、scale=1 读侧冻结边界、合法可选 table:false 的 contour unknown、真机 DXF typed 正例未做、极小模数/旧通用 rotation/旧外齿空白/直调 control 等已接受 Low 均保留在 §6/§7 与 [limits.md](../limits.md)。发布后 `master` 的 CI 修复仅测试，无新运行行为。
+- **证据总索引**：最终门禁 §10 + `中间/v0.50.0-h6/final-evidence.json`；发布回读 §11 + `release.log`/`release.meta.json`/`release-evidence.json`/`github-release-meta.json`/`npm-registry-0.50.0.json`/资产 tarball/`publish-run-50071038349.*`/`ci-*`；复审 §7 + `review/main/`、`review/audit/`。`中间/` gitignored，本地留存。

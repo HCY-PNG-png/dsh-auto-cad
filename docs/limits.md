@@ -532,16 +532,16 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 
 ## v0.50.0 到期清理与迁移（H4，开发中未发版）
 
-> 状态（2026-12-17）：H4 已完成，H5 真机/总验收已完成；H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已修复并复核关闭），H6.4 最终树门禁已通过（离线 33/13,386/0、集成 exit0、双 AST 0、ASCII 0、pack 116、面 33,461、契约哈希一致），用户已明确授权版本/标签/发布，正在执行发布；发布回读完成前 `package.json` 仍 `0.49.0`，**未完成发版**（发布状态以 [CHANGELOG.md](../CHANGELOG.md) 与 [README.md](../README.md) 为准）。本段保留 H4 的 breaking 行为与迁移；v0.50.0 内齿/齿条能力边界见下一节。
+> 状态（2026-12-17）：H4 已完成，H5 真机/总验收已完成；H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已修复并复核关闭），H6.4 最终树门禁已通过（离线 33/13,386/0、集成 exit0、双 AST 0、ASCII 0、pack 116、面 33,461、契约哈希一致）；**v0.50.0 已于 2026-12-17 发布**（tag `v0.50.0` → `5e40402`，GitHub/CNB 附件 2,320,940 B/SHA-256 `493E9C…E229`，npm `latest=0.50.0`，publish run 50071038349 success；发布后仅测试夹具修复 `bb6b465`，CI run 50072126507 success，运行代码未变）。完整回读见 [验收记录](verification/v0500-gear-internal-rack.md) §11 与 [CHANGELOG.md](../CHANGELOG.md)。本段保留 H4 的 breaking 行为与迁移；v0.50.0 内齿/齿条能力边界见下一节。
 
 - **Breaking（按 v0.49.0 约定期限到期）**：已删除 `DSH_AUTO_CAD_GEAR_PROCESS=legacy` 旧回退开关、旧梯形齿轮构建/分流路径及其专属告警；**没有新回退开关，不续期**。把环境变量设为 `legacy`/`LEGACY`/任意值都不会恢复旧图，也不会改变显式 `process`/`mode`/`defaultProcess:true`/任务默认的新路径判定。
 - **无信号时只问不猜**：`cad_part {type:"gear"}` 缺 `process`/`mode`/`defaultProcess:true` 且任务无默认工艺时始终 `[PROCESS_UNSPECIFIED]`（含 z=20、z=110），零图元/零原生表/零技术要求/零 `parts[]`/零默认。旧简化齿形（每齿 3 段直线、z101–120 只画圆）、隐式 10 mm 轴孔、无表无技术要求无记录的产出不再存在；新路径也不会用外齿默认值或新参数悄悄兜底。需要轴孔请显式 `bore:10`。
 - **迁移**：显式指定 `process`（`machining`/`cutting`/`additive`/`assembly`/`reference`）或 `mode`（mode-only）；仅在用户明确同意「随便/你定」后传 `defaultProcess:true`；可先 `cad_workspace begin process` 设任务默认。仍在用旧画法/隐式孔的调用须先改造，否则留在 v0.49.0；v0.50.0 无临时回退。示例见 [guide.md](guide.md) 的「到期清理与迁移」与 [CHANGELOG.md](../CHANGELOG.md) v0.50.0 段。
 - **旧图与读取边界不变**：旧图不自动补 `parts[]`、不按几何或任务默认猜工艺、不自动删改；无 `parts[]` 仍按 `gear.process_unrecorded` 处理（warn，不折成通过），旧简化输出缺原生表/必需字段仍按既有口径判错或未知。六项 `gear.*` 仍只在 `cad_deliver`/CLI；`cad_finalize` 13 项硬闸门未改。
 
-## v0.50.0 内齿轮与齿条（能力、行为变化与已接受边界；待发版）
+## v0.50.0 内齿轮与齿条（能力、行为变化与已接受边界；2026-12-17 已发布）
 
-> 状态（2026-12-17）：H1–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**；唯一 Medium H6-M-01 已按最小安全改法加固并复核关闭）；H6.4 最终门禁已通过（§10 验收记录：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、worker/LISP ASCII 0、pack 116 条、面 33,461、契约哈希一致），用户已明确授权版本/标签/发布，正在执行发布；`package.json` 在发布提交前仍为 `0.49.0`，**发布回读完成前保持待发布回读**。最终发布态、回读结果以 [CHANGELOG.md](../CHANGELOG.md)、[README.md](../README.md) 与 [docs/verification/v0500-gear-internal-rack.md](verification/v0500-gear-internal-rack.md) 为准。本段是 v0.50.0 两型新齿型的完整边界说明；v0.49.0 外齿外部放置等既有限制仍适用。
+> 状态（2026-12-17）：H1–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**；唯一 Medium H6-M-01 已按最小安全改法加固并复核关闭）；H6.4 最终门禁已通过（§10 验收记录：离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、worker/LISP ASCII 0、pack 116 条、面 33,461、契约哈希一致）并已授权发布。**v0.50.0 已发布（2026-12-17）**：tag `v0.50.0` → `5e40402`，GitHub/CNB Release 附件 2,320,940 B / SHA-256 `493E9CF932CE487392431941347C0EBE15C979503252C489DA091AB0C900E229`，npm `@hcykksk/dsh-auto-cad@0.50.0` 为 `latest`（publish run 50071038349 success）；发布后仅测试夹具修复 `bb6b465`（CI run 50072126507 success，产品运行行为未变）。完整回读、失败与修复见 [docs/verification/v0500-gear-internal-rack.md](verification/v0500-gear-internal-rack.md) §11。本段是 v0.50.0 两型新齿型的完整边界说明；v0.49.0 外齿外部放置等既有限制仍适用。
 
 ### 范围与版本口径
 
