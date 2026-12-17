@@ -41,7 +41,7 @@ if (offline !== 0) {
 console.log('\n> offline suite passed; running the AutoCAD integration suite (DSH_AUTO_CAD_IT=1)')
 const integration = runIntegration()
 if (integration !== 0) {
-  console.error('\ntest:all failed: the AutoCAD integration suite failed (AutoCAD 2026 must be installed and reachable).')
+  console.error('\ntest:all failed: the AutoCAD integration suite failed (AutoCAD 2026 or 2027 must be installed and reachable).')
   process.exit(integration)
 }
 console.log('\ntest:all passed (offline + integration).')

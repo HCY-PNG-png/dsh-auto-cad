@@ -2,7 +2,8 @@
 
 本文是 dsh-auto-cad 的完整已知限制清单；快速开始与工具索引见 [README](../README.md)，使用说明见 [guide.md](guide.md)。
 
-- **仅 Windows**，需要已安装 AutoCAD（默认按 `AutoCAD.Application.25.1` 等 ProgID 顺序附着）。
+- **支持版本**：AutoCAD 2026（`R25.1`，`ACADVER 25.1s`）和 AutoCAD 2027（`R26.0`，`ACADVER 26.0s`）。2027 依据用户侧实测反馈纳入支持；仓库内历史真机记录仍主要是在 2026 上采集。
+- **仅 Windows**，需要已安装上述版本的 AutoCAD（默认按 `AutoCAD.Application.26.0` / `.26` / `.25.1` 等 ProgID 顺序附着）。
 - 首次调用要启动常驻 worker（约 1–2 秒）；之后轻量调用通常 0.1–0.4 秒。整图读取（`cad_query entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list`）走 LISP dump 缓存，不再逐图元 COM 扫描：修改图纸后第一次调用会先 dump（1495 图元约 0.2–0.8 秒，取决于 COM 唤醒），之后复用同一缓存。`cad_preview` 约 3–6 秒（光栅渲染），`cad_inspect` 约 1–2 秒。批量绘图请用 `cad_draw` 或 `cad_lisp` 一次做完，而不是逐个图元调用。
 - 常驻 worker 会缓存已加载的脚本；修改 `cad-worker.ps1`、`dump.lsp`、`review.lsp` 或 `pdf-tools.js` 后需要在插件页重载 `dsh-auto-cad` 才生效。
 - `cad_selftest` 需要新建临时图纸，本版 AutoCAD 新建一次约 30 秒，所以自检通常 30–40 秒，属于正常现象。
@@ -127,7 +128,7 @@
 - **`cad_rename`**：仅大小写不同的改名不再被判为 `same` 静默跳过；AutoCAD 拒绝时经临时名重试。
 - **`cad_xref repair`**：成功判定改为「解析后的绝对路径一致」，AutoCAD 规范化存储形式（斜杠/大小写）只给 warning，不再把成功记成 failure。
 - **`cad_part`**：parts 构建器的 warning 会透传给 `warnings`（齿轮 101–120 齿不画齿形、`pressureAngle`/`hubWidth` 只记录等）；`bearing` 的 `balls` 必须是 3–40 的整数，端视图下钢球会重叠时直接报错（不自动降球数；默认按 6–12 估算）；`shaft` 的键槽必须落在端部倒角以内的有效区间（否则中文报错/自动夹取）；`requirePositive` 只接受数字或纯数字字符串（布尔/数组/对象报错）。
-- **`gb-templates`**：清单读取会剥离 UTF-8 BOM；模板目录暂时不可达（如网络盘）时保留清单记录不再剪掉；AutoCAD 2025 的模板目录映射修正为 `R25.0`（2026 为 `R25.1`）。
+- **`gb-templates`**：清单读取会剥离 UTF-8 BOM；模板目录暂时不可达（如网络盘）时保留清单记录不再剪掉；标准目录映射为 AutoCAD 2025 = `R25.0`、2026 = `R25.1`、2027 = `R26.0`。
 - **中断恢复的陈旧标记**：recover marker 超过 10 分钟、或 AutoCAD 进程在标记之后才启动时，下一次调用**只清标记不再盲按 Esc/Enter**（提示用 `cad_connect {recover:true}` 手动解卡）；`export_pdf` 每次导出会清理 10 分钟前的 `%TEMP%\dsh-cad-export-*`，临时副本删不掉时 warning 给路径；worker 启动时清理超过 10 分钟的 `dsh-cad-dump-/review-*.txt` 与 `dsh-cad-lisp-*`。
 - **`pdf-render`**：按页面尺寸估算渲染高度，超过 24 MP 像素上限时自动降宽并输出 `WARN`（宿主 30 秒超时仍是最终兜底）。
 - **插件配置**：`DSH_AUTO_CAD_OUTPUT_DIR` 只接受单层相对目录名（绝对路径/`..`/通配字符会中文告警并回退 `CAD输出`）；任务名会处理 Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）并在 slug 碰撞时加 `-2/-3`，不再静默合并不同任务；`__proto__` 之类的任务名不再破坏面板历史。

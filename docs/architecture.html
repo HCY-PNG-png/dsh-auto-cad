@@ -267,7 +267,7 @@
       <p class="eyebrow">DSH plugin · architecture map</p>
       <h1>dsh-auto-cad <span class="accent">软件架构</span></h1>
       <p class="meta">
-        <span>v0.50.0</span><span>DSH 0.3.0 · Windows · AutoCAD 2026</span>
+        <span>v0.50.0</span><span>DSH 0.3.0 · Windows · AutoCAD 2026/2027</span>
         <span><b>39</b> 个 <code>cad_*</code> 工具（core 17）</span>
         <span><b>16</b> 条面板路由</span>
         <span><b>42</b> 个 worker op</span>
@@ -438,7 +438,7 @@
     <g class="node" data-flows="f5">
       <foreignObject x="760" y="920" width="392" height="164">
         <div class="card k4" xmlns="http://www.w3.org/1999/xhtml">
-          <div class="card-head"><span class="dot"></span><span class="card-title">AutoCAD 2026</span><span class="tag">COM 自动化</span></div>
+          <div class="card-head"><span class="dot"></span><span class="card-title">AutoCAD 2026/2027</span><span class="tag">COM 自动化</span></div>
           <div class="card-sub"><code>GetActiveObject("AutoCAD.Application")</code> · 文档 / 图元 / 图层 / 标注 / 布局 / 打印 / AutoLISP</div>
           <div class="chips"><span>单实例</span><span>一次一个自动化调用</span></div>
           <div class="note" style="margin-top:0">AutoCAD 忙时 COM 调用会被系统拒绝，worker 自动重试。</div>
@@ -495,7 +495,7 @@
             <div class="block"><b>打印驱动</b><span><code>DWG To PDF.pc3</code> 出图 · <code>PublishToWeb PNG.pc3</code> 预览</span></div>
             <div class="block"><b>AutoCAD 模板目录</b><span><code>GB-A1…A4.dwt</code>，已存在的文件不覆盖</span></div>
             <div class="block"><b>%TEMP%</b><span>请求 JSON · 批量出图临时副本 · 恢复标记</span></div>
-            <div class="block"><b>兼容性</b><span>DSH 0.3.0（rc 不限）· AutoCAD 2026 · 无原生模块</span></div>
+            <div class="block"><b>兼容性</b><span>DSH 0.3.0（rc 不限）· AutoCAD 2026/2027 · 无原生模块</span></div>
           </div>
         </div>
       </foreignObject>

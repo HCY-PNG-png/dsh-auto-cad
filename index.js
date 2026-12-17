@@ -1,5 +1,5 @@
 /**
- * AutoCAD 2026 bridge for DeepSeek Harness.
+ * AutoCAD 2026/2027 bridge for DeepSeek Harness.
  *
  * Registers the `cad_*` tool family. Every call serializes one request into a
  * temporary JSON file and runs `cad-worker.ps1` in Windows PowerShell 5.1, which
@@ -927,7 +927,7 @@ function probeHostEnvironment() {
  * user-facing wording lives here.
  */
 const ISSUE_TEXT = {
-  'autocad-missing': '未检测到 AutoCAD 安装：注册表里既没有安装记录，也没有 AutoCAD.Application 的 ProgID。请先安装 AutoCAD 2026，或用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。',
+  'autocad-missing': '未检测到 AutoCAD 安装：注册表里既没有安装记录，也没有 AutoCAD.Application 的 ProgID。请先安装 AutoCAD 2026 或 2027，或用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。',
   'autocad-not-registered': '找到 AutoCAD 安装目录，但自动化接口没有注册（缺少 AutoCAD.Application ProgID）。手动启动一次 AutoCAD 让它完成注册，或修复安装。',
   'autocad-not-running': 'AutoCAD 当前没有运行。调用 cad_connect 并传 start=true 可以启动它（约 20-40 秒），或手动打开后重试。',
   'powershell-bitness': '当前 PowerShell 是 32 位，而 AutoCAD 是 64 位程序；如果 COM 调用失败，请改用 64 位 PowerShell。',
@@ -946,7 +946,7 @@ function localizeIssue(issue, environment) {
     return {
       ...issue,
       messageEn: issue.message,
-      message: `检测到的 AutoCAD 版本是 ${releases.join(' / ') || '未知'}，不是 2026（R25.1）。插件按 2026 编写并验证，旧版本可能缺少个别属性。`,
+      message: `检测到的 AutoCAD 版本是 ${releases.join(' / ') || '未知'}，不在支持范围（AutoCAD 2026 / R25.1 或 2027 / R26.0）。其他版本可能缺少个别属性。`,
     }
   }
   const text = ISSUE_TEXT[issue.code]
@@ -3344,11 +3344,11 @@ function buildPanelHealth(input = {}) {
       hints.push('AutoCAD 正忙或停在对话框：让 AI 调用 cad_connect {recover:true} 按 Esc 解卡，或等它空闲后重试。')
     } else if (/not installed|未安装|找不到 AutoCAD 安装|no AutoCAD/i.test(rawError)) {
       // "Not installed" needs a different fix from "installed but not running".
-      hints.push('未检测到可用的 AutoCAD 安装：先安装 AutoCAD 2026，或让 AI 用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。')
+      hints.push('未检测到可用的 AutoCAD 安装：先安装 AutoCAD 2026 或 2027，或让 AI 用 cad_connect 的 acadPath 指定 acad.exe 的完整路径。')
     } else if (/not running|未运行/i.test(rawError)) {
       hints.push('AutoCAD 当前没有运行：手动启动它，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
     } else {
-      hints.push('手动启动 AutoCAD 2026，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
+      hints.push('手动启动 AutoCAD 2026 或 2027，或让 AI 调用 cad_connect {start:true}（约 20–40 秒）。')
       hints.push('已打开但仍失败时：cad_connect {recover:true} 按 Esc 解卡后重试；仍不行就看「导出诊断」。')
     }
     items.push(healthItem('autocad', 'AutoCAD', 'error',
@@ -3371,7 +3371,7 @@ function buildPanelHealth(input = {}) {
   } else if (plotter.roots === 0) {
     items.push(healthItem('plotter', '打印驱动', 'unknown',
       `尚未找到 AutoCAD 配置目录，无法确认 ${PDF_PLOTTER_FILE}`, [
-        '启动一次 AutoCAD 2026 后刷新面板（首次启动会生成 Plotters 配置目录）。',
+        '启动一次 AutoCAD 2026 或 2027 后刷新面板（首次启动会生成 Plotters 配置目录）。',
       ]))
   } else {
     items.push(healthItem('plotter', '打印驱动', 'error', `未找到 ${PDF_PLOTTER_FILE}：PDF 出图/批量出图/交付包会失败`, [
@@ -9369,7 +9369,7 @@ function assertAcadExecutablePath(rawValue) {
   if (!path.isAbsolute(value)) throw invalidArgument(`acadPath 必须是完整绝对路径（收到「${value}」）。`)
   const baseName = path.basename(value)
   if (baseName.toLowerCase() !== 'acad.exe') {
-    throw invalidArgument(`acadPath 必须指向 acad.exe（当前文件名是「${baseName}」）。例如 C:\\Program Files\\Autodesk\\AutoCAD 2026\\acad.exe。`)
+    throw invalidArgument(`acadPath 必须指向 acad.exe（当前文件名是「${baseName}」）。例如 C:\\Program Files\\Autodesk\\AutoCAD 2027\\acad.exe。`)
   }
   let stat = null
   try { stat = statSync(value) } catch { stat = null }
@@ -23530,7 +23530,7 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
 const tools = [
   {
     name: 'cad_connect',
-    description: '连接本机 AutoCAD 2026；其他 cad_* 需已连接。start=true 启动（约 20-40 秒）；recover=true 解卡并对比图元数（documentDirty）。',
+    description: '连接 AutoCAD 2026/2027；其他 cad_* 需连接。start=true 启动（约20-40秒）；recover=true 解卡并比对图元数（documentDirty）。',
     parameters: {
       start: {
         type: 'boolean',
@@ -27940,6 +27940,7 @@ export const __test = {
   currentTask,
   // C2 panel environment health (pure builders; the AutoCAD probe itself needs
   // the worker and is covered by the live verification checklist).
+  localizeIssue,
   buildPanelHealth,
   panelHealthOverall,
   healthItem,

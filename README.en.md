@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Tell DeepSeek Harness what you need — the AI reads, edits and plots AutoCAD for you</b><br/>
-  A DeepSeek Harness plugin for Windows · lets AI operate AutoCAD 2026 · 39 <code>cad_*</code> capabilities · GB frames
+  A DeepSeek Harness plugin for Windows · lets AI operate AutoCAD 2026 / 2027 · 39 <code>cad_*</code> capabilities · GB frames
 </p>
 
 <p align="center">
@@ -15,16 +15,16 @@
   <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
-  <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
+  <img src="https://img.shields.io/badge/AutoCAD-2026%2F2027-red.svg" alt="AutoCAD 2026/2027">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0%20RC1--RC3-4B6BFB.svg" alt="DeepSeek Harness 0.3.0 RC1–RC3">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
-> **dsh-auto-cad connects AutoCAD 2026 to DeepSeek Harness.**
+> **dsh-auto-cad connects AutoCAD 2026 / 2027 to DeepSeek Harness.**
 > Ask in plain language — "audit this drawing", "plot a 1:1 A3 PDF", "export the BOM to Excel" — and the agent
 > actually operates AutoCAD: reading entities, checking layers, editing text, applying GB (Chinese national standard) title blocks, plotting
 > and building delivery packages. **No AutoLISP, no command memorization, no menu clicking.**
-> Free and open source (MIT), **Windows + AutoCAD 2026 only**. This is a DSH plugin; it cannot run on its own. **Adapted for DeepSeek Harness 0.3.0 RC1–RC3.**
+> Free and open source (MIT), **Windows + AutoCAD 2026 / 2027 only**. This is a DSH plugin; it cannot run on its own. **Adapted for DeepSeek Harness 0.3.0 RC1–RC3.**
 > Independent project: no affiliation with DeepSeek or Autodesk (see the end).
 
 <p align="center"><b>English</b> | <a href="README.md">中文</a></p>
@@ -35,7 +35,7 @@
 - **Teams shipping drawings in batches** — plot dozens of sheets at once, merge PDFs, build delivery packages and export BOMs without clicking through every drawing.
 - **Existing DeepSeek Harness users** — install the plugin and the AI goes from "can chat" to "can actually draw".
 
-Not a fit for: macOS / Linux, AutoCAD versions other than 2026, GstarCAD / ZWCAD and other non-Autodesk CAD, or several people driving the same AutoCAD session at once.
+Not a fit for: macOS / Linux, AutoCAD versions other than 2026 / 2027, GstarCAD / ZWCAD and other non-Autodesk CAD, or several people driving the same AutoCAD session at once.
 
 ## What you can ask for
 
@@ -57,13 +57,13 @@ Say these directly; the tool names only show what happens behind the scenes:
 
 ```text
 Install dsh-auto-cad (npm package @hcykksk/dsh-auto-cad) for me: https://github.com/HCY-PNG-png/dsh-auto-cad
-Read the README "Install" section first: Windows 10/11 + AutoCAD 2026 + DSH 0.3.0 only.
+Read the README "Install" section first: Windows 10/11 + AutoCAD 2026/2027 + DSH 0.3.0 only.
 Prefer the npm package @hcykksk/dsh-auto-cad; otherwise download the latest hcykksk-dsh-auto-cad-<version>.tgz release and give me its absolute path plus the "Plugins → Add plugin" steps.
 Verify with cad_status afterwards; record any old version before upgrading.
 Do not change my other profile settings; tell me before quitting or restarting DSH — I will restart.
 ```
 
-**Requirements**: Windows 10 / 11; AutoCAD 2026, installed and launched at least once; DeepSeek Harness **0.3.0** (**0.3.0 RC1–RC3 adapted**; 0.2.x and 0.3.1+ are rejected). This is a DSH plugin, not a standalone application.
+**Requirements**: Windows 10 / 11; AutoCAD 2026 or 2027, installed and launched at least once; DeepSeek Harness **0.3.0** (**0.3.0 RC1–RC3 adapted**; 0.2.x and 0.3.1+ are rejected). This is a DSH plugin, not a standalone application.
 
 ### Option 1: DSH UI (recommended)
 
@@ -143,7 +143,7 @@ See the v0.45.1 summary section of [CHANGELOG.md](CHANGELOG.md) for the full lis
 
 ## Requirements and known limits
 
-- **Windows 10 / 11 + AutoCAD 2026 only**; macOS, Linux, AutoCAD 2024 / 2025, GstarCAD, ZWCAD and other CADs are not supported.
+- **Windows 10 / 11 + AutoCAD 2026 / 2027 only**; macOS, Linux, AutoCAD 2024 / 2025 and other versions, GstarCAD, ZWCAD and other CADs are not supported.
 - One CAD operation runs at a time; do not operate the AutoCAD window manually while a tool is running (commands and dialogs can steal focus from each other).
 - Batch plotting is sequential and takes about 4–6 s per sheet; audits/diffs of very large drawings (over 20,000 entities per layout) report explicit truncation.
 - Batch plotting defaults to **model space**; when the sheets live in layouts, ask for `layouts` mode (one page per layout at the layout's own 1:1 sheet size, with no white-margin cropping).
@@ -155,7 +155,7 @@ See the v0.45.1 summary section of [CHANGELOG.md](CHANGELOG.md) for the full lis
 
 **Do I need to know programming or AutoLISP?** No — describe the job in plain language. For exact control you can also name tools and parameters; see [docs/guide.md](docs/guide.md) (Chinese).
 
-**Does it support AutoCAD 2024 / 2025, GstarCAD or ZWCAD?** Only AutoCAD 2026 is supported and tested. Other versions and non-Autodesk CADs expose different automation interfaces and are not guaranteed to work.
+**Does it support AutoCAD 2024 / 2025, GstarCAD or ZWCAD?** AutoCAD 2026 and AutoCAD 2027 are supported. AutoCAD 2024 / 2025 and other versions, along with non-Autodesk CADs, expose different automation interfaces and are not guaranteed to work.
 
 **Can it damage my drawings?** Writes are backed up first (the backup holds the last saved version on disk; restoring a snapshot closes the drawing and discards unsaved edits, so save first), abort if the backup fails, and multi-step edits can roll back; saved drawings are plotted from temporary copies. Snapshot important drawings and review deliverables manually.
 

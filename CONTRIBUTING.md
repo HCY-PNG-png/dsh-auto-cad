@@ -7,7 +7,7 @@
 - **Windows 10 / 11**（插件依赖 `powershell.exe` 与 AutoCAD 的 COM 接口）
 - **Node.js 20.11+**（只用于开发与测试；插件运行时零依赖）
 - **PowerShell 7**（推荐；只有 Windows PowerShell 5.1 也能跑，但 COM 调用更慢）
-- **AutoCAD 2026**（只有集成测试需要；离线测试不需要装 CAD）
+- **AutoCAD 2026 或 2027**（只有集成测试需要；离线测试不需要装 CAD）
 
 ## 仓库结构
 
@@ -36,7 +36,7 @@
 
 ```powershell
 npm test                                  # 离线测试，不需要 AutoCAD
-$env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026
+$env:DSH_AUTO_CAD_IT = "1"; npm run test:integration   # 需要 AutoCAD 2026 或 2027
 ```
 
 - 离线测试覆盖工具目录、worker 协议、PDF / PNG / BOM、发版脚本和文档一致性；CI 会在 Node 20 与 22 上各跑一遍。

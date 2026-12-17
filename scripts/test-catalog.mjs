@@ -158,6 +158,8 @@ const deliverFace = String(deliverEntry?.description ?? '').length + Number(deli
 check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
 // v0.50.0 H2: cad_part adds internalGear/rack to type.enum (+20 schema) and the
 // frozen H0 descriptions grow by +16 chars -> 33,461 (headroom 39), limit unchanged.
+// v0.50.1 adds AutoCAD 2027 to cad_connect while trimming the wording in place,
+// so the same 33,461 face and 33,500 ceiling still hold.
 check('H2: 39-tool face after H0 budget is 33,461 <= 33,500', totalDescription + totalSchema, 33461)
 check('H2: trimmed descriptions sum to 3,852 chars', totalDescription, 3852)
 check('H2: schemas sum to 29,609 chars', totalSchema, 29609)
@@ -3816,6 +3818,35 @@ checkTrue('H3: pure records/hash/predicate, typed read/delivery and stateful hos
 checkTrue('H3: typed gear types share the H3 write pipeline and dead H2 redraw placeholder is gone',
   !source.includes('function executeTypedGearPartV2(') && !source.includes('function typedGearRedrawNotAvailableError(')
   && source.includes('async function executeGearPartV3('))
+
+// AutoCAD 2027 (R26.0): attach, environment checks, templates and public docs
+// must all include it alongside the existing AutoCAD 2026 (R25.1) support.
+const worker2027Text = readFileSync(path.join(root, 'cad-worker.ps1'), 'utf8')
+const readmeZh2027 = readFileSync(path.join(root, 'README.md'), 'utf8')
+const readmeEn2027 = readFileSync(path.join(root, 'README.en.md'), 'utf8')
+const guide2027 = readFileSync(path.join(root, 'docs/guide.md'), 'utf8')
+const limits2027 = readFileSync(path.join(root, 'docs/limits.md'), 'utf8')
+checkTrue('AutoCAD 2027: worker attaches via the versioned COM ProgIDs',
+  worker2027Text.includes("$list.Add('AutoCAD.Application.26.0')")
+  && worker2027Text.includes("$list.Add('AutoCAD.Application.26')"))
+checkTrue('AutoCAD 2027: supported releases are R26.0 and R25.1 and the environment warning uses that set',
+  worker2027Text.includes("$script:SupportedAcadReleases = @('R26.0', 'R25.1')")
+  && worker2027Text.includes('$hasSupportedRelease = @($releases | Where-Object { $script:SupportedAcadReleases -contains $_ }).Count -gt 0'))
+checkTrue('AutoCAD 2027: worker template discovery includes R26.0 registry and filesystem locations',
+  worker2027Text.includes("foreach ($version in @('R26.0', 'R25.1', 'R25.0'))")
+  && worker2027Text.includes('Autodesk\\AutoCAD 2027\\R26.0'))
+checkTrue('AutoCAD 2027: host localization, health hints and connect description name both releases',
+  source.includes('AutoCAD 2026 / R25.1 或 2027 / R26.0')
+  && source.includes('连接 AutoCAD 2026/2027')
+  && source.includes('未检测到可用的 AutoCAD 安装：先安装 AutoCAD 2026 或 2027'))
+checkTrue('AutoCAD 2027: package and locale descriptions declare both supported releases',
+  packageJson.description.includes('AutoCAD 2026/2027')
+  && zhLocale.meta.description.includes('AutoCAD 2026/2027')
+  && enLocale.meta.description.includes('AutoCAD 2026/2027'))
+checkTrue('AutoCAD 2027: Chinese and English READMEs declare support',
+  readmeZh2027.includes('AutoCAD 2026 / 2027') && readmeEn2027.includes('AutoCAD 2026 / 2027'))
+checkTrue('AutoCAD 2027: guide and limits document the supported release set',
+  guide2027.includes('版本不在支持范围') && limits2027.includes('AutoCAD 2027（`R26.0`，`ACADVER 26.0s`）'))
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

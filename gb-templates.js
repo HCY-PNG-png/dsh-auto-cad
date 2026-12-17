@@ -71,16 +71,16 @@ function uniqueDirs(dirs) {
  * the profile registry when AutoCAD is available; this list is the fallback for
  * installing while AutoCAD is not running.
  *
- * The release directory is part of the physical layout (AutoCAD 2025 = R25.0,
- * 2026 = R25.1); the old table mapped 2025 to R24.3, so its templates were
- * never detected (audit low priority).
+ * The release directory is part of the physical layout (AutoCAD 2027 = R26.0,
+ * 2026 = R25.1, 2025 = R25.0); the old table mapped 2025 to R24.3, so its
+ * templates were never detected (audit low priority).
  */
 export function detectFilesystemTemplateDirs(env = process.env) {
   const dirs = []
   const roots = []
   for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
     if (!base) continue
-    for (const version of ['AutoCAD 2026\\R25.1', 'AutoCAD 2025\\R25.0']) {
+    for (const version of ['AutoCAD 2027\\R26.0', 'AutoCAD 2026\\R25.1', 'AutoCAD 2025\\R25.0']) {
       roots.push(path.join(base, 'Autodesk', version))
     }
   }

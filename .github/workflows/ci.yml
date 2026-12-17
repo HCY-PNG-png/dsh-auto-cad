@@ -4,13 +4,13 @@ on:
   push:
     branches: [master, main]
   pull_request:
-  # The AutoCAD integration test needs a runner with AutoCAD 2026 installed, so
+  # The AutoCAD integration test needs a runner with AutoCAD 2026 or 2027 installed, so
   # it never runs automatically: dispatch this workflow with integration=true on
   # such a runner. Normal pushes/PRs stay fully offline.
   workflow_dispatch:
     inputs:
       integration:
-        description: 'Run the AutoCAD worker integration test (DSH_AUTO_CAD_IT=1; needs AutoCAD 2026)'
+        description: 'Run the AutoCAD worker integration test (DSH_AUTO_CAD_IT=1; needs AutoCAD 2026 or 2027)'
         type: boolean
         default: false
 
@@ -181,7 +181,7 @@ jobs:
     # Manual only: workflow_dispatch with integration=true. GitHub-hosted runners
     # do not have AutoCAD, so the detection step skips the test with a clear
     # notice instead of a confusing failure; run it on a self-hosted runner with
-    # AutoCAD 2026 to actually execute the worker integration suite.
+    # AutoCAD 2026 or 2027 to actually execute the worker integration suite.
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.integration == 'true' }}
     runs-on: windows-latest
     steps:
@@ -202,9 +202,9 @@ jobs:
           }
           "available=$available" >> $env:GITHUB_OUTPUT
           if ($available -ne 'true') {
-            Write-Host "::notice::SKIP - AutoCAD is not installed on this runner (no AutoCAD.Application COM ProgID). The AutoCAD integration test was not run; use a self-hosted Windows runner with AutoCAD 2026."
+            Write-Host "::notice::SKIP - AutoCAD is not installed on this runner (no AutoCAD.Application COM ProgID). The AutoCAD integration test was not run; use a self-hosted Windows runner with AutoCAD 2026 or 2027."
           } else {
-            Write-Host "AutoCAD COM ProgID detected; the integration test requires AutoCAD 2026."
+            Write-Host "AutoCAD COM ProgID detected; the integration test supports AutoCAD 2026 or 2027."
           }
       - name: AutoCAD integration test
         if: ${{ steps.autocad.outputs.available == 'true' }}
@@ -219,4 +219,4 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "SKIP - AutoCAD is unavailable on this runner, so DSH_AUTO_CAD_IT=1 npm run test:integration was not executed."
-          Write-Host "Re-run this workflow on a self-hosted Windows runner with AutoCAD 2026 installed: Actions -> ci -> Run workflow -> integration=true."
+          Write-Host "Re-run this workflow on a self-hosted Windows runner with AutoCAD 2026 or 2027 installed: Actions -> ci -> Run workflow -> integration=true."

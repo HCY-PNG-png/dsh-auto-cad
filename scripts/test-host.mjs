@@ -2393,7 +2393,15 @@ try {
     plotter: okPlotter,
     gbTemplates: okGb,
   }).find(item => item.id === 'autocad')
-  checkTrue('C2: a missing AutoCAD install suggests installing it', /安装 AutoCAD 2026/.test(notInstalled.hints.join(' ')))
+  checkTrue('C2: a missing AutoCAD install suggests installing either supported release', /安装 AutoCAD 2026 或 2027/.test(notInstalled.hints.join(' ')))
+  const localizedVersionWarning = __test.localizeIssue(
+    { level: 'warning', code: 'autocad-version', message: 'worker message' },
+    { autocad: { installs: [{ release: 'R24.3' }] } },
+  )
+  checkTrue('C2: the unsupported-version warning names AutoCAD 2026 and 2027',
+    /AutoCAD 2026 \/ R25\.1 或 2027 \/ R26\.0/.test(localizedVersionWarning.message))
+  check('C2: the unsupported-version warning keeps the original worker message',
+    localizedVersionWarning.messageEn, 'worker message')
   const notRunning = __test.buildPanelHealth({
     environment: okEnvironment,
     daemon: okDaemon,

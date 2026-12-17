@@ -114,11 +114,17 @@ try {
     `结果应报告保留的目录，实际 ${JSON.stringify(keepSecond.preserved)}`,
   )
 
-  // --------------------------- standard template dir version map (2025 = R25.0)
+  // ---------------- standard template dir version map (2027 = R26.0, 2025 = R25.0)
   const fakeLocal = path.join(base, 'fake-localappdata')
+  const expected2027 = path.join(fakeLocal, 'Autodesk', 'AutoCAD 2027', 'R26.0', 'chs', 'Template')
   const expected2025 = path.join(fakeLocal, 'Autodesk', 'AutoCAD 2025', 'R25.0', 'chs', 'Template')
+  mkdirSync(expected2027, { recursive: true })
   mkdirSync(expected2025, { recursive: true })
   const detected = detectFilesystemTemplateDirs({ LOCALAPPDATA: fakeLocal })
+  assert.ok(
+    detected.some((dir) => path.resolve(dir) === path.resolve(expected2027)),
+    `应识别 AutoCAD 2027 的 R26.0 模板目录，实际 ${JSON.stringify(detected)}`,
+  )
   assert.ok(
     detected.some((dir) => path.resolve(dir) === path.resolve(expected2025)),
     `应识别 AutoCAD 2025 的 R25.0 模板目录，实际 ${JSON.stringify(detected)}`,

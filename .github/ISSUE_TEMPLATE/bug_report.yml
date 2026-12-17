@@ -33,7 +33,7 @@ body:
     id: autocad
     attributes:
       label: AutoCAD 版本
-      placeholder: 2026
+      placeholder: 2026 / 2027
     validations:
       required: true
   - type: textarea

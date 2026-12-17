@@ -6,23 +6,23 @@
 
 <p align="center">
   <b>在 DeepSeek Harness 里说一句话，让 AI 帮你读图、改图、出图</b><br/>
-Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 · 39 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.50.0</b>
+Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 · 39 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.50.0</b>
 </p>
 
 <p align="center">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.50.0-blue.svg" alt="version"></a> <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HCY-PNG-png/dsh-auto-cad/ci.yml?label=CI" alt="CI"></a> <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
-  <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
+  <img src="https://img.shields.io/badge/AutoCAD-2026%2F2027-red.svg" alt="AutoCAD 2026/2027">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0%20RC1--RC3-4B6BFB.svg" alt="DeepSeek Harness 0.3.0 RC1–RC3">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
-> **dsh-auto-cad 把 AutoCAD 2026 接进 DeepSeek Harness。**
+> **dsh-auto-cad 把 AutoCAD 2026 / 2027 接进 DeepSeek Harness。**
 > 你用平时说话的方式提要求——"体检一下这张图""按 1:1 出一份 A3 PDF""把明细表导成 Excel"——
 > AI 就会真的去操作 AutoCAD：读图元、查图层、改文字、套国标图框、出图、打交付包。
 > **不用写 AutoLISP，不用记命令，也不用在 CAD 菜单里反复点。**
-> 免费开源（MIT），只支持 **Windows + AutoCAD 2026**；这是一个 DSH 插件，不能单独运行。**已适配 DeepSeek Harness 0.3.0 RC1–RC3。**
+> 免费开源（MIT），只支持 **Windows + AutoCAD 2026 / 2027**；这是一个 DSH 插件，不能单独运行。**已适配 DeepSeek Harness 0.3.0 RC1–RC3。**
 > 与 DeepSeek、Autodesk 官方均无隶属或背书关系（见文末）。
 
 <p align="center"><a href="README.en.md">English</a> | <b>中文</b></p>
@@ -33,7 +33,7 @@ Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 · 39 �
 - **需要批量交付的项目组**：一次出几十张图、合并 PDF、打交付包、导 BOM，不用一张张点。
 - **已经在用 DeepSeek Harness 的用户**：装上插件，AI 就从"会聊天"变成"能动手画图"。
 
-不适合：Mac / Linux、AutoCAD 2026 以外的版本、中望 / 浩辰等非 Autodesk CAD，或需要多人同时操作同一台 AutoCAD 的场景。
+不适合：Mac / Linux、AutoCAD 2026 / 2027 以外的版本、中望 / 浩辰等非 Autodesk CAD，或需要多人同时操作同一台 AutoCAD 的场景。
 
 ## 你可以这样用它
 
@@ -55,12 +55,12 @@ Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 · 39 �
 
 ```text
 帮我安装 dsh-auto-cad（npm 包 @hcykksk/dsh-auto-cad）：https://github.com/HCY-PNG-png/dsh-auto-cad
-先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026 + DSH 0.3.0。
+先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026/2027 + DSH 0.3.0。
 优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 hcykksk-dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
 装完用 cad_status 验证版本和 AutoCAD 连接；已有旧版先记录版本再升级。不要改我其它 profile 配置；需要退出或重启 DSH 时先告诉我，重启我自己来。
 ```
 
-**前置条件**：Windows 10 / 11；AutoCAD 2026（安装并至少启动过一次）；DeepSeek Harness **0.3.0**（已适配 **0.3.0 RC1–RC3**；0.2.x 与 0.3.1 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
+**前置条件**：Windows 10 / 11；AutoCAD 2026 或 2027（安装并至少启动过一次）；DeepSeek Harness **0.3.0**（已适配 **0.3.0 RC1–RC3**；0.2.x 与 0.3.1 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
 
 ### 方式一：DSH 界面（推荐）
 
@@ -134,7 +134,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 ## 环境要求与已知限制
 
-- **仅 Windows 10 / 11 + AutoCAD 2026**；Mac、Linux、AutoCAD 2024 / 2025、中望 / 浩辰等其它 CAD 都不支持。
+- **仅 Windows 10 / 11 + AutoCAD 2026 / 2027**；Mac、Linux、AutoCAD 2024 / 2025 等其它版本、中望 / 浩辰等其它 CAD 都不支持。
 - 同一时间只执行一个 CAD 操作；工具运行期间不要手动操作 AutoCAD 窗口（命令和弹窗可能互相抢焦点）。
 - 批量出图逐张进行，每张约 4–6 秒；超大图纸（单布局超过 2 万个图元）的体检 / 对比会提示结果已截断。
 - 批量出图默认按**模型空间**出图；图纸内容在布局（纸空间）时，让 AI 用 `layouts` 模式（每个布局一页，按布局自己的 1:1 图纸尺寸出图，不做白边裁切）。出图依赖 AutoCAD 的 `DWG To PDF.pc3`；1:1 内容超出可打印区时默认报错（`PLOT_CONTENT_CLIPPED`），不会悄悄裁掉你的图——可以让 AI 换大一号图幅再裁回，或调整比例 / 图框。
@@ -145,7 +145,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 **需要会编程或 AutoLISP 吗？** 不需要，直接用中文说你要做什么；想精确控制时也可以直接点名工具和参数，见 [docs/guide.md](docs/guide.md)。
 
-**支持 AutoCAD 2024 / 2025 吗？支持中望、浩辰吗？** 目前只支持和验证 AutoCAD 2026；其它版本和国产 CAD 的自动化接口不同，不保证能用。
+**支持 AutoCAD 2024 / 2025 吗？支持中望、浩辰吗？** 目前支持 AutoCAD 2026 和 AutoCAD 2027；AutoCAD 2024 / 2025 等其它版本和国产 CAD 的自动化接口不同，不保证能用。
 
 **会不会把我的图改坏？** 改图前自动备份（只含磁盘上最后一次保存的版本；回滚会关闭图纸，未保存修改会丢失，先保存更稳妥），备份失败即中止，多步修改可事务回滚，已保存的图纸出图在临时副本上做。重要图纸仍建议先快照并在交付前人工复核。
 

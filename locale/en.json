@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "dsh-auto-cad",
-    "description": "Drives the local AutoCAD 2026 installation from DeepSeek Harness through COM: 39 cad_* tools (including cached cad_inspect overviews and cad_deliver readback) covering drawing inspection, batch draw/edit, model/layout plotting and deliverable packages, delivery readback, BOM and drawing maintenance, plus a CAD panel with the current task, recent plots, progress/cancel and one-click rerun of frequent commands. Windows only; AutoCAD 2026 required; includes GB/T 14689 A1-A4 templates; compatible with DSH 0.3.0 (any rc)."
+    "description": "Drives local AutoCAD 2026/2027 installations from DeepSeek Harness through COM: 39 cad_* tools (including cached cad_inspect overviews and cad_deliver readback) covering drawing inspection, batch draw/edit, model/layout plotting and deliverable packages, delivery readback, BOM and drawing maintenance, plus a CAD panel with the current task, recent plots, progress/cancel and one-click rerun of frequent commands. Windows only; AutoCAD 2026 or 2027 required; includes GB/T 14689 A1-A4 templates; compatible with DSH 0.3.0 (any rc)."
   }
 }

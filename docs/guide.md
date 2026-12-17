@@ -270,7 +270,7 @@ cad_plot_style {action:"apply", style:"monochrome.ctb", drawing:"02_装配图.dw
 | `temp` | error | 临时目录不可写 |
 | `autocad-missing` | error | 未安装 AutoCAD 或 ProgID 未注册 |
 | `autocad-not-registered` | error | 有安装目录但自动化接口没注册，启动一次 AutoCAD 即可 |
-| `autocad-version` | warning | 版本不是 2026（R25.1），可能缺属性 |
+| `autocad-version` | warning | 版本不在支持范围（AutoCAD 2026 / R25.1、2027 / R26.0），可能缺属性 |
 | `autocad-not-running` | info | 已安装但没运行，用 `cad_connect {start:true}` |
 | `powershell-bitness` | warning | 32 位 PowerShell，COM 可能失败 |
 

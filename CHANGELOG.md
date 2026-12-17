@@ -2,6 +2,14 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.50.1 AutoCAD 2027 兼容（未发布）
+
+- **支持范围**：在 AutoCAD 2026（`R25.1`）之外，新增 **AutoCAD 2027（`R26.0`，`ACADVER 26.0s`）** 支持声明。2027 的可用性依据用户朋友的实际测试反馈；本次修改所在机器只有 AutoCAD 2026，因此仓库内仍不把 2027 写成已完成的本机真机验收。
+- **附着与环境识别**：worker 的候选 ProgID 增加 `AutoCAD.Application.26.0` / `AutoCAD.Application.26`（并保留 `AutoCAD.Application.25.1` / `.25`）；`autocad-version` 校验同时接受 `R26.0` 与 `R25.1`，不再把 2027 报成不受支持。
+- **GB 模板与配置定位**：模板目录注册表/文件系统回退、打印样式目录候选覆盖 AutoCAD 2027 的 `R26.0` 目录（`Autodesk\AutoCAD 2027\R26.0\...`），并保留 2026 / 2025 旧路径。
+- **提示与文档**：宿主和 worker 的安装/启动/版本提示、`cad_connect` 描述、面板提示、`package.json`、中英文 locale、README、使用指南、限制、贡献指南、架构页和 CI/Issue 文案均改为同时说明 2026 与 2027；历史真机验收数字与探测注释保持原样，不改写成 2027 实测。
+- **回归**：补充 2027 模板目录（`R26.0`）、宿主版本提示与静态兼容门禁断言；不改工具数、worker op 数、schema 或已有 2026 调用路径。
+
 ## v0.50.0 齿轮 · 内齿/齿条
 
 > 发布状态（2026-12-17）：**已发布**（用户明确授权后执行 `node scripts/release.mjs minor --yes --no-npm --verify-download` exit0）。tag **`v0.50.0`**（annotated tag 对象 `313a68af6c29536964fe7bd0cb53b3db6ba4a258`）→ 发布提交 **`5e404023802bd4d16335f96d9092ce508013062e`**（`chore: v0.50.0`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.50.0.tgz` **2,320,940 字节**，SHA-256 `493E9CF932CE487392431941347C0EBE15C979503252C489DA091AB0C900E229`，双端下载回读一致；GitHub Actions `publish` run **50071038349** success（Trusted Publishing/OIDC + provenance，`@hcykksk/dsh-auto-cad@0.50.0` 为 npm **`latest`**；npm tarball 116 文件 / 2,312,956 B / SHA-256 `4A09E2BE…AF1DA` / shasum `34abe85a…49d09` / unpacked 8,000,568 B；registry 约 14:12:03Z 可见）。发布后 tag 提交 CI run `50071026705` 因 H3 测试读取被 gitignore 的 `中间/v0.50.0-h0/schema-freeze.json` 在干净 CI 失败；仅测试夹具修复 **`bb6b465`**（新增随库 `scripts/fixtures/v0500-h0-hash-vectors.json` 冻结 H0 hash 向量，生产代码/行为零改动），已推双远端，CI run **`50072126507`** success（Node 20/22 + PowerShell syntax）。0.50.0 tag/Release 附件/npm tarball 是修复前快照（不含 `bb6b465` 测试夹具）；npm 包内 README/CHANGELOG/验收记录的部分状态行是发布前或执行中快照，不代表当前状态。完整发布回读、失败原因与修复见 [docs/verification/v0500-gear-internal-rack.md §11](docs/verification/v0500-gear-internal-rack.md)。本版在 v0.49.0 外啮合直/斜齿之上新增**直齿内齿轮 `internalGear`** 与**直齿条 `rack`**，并按 v0.49.0 约定期限完成 **breaking：legacy 回退开关与旧梯形齿轮路径到期删除**。

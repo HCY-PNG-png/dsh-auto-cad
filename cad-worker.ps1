@@ -62,6 +62,10 @@ $script:CadLockHeartbeatSeconds = 20
 # Lineweight is an ACI index with a fixed set of legal values; anything else is
 # rejected before it reaches COM.
 $script:ValidLineweights = @(-3, -2, -1, 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211)
+# AutoCAD releases this worker supports: 2026 = R25.1, 2027 = R26.0.
+# Autodesk uses the same release number in the versioned COM ProgIDs
+# (AutoCAD.Application.26.0 for 2027, AutoCAD.Application.25.1 for 2026).
+$script:SupportedAcadReleases = @('R26.0', 'R25.1')
 
 function Get-SessionStatePath([string]$BaseName) {
     return (Join-Path $env:TEMP ($BaseName + '-' + $script:SessionTag + '.json'))
@@ -706,7 +710,10 @@ function Get-AcadDocument {
 function Get-ProgIdCandidates([string]$Preferred) {
     $list = New-Object System.Collections.Generic.List[string]
     if ($Preferred) { $list.Add($Preferred) }
+    $list.Add('AutoCAD.Application.26.0')
+    $list.Add('AutoCAD.Application.26')
     $list.Add('AutoCAD.Application.25.1')
+    $list.Add('AutoCAD.Application.25')
     $list.Add('AutoCAD.Application.25.0')
     $list.Add('AutoCAD.Application.24.3')
     $list.Add('AutoCAD.Application.24.2')
@@ -744,7 +751,7 @@ function Connect-Acad {
     $started = $false
     if ($null -eq $app) {
         if (-not $Start) {
-            throw 'No running AutoCAD automation instance was found. Call cad_connect with start=true to launch AutoCAD 2026.'
+            throw 'No running AutoCAD automation instance was found. Call cad_connect with start=true to launch AutoCAD 2026 or 2027.'
         }
         $effectiveProgId = 'AutoCAD.Application'
         if ($ProgId) { $effectiveProgId = $ProgId }
@@ -3487,7 +3494,7 @@ function Op-Environment {
         $issues.Add([ordered]@{
                 level   = 'error'
                 code    = 'autocad-missing'
-                message = 'No AutoCAD installation found: the registry has neither an AutoCAD install record nor an AutoCAD.Application ProgID. Install AutoCAD 2026, or pass acadPath to cad_connect.'
+                message = 'No AutoCAD installation found: the registry has neither an AutoCAD install record nor an AutoCAD.Application ProgID. Install AutoCAD 2026 or 2027, or pass acadPath to cad_connect.'
             })
     } elseif ($progIds.Count -eq 0) {
         $issues.Add([ordered]@{
@@ -3497,11 +3504,12 @@ function Op-Environment {
             })
     } else {
         $releases = @($installs | ForEach-Object { $_.release } | Sort-Object -Unique)
-        if ($releases.Count -gt 0 -and -not ($releases -contains 'R25.1')) {
+        $hasSupportedRelease = @($releases | Where-Object { $script:SupportedAcadReleases -contains $_ }).Count -gt 0
+        if ($releases.Count -gt 0 -and -not $hasSupportedRelease) {
             $issues.Add([ordered]@{
                     level   = 'warning'
                     code    = 'autocad-version'
-                    message = ("AutoCAD release {0} was found; this plugin is written and verified against 2026 (R25.1), so an older release may miss some properties." -f ($releases -join ','))
+                    message = ("AutoCAD release {0} was found; this plugin supports AutoCAD 2026 (R25.1) and AutoCAD 2027 (R26.0). Other releases may miss some properties." -f ($releases -join ','))
                 })
         }
     }
@@ -3696,7 +3704,7 @@ function Op-TemplateDir($app) {
     # the per-user AutoCAD folders.
     $paths = New-Object System.Collections.Generic.List[string]
     $source = 'none'
-    foreach ($version in @('R25.1', 'R25.0')) {
+    foreach ($version in @('R26.0', 'R25.1', 'R25.0')) {
         $base = "HKCU:\Software\Autodesk\AutoCAD\$version"
         if (-not (Test-Path -LiteralPath $base)) { continue }
         foreach ($product in @(Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)) {
@@ -3716,11 +3724,13 @@ function Op-TemplateDir($app) {
         }
     }
     if ($paths.Count -eq 0) {
-        $root = Join-Path $env:LOCALAPPDATA 'Autodesk\AutoCAD 2026\R25.1'
-        if (Test-Path -LiteralPath $root) {
-            foreach ($lang in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
-                $candidate = Join-Path $lang.FullName 'Template'
-                if (Test-Path -LiteralPath $candidate) { $paths.Add([string]$candidate); $source = 'filesystem' }
+        foreach ($relativeRoot in @('Autodesk\AutoCAD 2027\R26.0', 'Autodesk\AutoCAD 2026\R25.1')) {
+            $root = Join-Path $env:LOCALAPPDATA $relativeRoot
+            if (Test-Path -LiteralPath $root) {
+                foreach ($lang in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+                    $candidate = Join-Path $lang.FullName 'Template'
+                    if (Test-Path -LiteralPath $candidate) { $paths.Add([string]$candidate); $source = 'filesystem' }
+                }
             }
         }
     }
@@ -8366,7 +8376,7 @@ function Get-PlotStyleCatalog {
         $autodeskRoot = Join-Path $env:APPDATA 'Autodesk'
         if (Test-Path -LiteralPath $autodeskRoot) {
             $products = New-Object System.Collections.Generic.List[string]
-            foreach ($name in @('AutoCAD 2026', 'AutoCAD 2025', 'AutoCAD 2024')) { $products.Add((Join-Path $autodeskRoot $name)) }
+            foreach ($name in @('AutoCAD 2027', 'AutoCAD 2026', 'AutoCAD 2025', 'AutoCAD 2024')) { $products.Add((Join-Path $autodeskRoot $name)) }
             try {
                 foreach ($item in @(Get-ChildItem -LiteralPath $autodeskRoot -Directory -Filter 'AutoCAD*' -ErrorAction SilentlyContinue)) {
                     if ($products -notcontains $item.FullName) { $products.Add($item.FullName) }
@@ -8411,6 +8421,7 @@ function Get-PlotStyleCatalog {
         } catch { }
     }
     if (Test-Path -LiteralPath 'D:\Program Files\AutoCAD 2026') { $programRoots.Add('D:\Program Files\AutoCAD 2026') }
+    if (Test-Path -LiteralPath 'D:\Program Files\AutoCAD 2027') { $programRoots.Add('D:\Program Files\AutoCAD 2027') }
     foreach ($root in $programRoots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         try {
@@ -15987,7 +15998,7 @@ function Invoke-CadRequest {
             $probe = $null
             try { $probe = Op-Environment } catch { }
             if ($null -ne $probe -and -not $probe.autocad.installed) {
-                throw 'AutoCAD is not installed: the registry has neither an install record nor an AutoCAD.Application ProgID. Install AutoCAD 2026 first, or pass acadPath with the full path to acad.exe.'
+                throw 'AutoCAD is not installed: the registry has neither an install record nor an AutoCAD.Application ProgID. Install AutoCAD 2026 or 2027 first, or pass acadPath with the full path to acad.exe.'
             }
         }
         $connected = Connect-Acad -Start $startValue -Visible $visible -AcadPath ([string]$a.acadPath) -ProgId $progId -TimeoutMs ($timeoutSeconds * 1000)
@@ -16097,7 +16108,7 @@ function Invoke-CadRequest {
         $probe = $null
         try { $probe = Op-Environment } catch { }
         if ($null -ne $probe -and -not $probe.autocad.installed) {
-            throw 'AutoCAD is not installed: no AutoCAD registry entry and no AutoCAD.Application ProgID. Install AutoCAD 2026 first, or point cad_connect at acad.exe with acadPath. Call cad_status for the full environment report.'
+            throw 'AutoCAD is not installed: no AutoCAD registry entry and no AutoCAD.Application ProgID. Install AutoCAD 2026 or 2027 first, or point cad_connect at acad.exe with acadPath. Call cad_status for the full environment report.'
         }
         $failure = Get-AcadAttachFailure -Probe $probe
         if ([bool]$failure.running) {
