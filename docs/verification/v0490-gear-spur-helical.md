@@ -121,6 +121,8 @@
 
 **独立复审结论**：两条线均无 Blocker/High；2 项 Medium（audit）已修复并由 audit scoped re-review 确认 **ADDRESSED**；main 的 Medium（文档）在本节/§7/§15 回填后关闭；剩余 Low/Info 已修正或记入 limits/本记录。**G6.2 可收口，G6.3 最终门禁通过；G6.4 未执行。**
 
+**收尾复核**：两位复审者的最终只读确认均确认原 Medium 已关闭（audit `review/audit/rereview-final.md`：L-1 可关闭、无未关闭 Blocker/High/Medium；main `review/main/rereview-final.md`：原 Medium 已关闭、Blocker 0/High 0）。main 最终确认另指出四处回填残留旧数字（任务清单 §15 的 12,970/计数表述、CHANGELOG 的 82.09 s/744,680 B/SHA `12cb7983…`），已由 docs-only 提交 `69ed802` 改为最终值（12,972、11,798、79.92 s、744,679 B、SHA `8033c71a…`），`verify-g6` 复跑 **102/102**；不涉及行为或门禁结论变化。
+
 ## 9. 证据索引
 
 - G0 冻结/基线/披露：`中间/v0.49.0-g0/`（`口径冻结.md`、`schema冻结.md`、`baseline.log`、`g0-replay/`、`g0-selfcheck.txt` 的 G5 覆盖现状）。
