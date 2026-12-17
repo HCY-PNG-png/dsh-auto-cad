@@ -56,7 +56,9 @@ function throwsReason(label, fn, reason) {
 }
 const sha256 = text => createHash('sha256').update(text, 'utf8').digest('hex')
 
-const freeze = JSON.parse(readFileSync(path.join(ROOT, '中间/v0.50.0-h0/schema-freeze.json'), 'utf8'))
+// Committed copy of the H0 schema-freeze paramsHash vectors: CI has no
+// gitignored 中间/ evidence directory, and tests must run from tracked files.
+const freeze = JSON.parse(readFileSync(path.join(ROOT, 'scripts/fixtures/v0500-h0-hash-vectors.json'), 'utf8'))
 const AT = '2026-12-17T00:00:00.000Z'
 const HASH = 'a'.repeat(64)
 

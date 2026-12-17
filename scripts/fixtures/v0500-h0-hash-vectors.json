@@ -1,0 +1,49 @@
+{
+  "source": "v0.50.0 H0 schema-freeze.json paramsHash (committed copy for CI; 中间/ is gitignored)",
+  "paramsHash": {
+    "algorithm": "SHA-256 lowercase hex over UTF-8 of canonical JSON, no whitespace/newline",
+    "numberRules": "finite numbers; -0→0; integer unchanged; non-integer Number(n.toFixed(12)) then JSON.stringify shortest decimal",
+    "vectors": [
+      {
+        "id": "G-OLD-1",
+        "type": "gear",
+        "canonical": "{\"v\":1,\"type\":\"gear\",\"module\":2,\"teeth\":20,\"pressureAngle\":20,\"profileShift\":0,\"helixAngle\":0,\"hand\":\"none\",\"mode\":\"profile\",\"rootStyle\":\"fillet\",\"pointsPerFlank\":8}",
+        "sha256": "c69dd3140b37d053fe28b564bf22ef39528a36c3a39a2bd85967b38646282874"
+      },
+      {
+        "id": "I-1",
+        "type": "internalGear",
+        "canonical": "{\"v\":1,\"type\":\"internalGear\",\"module\":3,\"teeth\":40,\"pressureAngle\":20,\"profileShift\":0,\"mode\":\"profile\",\"rootStyle\":\"fillet\",\"pointsPerFlank\":8}",
+        "sha256": "db1a3139b92c17cc4078850b9e13019c2e9d3c39b0c7c462e5fcfb91f51256d6"
+      },
+      {
+        "id": "I-2",
+        "type": "internalGear",
+        "canonical": "{\"v\":1,\"type\":\"internalGear\",\"module\":3,\"teeth\":40,\"pressureAngle\":20,\"profileShift\":0,\"mode\":\"simplified\",\"rootStyle\":\"none\"}",
+        "sha256": "4bcbff202dd685f00a9e8a81bd297729ed0d92c78d50542235dfa3cf56654012"
+      },
+      {
+        "id": "I-3",
+        "type": "internalGear",
+        "canonical": "{\"v\":1,\"type\":\"internalGear\",\"module\":2,\"teeth\":50,\"pressureAngle\":20,\"profileShift\":0.3,\"mode\":\"profile\",\"rootStyle\":\"none\",\"pointsPerFlank\":8}",
+        "sha256": "a879806b0ddff95dd69e0c50e7a047cdac6b079404e888c1d162a331fd0adce2"
+      },
+      {
+        "id": "R-1",
+        "type": "rack",
+        "canonical": "{\"v\":1,\"type\":\"rack\",\"module\":2,\"teeth\":10,\"pressureAngle\":20,\"mode\":\"profile\",\"rootStyle\":\"none\",\"pointsPerFlank\":8}",
+        "sha256": "af7cc5e1da2388f9bd5dde67205624326af5f4115b187984fa59397ceabba644"
+      },
+      {
+        "id": "R-2",
+        "type": "rack",
+        "canonical": "{\"v\":1,\"type\":\"rack\",\"module\":2,\"teeth\":10,\"pressureAngle\":20,\"mode\":\"simplified\",\"rootStyle\":\"none\"}",
+        "sha256": "87e039aba027feb156c6c06b2639afeac0f2aa8a06c82e04775339293850612f"
+      }
+    ],
+    "oldSecondVector": {
+      "canonical": "{\"v\":1,\"type\":\"gear\",\"module\":2,\"teeth\":20,\"pressureAngle\":20,\"profileShift\":0.3,\"helixAngle\":15,\"hand\":\"right\",\"mode\":\"profile\",\"rootStyle\":\"trochoid\",\"pointsPerFlank\":8}",
+      "sha256": "9ee6006eba736be3af41982025775d732040574c6999dddd880f381be4ed689f"
+    }
+  }
+}
