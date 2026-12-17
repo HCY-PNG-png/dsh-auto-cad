@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026-red.svg" alt="AutoCAD 2026">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0-4B6BFB.svg" alt="DeepSeek Harness 0.3.0">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0%20RC1--RC3-4B6BFB.svg" alt="DeepSeek Harness 0.3.0 RC1–RC3">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
@@ -24,7 +24,7 @@
 > Ask in plain language — "audit this drawing", "plot a 1:1 A3 PDF", "export the BOM to Excel" — and the agent
 > actually operates AutoCAD: reading entities, checking layers, editing text, applying GB (Chinese national standard) title blocks, plotting
 > and building delivery packages. **No AutoLISP, no command memorization, no menu clicking.**
-> Free and open source (MIT), **Windows + AutoCAD 2026 only**. This is a DSH plugin; it cannot run on its own.
+> Free and open source (MIT), **Windows + AutoCAD 2026 only**. This is a DSH plugin; it cannot run on its own. **Adapted for DeepSeek Harness 0.3.0 RC1–RC3.**
 > Independent project: no affiliation with DeepSeek or Autodesk (see the end).
 
 <p align="center"><b>English</b> | <a href="README.md">中文</a></p>
@@ -63,7 +63,7 @@ Verify with cad_status afterwards; record any old version before upgrading.
 Do not change my other profile settings; tell me before quitting or restarting DSH — I will restart.
 ```
 
-**Requirements**: Windows 10 / 11; AutoCAD 2026, installed and launched at least once; DeepSeek Harness **0.3.0** (including its release candidates; 0.2.x and 0.3.1+ are rejected). This is a DSH plugin, not a standalone application.
+**Requirements**: Windows 10 / 11; AutoCAD 2026, installed and launched at least once; DeepSeek Harness **0.3.0** (**0.3.0 RC1–RC3 adapted**; 0.2.x and 0.3.1+ are rejected). This is a DSH plugin, not a standalone application.
 
 ### Option 1: DSH UI (recommended)
 
@@ -84,7 +84,7 @@ dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```
 
-- DSH 0.3.0 only; the npm package name is `@hcykksk/dsh-auto-cad` (mind the scope), and a tgz / folder / Git address also works; another DSH version fails to install or cannot be enabled.
+- DSH 0.3.0 only (adapted for RC1–RC3); the npm package name is `@hcykksk/dsh-auto-cad` (mind the scope), and a tgz / folder / Git address also works; another DSH version fails to install or cannot be enabled.
 - Reopen DSH and run `dsh plugin --profile desktop list @hcykksk/dsh-auto-cad` to check the version; if the plugin is installed but not enabled, switch it on.
 
 ### What installation changes, and how to verify
