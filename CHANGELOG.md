@@ -2,7 +2,7 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
-## v0.50.1 AutoCAD 2027 兼容（未发布）
+## v0.50.1 AutoCAD 2027 兼容
 
 - **支持范围**：在 AutoCAD 2026（`R25.1`）之外，新增 **AutoCAD 2027（`R26.0`，`ACADVER 26.0s`）** 支持声明。2027 的可用性依据用户朋友的实际测试反馈；本次修改所在机器只有 AutoCAD 2026，因此仓库内仍不把 2027 写成已完成的本机真机验收。
 - **附着与环境识别**：worker 的候选 ProgID 增加 `AutoCAD.Application.26.0` / `AutoCAD.Application.26`（并保留 `AutoCAD.Application.25.1` / `.25`）；`autocad-version` 校验同时接受 `R26.0` 与 `R25.1`，不再把 2027 报成不受支持。
