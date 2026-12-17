@@ -20,6 +20,9 @@
 
 import { createHash } from 'node:crypto'
 import { validateGear } from './involute.js'
+import { validateInternalGear } from './internal-gear.js'
+import { normalizeGearFamilyType } from './process.js'
+import { validateRack } from './rack.js'
 
 /** F-07 数字规范化：-0→0；整数原样；非整数按 12 位小数四舍五入后取最短十进制 Number。 */
 function canonicalNumber(value) {
@@ -66,4 +69,64 @@ export function gearParamsHash(params, context) {
   return createHash('sha256').update(gearParamsCanonicalJson(params, context), 'utf8').digest('hex')
 }
 
-export default { canonicalGearParams, gearParamsCanonicalJson, gearParamsHash }
+/**
+ * v0.50.0 H3 — paramsHash for the whole gear family.
+ *
+ * The frame (`v`, `type`, numeric rules, lowercase SHA-256 over compact UTF-8
+ * JSON) is identical to the v0.49 gear vectors. The canonical object contains
+ * only effective geometry inputs and mode/rootStyle; process/source, grade,
+ * table options, placement and annotations are intentionally excluded.
+ * `type:'gear'` delegates to the unchanged v0.49 implementation above.
+ */
+export function canonicalGearFamilyParams(type, params, context) {
+  const canonicalType = normalizeGearFamilyType(type)
+  if (canonicalType === null) throw new TypeError(`canonicalGearFamilyParams 需要 gear/internalGear/rack，收到 ${String(type)}`)
+  if (canonicalType === 'gear') return canonicalGearParams(params, context)
+  const ctx = context === undefined || context === null ? {} : context
+  if (canonicalType === 'internalGear') {
+    const geo = validateInternalGear(params, ctx)
+    const canonical = {
+      module: canonicalNumber(geo.module),
+      teeth: canonicalNumber(geo.teeth),
+      pressureAngle: canonicalNumber(geo.pressureAngle),
+      profileShift: canonicalNumber(geo.profileShift),
+      mode: geo.mode,
+      rootStyle: geo.rootStyle,
+    }
+    if (geo.mode === 'profile') canonical.pointsPerFlank = canonicalNumber(geo.pointsPerFlank)
+    return canonical
+  }
+  const geo = validateRack(params, ctx)
+  const canonical = {
+    module: canonicalNumber(geo.module),
+    teeth: canonicalNumber(geo.teeth),
+    pressureAngle: canonicalNumber(geo.pressureAngle),
+    mode: geo.mode,
+    rootStyle: 'none',
+  }
+  if (geo.mode === 'profile') canonical.pointsPerFlank = canonicalNumber(geo.pointsPerFlank)
+  return canonical
+}
+
+/** Canonical compact JSON for one gear-family member (internalGear/rack add type before module). */
+export function gearFamilyParamsCanonicalJson(type, params, context) {
+  const canonicalType = normalizeGearFamilyType(type)
+  if (canonicalType === null) throw new TypeError(`gearFamilyParamsCanonicalJson 需要 gear/internalGear/rack，收到 ${String(type)}`)
+  if (canonicalType === 'gear') return gearParamsCanonicalJson(params, context)
+  const canonical = canonicalGearFamilyParams(canonicalType, params, context)
+  return JSON.stringify({ v: 1, type: canonicalType, ...canonical })
+}
+
+/** SHA-256 lowercase hex of UTF-8 canonical JSON for gear/internalGear/rack. */
+export function gearFamilyParamsHash(type, params, context) {
+  return createHash('sha256').update(gearFamilyParamsCanonicalJson(type, params, context), 'utf8').digest('hex')
+}
+
+export default {
+  canonicalGearParams,
+  gearParamsCanonicalJson,
+  gearParamsHash,
+  canonicalGearFamilyParams,
+  gearFamilyParamsCanonicalJson,
+  gearFamilyParamsHash,
+}

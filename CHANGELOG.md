@@ -2,6 +2,62 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.50.0 齿轮 · 内齿/齿条
+
+> 状态（2026-12-17）：H0–H5 已实现并验收，H6.1–H6.3 文档与独立只读复审已完成（主复审 **Approve**，唯一 Medium H6-M-01 已加固并复核关闭）；H6.4 最终树门禁已通过（离线 33 入口/13,386/0、真实集成 exit0、双 AST 0、ASCII 0、pack 116 条、面 33,461、契约哈希一致）；版本号、tag、双远端 Release 与 npm 发布须用户明确授权；**`package.json` 仍为 `0.49.0`，本条不代表已发布**。发布回读与最终实测见 [docs/verification/v0500-gear-internal-rack.md](docs/verification/v0500-gear-internal-rack.md)（发版后回填）。本版在 v0.49.0 外啮合直/斜齿之上新增**直齿内齿轮 `internalGear`** 与**直齿条 `rack`**，并按 v0.49.0 约定期限完成 **breaking：legacy 回退开关与旧梯形齿轮路径到期删除**。
+
+### 新增：直齿内齿轮与直齿条（同一族工艺 / 表 / 记录 / 重画 / 六项检查）
+
+- **公开类型**：`cad_part.type` 新增 `"internalGear"`（直齿内齿轮）与 `"rack"`（标准对称齿厚直齿条）；旧 `gear` 仍只做外啮合直/斜齿，三型互不别名/不自动降级。输入大小写不敏感，`internalgear` 归一为规范 `internalGear`；不设 `subtype/gearKind`。工具仍 **39**（core 17）/ 路由 **16** / worker op **42** / `cad_deliver` **24**（15 error + 9 warn）/ `cad_finalize` 13 项；工具面 **33,461≤33,500**（描述 3,852+schema 29,609，余 39）。
+- **参数与拒绝**：内齿允许 `module`（2，0<m≤10000）/`teeth`（40，20–120）/`pressureAngle`（20，10–45°）/`profileShift`（0，−1..1）/`accuracyGrade`/`pointsPerFlank`（8，4–16）/`table`/`tablePosition`/`centerDistance`/`mateTeeth`/`label`；齿条允许 `module`（2）/`teeth`（10，1–100）/`pressureAngle`（20，**10–29°**）/`accuracyGrade`/`pointsPerFlank`（8，4–16）/`table`/`tablePosition`/`label`。已知齿轮键但不适用于该型（内齿 helixAngle/hand/bore/hub/keyway 等；齿条 profileShift 含 0/helixAngle/hand/centerDistance/mateTeeth/孔系等，含中性值）→ `PARAM_NOT_APPLICABLE`；未知/拼错键→ `UNKNOWN_GEAR_PARAM`。两新类型 `accuracyGrade` 拒绝 tab/CR/LF/NBSP 等非普通空格控制空白（`INVALID_ACCURACY_GRADE`）；旧 gear 保持旧行为。
+- **工艺矩阵**：两型各 30 格（共 **60 格**）逐格冻结并实测（内齿 10 允许/20 拒绝，齿条 6 允许/24 拒绝），五族默认 mode 不变。内齿 `profile` 仅 `rootStyle:none|fillet`，`trochoid` 一律 `ROOT_STYLE_NOT_APPLICABLE`，`reference` 默认 **fillet**（不沿用旧 gear 的 trochoid）；齿条生效 `rootStyle` 恒 `none`，显式 fillet/trochoid 拒绝，`cutting+profile+none` **不发** `ROOT_STYLE_NONE`，模式/工艺/任务默认/`remember`/`defaultProcess`/mode-only 规则沿用 v0.49。
+- **内齿轮几何**：`d=mz, db=d cosα, da=m(z−2+2x)`（里侧齿顶圆）、`df=m(z+2.5+2x)`（外侧齿根圆）、`ha=m(1−x), hf=m(1.25+x)`、`s=m(π/2−2x tanα), e=m(π/2+2x tanα)`；齿廓取**齿槽侧**，一整圈一条 CCW 闭合 `LWPOLYLINE`（齿顶在里、槽底在外，不套外齿）。`rootStyle:fillet` 的 `ρ=0.38m` 圆角取槽内**空腔支**（`σ=√((rf−ρ)²−rb²), u0=ρ+σ, C=P0−ρn`，黄金 z40 `θC=0.053797641°`），不可行→`ROOT_FILLET_INFEASIBLE` 不退化。黄金 m3 z40 α20 x0：`d=120, db=112.7631144943, da=114, df=127.5, ra=57, rf=63.75, ha=3, hf=3.75, s=e=4.7123889804, sa=2.9005379157`；`localBounds=135.15×135.15`（含伸出中心线）。顶点数 `1+z(2P+4)`（none）/`1+z(2P+10)`（fillet）含尾点 ≤4000，超限拒绝不截断。
+- **齿条几何**：压力角 α 的**直齿廓**（`|du/dy|=tanα`，无渐开线/不调用外齿内核），`p=πm, s=e=πm/2, ha=m, hf=1.25m, ρ=0.38m, backHeight=m, H=3.25m, yBottom=−2.25m`，`u_tip0=m(π/4−tanα), δ=ρ(1−sinα)/cosα, u_flat=u_tip0−δ, sa=2u_flat`；固定 `0.38m` 齿顶圆角属于齿顶几何、所有合法 profile 都画。黄金 m2 z10 α20：`p=6.2831853072, s=e=3.1415926536, ha=2, hf=2.5, ρ=0.76, u_flat=0.3106981292, sa=0.6213962584`；**齿厚/齿槽宽/齿距三组独立验收**。轮廓 `V=5+z(2P+4)`（z10 P8→205，最大 z100 P16→3605≤4000）。α25 薄齿仅 `TOOTH_TIP_THIN`（additive 拒绝）。
+- **范成干涉（替代外齿根切）**：内齿所有 mode 计算固定标准插齿刀 `z0=20,x0=0` 的渐开线齿顶—齿根干涉：`inv(αw)=inv(α)+2tanα·x/(z−20)`（z>20），`αa=arccos(db/da)`，`margin=20/z−[1−tanαa/tanαw]`，`τ=1e−6`。`>τ` clear 无告警；`<−τ` hit→`GENERATION_INTERFERENCE`；`|margin|≤τ` critical→`GENERATION_INTERFERENCE_CRITICAL`；z≤20/无解/非有限等 unknown→`GENERATION_INTERFERENCE_UNKNOWN`（绝不 clear）。均只告警不阻断出图/记录，不参与六项 `gear.*` 判分；不复用/不输出外齿 `xMin`/`UNDERCUT_RISK`，不覆盖真实刀具/摆线/修形，不等于可加工保证。黄金 z40 hit（−0.0919456367）、z64 clear（+0.0010192539）、z40 x0.4 clear（+0.0524463940）、临界 x=0.202562495818 critical。
+- **出图/原生表/技术要求**：内齿 simplified 为三圆+两中心线（ra `OUTLINE/Continuous/50` 粗实、rf `THIN/Continuous/25` 细实、d `CENTER/CENTER/25` 细点画），profile 为唯一闭合齿槽侧轮廓+d分度圆+中心线，reference 额外画基圆 rb、无啮合线、不叠独立 da/df 圆；齿条 simplified 恰 **6 LINE**（外框4 OUTLINE粗、根线 THIN细、分度线 CENTER），profile 为闭合直齿廓+分度线、reference 无基圆/无啮合线。两型复用原生 `ACAD_TABLE`（`bom_table`，Model/TEXT层/3列/行高8）：标题 `内齿轮参数表` / `齿条参数表`，表头 `参数|符号|数值`；内齿必填 `m,z,alpha,x,da,d,df`、可选 `grade,a,z2`、禁 `beta,hand,Wk,k`，da/d/df 4 位；齿条必填 `m,z,alpha,p,s,e,ha,hf`、可选 `grade`、禁 `x,beta,hand,Wk,k,a,z2`，p/s/e/ha/hf 6 位。两型义务同五族（machining/cutting/mode-only 必须、additive 建议可省+告警、assembly/reference 可选）；表/技术要求 TEXT/label 只入 `annotationHandles`。技术要求逐型冻结（内齿 machining「插齿」、齿条「铣齿」、mode-only 中性句），仅 machining 写所给精度；`[TABLE_OUT_OF_FRAME_RISK]` 沿用。
+- **记录、`paramsHash`、重画**：两型并入 `executeGearPartV3`，`parts[]` append-only（`type` 三值、`handles` 仅几何、`annotationHandles` 仅表/文字、互斥）；逐图 `process` 摘要仍仅单活跃非 mode-only 才写；`gearDrawings` 计三型。新增 `gearFamilyParamsHash` 四分支规范 JSON，五条冻结向量（I-1/I-2/I-3/R-1/R-2）命中，旧 gear 两向量不变；type/几何/mode/生效 rootStyle/profile P 必变，process/精度/表位/位姿/标签不入。`redrawHandles` 三型共用定位与失败安全：同型同派生改工艺/注释为 `text-only`，几何/模式/根式/type/P 或 **P-50-001 reference 基圆进出** 为 `geometry-redrawn`；跨型 `gear↔internalGear↔rack` 一律重画并 `impact.typeChanged=true`（`from/to`、`impact` 只增 `type`/`typeChanged`）。失败不写假记录，`REDRAW_CLEANUP_FAILED` 不回滚已提交记录并披露 partId。
+- **读取与交付**：新增零 import 只读 `lib/gear-read-typed.js`，六项 `gear.*` 对两型类型化取证（不套外齿判据）：`process_match` 用内齿包络+渐开线归属/none-fillet 各自正向圆角证据与齿条最小外接矩形、z 顶平台、2z 根线/α长斜边/2z 处 0.38m 圆角特征门；`contour_closed` 在结构门之外做同型真形+记录 rootStyle 分支一致；`params` 只认真实 `cells[r][2]`，按型必填/禁用/自洽/按型计数，坏表/截断/旧 worker 合法表不足→unknown+`not_checked`；合法可选 `table:false` 的 profile 因无独立参数证据使 `contour_closed` 必须 unknown（不假通过）；`process_default/declared/unrecorded` 纳新类型与技术条款。`delivery.json` schema 2 的 `parts[]` 只增 `type`；CLI 0/1/2 不变。`cad_finalize` 13 项与定义块哈希零改动，六项仍只在 `cad_deliver`/CLI。读侧几何谓词沿用 **scale=1** 冻结边界（缩放放置的 typed 轮廓可被 `contour_closed` 判 error，不宣称支持，已写入 limits）。
+- **文档勘误/边界**：P-50-002 修正 H0 示例 `meta.ha` 2.25→**3**、`localBounds` 127.5→**135.15**（均为笔误，非口径变更）；P-50-001 reference 基圆重画已按补丁实现。仅做直齿 2D，不做斜内齿/斜齿条、啮合线、三维、界面或其他齿型。完整限制、残余 Low、H5-OBS-01 COM 瞬态观察见 [docs/limits.md](docs/limits.md) v0.50.0 段与验收记录。
+
+### 验证与测试（最终以 H6 门禁为准）
+
+- **离线**：H1 内核/性质 57、H2 纯 23+宿主 9、H3 纯 171+读取交付 135+宿主 16、H4 静态/反证 10、H5 打包回归 4 均接入 `npm run test:offline`；H5 最终树 **33 入口 / 13,386 检查 / 0 FAIL**（较 v0.49.0 的 25 入口/12,972 新增内齿/齿条与 H4/H5 套件；旧套件全绿）。H6 最终离线复跑与计数回填见验收记录。
+- **真实 AutoCAD 2026**：H5 三段矩阵合计 **46 场景 / 4,775 断言 / 0 FAIL**——正向几何/表/记录 **23 场景/3,659 断言**（整单 `cad_deliver` 23/23 pass；2 个 machining+profile 仅 `gear.process_match=false(warn)`）、真实交付正反例/unknown/真实 CLI **14 场景/797 断言**（缺表/篡改表 gear.params error/exit1，错型/错分支/开口/多轮廓 contour error/exit1，合法可选无表 contour unknown/exit2，无记录/声明不符仅 warn/pass/exit0）、重画安全 **9 场景/319 断言**（最终全新 AutoCAD run4，0 重试）。两型干净正例真实 CLI 均 exit0/pass/六项全 true/0 warnings；真实无 AutoCAD CLI→六项 null/`not_checked`/unknown/exit2；真实 `DSH_AUTO_CAD_IT=1 npm run test:integration` exit0。DWG 读回前后源 SHA-256/mtime 不变。
+- **静态/发布物**：真实 `npm pack --dry-run --json` 在 H5 修复后 **115 条/7,954,388 B**（H6 新增本验收文档后最终条数以 H6 门禁为准）；修复 **H5.5-DEF-01**：`package.json.files` 漏 `lib/gear-read-typed.js` 会导致安装包首加载 `ERR_MODULE_NOT_FOUND`，已补白名单并新增 `scripts/test-gear-h5.mjs` 4 条递归运行 import 闭包回归；双 PowerShell（7.7 + Windows PowerShell 5.1）AST 0 错、worker/LISP 非 ASCII 0；工具面/计数/`cad_finalize` 与 `cad_deliver` 定义哈希不变。初轮失败/重试/旧 run 原件保留在 `中间/v0.50.0-h5/`，不覆盖、不冒充最终通过证据。
+- **H6 独立只读复审与修复**：主复审 `h6-reviewer` 最终 **Approve — Blocker 0 / High 0 / Medium 0 / 新增 Low 0 / Info 3**：独立全量离线 33 入口 / 13,386 检查 / 0 FAIL（100.630 s）、自写独立 oracle 的真实 AutoCAD 2026 链 **7 场景 / 392 断言 / 0 FAIL / 0 重试**（内齿与齿条正例、simplified、变位槽宽方向、真实篡改 TABLE 反例；两型整单 pass + 真实 CLI exit0）、静态探针 42/42、pack 现 **116 条**、对抗探针 25/25。独立文档/对抗审计首轮指出 3 项文档问题（旧章节 `type:"gear"` 排他表述/D6 缺 `type`/重画漏 P-50-001；验收记录 TABLE 行数；读侧 `m>0` 不加写侧上限），均修复并 scoped re-review **ADDRESSED**，无产品 Blocker/High/Medium。**修复 H6-M-01（原 H5-OBS-01，Medium）**：`Op-DeliverReadback` 在 Open COM 瞬态失败/超时后未清理迟到只读 `input.dwg` ghost；最小安全加固为仅在失败路径、恢复原活动图之前按本次精确 GUID stage 路径做最多 4s、150ms 步进的迟到文档清扫，核对 FullName 后 `Close($false)` 并有界确认消失，清理结果记入 `cleanup.lateOpenCleaned/lateSweepMs` 与 `timings.lateSweepMs`。复核：21/21 只读逻辑审计、修复后全量离线 13,386/0、真实链 392/392、9 次真实 readback 成功路径零额外耗时、结束仅 `Drawing1.dwg`/无 lock/无 stage 残留/0 ghost。残余 Low：4s 有界清扫窗口等已写入 limits；未做“Open 抛瞬态后迟到成功”的确定性真实注入，COM 瞬态本身未消灭，不宣称生产零偶发/已根治。H6.4 最终门禁（最终树）：离线 95.431 s / 33 入口 / 13,386 检查 / 0 FAIL；真实 `test:integration` exit0 / 63.848 s；Node 59/59；双 PowerShell AST 0 错；worker/LISP ASCII 0；真实 pack **116 条 / 2,317,960 B packed / 8,103,876 B unpacked**、运行 import 闭包 0 缺；面 33,461（余39）；`cad_finalize`/`cad_deliver` 冻结定义块哈希一致；证据见验收记录 §10 与 `中间/v0.50.0-h6/final-evidence.json`。
+- **范围外/未做如实登记**：真机 DXF typed 正例未做（由真实 integration 3c/3d 与离线 G4 覆盖）；H5 采纳的 delivery run3 起始环境确有一个只读临时 `input.dwg` ghost 并占据活动图（H5-OBS-01），14 场景/797 断言仍全过、无误判，H6-M-01 已针对根因加固；最终清洁 run4 无残留，但不据此宣称生产零偶发。版本仍在授权发布前保持 `0.49.0`。
+
+### **Breaking** 到期清理：移除旧齿轮回退开关与旧简化齿形（H4）
+
+- **按 v0.49.0 的约定期限，`DSH_AUTO_CAD_GEAR_PROCESS=legacy` 开关、旧梯形齿轮构建/分流路径与仅为其存在的告警已全部删除，没有任何新回退开关。** 该环境变量从此不参与工艺决策：无论设为 `legacy`、`LEGACY` 还是其他值，都不会恢复旧图，也不会改变显式 `process`/`mode`/`defaultProcess:true`/任务默认的新路径行为。
+- **到期后的唯一行为**：无 `process`、无 `mode`、无 `defaultProcess:true` 且任务无默认工艺的普通 `cad_part {type:"gear"}` 调用（无论 z=20、z=110 还是其他合法参数）一律 `[PROCESS_UNSPECIFIED]`，零图元、零原生表、零技术要求、零 `parts[]` 记录、零任务默认；不再自动回退到隐式 10 mm 轴孔、每齿 3 段直线的旧简化齿形，也不以新参数悄悄重画一张替代旧图。
+- **迁移到现有新路径**：按用途显式选择 `process`（`machining` 机加工 / `cutting` 切割 / `additive` 增材 / `assembly` 装配示意 / `reference` 测绘教学）或只指定 `mode`（`simplified`/`profile`，不伪造工艺）；只有用户明确说「随便/你定」后才传 `defaultProcess:true`。旧调用若依赖隐式轴孔，请**显式写 `bore:10`**（无默认孔）；轮毂/键槽也会按显式 `bore` 派生，不再有隐式孔系。需要原生表、技术要求和真实渐开线齿廓请走 `cutting`/`additive`/`reference` 或显式 `machining + mode:"profile"`。
+- **不能或不想迁移时**：继续留在 `v0.49.0`（旧开关只在那一版有效）；升级到 v0.50.0 后没有临时回退开关，也没有自动兼容层。仍依赖旧简化齿形/隐式轴孔的脚本必须先改造调用，不能靠设置环境变量或省略工艺维持旧输出。
+- **旧图与交付读取不变**：既有旧图不自动补 `parts[]`、不按几何或任务默认猜工艺、也不自动删除或重画；没有 `parts[]` 的旧图在 `cad_deliver` 中仍按 `gear.process_unrecorded` 的既有规则处理（warn，不折成通过）。旧简化图若缺原生表或必需字段，仍按既有读取口径如实判错/未知。`cad_finalize` 的 13 项硬闸门与六项 `gear.*` 的归属均未改动。
+
+**迁移示例（旧调用 → 新工艺控制面）**：
+
+```js
+// 机加工：默认 simplified（三圆 + 中心线 + 原生参数表）；要轴孔必须显式给 bore
+cad_part { type: "gear", process: "machining",
+           params: { module: 2, teeth: 20, accuracyGrade: "8-8-7 GB/T 10095.1", bore: 10 } }
+
+// 线切割/激光：真实渐开线单条闭合齿廓 + 表；不再有旧的简化梯形齿
+cad_part { type: "gear", process: "cutting", params: { module: 2, teeth: 20, profileShift: 0.3 } }
+
+// 只指定画法：process 记 null，不伪造工艺
+cad_part { type: "gear", mode: "simplified", params: { module: 2, teeth: 20 } }
+
+// 仅在用户明确同意「随便/你定」后使用；可配 remember:true 写回任务默认
+cad_part { type: "gear", defaultProcess: true, params: { module: 2, teeth: 20 } }
+
+// 或先给任务设置默认工艺，之后同任务无信号调用继承；换任务不继承
+cad_workspace { action: "begin", task: "减速器-001", process: "cutting" }
+cad_part { type: "gear", params: { module: 2, teeth: 20 } }
+```
+
+> 迁移后若仍收到 `[PROCESS_UNSPECIFIED]`：调用尚未携带任何工艺信号且当前任务无默认，请按上例补 `process`/`mode`/`defaultProcess:true` 或任务默认。H4 的完整行为、反向断言与静态门禁结果见任务清单 H4 记录。
+
 ## v0.49.0 齿轮 · 直齿/斜齿（2026-12-17 已发布）
 
 > 发布状态（2026-12-17）：**已发布**。tag **`v0.49.0`** → 发布提交 **`a0ef07fcbc8b0e67f32a70b0a05d441156c92a55`**（`chore: v0.49.0`；tag 对象 `1b653478d491b0810ab6c5d9bd634dfa9e16bea2`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.49.0.tgz` **2,083,504 字节**，SHA256 `B29E0191026495273557A978344F7FAEB1684C78ADF962669A481BFE7C14F369`，双端下载回读一致；GitHub Actions `publish` run `49946706047` success（OIDC + provenance）；npm `@hcykksk/dsh-auto-cad@0.49.0` 已是 **`latest`**（registry publish 时间 `2026-12-17T01:07:19.947Z`；npm tarball 103 文件 / 2,077,310 B / sha256 `d15759a3…`）。发布后 CI：tag 提交 CI run `49946698235` 在 en-US runner 上因测试夹具编码把中文写成 `?` 而失败（Node 20/22 同因，非产品缺陷）；仅测试夹具修复 `58eb83e` 后 CI run `49947205846` success（Node 20 首跑锁重试偶发超时，重跑后通过）。完整发布回读见 [docs/verification/v0490-gear-spur-helical.md §10](docs/verification/v0490-gear-spur-helical.md)。npm 包内 README/CHANGELOG/验收记录为 tag `a0ef07f` 的快照（部分状态行仍写「未发版/待发版」，不代表当前状态）；当前状态以本页、仓库发布记录与 GitHub/CNB Release 说明为准。

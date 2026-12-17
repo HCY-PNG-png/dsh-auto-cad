@@ -11,7 +11,7 @@
  *   D  explicit process sources, warnings, representative rejects, full 30-cell smoke
  *   E  task default inheritance / task switch / same-task begin / cross-window change /
  *      deleted state / fresh begin
- *   F  legacy env escape hatch + redrawHandles G1 gate + invalid redraw inputs
+ *   F  H4 retired env reverse assertions + redrawHandles G1 gate + invalid redraw inputs
  *   G  remember atomicity: worker draw ok:false and failed-entities injection
  *   H  cad_status workspace.process / gearDrawings (empty, disconnected, current, forgotten)
  *   I  cad_workspace begin/current/list/forget persistence + invalid input no-write
@@ -289,7 +289,7 @@ writeFileSync(fakeWorker, WORKER_SCRIPT, 'ascii')
 
 const TOUCHED_ENV = [
   'DSH_AUTO_CAD_WORKER', 'DSH_FAKE_G1_LOG', 'DSH_FAKE_G1_FAIL_FILE', 'DSH_FAKE_G1_STATUS_FAIL_FILE', 'DSH_FAKE_G1_TARGET_FILE',
-  'DSH_AUTO_CAD_GEAR_PROCESS', 'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
+  'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
   'DSH_AUTO_CAD_OUTPUT_DIR', 'DSH_AUTO_CAD_TOOLSET', 'DSH_AUTO_CAD_NO_PANEL_DELTA',
   'DSH_AUTO_CAD_NO_PWSH7_NOTICE', 'DSH_AUTO_CAD_NO_DIAGNOSTICS', 'DSH_AUTO_CAD_NO_UNINSTALL_PROMPT',
   'DSH_AUTO_CAD_SHELL', 'LOCALAPPDATA', 'APPDATA',
@@ -1268,98 +1268,92 @@ try {
   check('E: rebuilt inheritance records one part under rebuilt T3', partsOf(wsE, targetE3.task, targetE3.key).length, 1)
 
   // -------------------------------------------------------------------------
-  // F. Legacy env escape hatch + redrawHandles gate + invalid redraw inputs
+  // F. H4 retired env has no effect + redrawHandles gate + invalid redraw inputs
   // -------------------------------------------------------------------------
-  console.log('\n# F. legacy env, redrawHandles gate and invalid redraw inputs')
+  console.log('\n# F. H4 retired env, redrawHandles gate and invalid redraw inputs')
   const wsF = newWorkspace('F')
   internals.resetGearDefaultObservationsForTest()
-  process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
+  const envF = ['DSH_AUTO_CAD_GEAR', 'PROCESS'].join('_')
+  const retiredWarningF = ['LEGACY', 'GEAR', 'BEHAVIOR'].join('_')
+  process.env[envF] = 'legacy'
   try {
     const beginF = await capture(run(wsF, 'cad_workspace', { action: 'begin', task: 'L' }))
     checkTrue('F: begin L without a process default succeeds', beginF.ok)
     const targetF = prepareTarget(wsF)
 
-    // legacy exact + old invocation with no new signal → old path, warning, no process echo, no record.
+    // H4: the retired exact env token no longer restores anything. A call with
+    // no new signal follows the ordinary new rule → PROCESS_UNSPECIFIED, zero worker/record/state.
     clearLog()
-    const bytesFLegacy = stateText(wsF)
+    const bytesFNoSignal = stateText(wsF)
     let resF = await capture(run(wsF, 'cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }))
-    checkTrue('F: legacy old-style gear call succeeds', resF.ok)
-    const legacyValue = resF.value
-    checkTrue('F: legacy warnings contain [LEGACY_GEAR_BEHAVIOR]', hasWarning(legacyValue, 'LEGACY_GEAR_BEHAVIOR'))
-    checkFalse('F: legacy result has no process key', legacyValue != null && Object.hasOwn(legacyValue, 'process'))
-    checkFalse('F: legacy result has no mode key', legacyValue != null && Object.hasOwn(legacyValue, 'mode'))
-    checkFalse('F: legacy result has no rootStyle key', legacyValue != null && Object.hasOwn(legacyValue, 'rootStyle'))
-    check('F: legacy result has no meta.warningCodes', legacyValue?.meta?.warningCodes, undefined)
-    check('F: legacy draw count 1', drawCount(), 1)
-    const stateFLegacy = readState(wsF)
-    check('F: legacy writes no task process', stateFLegacy?.tasks?.L?.process, undefined)
-    check('F: legacy writes no drawings/parts record', stateFLegacy?.tasks?.L?.drawings, undefined)
-    check('F: legacy leaves state bytes unchanged', stateText(wsF), bytesFLegacy)
+    check('F: retired env + no signal → PROCESS_UNSPECIFIED', resF.ok ? 'NO_ERROR' : resF.error?.code, 'PROCESS_UNSPECIFIED')
+    check('F: retired env + no signal zero draw', drawCount(), 0)
+    check('F: retired env + no signal zero worker requests', readLog().length, 0)
+    check('F: retired env + no signal state bytes unchanged', stateText(wsF), bytesFNoSignal)
+    check('F: retired env + no signal writes no parts', partsOf(wsF, targetF.task, targetF.key).length, 0)
 
-    // G3: z>100 old-builder disclosure (raw no-teeth warning text) belongs to legacy only.
+    // H4: z=110 is also just a no-signal call; no circle-only drawing is restored.
     clearLog()
-    const bytesFOldOver = stateText(wsF)
-    const oldOverF = await capture(run(wsF, 'cad_part', { type: 'gear', params: { module: 2, teeth: 110 } }))
-    checkTrue('F: legacy z=110 old-style succeeds', oldOverF.ok)
-    checkTrue('F: legacy z=110 keeps the old no-teeth warning text', warningTexts(oldOverF.value).some(text => /100/.test(String(text)) && /齿形/.test(String(text))))
-    checkFalse('F: legacy z=110 has no coded TEETH_NOT_DRAWN (that was G1 transition mapping)', hasWarning(oldOverF.value, 'TEETH_NOT_DRAWN'))
-    check('F: legacy z=110 draw count 1', drawCount(), 1)
-    check('F: legacy z=110 leaves state bytes unchanged', stateText(wsF), bytesFOldOver)
-    check('F: legacy z=110 appends no parts record', partsOf(wsF, targetF.task, targetF.key).length, 0)
+    resF = await capture(run(wsF, 'cad_part', { type: 'gear', params: { module: 2, teeth: 110 } }))
+    check('F: retired env + z=110 no signal → PROCESS_UNSPECIFIED', resF.ok ? 'NO_ERROR' : resF.error?.code, 'PROCESS_UNSPECIFIED')
+    check('F: retired env + z=110 zero draw', drawCount(), 0)
+    check('F: retired env + z=110 zero worker requests', readLog().length, 0)
+    check('F: retired env + z=110 state bytes unchanged', stateText(wsF), bytesFNoSignal)
+    check('F: retired env + z=110 appends no parts record', partsOf(wsF, targetF.task, targetF.key).length, 0)
 
-    // legacy env + explicit process (or mode) → new logic, no legacy warning.
+    // H4: explicit process/mode still use the new path with no retired warning.
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 } }))
-    checkTrue('F: legacy env + explicit process succeeds via new logic', resF.ok)
-    check('F: explicit process in legacy env → value machining', resF.value?.process?.value, 'machining')
-    check('F: explicit process in legacy env → source user', resF.value?.process?.source, 'user')
-    check('F: explicit process in legacy env → inherited false', resF.value?.process?.inherited, false)
-    checkFalse('F: explicit process in legacy env has no LEGACY warning', hasWarning(resF.value, 'LEGACY_GEAR_BEHAVIOR'))
-    checkTrue('F: explicit process in legacy env has new meta.warningCodes array', Array.isArray(resF.value?.meta?.warningCodes))
-    check('F: explicit process in legacy env draw count 1', drawCount(), 1)
-    checkNewPathResult('F: explicit process in legacy env', resF.value)
-    checkNewPathRequestLog('F: explicit process in legacy env', resF.value)
+    checkTrue('F: retired env + explicit process succeeds via new logic', resF.ok)
+    check('F: explicit process with env set → value machining', resF.value?.process?.value, 'machining')
+    check('F: explicit process with env set → source user', resF.value?.process?.source, 'user')
+    check('F: explicit process with env set → inherited false', resF.value?.process?.inherited, false)
+    checkFalse('F: explicit process has no retired warning', hasWarning(resF.value, retiredWarningF))
+    checkTrue('F: explicit process has meta.warningCodes array', Array.isArray(resF.value?.meta?.warningCodes))
+    check('F: explicit process draw count 1', drawCount(), 1)
+    checkNewPathResult('F: explicit process with env set', resF.value)
+    checkNewPathRequestLog('F: explicit process with env set', resF.value)
     const explicitPartsF = partsOf(wsF, targetF.task, targetF.key)
-    check('F: explicit process in legacy env appends one real part', explicitPartsF.length, 1)
+    check('F: explicit process appends one real part', explicitPartsF.length, 1)
     check('F: explicit part process/source/mode/rootStyle', `${explicitPartsF[0]?.process}/${explicitPartsF[0]?.source}/${explicitPartsF[0]?.mode}/${explicitPartsF[0]?.rootStyle}`, 'machining/user/simplified/none')
-    check('F: explicit process in legacy env does not write a task default', readState(wsF)?.tasks?.L?.process, undefined)
+    check('F: explicit process does not write a task default', readState(wsF)?.tasks?.L?.process, undefined)
     checkTrue('F: explicit machining without accuracyGrade discloses ACCURACY_GRADE_MISSING', hasWarning(resF.value, 'ACCURACY_GRADE_MISSING'))
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', mode: 'simplified', params: { module: 2, teeth: 20 } }))
-    checkTrue('F: legacy env + mode-only succeeds via new logic', resF.ok)
-    check('F: mode-only in legacy env → process null', resF.value?.process?.value, null)
-    check('F: mode-only in legacy env → source null', resF.value?.process?.source, null)
-    check('F: mode-only in legacy env → modeSource explicit', resF.value?.process?.modeSource, 'explicit')
-    checkFalse('F: mode-only in legacy env has no LEGACY warning', hasWarning(resF.value, 'LEGACY_GEAR_BEHAVIOR'))
-    check('F: mode-only in legacy env draw count 1', drawCount(), 1)
-    checkNewPathResult('F: mode-only in legacy env', resF.value)
-    checkNewPathRequestLog('F: mode-only in legacy env', resF.value)
+    checkTrue('F: retired env + mode-only succeeds via new logic', resF.ok)
+    check('F: mode-only with env set → process null', resF.value?.process?.value, null)
+    check('F: mode-only with env set → source null', resF.value?.process?.source, null)
+    check('F: mode-only with env set → modeSource explicit', resF.value?.process?.modeSource, 'explicit')
+    checkFalse('F: mode-only has no retired warning', hasWarning(resF.value, retiredWarningF))
+    check('F: mode-only draw count 1', drawCount(), 1)
+    checkNewPathResult('F: mode-only with env set', resF.value)
+    checkNewPathRequestLog('F: mode-only with env set', resF.value)
     const partsAfterModeOnlyF = partsOf(wsF, targetF.task, targetF.key)
-    check('F: mode-only in legacy env appends a second part', partsAfterModeOnlyF.length, 2)
-    check('F: mode-only part in legacy env is null-process mode-only', `${partsAfterModeOnlyF[1]?.process}/${partsAfterModeOnlyF[1]?.source}/${partsAfterModeOnlyF[1]?.modeSource}`, 'null/null/explicit')
-    check('F: mode-only in legacy env leaves the drawing summary omitted', drawingEntry(wsF, targetF.task, targetF.key)?.process, undefined)
-    check('F: mode-only in legacy env still writes no task default', readState(wsF)?.tasks?.L?.process, undefined)
+    check('F: mode-only appends a second part', partsAfterModeOnlyF.length, 2)
+    check('F: mode-only part is null-process', `${partsAfterModeOnlyF[1]?.process}/${partsAfterModeOnlyF[1]?.source}/${partsAfterModeOnlyF[1]?.modeSource}`, 'null/null/explicit')
+    check('F: mode-only leaves the drawing summary omitted', drawingEntry(wsF, targetF.task, targetF.key)?.process, undefined)
+    check('F: mode-only still writes no task default', readState(wsF)?.tasks?.L?.process, undefined)
 
-    // legacy + remember without process → REMEMBER_REQUIRES_PROCESS, zero worker.
+    // Remember without process → REMEMBER_REQUIRES_PROCESS, zero worker.
     clearLog()
     const bytesFRemember = stateText(wsF)
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', remember: true, params: { module: 2, teeth: 20 } }))
-    checkInvalid('F: legacy + remember:true without process', resF, 'REMEMBER_REQUIRES_PROCESS')
-    check('F: legacy+remember zero draw', drawCount(), 0)
-    check('F: legacy+remember zero worker requests', readLog().length, 0)
-    check('F: legacy+remember state bytes unchanged', stateText(wsF), bytesFRemember)
+    checkInvalid('F: retired env + remember:true without process', resF, 'REMEMBER_REQUIRES_PROCESS')
+    check('F: remember without process zero draw', drawCount(), 0)
+    check('F: remember without process zero worker requests', readLog().length, 0)
+    check('F: remember without process state bytes unchanged', stateText(wsF), bytesFRemember)
 
-    // legacy + redrawHandles without process → new path, no default → PROCESS_UNSPECIFIED (not legacy, not redraw).
+    // redrawHandles without process → PROCESS_UNSPECIFIED (no fallback, no redraw).
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }))
-    check('F: legacy + redrawHandles without process → PROCESS_UNSPECIFIED', resF.ok ? 'NO_ERROR' : resF.error?.code, 'PROCESS_UNSPECIFIED')
-    check('F: legacy+redraw without process zero draw', drawCount(), 0)
-    check('F: legacy+redraw without process zero worker requests', readLog().length, 0)
-    check('F: legacy+redraw without process state unchanged', stateText(wsF), bytesFRemember)
+    check('F: retired env + redrawHandles without process → PROCESS_UNSPECIFIED', resF.ok ? 'NO_ERROR' : resF.error?.code, 'PROCESS_UNSPECIFIED')
+    check('F: redraw without process zero draw', drawCount(), 0)
+    check('F: redraw without process zero worker requests', readLog().length, 0)
+    check('F: redraw without process state unchanged', stateText(wsF), bytesFRemember)
 
     // Non-exact env values are ignored → new path (no default → PROCESS_UNSPECIFIED).
     for (const value of ['LEGACY', 'legacy ', '1', 'true']) {
-      process.env.DSH_AUTO_CAD_GEAR_PROCESS = value
+      process.env[envF] = value
       clearLog()
       resF = await capture(run(wsF, 'cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }))
       check(`F: env value ${JSON.stringify(value)} is ignored → PROCESS_UNSPECIFIED`, resF.ok ? 'NO_ERROR' : resF.error?.code, 'PROCESS_UNSPECIFIED')
@@ -1371,7 +1365,7 @@ try {
     // lookup finds no matching part for 2A1, then the read-only fallback query reports
     // it missing → REDRAW_UNAVAILABLE with zero draw/backup/state change (only the
     // read-only fingerprint + query worker calls happen).
-    process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
+    process.env[envF] = 'legacy'
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'cutting', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }))
     checkThrows('F: valid redrawHandles + explicit process throws (unlocatable → REDRAW_UNAVAILABLE)', resF)
@@ -1382,8 +1376,8 @@ try {
     checkDeep('F: REDRAW_UNAVAILABLE only read-only fingerprint+query', readLog().map(e => e.op), ['fingerprint', 'query'])
     check('F: REDRAW_UNAVAILABLE state unchanged', stateText(wsF), bytesFRemember)
 
-    // Without legacy, normalized handles (trim/lower/dedupe) still reach the G4.4 gate.
-    delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
+    // With the env cleared, normalized handles (trim/lower/dedupe) still reach the G4.4 gate.
+    delete process.env[envF]
     clearLog()
     resF = await capture(run(wsF, 'cad_part', { type: 'gear', process: 'cutting', redrawHandles: [' 2a1 ', '2A1', '3B2'], params: { module: 2, teeth: 20 } }))
     check('F: normalized valid redrawHandles in normal env → REDRAW_UNAVAILABLE', resF.ok ? 'NO_ERROR' : resF.error?.code, 'REDRAW_UNAVAILABLE')
@@ -1412,7 +1406,7 @@ try {
     check('F: invalid redrawHandles zero worker requests', readLog().length, 0)
     check('F: invalid redrawHandles state unchanged', stateText(wsF), beforeBadRedraw)
   } finally {
-    delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
+    delete process.env[envF]
   }
 
   // -------------------------------------------------------------------------
@@ -1919,7 +1913,6 @@ try {
     })
   }
   const childEnvBase = { ...process.env, G1_INDEX_URL: indexUrl, G1_WS: wsJ, G1_ITERS: String(iterations) }
-  delete childEnvBase.DSH_AUTO_CAD_GEAR_PROCESS
   const envChildA = { ...childEnvBase, G1_TASK: '并发A', G1_PROCESS: 'cutting', G1_NOTE: '并发备注A' }
   const envChildB = { ...childEnvBase, G1_TASK: '并发B', G1_PROCESS: 'additive', G1_NOTE: '并发备注B' }
   const [childA, childB] = await Promise.all([spawnChild(envChildA), spawnChild(envChildB)])

@@ -26,7 +26,7 @@
  *   N  G4.3 observedTask / current switch observation window (record lands in the
  *      physically owning task; inheritance rebinds to the target task)
  *   O  G4.3 top-level write-error residual compensation / disclosure
- *   P  G4.6 legacy escape hatch + old industrial params (write-side)
+ *   P  H4 retired env reverse assertions + old industrial params on the new path (write-side)
  *   Q  G4.3 round 2: before/after Model-handle snapshot diff compensation — negative
  *      gates (foreign type, count overflow, snapshot unavailable/after-failure,
  *      empty snapshot, non-TABLE unknown), pagination (entityPageLimit=2, limit
@@ -574,7 +574,7 @@ writeFileSync(fakeWorker, WORKER_SCRIPT, 'ascii')
 
 const TOUCHED_ENV = [
   'DSH_AUTO_CAD_WORKER', 'DSH_FAKE_G4_LOG', 'DSH_FAKE_G4_CONTROL', 'DSH_FAKE_G4_STORE', 'DSH_FAKE_G4_QUERY_COUNTER',
-  'DSH_AUTO_CAD_GEAR_PROCESS', 'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
+  'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
   'DSH_AUTO_CAD_OUTPUT_DIR', 'DSH_AUTO_CAD_TOOLSET', 'DSH_AUTO_CAD_NO_PANEL_DELTA',
   'DSH_AUTO_CAD_NO_PWSH7_NOTICE', 'DSH_AUTO_CAD_NO_DIAGNOSTICS', 'DSH_AUTO_CAD_NO_UNINSTALL_PROMPT',
   'DSH_AUTO_CAD_SHELL', 'LOCALAPPDATA', 'APPDATA',
@@ -996,13 +996,13 @@ console.log('\n# C  G-R1 cutting → additive text-only')
     partId: r1.partId, handles: oldGeometry, annotationHandles: oldAnnotations, source: 'parts',
   })
   checkDeep('C: redraw.from', redraw?.from, {
-    process: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash,
+    type: 'gear', process: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash,
   })
   checkDeep('C: redraw.to', redraw?.to, {
-    process: 'additive', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash,
+    type: 'gear', process: 'additive', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash,
   })
   checkDeep('C: impact', redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
     processChanged: true, annotationsChanged: true, geometryChanged: false,
   })
   checkDeep('C: actions', redraw?.actions, ['update-annotations', 'append-record'])
@@ -1086,13 +1086,13 @@ console.log('\n# D  G-R2 cutting → machining geometry-redrawn')
   })
   check('D: result geometry-redrawn', redraw?.result, 'geometry-redrawn')
   checkDeep('D: impact', redraw?.impact, {
-    modeChanged: true, rootStyleChanged: true, geometryParamsChanged: true,
+    typeChanged: false, modeChanged: true, rootStyleChanged: true, geometryParamsChanged: true,
     processChanged: true, annotationsChanged: true, geometryChanged: true,
   })
   checkDeep('D: actions', redraw?.actions, ['delete-old', 'redraw', 'append-record'])
   checkTrue('D: geometryReused false', redraw?.geometryReused === false)
-  checkDeep('D: from', redraw?.from, { process: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash })
-  checkDeep('D: to', redraw?.to, { process: 'machining', source: 'user', mode: 'simplified', rootStyle: 'none', paramsHash: r2.paramsHash })
+  checkDeep('D: from', redraw?.from, { type: 'gear', process: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet', paramsHash: r1.paramsHash })
+  checkDeep('D: to', redraw?.to, { type: 'gear', process: 'machining', source: 'user', mode: 'simplified', rootStyle: 'none', paramsHash: r2.paramsHash })
   check('D: top-level mode simplified', r2.mode, 'simplified')
   check('D: top-level rootStyle none', r2.rootStyle, 'none')
   check('D: geometryHandles are new (no overlap with old)', r2.geometryHandles.every(h => ![...oldGeometry, ...oldAnnotations].includes(h)), true)
@@ -1140,7 +1140,7 @@ console.log('\n# E  G-R3 cutting → reference geometry-redrawn')
   const redraw = r2.redraw
   check('E: result geometry-redrawn', redraw?.result, 'geometry-redrawn')
   checkDeep('E: impact', redraw?.impact, {
-    modeChanged: false, rootStyleChanged: true, geometryParamsChanged: true,
+    typeChanged: false, modeChanged: false, rootStyleChanged: true, geometryParamsChanged: true,
     processChanged: true, annotationsChanged: true, geometryChanged: true,
   })
   checkDeep('E: actions', redraw?.actions, ['delete-old', 'redraw', 'append-record'])
@@ -1186,7 +1186,7 @@ console.log('\n# F  G-R4 explicit trochoid and degraded trochoid (effective valu
   check('F1: feasible trochoid stays trochoid', `${r2.rootStyle}/${r2.meta?.rootStyleRequested}/${r2.meta?.degradedFromTrochoid}`, 'trochoid/trochoid/false')
   check('F1: result geometry-redrawn', r2.redraw?.result, 'geometry-redrawn')
   checkDeep('F1: impact', r2.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: true, geometryParamsChanged: true,
+    typeChanged: false, modeChanged: false, rootStyleChanged: true, geometryParamsChanged: true,
     processChanged: true, annotationsChanged: true, geometryChanged: true,
   })
   checkDeep('F1: actions', r2.redraw?.actions, ['delete-old', 'redraw', 'append-record'])
@@ -1218,7 +1218,7 @@ console.log('\n# F  G-R4 explicit trochoid and degraded trochoid (effective valu
   checkTrue('F2: warnings include TROCHOID_DEGRADED', codesFromWarnings(rDeg.warnings).includes('TROCHOID_DEGRADED'))
   check('F2: derived values equal → result text-only', rDeg.redraw?.result, 'text-only')
   checkDeep('F2: impact: only process/annotations changed', rDeg.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
     processChanged: true, annotationsChanged: true, geometryChanged: false,
   })
   checkDeep('F2: actions', rDeg.redraw?.actions, ['update-annotations', 'append-record'])
@@ -1242,7 +1242,7 @@ console.log('\n# F  G-R4 explicit trochoid and degraded trochoid (effective valu
   checkSuccessInvariants('F3-redraw', rAsm)
   check('F3: machining → assembly is text-only', rAsm.redraw?.result, 'text-only')
   checkDeep('F3: impact only process/annotations changed', rAsm.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
     processChanged: true, annotationsChanged: true, geometryChanged: false,
   })
   checkDeep('F3: actions', rAsm.redraw?.actions, ['update-annotations', 'append-record'])
@@ -1277,7 +1277,7 @@ console.log('\n# G  G-R5 module change → geometry-redrawn')
   checkSuccessInvariants('G-redraw', r2)
   check('G: result geometry-redrawn', r2.redraw?.result, 'geometry-redrawn')
   checkDeep('G: impact', r2.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: true,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: true,
     processChanged: false, annotationsChanged: true, geometryChanged: true,
   })
   checkDeep('G: actions', r2.redraw?.actions, ['delete-old', 'redraw', 'append-record'])
@@ -1321,7 +1321,7 @@ console.log('\n# H  G-R6 accuracyGrade / tablePosition only → text-only')
   checkSuccessInvariants('H1-redraw', r2)
   check('H1: result text-only', r2.redraw?.result, 'text-only')
   checkDeep('H1: impact', r2.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
     processChanged: false, annotationsChanged: true, geometryChanged: false,
   })
   checkDeep('H1: actions', r2.redraw?.actions, ['update-annotations', 'append-record'])
@@ -1351,7 +1351,7 @@ console.log('\n# H  G-R6 accuracyGrade / tablePosition only → text-only')
   check('H2: target is the newest active record (H1 part)', r3.redraw?.target?.partId, r2.partId)
   check('H2: result text-only', r3.redraw?.result, 'text-only')
   checkDeep('H2: impact only annotationsChanged', r3.redraw?.impact, {
-    modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
+    typeChanged: false, modeChanged: false, rootStyleChanged: false, geometryParamsChanged: false,
     processChanged: false, annotationsChanged: true, geometryChanged: false,
   })
   check('H2: tablePosition does not change paramsHash', r3.paramsHash, r1.paramsHash)
@@ -1458,10 +1458,10 @@ console.log('\n# J  G-R8 returned-handles fallback')
     partId: null, handles: oldHandles, annotationHandles: [], source: 'returned-handles',
   })
   checkDeep('J: from is all null (no record metadata)', redraw?.from, {
-    process: null, source: null, mode: null, rootStyle: null, paramsHash: null,
+    type: null, process: null, source: null, mode: null, rootStyle: null, paramsHash: null,
   })
   check('J: conservative impact marks geometry changed', JSON.stringify(redraw?.impact), JSON.stringify({
-    modeChanged: true, rootStyleChanged: true, geometryParamsChanged: true,
+    typeChanged: true, modeChanged: true, rootStyleChanged: true, geometryParamsChanged: true,
     processChanged: true, annotationsChanged: true, geometryChanged: true,
   }))
   check('J: result geometry-redrawn', redraw?.result, 'geometry-redrawn')
@@ -2197,15 +2197,17 @@ console.log('\n# O  G4.3 top-level write errors — compensation / disclosure (n
 }
 
 // ============================================================================
-// P  G4.6 legacy escape hatch + old industrial params (write side)
+// P  H4 retired env is inert + old industrial params use the new path (write side)
 // ============================================================================
 
-console.log('\n# P  G4.6 legacy escape hatch and old industrial params')
+console.log('\n# P  H4 retired env and old industrial params on the new path')
 {
   const p = await preparedWorkspace('p-legacy', 'G4-LEG')
   internals.resetGearDefaultObservationsForTest()
   resetWorker(p.targetAbs)
   const before = stateText(p.ws)
+  const envKey = ['DSH_AUTO_CAD_GEAR', 'PROCESS'].join('_')
+  const retiredWarning = ['LEGACY', 'GEAR', 'BEHAVIOR'].join('_')
 
   // P1: default env, old call without any process signal → PROCESS_UNSPECIFIED.
   clearLog()
@@ -2215,78 +2217,66 @@ console.log('\n# P  G4.6 legacy escape hatch and old industrial params')
   check('P1: zero worker requests', readLog().length, 0)
   check('P1: state unchanged', stateText(p.ws), before)
 
-  process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
+  process.env[envKey] = 'legacy'
   try {
-    // P2: exact legacy + old z20 call → v0.48 builder output, no record/table.
+    // P2: retired exact token + z20 no-signal call → PROCESS_UNSPECIFIED, zero side effects.
     clearLog()
     res = await capture(run(p.ws, 'cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }))
-    const r20 = mustSucceed(res, 'P2-z20')
-    const built20 = partsGear.buildGearLegacy({ module: 2, teeth: 20 })
-    checkDeep('P2: only draw op (no fingerprint/query/bom_table/edit)', opList(), ['draw'])
-    check('P2: draw entities = old builder exactly', JSON.stringify(opsOf('draw')[0]?.args?.entities), JSON.stringify(built20.entities))
-    check('P2: entity count = old builder', r20.entities, built20.entities.length)
-    checkTrue('P2: warning includes [LEGACY_GEAR_BEHAVIOR]', (r20.warnings ?? []).some(w => w.startsWith('[LEGACY_GEAR_BEHAVIOR] ')))
-    for (const key of ['process', 'mode', 'rootStyle', 'partId', 'recorded', 'record', 'paramsHash', 'geometryHandles', 'annotationHandles', 'stageNotice']) {
-      checkFalse(`P2: legacy result has no ${key} key`, Object.prototype.hasOwnProperty.call(r20, key))
-    }
-    checkFalse('P2: legacy meta has no warningCodes', Object.prototype.hasOwnProperty.call(r20.meta ?? {}, 'warningCodes'))
-    check('P2: one backupDir on legacy draw', backupRequests().length, 1)
+    report(!res.ok, 'P2: retired env + z20 no signal rejects')
+    check('P2: code PROCESS_UNSPECIFIED', res.error?.code, 'PROCESS_UNSPECIFIED')
+    check('P2: zero worker requests', readLog().length, 0)
+    check('P2: zero backupDir requests', backupRequests().length, 0)
+    check('P2: zero draw ops', opsOf('draw').length, 0)
     check('P2: state unchanged', stateText(p.ws), before)
-    const afterLegacy = readState(p.ws)
-    checkFalse('P2: legacy writes no drawings', Object.prototype.hasOwnProperty.call(afterLegacy?.tasks?.[p.slug] ?? {}, 'drawings'))
-    checkFalse('P2: legacy writes no task.process', Object.prototype.hasOwnProperty.call(afterLegacy?.tasks?.[p.slug] ?? {}, 'process'))
 
-    // P2b: legacy z110 → old no-teeth circle-only drawing, no parts record.
+    // P2b: retired token + z110 no signal also rejects; nothing is drawn.
     clearLog()
     res = await capture(run(p.ws, 'cad_part', { type: 'gear', params: { module: 2, teeth: 110 } }))
-    const r110 = mustSucceed(res, 'P2-z110')
-    const built110 = partsGear.buildGearLegacy({ module: 2, teeth: 110 })
-    check('P2-z110: old builder has 10 entities (3 circles + centerlines + bore set, no tooth lines)', built110.entities.length, 10)
-    check('P2-z110: draw entities = old builder exactly (no tooth lines)', JSON.stringify(opsOf('draw')[0]?.args?.entities), JSON.stringify(built110.entities))
-    checkTrue('P2-z110: old warning mentions 100/齿形', (r110.warnings ?? []).some(w => /100/.test(w) && /齿形/.test(w)))
-    checkFalse('P2-z110: no coded TEETH_NOT_DRAWN', (r110.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN]')))
+    report(!res.ok, 'P2-z110: retired env + no signal rejects')
+    check('P2-z110: code PROCESS_UNSPECIFIED', res.error?.code, 'PROCESS_UNSPECIFIED')
+    check('P2-z110: zero worker requests', readLog().length, 0)
+    check('P2-z110: zero draw ops', opsOf('draw').length, 0)
     check('P2-z110: state unchanged', stateText(p.ws), before)
 
-    // P3: legacy env + explicit process → new logic, new record/table.
+    // P3: env set + explicit process → new logic, new record/table.
     clearLog()
     res = await capture(run(p.ws, 'cad_part', cutArgs()))
     const rcut = mustSucceed(res, 'P3-explicit')
     checkSuccessInvariants('P3-explicit', rcut)
-    checkFalse('P3: no LEGACY warning for explicit process', codesFromWarnings(rcut.warnings).includes('LEGACY_GEAR_BEHAVIOR'))
+    checkFalse('P3: no retired warning for explicit process', codesFromWarnings(rcut.warnings).includes(retiredWarning))
     checkDeep('P3: new path ops fingerprint→snapshot query→draw→bom_table', opList(), ['fingerprint', 'query', 'draw', 'bom_table'])
     check('P3: new part recorded', partsOf(p.ws, p.slug, '交付/测试.dwg').length, 1)
     check('P3: recorded process cutting/user/profile/fillet', `${rcut.process?.value}/${rcut.process?.source}/${rcut.mode}/${rcut.rootStyle}`, 'cutting/user/profile/fillet')
 
-    // P4: legacy + remember without process → REMEMBER_REQUIRES_PROCESS, zero worker.
+    // P4: env set + remember without process → REMEMBER_REQUIRES_PROCESS, zero worker.
     clearLog()
     const beforeRememberFail = stateText(p.ws)
     res = await capture(run(p.ws, 'cad_part', { type: 'gear', remember: true, params: { module: 2, teeth: 20 } }))
-    report(!res.ok, 'P4: legacy + remember:true without process rejects')
+    report(!res.ok, 'P4: remember:true without process rejects')
     check('P4: code INVALID_ARGUMENT', res.error?.code, 'INVALID_ARGUMENT')
     check('P4: reason REMEMBER_REQUIRES_PROCESS', res.error?.reason, 'REMEMBER_REQUIRES_PROCESS')
     check('P4: zero worker requests', readLog().length, 0)
     check('P4: state unchanged', stateText(p.ws), beforeRememberFail)
 
-    // P5: legacy + redrawHandles without process → new signal, PROCESS_UNSPECIFIED.
+    // P5: env set + redrawHandles without process → PROCESS_UNSPECIFIED.
     clearLog()
     res = await capture(run(p.ws, 'cad_part', { type: 'gear', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }))
-    report(!res.ok, 'P5: legacy + redrawHandles without process rejects')
+    report(!res.ok, 'P5: redrawHandles without process rejects')
     check('P5: code PROCESS_UNSPECIFIED', res.error?.code, 'PROCESS_UNSPECIFIED')
     check('P5: zero worker requests', readLog().length, 0)
     check('P5: state unchanged', stateText(p.ws), beforeRememberFail)
 
-    // P6: legacy env + explicit process + redrawHandles → new redraw path with
-    // replaces (the escape hatch never mixes old/new behaviour).
+    // P6: env set + explicit process + redrawHandles → normal explicit redraw path.
     clearLog()
     res = await capture(run(p.ws, 'cad_part', cutArgs({ process: 'additive', redrawHandles: rcut.handles })))
-    const radd = mustSucceed(res, 'P6-legacy-redraw')
-    checkSuccessInvariants('P6-legacy-redraw', radd)
-    check('P6: redraw works in legacy env with explicit process → text-only', radd.redraw?.result, 'text-only')
+    const radd = mustSucceed(res, 'P6-env-redraw')
+    checkSuccessInvariants('P6-env-redraw', radd)
+    check('P6: redraw works with explicit process → text-only', radd.redraw?.result, 'text-only')
     check('P6: record replaces old id', drawingOf(p.ws, p.slug, '交付/测试.dwg').parts[1].replaces, rcut.partId)
-    checkFalse('P6: no LEGACY warning', codesFromWarnings(radd.warnings).includes('LEGACY_GEAR_BEHAVIOR'))
+    checkFalse('P6: no retired warning', codesFromWarnings(radd.warnings).includes(retiredWarning))
     check('P6: edit deletes old annotations only', JSON.stringify(opsOf('edit')[0]?.args?.handles), JSON.stringify(rcut.annotationHandles))
   } finally {
-    delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
+    delete process.env[envKey]
   }
 
   // P7: explicit machining + old industrial params WITHOUT bore → solid disc,

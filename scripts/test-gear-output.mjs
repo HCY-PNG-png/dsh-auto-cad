@@ -11,16 +11,15 @@
  * trochoid degradation + hash, layers/linetypes/lineweights, centre-line
  * extension clamp, explicit bore/hub/keyway/label, technical-requirement text
  * and real D5 declaration mapping (via index.js __test), 14-field table rows
- * and omissions, table obligations/warnings, meta contract, buildPart new vs
- * legacy dispatch, purity/determinism and error passthrough.
+ * and omissions, table obligations/warnings, meta contract, buildPart dispatch
+ * (controlled new path only; missing control fails closed), purity/determinism
+ * and error passthrough.
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import {
   GEAR_TABLE_ROW_HEIGHT,
-  buildGear,
-  buildGearLegacy,
   buildGearV2,
   formatGearDecimal,
   formatGearTableNumber,
@@ -303,7 +302,7 @@ test('simplified（machining、m2 z20、无 grade、无 bore）：恰 3 圆 + 2 
   assert.deepEqual(geometry[3], { type: 'line', start: [-24, 0], end: [24, 0], layer: 'CENTER', linetype: 'CENTER', lineweight: 25 })
   assert.deepEqual(geometry[4], { type: 'line', start: [0, -24], end: [0, 24], layer: 'CENTER', linetype: 'CENTER', lineweight: 25 })
 
-  // 无任何 polyline / 梯形齿线 / 轴孔圆
+  // 无任何 polyline / 轮廓线 / 轴孔圆
   assert.equal(result.entities.filter((entity) => entity.type === 'polyline').length, 0)
   assert.equal(geometry.some((entity) => entity.type === 'line' && entity.layer !== 'CENTER'), false)
   assert.equal(circlesOf(result).length, 3)
@@ -1454,7 +1453,7 @@ test('meta 契约：必含键齐全、派生值来自 G2、直/斜 hand/signedHe
 
 // =========================================================================== 12. buildPart dispatch
 
-test('buildPart：options.gear 走 buildGearV2 并完整透传 table/geometryEntityCount/meta；无 options 或 legacyGear 仍走旧 buildGear', async () => {
+test('buildPart：gear 必须携带 options.gear 并走 buildGearV2；缺 control 或旧选项直接失败，无旧简化兜底', async () => {
   const params = { module: 2, teeth: 20 }
   const ctl = control('machining', 'simplified', 'none')
   const direct = buildGearV2(params, ctl)
@@ -1480,51 +1479,26 @@ test('buildPart：options.gear 走 buildGearV2 并完整透传 table/geometryEnt
   assert.equal(richViaPart.meta.hubDrawn, true)
   assert.equal(richViaPart.entities.length, richViaPart.geometryEntityCount + 3)
 
-  // legacy alias === old builder; old builder unchanged
-  assert.equal(buildGearLegacy, buildGear)
-  const legacy = buildGear(params)
-  assert.deepEqual(buildGearLegacy(params), legacy)
-  const viaOld = await buildPart('gear', params)
-  assert.deepEqual(viaOld, { entities: legacy.entities, meta: legacy.meta })
-  assert.equal(Object.hasOwn(viaOld, 'warnings'), false, 'old empty warnings omitted as before')
-  assert.equal(Object.hasOwn(viaOld, 'table'), false)
-  assert.equal(Object.hasOwn(viaOld, 'geometryEntityCount'), false)
-  assert.equal(Object.hasOwn(viaOld, 'mode'), false)
-  // old meta fields / trapezoid teeth / implicit bore 10 / implicit hub 18 / keyway
-  assert.equal(viaOld.meta.pressureAngleApplied, false)
-  assert.equal(viaOld.meta.hubWidthApplied, false)
-  assert.equal(viaOld.meta.pitchDiameter, 40)
-  assert.equal(viaOld.meta.addendumDiameter, 44)
-  assert.equal(viaOld.meta.dedendumDiameter, 35)
-  assert.equal(viaOld.meta.boreDiameter, 10)
-  assert.equal(viaOld.meta.hubDiameter, 18)
-  assert.equal(viaOld.meta.hubWidth, 8)
-  assert.equal(viaOld.meta.keywayWidth, 3)
-  assert.equal(viaOld.meta.keywayDepth, 1.8)
-  assert.equal(viaOld.meta.teethDrawn, true)
-  assert.equal(viaOld.meta.legacy, undefined)
-  assert.equal(viaOld.meta.warningCodes, undefined)
-  assert.equal(viaOld.entities.length, 70)
-  assert.equal(viaOld.entities.filter((entity) => entity.type === 'line' && entity.layer === 'OUTLINE').length, 63, '20 trapezoid teeth × 3 lines + 3 keyway lines')
-  assert.equal(viaOld.entities.some((entity) => entity.type === 'polyline'), false)
-  const legacyCircleRadii = viaOld.entities.filter((entity) => entity.type === 'circle').map((entity) => entity.radius).sort((a, b) => a - b)
-  assert.deepEqual(legacyCircleRadii, [5, 9, 17.5, 20, 22], 'old 3 gear circles + implicit bore 10 + hub 18')
+  // H4: no control / old option names / spoofed control never reach a builder.
+  const gearModule = await import('../parts/gear.js')
+  for (const retiredName of [['build', 'Gear'].join(''), ['build', 'Gear', 'Legacy'].join('')]) {
+    assert.equal(Object.hasOwn(gearModule, retiredName), false)
+  }
+  for (const [label, value] of [
+    ['no options', undefined],
+    ['empty options', {}],
+    ['old bool option', { [['legacy', 'Gear'].join('')]: true }],
+    ['non-object control', { gear: true }],
+    ['null control', { gear: null }],
+  ]) {
+    await assert.rejects(
+      () => (value === undefined ? buildPart('gear', params) : buildPart('gear', params, value)),
+      /options\.gear/,
+      `${label} must fail closed`,
+    )
+  }
 
-  // explicit legacyGear option without options.gear keeps the old builder
-  const viaLegacyOption = await buildPart('gear', params, { legacyGear: true })
-  assert.deepEqual(viaLegacyOption, viaOld)
-
-  // legacy warnings still uncoded/no prefix, no warningCodes added
-  const legacyWarn = buildGear({ module: 2, teeth: 20, pressureAngle: 25, hubWidth: 20 })
-  assert.equal(legacyWarn.warnings.length, 2)
-  assert.ok(legacyWarn.warnings[0].includes('pressureAngle=25'))
-  assert.ok(legacyWarn.warnings[1].includes('hubWidth=20'))
-  const viaOldWarn = await buildPart('gear', { module: 2, teeth: 20, pressureAngle: 25, hubWidth: 20 })
-  assert.deepEqual(viaOldWarn.warnings, legacyWarn.warnings)
-  assert.equal(Object.hasOwn(viaOldWarn.meta, 'warningCodes'), false)
-  assert.ok(viaOldWarn.warnings.every((warning) => !warning.startsWith('[')))
-
-  // other part types are untouched: identical to legacy builder, third options arg ignored
+  // other part types are untouched: identical to their direct builders, third options arg ignored
   const shaftParams = { segments: SHAFT_SEGMENTS }
   const directShaft = buildShaft(shaftParams)
   const viaShaft = await buildPart('shaft', shaftParams)

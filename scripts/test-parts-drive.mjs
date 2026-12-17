@@ -1,13 +1,9 @@
-// 参数化零件（直齿圆柱齿轮 / 阶梯轴）离线测试：纯 JS，不连接 AutoCAD。
+// 参数化零件（齿轮新路径 / 阶梯轴）离线测试：纯 JS，不连接 AutoCAD。
 // 运行：node scripts/test-parts-drive.mjs
 import assert from 'node:assert/strict'
-// v0.49.0 G3: this file is the v0.48 gear builder regression. Hosts now use the
-// new mode/process builder (buildGearV2 via parts/index.js + tests in
-// test-gear-output.mjs), while the old trapezoid-gear/implicit-bore/z>100
-// behavior is still reachable only through the legacy builder. Pin the legacy
-// expectations to buildGearLegacy explicitly so they can never be mistaken for
-// assertions about the new path.
-import { buildGearLegacy } from '../parts/gear.js'
+// v0.50.0 H4: the retired trapezoid builder is gone. Gear assertions below pin
+// only the controlled new path; shaft tests remain independent of gear.
+import { buildGearV2 } from '../parts/gear.js'
 import { buildShaft } from '../parts/shaft.js'
 import { LAYERS, assertEntities, bounds } from '../parts/helpers.js'
 
@@ -41,159 +37,47 @@ const entitiesOnLayer = (entities, layer) => entities.filter((entity) => entity.
 const outlineLines = (entities) => entitiesOfType(entities, 'line').filter((entity) => entity.layer === LAYERS.outline)
 const withoutCenter = (entities) => entities.filter((entity) => entity.layer !== LAYERS.center)
 
-// ---------------------------------------------------------------- 齿轮
+// ---------------------------------------------------------------- 齿轮（受控新路径）
 
-await test('齿轮：默认参数（m=2 z=20）实体数 > 60 且通过 assertEntities', () => {
-  const { entities, meta } = buildGearLegacy()
-  assertEntities(entities, 'gear')
-  assert.ok(entities.length > 60, `实体数 ${entities.length} 应 > 60`)
-  assert.equal(meta.entityCount, entities.length)
-  assert.equal(meta.teeth, 20)
-  assert.equal(meta.module, 2)
-  assert.equal(meta.pressureAngle, 20)
-  assert.equal(meta.teethDrawn, true)
+await test('齿轮新路径：machining simplified 三圆+中心线+技术要求，meta 为规范派生值', () => {
+  const built = buildGearV2({ module: 2, teeth: 20 }, { process: 'machining', mode: 'simplified', rootStyle: 'none' })
+  assertEntities(built.entities, 'gear-simplified')
+  assert.equal(built.mode, 'simplified')
+  assert.equal(built.rootStyle, 'none')
+  assert.equal(built.geometryEntityCount, 5)
+  assert.equal(built.entities.length, 7)
+  assert.equal(built.meta.d, 40)
+  assert.equal(built.meta.da, 44)
+  assert.equal(built.meta.df, 35)
+  assert.equal(built.meta.teethDrawn, true)
+  assert.equal(built.meta.legacy, false)
+  assert.equal(entitiesOfType(built.entities, 'polyline').length, 0)
+  assert.deepEqual(entitiesOfType(built.entities, 'circle').map((entity) => entity.radius), [22, 17.5, 20])
+  assert.deepEqual(entitiesOfType(built.entities, 'text').map((entity) => entity.text), ['技术要求', '1. 齿部滚齿。'])
+  assert.ok(built.warnings.some((warning) => warning.startsWith('[ACCURACY_GRADE_MISSING] ')))
+  assert.equal(built.table.enabled, true)
+  assert.equal(built.table.rows.length, 12)
 })
 
-await test('齿轮：分度/齿顶/齿根圆半径与公式一致（meta 数值 + 圆图元）', () => {
-  const { entities, meta } = buildGearLegacy({ module: 2, teeth: 20 })
-  assert.equal(meta.pitchDiameter, 40)
-  assert.equal(meta.addendumDiameter, 44)
-  assert.equal(meta.dedendumDiameter, 35)
-
-  const radiiOn = (layer) => entitiesOnLayer(entitiesOfType(entities, 'circle'), layer).map((entity) => entity.radius)
-  assert.ok(radiiOn(LAYERS.center).includes(20), '分度圆应在 CENTER 层，半径 = d/2')
-  assert.ok(radiiOn(LAYERS.outline).includes(22), '齿顶圆应在 OUTLINE 层，半径 = da/2')
-  assert.ok(radiiOn(LAYERS.thin).includes(17.5), '齿根圆应在 THIN 层，半径 = df/2')
-
-  // 换一组参数再核一次公式
-  const other = buildGearLegacy({ module: 3, teeth: 25 })
-  assert.equal(other.meta.pitchDiameter, 75)
-  assert.equal(other.meta.addendumDiameter, 81)
-  assert.equal(other.meta.dedendumDiameter, 67.5)
+await test('齿轮新路径：cutting profile fillet 生成单条闭合真实齿廓并带原生表数据', () => {
+  const built = buildGearV2({ module: 2, teeth: 20 }, { process: 'cutting', mode: 'profile', rootStyle: 'fillet' })
+  assertEntities(built.entities, 'gear-profile')
+  assert.equal(built.mode, 'profile')
+  assert.equal(built.rootStyle, 'fillet')
+  const polylines = entitiesOfType(built.entities, 'polyline')
+  assert.equal(polylines.length, 1)
+  assert.equal(polylines[0].closed, true)
+  assert.ok(Array.isArray(polylines[0].points) && polylines[0].points.length > 8 * 20, '真实齿廓点数应多于 8z')
+  assert.equal(built.meta.teethDrawn, true)
+  assert.equal(built.table.enabled, true)
+  assert.deepEqual(built.warnings, [])
 })
 
-await test('齿轮：齿形按每齿 3 段直线绘制（z≤100）', () => {
-  const { entities } = buildGearLegacy({ teeth: 20 })
-  assert.ok(outlineLines(entities).length >= 20 * 3, `轮廓直线 ${outlineLines(entities).length} 应 ≥ 3z`)
-})
-
-await test('齿轮：keyway=true 时 OUTLINE 图元比 false 多', () => {
-  const withKeyway = buildGearLegacy({ keyway: true })
-  const withoutKeyway = buildGearLegacy({ keyway: false })
-  assert.ok(
-    entitiesOnLayer(withKeyway.entities, LAYERS.outline).length
-      > entitiesOnLayer(withoutKeyway.entities, LAYERS.outline).length,
-    '开键槽后 OUTLINE 图元应更多',
-  )
-  assert.equal(withKeyway.meta.keywayWidth, 3) // bore=10 → 3 mm
-  assert.ok(Math.abs(withKeyway.meta.keywayDepth - 1.8) < 1e-9) // 0.6 × 键槽宽
-  assert.equal(withKeyway.meta.hubDiameter, 18) // max(10×1.8, 40×0.35)
-})
-
-await test('齿轮：z=120 时 teethDrawn=false 且不画齿形', () => {
-  const { entities, meta } = buildGearLegacy({ teeth: 120 })
-  assert.equal(meta.teethDrawn, false)
-  assert.ok(entities.length < 20, `大齿数只画圆/中心线，实体数 ${entities.length} 应 < 20`)
-  assert.equal(entitiesOfType(entities, 'circle').length, 5) // 分度/齿顶/齿根/轴孔/轮毂
-})
-
-await test('齿轮：label=true 写出参数文字', () => {
-  const { entities } = buildGearLegacy({ label: true })
-  const texts = entitiesOfType(entities, 'text').map((entity) => entity.text)
-  assert.ok(texts.some((value) => /m=2\s+z=20/.test(value)), `文字 ${JSON.stringify(texts)} 应含 m=2 z=20`)
-})
-
-await test('齿轮：z>100 不画齿形、压力角/轮毂宽度参数返回 warnings 提示（审计低优先）', async () => {
-  const big = buildGearLegacy({ teeth: 110 })
-  assert.equal(big.meta.teethDrawn, false)
-  assert.ok(Array.isArray(big.warnings), 'warnings 应为数组')
-  assert.ok(
-    big.warnings.some((warning) => /100/.test(warning) && /齿形/.test(warning)),
-    `z=110 的 warnings 应说明不画齿形，实际 ${JSON.stringify(big.warnings)}`,
-  )
-
-  const explicit = buildGearLegacy({ module: 2, teeth: 20, pressureAngle: 25, hubWidth: 40 })
-  assert.ok(
-    explicit.warnings.some((warning) => /pressureAngle|压力角/.test(warning)),
-    `显式压力角应提示未参与几何，实际 ${JSON.stringify(explicit.warnings)}`,
-  )
-  assert.ok(
-    explicit.warnings.some((warning) => /hubWidth|轮毂宽度/.test(warning)),
-    `显式轮毂宽度应提示未参与几何，实际 ${JSON.stringify(explicit.warnings)}`,
-  )
-  // meta 紧挨着回显值标明「未参与几何」，避免看起来像已生效。
-  assert.equal(explicit.meta.pressureAngle, 25)
-  assert.equal(explicit.meta.pressureAngleApplied, false)
-  assert.equal(explicit.meta.hubWidth, 40)
-  assert.equal(explicit.meta.hubWidthApplied, false)
-
-  // 默认参数（z=20、缺省压力角/轮毂宽度）不产生任何 warning。
-  assert.deepEqual(buildGearLegacy().warnings, [])
-
-  // buildPart 必须把 builder 的 warnings 透传出去。
+await test('齿轮族注册表：缺 options.gear 的 gear 调用失败关闭，不回退旧图或新参数兜底', async () => {
   const { buildPart } = await import('../parts/index.js')
-  const viaParts = await buildPart('gear', { teeth: 110 })
-  assert.ok(Array.isArray(viaParts.warnings) && viaParts.warnings.length > 0, 'buildPart 应透传 warnings')
-})
-
-await test('齿轮：非法参数抛中文错误', () => {
-  assertChineseError(() => buildGearLegacy({ teeth: 0 }), 'teeth=0')
-  assertChineseError(() => buildGearLegacy({ teeth: 121 }), 'teeth=121')
-  assertChineseError(() => buildGearLegacy({ teeth: [20] }), 'teeth=[20]')
-  assertChineseError(() => buildGearLegacy({ teeth: true }), 'teeth=true')
-  assertChineseError(() => buildGearLegacy({ module: -1 }), 'module=-1')
-  assertChineseError(() => buildGearLegacy({ bore: 0 }), 'bore=0')
-  // 数字字符串仍兼容（JSON/模型输出里常见），并按数字参与几何。
-  assert.equal(buildGearLegacy({ teeth: '20' }).meta.teeth, 20)
-  // 审计 #103：轮毂直径必须大于轴孔、且不大于齿根圆。
-  assertChineseError(() => buildGearLegacy({ module: 2, teeth: 20, hubDiameter: 8 }), 'hubDiameter<bore')
-  assertChineseError(() => buildGearLegacy({ module: 2, teeth: 20, hubDiameter: 100 }), 'hubDiameter>齿根圆')
-  // 轴孔过大时缺省轮毂直径会小于孔，无法生成（bore=34 < df=35 仍通过上面的孔径检查）。
-  assertChineseError(() => buildGearLegacy({ module: 2, teeth: 20, bore: 34 }), 'bore 过大（缺省轮毂<孔）')
-})
-
-await test('齿轮：键槽深度按轮毂可用空间收紧并在 meta 标注（审计 #103）', () => {
-  // bore=30 → 缺省轮毂 33.25（受齿根圆 0.95 限制），轮毂半径-孔半径仅 1.625 mm，
-  // 缺省键槽深 4.8 mm 会画到轮毂圆之外。
-  const clamped = buildGearLegacy({ module: 2, teeth: 20, bore: 30 })
-  assertEntities(clamped.entities, 'gear-clamped')
-  const room = (clamped.meta.hubDiameter - 30) / 2
-  assert.ok(room > 0, `轮毂半径应大于孔半径（可用空间 ${room}）`)
-  assert.ok(
-    clamped.meta.keywayDepth <= room + 1e-6,
-    `键槽深度 ${clamped.meta.keywayDepth} 不应超过轮毂可用空间 ${room}`,
-  )
-  assert.equal(clamped.meta.keywayDepthClamped, true)
-  assert.ok(clamped.meta.keywayRequestedDepth > clamped.meta.keywayDepth, 'meta 保留夹取前的深度')
-  // 端视图键槽顶线：y = 孔半径 + 深度，不得越过轮毂圆半径。
-  const topY = 30 / 2 + clamped.meta.keywayDepth
-  assert.ok(topY <= clamped.meta.hubDiameter / 2 + 1e-6, `槽顶 y=${topY} 应 ≤ 轮毂半径 ${clamped.meta.hubDiameter / 2}`)
-  assert.ok(
-    outlineLines(clamped.entities).some(
-      (entity) => Math.abs(entity.start[1] - topY) < 1e-6 && Math.abs(entity.end[1] - topY) < 1e-6,
-    ),
-    '端视图应画出键槽顶线',
-  )
-
-  // 显式给出过大的键槽深度同样收紧，而不是画到轮毂外。
-  const explicit = buildGearLegacy({ module: 2, teeth: 20, hubDiameter: 18, keywayDepth: 10 })
-  assert.equal(explicit.meta.keywayDepthClamped, true)
-  assert.ok(
-    Math.abs(explicit.meta.keywayDepth - (18 - 10) / 2) < 1e-9,
-    `显式深度应夹到 (hub-bore)/2 = 4，实际 ${explicit.meta.keywayDepth}`,
-  )
-
-  // 常规参数不夹取，meta 标明未夹取。
-  const normal = buildGearLegacy({ module: 2, teeth: 20, hubDiameter: 18 })
-  assert.equal(normal.meta.keywayDepthClamped, false)
-  assert.ok(Math.abs(normal.meta.keywayDepth - 1.8) < 1e-9, '缺省键槽深 = 0.6×键槽宽')
-})
-
-await test('齿轮：hubDiameter 等于齿根圆直径（上限边界）仍合法', () => {
-  const edge = buildGearLegacy({ module: 2, teeth: 20, hubDiameter: 35 })
-  assertEntities(edge.entities, 'gear-hub-edge')
-  assert.equal(edge.meta.hubDiameter, 35)
-  assert.equal(edge.meta.keywayDepthClamped, false)
+  await assert.rejects(() => buildPart('gear', { module: 2, teeth: 20 }), /options\.gear/)
+  await assert.rejects(() => buildPart('gear', { teeth: 110 }), /options\.gear/)
+  await assert.rejects(() => buildPart('gear', { module: 2, teeth: 20 }, { gear: null }), /options\.gear/)
 })
 
 // ---------------------------------------------------------------- 阶梯轴
@@ -331,12 +215,9 @@ await test('阶梯轴：非法参数抛中文错误', () => {
 
 // ------------------------------------------------------- 与分发器的集成
 
-await test('集成：parts/index.js 的 buildPart 能按导出名加载 gear / shaft', async () => {
+await test('集成：parts/index.js 的 buildPart 能按导出名加载 gear / shaft（gear 仅受控新路径）', async () => {
   const { buildPart } = await import('../parts/index.js')
-  // Legacy route (no options.gear): old trapezoid/implicit-bore builder, kept as-is.
-  const gear = await buildPart('gear', {})
-  assert.ok(gear.entities.length > 60)
-  assert.equal(gear.meta.teeth, 20)
+  await assert.rejects(() => buildPart('gear', {}), /options\.gear/)
   // G3 new route: explicit gear control dispatches to buildGearV2; full output
   // matrix lives in test-gear-output.mjs, this is only a minimal routing smoke.
   const modernGear = await buildPart('gear', { module: 2, teeth: 20 }, { gear: { process: 'machining', mode: 'simplified', rootStyle: 'none' } })

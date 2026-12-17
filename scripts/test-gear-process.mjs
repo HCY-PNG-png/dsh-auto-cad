@@ -2,7 +2,7 @@
 // Run with: node scripts/test-gear-process.mjs
 //
 // 覆盖：F-03 的 5×2×3=30 格矩阵逐格 + mode-only 特殊矩阵、三处默认派生、
-// defaultProcess / remember / legacy / 任务继承（user/default）/ PROCESS_UNSPECIFIED payload、
+// defaultProcess / remember / 任务继承（user/default）/ PROCESS_UNSPECIFIED payload、
 // 顶层参数归一化与错误形状、F-12 参数边界表（默认/上下界/越界/类型/NaN/Infinity/未知键/
 // β=0 与 β>0 hand/精度正则/table 义务/tablePosition/bore/hub 交叉）。
 import assert from 'node:assert/strict'
@@ -170,8 +170,9 @@ test('normalize：process/mode/rootStyle 接受 trim + 小写，返回归一值'
   })
 })
 
-test('normalize：默认环境非 gear 类型接受工艺键（false/0/空串/null 只要不是 undefined）→ GEAR_ONLY_ARGUMENT', () => {
-  for (const type of ['shaft', 'bolt', 'nut', 'washer', 'key', 'pin', 'bearing', 'spring', '', ' rack ']) {
+test('normalize：默认环境非齿轮族类型接受工艺键（false/0/空串/null 只要不是 undefined）→ GEAR_ONLY_ARGUMENT', () => {
+  // v0.50.0 H2: rack 已是齿轮族（F-50-01）；非族集合不再包含 rack。
+  for (const type of ['shaft', 'bolt', 'nut', 'washer', 'key', 'pin', 'bearing', 'spring', '']) {
     for (const key of GEAR_ONLY_ARGUMENTS) {
       for (const value of [false, 0, '', null, [], {}, 'x', true]) {
         const error = expectInvalid(() => normalizeGearInvocation({ [key]: value }, type), 'GEAR_ONLY_ARGUMENT')
@@ -539,14 +540,13 @@ test('resolve 容错：直接构造 invocation 时 null 枚举视同未传（不
   expectInvalid(() => normalizeGearInvocation({ rootStyle: null }), 'INVALID_ROOT_STYLE')
 })
 
-test('defaultProcess:true 优先于任务默认与 legacy 环境；defaultProcess:false 视同未传', () => {
+test('defaultProcess:true 优先于任务默认；defaultProcess:false 视同未传', () => {
   const task = { value: 'cutting', source: 'user', setAt: '2026-12-16T04:00:00.000Z' }
-  const result = decide({ defaultProcess: true }, { taskProcess: task, envLegacy: true })
+  const result = decide({ defaultProcess: true }, { taskProcess: task })
   assert.equal(result.process.value, 'machining')
   assert.equal(result.process.source, 'default')
   assert.equal(result.process.inherited, false)
   assert.equal('setAt' in result.process, false)
-  assert.ok(!result.warningCodes.includes('LEGACY_GEAR_BEHAVIOR'))
   assert.deepEqual(result.warningCodes, ['PROCESS_DEFAULT_USED'])
 
   // defaultProcess:false 且无其他信号 + 任务默认 → 正常继承任务，不产生 PROCESS_DEFAULT_USED
@@ -714,7 +714,7 @@ test('remember + defaultProcess:true → rememberDefault={value:machining, sourc
   assert.equal(decide({ defaultProcess: true, remember: false }).rememberDefault, null)
 })
 
-test('REMEMBER_REQUIRES_PROCESS：remember:true 但无显式 process 且非 defaultProcess:true 最先抛出（优先于 mode-only/矩阵/继承/legacy/未指定）', () => {
+test('REMEMBER_REQUIRES_PROCESS：remember:true 但无显式 process 且非 defaultProcess:true 最先抛出（优先于 mode-only/矩阵/继承/未指定）', () => {
   const task = { value: 'cutting', source: 'user', setAt: '2026-12-16T04:00:00.000Z' }
   const cases = [
     [{ remember: true }, {}],
@@ -722,7 +722,6 @@ test('REMEMBER_REQUIRES_PROCESS：remember:true 但无显式 process 且非 defa
     [{ mode: 'simplified', remember: true }, { taskProcess: task }],
     [{ mode: 'profile', remember: true, taskProcess: task }, {}],
     [{ remember: true }, { taskProcess: task }],
-    [{ remember: true }, { envLegacy: true }],
     [{ rootStyle: 'fillet', remember: true }, {}],
     [{ mode: 'simplified', rootStyle: 'fillet', remember: true }, {}],
     [{ defaultProcess: false, remember: true }, {}],
@@ -740,78 +739,51 @@ test('REMEMBER_REQUIRES_PROCESS：remember:true 但无显式 process 且非 defa
   expectInvalid(() => decide({ remember: 'yes' }, { taskProcess: task }), 'INVALID_REMEMBER')
 })
 
-// =========================================================================== 7. legacy 回退
+// =========================================================================== 7. H4 到期清理反向断言
 
-test('legacy：envLegacy===true 且无新信号 → {legacy:true, warnings:[LEGACY_GEAR_BEHAVIOR], warningCodes:[LEGACY_GEAR_BEHAVIOR]}', () => {
-  const result = decide({}, { envLegacy: true })
-  assert.equal(result.legacy, true)
-  assert.deepEqual(Object.keys(result).sort(), ['legacy', 'warningCodes', 'warnings'])
-  assert.deepEqual(result.warningCodes, ['LEGACY_GEAR_BEHAVIOR'])
-  assert.equal(result.warnings.length, 1)
-  assert.ok(result.warnings[0].startsWith('[LEGACY_GEAR_BEHAVIOR] '))
-  assert.ok(hasChinese(result.warnings[0]))
-  assert.match(result.warnings[0], /legacy/)
-  assert.equal('process' in result, false)
-  assert.equal('rememberDefault' in result, false)
-})
-
-test('legacy：仅 envLegacy===true 生效；false/字符串/数字/null 等一律走新逻辑 → PROCESS_UNSPECIFIED', () => {
-  for (const envLegacy of [false, undefined, null, 'legacy', 'true', 1, 0, {}, []]) {
-    expectUnspecified(() => resolveGearProcess({ invocation: normalizeGearInvocation({}), envLegacy }))
+test('H4 到期清理：残留的 envLegacy 参数不再触发旧回退；无信号仍 PROCESS_UNSPECIFIED / REMEMBER 拒绝', () => {
+  for (const stale of [true, false, 'legacy', 'LEGACY', 'true', 1, 0, null, {}, []]) {
+    expectUnspecified(() => resolveGearProcess({ invocation: normalizeGearInvocation({}), envLegacy: stale }))
   }
-})
-
-test('legacy：defaultProcess:false / remember:false 显式传等价未传（归一化有效信号）；redrawHandles/remember:true 阻断 legacy', () => {
-  assert.equal(decide({ defaultProcess: false }, { envLegacy: true }).legacy, true)
-  assert.equal(decide({ remember: false }, { envLegacy: true }).legacy, true)
-  assert.equal(decide({ defaultProcess: false, remember: false }, { envLegacy: true }).legacy, true)
-  // redrawHandles 是新信号：无 process → PROCESS_UNSPECIFIED（不走 legacy，也不静默默认）
-  expectUnspecified(() => decide({ redrawHandles: ['A1'] }, { envLegacy: true }))
-  expectUnspecified(() => decide({ redrawHandles: ['A1', 'B2'] }, { envLegacy: true }))
-  // remember:true 且无 process → REMEMBER_REQUIRES_PROCESS（先于 legacy）
+  for (const args of [
+    { defaultProcess: false }, { remember: false }, { defaultProcess: false, remember: false },
+    { rootStyle: 'fillet' }, { redrawHandles: ['A1'] }, { redrawHandles: ['A1', 'B2'] },
+  ]) {
+    expectUnspecified(() => decide(args, { envLegacy: true }))
+  }
   expectInvalid(() => decide({ remember: true }, { envLegacy: true }), 'REMEMBER_REQUIRES_PROCESS')
   expectInvalid(() => decide({ mode: 'profile', remember: true }, { envLegacy: true }), 'REMEMBER_REQUIRES_PROCESS')
+  expectUnspecified(() => decide({ rootStyle: 'none', taskProcess: null }, { envLegacy: true }))
 })
 
-test('legacy：显式新信号（process/mode/defaultProcess/remember+process/redrawHandles+process）在 legacy 环境仍走新逻辑且不出现 LEGACY 告警', () => {
+test('H4 到期清理：显式信号与任务默认决策不受残留 envLegacy 影响，结果不含已退役告警码', () => {
+  const retired = ['LEGACY', 'GEAR', 'BEHAVIOR'].join('_')
   const task = { value: 'assembly', source: 'user', setAt: '2026-12-16T04:00:00.000Z' }
-  for (const [args, checkValue, checkSource] of [
-    [{ process: 'cutting' }, 'cutting', 'user'],
-    [{ process: 'cutting', remember: true }, 'cutting', 'user'],
-    [{ process: 'cutting', redrawHandles: ['A1'] }, 'cutting', 'user'],
-    [{ process: 'cutting', mode: 'profile', rootStyle: 'trochoid' }, 'cutting', 'user'],
-    [{ defaultProcess: true }, 'machining', 'default'],
-    [{ defaultProcess: true, remember: true }, 'machining', 'default'],
-  ]) {
-    const result = decide(args, { envLegacy: true, taskProcess: task })
-    assert.equal(result.legacy, false)
-    assert.equal(result.process.value, checkValue)
-    assert.equal(result.process.source, checkSource)
-    assert.ok(!result.warningCodes.includes('LEGACY_GEAR_BEHAVIOR'))
-    assert.ok(!result.warnings.some((warning) => warning.includes('LEGACY_GEAR_BEHAVIOR')))
+  const cases = [
+    { process: 'cutting' },
+    { process: 'cutting', remember: true },
+    { process: 'cutting', redrawHandles: ['A1'] },
+    { process: 'cutting', mode: 'profile', rootStyle: 'trochoid' },
+    { defaultProcess: true },
+    { defaultProcess: true, remember: true },
+    { mode: 'simplified' },
+    {},
+  ]
+  for (const args of cases) {
+    const plain = decide(args, { taskProcess: task })
+    const withStaleOption = decide(args, { taskProcess: task, envLegacy: true })
+    assert.deepEqual(withStaleOption, plain, `stale envLegacy must be ignored for ${JSON.stringify(args)}`)
+    assert.equal(withStaleOption.legacy, false)
+    assert.ok(!JSON.stringify(withStaleOption).includes(retired))
   }
-  const modeOnly = decide({ mode: 'simplified' }, { envLegacy: true, taskProcess: task })
-  assert.equal(modeOnly.legacy, false)
-  assert.equal(modeOnly.process.value, null)
-  assert.equal(modeOnly.process.source, null)
-  assert.ok(!modeOnly.warningCodes.includes('LEGACY_GEAR_BEHAVIOR'))
+  const explicit = decide({ process: 'cutting', envLegacy: true })
+  assert.equal(explicit.process.value, 'cutting')
+  assert.equal(explicit.process.source, 'user')
+  const inherited = decide({}, { taskProcess: task, envLegacy: true })
+  assert.equal(inherited.process.value, 'assembly')
+  assert.equal(inherited.process.source, 'task')
+  assert.equal(inherited.process.inherited, true)
   expectInvalid(() => decide({ mode: 'simplified', rootStyle: 'fillet' }, { envLegacy: true }), 'ROOT_STYLE_NOT_APPLICABLE')
-})
-
-test('legacy：优先于任务默认（envLegacy:true + 任务默认仍返回 legacy 旧路径），不产生 process/default 记录', () => {
-  const task = { value: 'cutting', source: 'user', setAt: '2026-12-16T04:00:00.000Z' }
-  const result = decide({}, { envLegacy: true, taskProcess: task })
-  assert.equal(result.legacy, true)
-  assert.deepEqual(result.warningCodes, ['LEGACY_GEAR_BEHAVIOR'])
-  assert.equal('process' in result, false)
-})
-
-test('legacy：仅 rootStyle 单传（F-09 legacy 排除清单不含 rootStyle）→ 走 legacy；无 legacy 环境则 PROCESS_UNSPECIFIED', () => {
-  const result = decide({ rootStyle: 'fillet' }, { envLegacy: true })
-  assert.equal(result.legacy, true)
-  assert.deepEqual(result.warningCodes, ['LEGACY_GEAR_BEHAVIOR'])
-  expectUnspecified(() => decide({ rootStyle: 'fillet' }))
-  expectUnspecified(() => decide({ rootStyle: 'none', taskProcess: null }))
 })
 
 // =========================================================================== 8. 任务默认继承
@@ -1047,7 +1019,6 @@ test('PROCESS_UNSPECIFIED：无信号/仅 rootStyle/仅 redrawHandles/remember:f
     () => decide({ remember: false, redrawHandles: ['A1'] }),
     () => decide({ defaultProcess: false, remember: false }),
     () => decide({}, { taskProcess: { value: 'laser', source: 'user', setAt: '2026-12-16T04:00:00.000Z' } }),
-    () => resolveGearProcess({ invocation: normalizeGearInvocation({}), envLegacy: 'legacy' }),
   ]
   const payloads = []
   for (const trigger of triggers) {

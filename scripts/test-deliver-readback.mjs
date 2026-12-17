@@ -205,7 +205,7 @@ checkTrue('G3.5 host: normalize + native table parser + readable/complete eviden
   && indexText.includes('function deliverTablesReported(')
   && indexText.includes('function deliverGearParseNativeFields(')
   && indexText.includes('function deliverGearNativeTableReadable(')
-  && indexText.includes('const nativeTables = parameterAnalysis.tables.filter(table => table.native === true)')
+  && indexText.includes("const nativeTables = parameterAnalysis.tables.filter(table => table.native === true && (table.type ?? 'gear') === 'gear')")
   && indexText.includes('原生 TABLE handle '))
 
 // ---------------------------------------------------------------------------

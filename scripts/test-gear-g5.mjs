@@ -205,9 +205,9 @@ console.log('\n# D  Tool face/count and cad_finalize/cad_deliver zero-change has
   check('D: panel routes = 16', __test.panelRoutePaths().length, 16)
   check('D: deliver checks = 24', __test.deliverContract().checkOrder.length, 24)
   check('D: finalize checks = 13', __test.finalizeChecks().checkOrder.length, 13)
-  check('D: descriptions = 3,836', desc, 3836)
-  check('D: schemas = 29,589', schema, 29589)
-  check('D: tool face = 33,425 ≤ 33,500 (headroom 75)', desc + schema, 33425)
+  check('D: descriptions = 3,852', desc, 3852)
+  check('D: schemas = 29,609', schema, 29609)
+  check('D: tool face = 33,461 ≤ 33,500 (headroom 39)', desc + schema, 33461)
   const text = readFileSync(path.join(root, 'index.js'), 'utf8').replace(/\r\n/g, '\n')
   const extract = name => {
     const marker = new RegExp(`\\n  \\{\\n    name: '${name}',`)

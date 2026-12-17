@@ -26,7 +26,7 @@
  *   M  failure cleanup: draw partial/short/empty handle, bom_table failures,
  *      commit failure, cleanup failure note, NO_BACKUP
  *   N  appendDrawingPartAndRemember atomic unit tests
- *   O  legacy escape hatch still uses the old flow (no fingerprint/table/record)
+ *   O  H4: retired env value is inert; no-signal call rejects before any worker write
  *
  * Run: node scripts/test-gear-g3-host.mjs
  */
@@ -385,7 +385,7 @@ writeFileSync(fakeWorker, WORKER_SCRIPT, 'ascii')
 
 const TOUCHED_ENV = [
   'DSH_AUTO_CAD_WORKER', 'DSH_FAKE_G3_LOG', 'DSH_FAKE_G3_CONTROL',
-  'DSH_AUTO_CAD_GEAR_PROCESS', 'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
+  'DSH_AUTO_CAD_NO_BACKUP', 'DSH_AUTO_CAD_NO_DAEMON',
   'DSH_AUTO_CAD_OUTPUT_DIR', 'DSH_AUTO_CAD_TOOLSET', 'DSH_AUTO_CAD_NO_PANEL_DELTA',
   'DSH_AUTO_CAD_NO_PWSH7_NOTICE', 'DSH_AUTO_CAD_NO_DIAGNOSTICS', 'DSH_AUTO_CAD_NO_UNINSTALL_PROMPT',
   'DSH_AUTO_CAD_SHELL', 'LOCALAPPDATA', 'APPDATA',
@@ -1860,46 +1860,36 @@ console.log('\n# N  appendDrawingPartAndRemember atomic helper')
 }
 
 // ============================================================================
-// O  legacy escape hatch unchanged (no fingerprint / table / record / new fields)
+// O  H4: retired env has no effect (no draw / fingerprint / table / record)
 // ============================================================================
 
-console.log('\n# O  legacy escape hatch unchanged')
+console.log('\n# O  H4 retired env is inert in the real host')
 {
-  const p = await preparedWorkspace('o-legacy', 'G3-LEG')
+  const p = await preparedWorkspace('o-retired-env', 'G3-LEG')
   internals.resetGearDefaultObservationsForTest()
   setControl({ fingerprint: { mode: 'fail' } })
   clearLog()
   const beforeState = stateText(p.ws)
   const beforeTree = listTree(p.ws)
-  process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
+  const envKey = ['DSH_AUTO_CAD_GEAR', 'PROCESS'].join('_')
+  process.env[envKey] = 'legacy'
   let res
   try {
     res = await capture(run(p.ws, 'cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }))
   } finally {
-    delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
+    delete process.env[envKey]
   }
-  const r = mustSucceed(res, 'O')
-  const legacyBuilt = partsGear.buildGearLegacy({ module: 2, teeth: 20 })
-  const log = readLog()
-  checkDeep('O: only draw op (no fingerprint/bom_table/edit)', log.map(e => e.op), ['draw'])
-  check('O: legacy draw entity count = old builder', opsOf('draw')[0]?.args?.entities?.length, legacyBuilt.entities.length)
-  check('O: legacy draw entities match old builder exactly', JSON.stringify(opsOf('draw')[0]?.args?.entities), JSON.stringify(legacyBuilt.entities))
-  check('O: one backupDir request (legacy draw)', backupRequests().length, 1)
-  check('O: no bom_table request', opsOf('bom_table').length, 0)
-  check('O: handles from legacy draw', r.handles?.length, legacyBuilt.entities.length)
-  check('O: entities = created count', r.entities, legacyBuilt.entities.length)
-  check('O: legacy warning includes LEGACY_GEAR_BEHAVIOR', (r.warnings ?? []).some(w => w.startsWith('[LEGACY_GEAR_BEHAVIOR] ')), true)
-  for (const key of ['process', 'mode', 'rootStyle', 'partId', 'recorded', 'record', 'paramsHash', 'geometryHandles', 'annotationHandles', 'stageNotice']) {
-    checkFalse(`O: legacy result has no ${key} key`, Object.prototype.hasOwnProperty.call(r, key))
-  }
-  checkFalse('O: legacy meta has no warningCodes', Object.prototype.hasOwnProperty.call(r.meta ?? {}, 'warningCodes'))
-  check('O: legacy state bytes unchanged', stateText(p.ws), beforeState)
-  // Legacy still resolves its pre-write backup folder the old way (which may create
-  // 中间/备份 through resolveOutputPath); only the state bytes must be unchanged.
-  report(listTree(p.ws).filter(entry => !entry.includes('中间/备份')).join('|') === beforeTree.filter(entry => !entry.includes('中间/备份')).join('|'), 'O: legacy creates no deliverable/record files (only the old backup folder)')
+  report(!res.ok, 'O: retired env old-style call rejects')
+  check('O: code PROCESS_UNSPECIFIED', res.error?.code, 'PROCESS_UNSPECIFIED')
+  check('O: zero worker requests (no fingerprint/draw/table/edit)', readLog().length, 0)
+  check('O: zero draw ops', opsOf('draw').length, 0)
+  check('O: zero bom_table ops', opsOf('bom_table').length, 0)
+  check('O: zero backupDir requests', backupRequests().length, 0)
+  check('O: state bytes unchanged', stateText(p.ws), beforeState)
+  report(listTree(p.ws).join('|') === beforeTree.join('|'), 'O: creates no deliverable/record files')
   const after = readState(p.ws)
-  checkFalse('O: legacy writes no drawings', Object.prototype.hasOwnProperty.call(after?.tasks?.[p.slug] ?? {}, 'drawings'))
-  checkFalse('O: legacy writes no task.process', Object.prototype.hasOwnProperty.call(after?.tasks?.[p.slug] ?? {}, 'process'))
+  checkFalse('O: writes no drawings', Object.prototype.hasOwnProperty.call(after?.tasks?.[p.slug] ?? {}, 'drawings'))
+  checkFalse('O: writes no task.process', Object.prototype.hasOwnProperty.call(after?.tasks?.[p.slug] ?? {}, 'process'))
 }
 
 // ============================================================================

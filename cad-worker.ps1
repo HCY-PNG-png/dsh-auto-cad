@@ -15436,6 +15436,9 @@ function Op-DeliverReadback {
     }
     $openedDoc = $null
     $openedByUs = $false
+    $openAttempted = $false
+    $lateClosed = $false
+    $lateSweepMs = 0
     $closed = $false
     $closeError = ''
     $closeNote = ''
@@ -15454,6 +15457,7 @@ function Op-DeliverReadback {
         }
         $openClock = [System.Diagnostics.Stopwatch]::StartNew()
         $openError = ''
+        $openAttempted = $true
         try {
             # ReadOnly=true: the staged copy is never writable through this handle.
             $null = Com -TimeoutMs $openTimeoutMs -Block { $App.Documents.Open($copyFull, $true) }
@@ -15776,10 +15780,80 @@ function Op-DeliverReadback {
                 $closeError = [string]$_.Exception.Message + $where
             }
             $timing.closeMs = [int]$closeClock.ElapsedMilliseconds
+        } elseif ($openAttempted -and ($openError -or $null -eq $found)) {
+            # H6-M-01: Open may report a transient COM error (or finish late)
+            # while AutoCAD still opens the exact staged copy after the short
+            # wait above. Sweep for that exact GUID stage path only, before the
+            # previously active document is restored, so a late read-only ghost
+            # cannot outlive this call or steal focus afterwards.
+            $lateClock = [System.Diagnostics.Stopwatch]::StartNew()
+            $lateDeadlineMs = 4000
+            $lateTarget = $null
+            try {
+                while ($true) {
+                    $lateSnapshot = @(Get-DeliverOpenDocuments -App $App)
+                    foreach ($lateEntry in $lateSnapshot) {
+                        if ($lateEntry.Path -and $lateEntry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $lateTarget = $lateEntry.Document
+                            break
+                        }
+                    }
+                    if ($null -ne $lateTarget) { break }
+                    if ($lateClock.ElapsedMilliseconds -ge $lateDeadlineMs) { break }
+                    Start-Sleep -Milliseconds 150
+                }
+                if ($null -ne $lateTarget) {
+                    $lateFull = ''
+                    try { $lateFull = [string](Com -TimeoutMs 5000 -Block { $lateTarget.FullName }).Value } catch { $lateFull = '' }
+                    if (-not $lateFull -or -not $lateFull.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $closeError = 'late document path could not be confirmed; refusing to close it'
+                    } else {
+                        $null = (Com -TimeoutMs 20000 -Block { $lateTarget.Close($false) }).Value
+                        $lateVerifyError = ''
+                        for ($lateAttempt = 0; $lateAttempt -lt 10; $lateAttempt++) {
+                            Start-Sleep -Milliseconds (120 + 80 * $lateAttempt)
+                            try {
+                                $lateAfter = @(Get-DeliverOpenDocuments -App $App)
+                                $lateStill = $null
+                                foreach ($lateEntry in $lateAfter) {
+                                    if ($lateEntry.Path -and $lateEntry.Path.Equals($copyFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                        $lateStill = $lateEntry
+                                        break
+                                    }
+                                }
+                                if ($null -eq $lateStill) {
+                                    $lateClosed = $true
+                                    $lateVerifyError = ''
+                                    break
+                                }
+                                $lateVerifyError = 'the late temporary drawing is still listed after Close(false)'
+                            } catch {
+                                $lateVerifyError = ('could not verify the late close: ' + [string]$_.Exception.Message)
+                            }
+                        }
+                        if (-not $lateClosed) {
+                            if ($lateVerifyError) { $closeError = $lateVerifyError } else { $closeError = 'the late temporary drawing could not be closed' }
+                        }
+                    }
+                }
+            } catch {
+                $closeError = [string]$_.Exception.Message
+            }
+            $lateSweepMs = [int]$lateClock.ElapsedMilliseconds
+            if ($lateClosed) {
+                $closed = $true
+                $closeNote = 'late-open-cleaned'
+            } elseif ($closeError) {
+                $closed = $false
+            } else {
+                $closed = $true
+                $closeNote = 'not-opened'
+            }
         } else {
             $closed = $true
             $closeNote = 'not-opened'
         }
+        $timing.lateSweepMs = [int]$lateSweepMs
         # Always put the previously active drawing back (also when no document
         # was opened, e.g. open failed with a dialog). No other document is
         # activated or closed here.
@@ -15817,6 +15891,8 @@ function Op-DeliverReadback {
         closed         = $closed
         closeNote      = $closeNote
         closeError     = $closeError
+        lateOpenCleaned = $lateClosed
+        lateSweepMs    = [int]$lateSweepMs
         activeRestored = $activeRestored
         previousActive = $previousName
         activeAfter    = $activeAfter

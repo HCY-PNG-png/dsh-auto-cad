@@ -7,7 +7,7 @@
  *
  * 本模块只做“绘制之前”的纯决策与校验：
  *   normalizeGearInvocation(args, type)  → 归一化并校验 cad_part 顶层工艺参数
- *   resolveGearProcess({invocation,...}) → defaultProcess / mode / process / legacy / 任务默认 / PROCESS_UNSPECIFIED
+ *   resolveGearProcess({invocation,...}) → defaultProcess / mode / process / 任务默认 / PROCESS_UNSPECIFIED
  *   validateGearParams(rawParams, ctx)   → params 的默认值 / 范围 / 类型 / 交叉约束
  * 不产生几何点、表格、记录，也不读写任何状态或文件；状态写入与 draw 由外层负责。
  *
@@ -20,11 +20,8 @@
  *    AutoCAD 句柄本身不区分大小写，统一大写便于与 parts[].handles 比较。未传为 null。
  *  - normalize 的返回：未传的 process/mode/rootStyle 为 undefined；remember/defaultProcess
  *    为 boolean（缺省 false）；redrawHandles 为 string[]|null（缺省 null）。
- *  - resolve 的 legacy 判定使用归一化后的有效信号：仅当 process/mode 未提供、
- *    defaultProcess !== true、remember !== true、redrawHandles 为空（null）且
- *    envLegacy === true 时走 legacy；显式 `defaultProcess:false` / `remember:false`
- *    与未传等价（F-01「defaultProcess:false 视同未传」）。rootStyle 单传在 legacy 下不构成
- *    新信号（F-09 的 legacy 排除清单不含 rootStyle），该值会被 legacy 路径忽略。
+ *  - v0.50.0 H4 到期清理后不存在环境变量回退路径：resolve 只按用户信号、任务默认和
+ *    PROCESS_UNSPECIFIED 决策；显式 `defaultProcess:false` / `remember:false` 与未传等价。
  *  - 任务默认继承：显式 rootStyle 覆盖继承的默认 rootStyle（F-03「显式值优先」），
  *    rootStyleSource 记 'explicit'，并按矩阵校验/告警；未显式时用该工艺默认。
  *  - 显式 process + 显式 mode 且省略 rootStyle：按 F-03/G1.4 取该 process 的默认
@@ -70,7 +67,24 @@ export const GEAR_MODES = Object.freeze(['simplified', 'profile'])
 
 export const GEAR_ROOT_STYLES = Object.freeze(['none', 'fillet', 'trochoid'])
 
-/** cad_part 顶层仅 type:'gear' 接受的参数键（顺序固定，供报错与测试使用）。 */
+/** 齿轮族规范类型（大小写不敏感归一；记录/返回/哈希只用这里的规范拼写）。 */
+export const GEAR_FAMILY_TYPES = Object.freeze(['gear', 'internalGear', 'rack'])
+
+/**
+ * 把公开输入 type 归一为齿轮族规范拼写（gear/internalGear/rack）。
+ * 非齿轮族（包括 null/数字/其他字符串）返回 null；省略 type 时保持旧调用默认 'gear'。
+ */
+export function normalizeGearFamilyType(type) {
+  if (type === undefined) return 'gear'
+  if (typeof type !== 'string') return null
+  const key = type.trim().toLowerCase()
+  if (key === 'gear') return 'gear'
+  if (key === 'internalgear') return 'internalGear'
+  if (key === 'rack') return 'rack'
+  return null
+}
+
+/** cad_part 顶层仅齿轮族接受的参数键（顺序固定，供报错与测试使用）。 */
 export const GEAR_ONLY_ARGUMENTS = Object.freeze([
   'process',
   'mode',
@@ -118,6 +132,88 @@ export const PROCESS_SPECS = Object.freeze({
   }),
 })
 
+/**
+ * v0.50.0 H2 — 内齿轮 / 齿条的工艺询问规格（只在 PROCESS_UNSPECIFIED 时向用户说明）。
+ * 旧 gear 的 PROCESS_SPECS 保持不变；两型默认 mode 与五族相同，但 rootStyle 按 F-50-03 覆盖：
+ * 内齿 reference 默认 fillet（不是 trochoid），齿条任何合法组合恒 none。
+ */
+export const TYPED_PROCESS_SPECS = Object.freeze({
+  internalGear: Object.freeze({
+    machining: Object.freeze({
+      process: 'machining',
+      label: '机加工',
+      mode: 'simplified',
+      rootStyle: 'none',
+      effect: '内齿轮机加工：默认简化画法（齿顶圆/齿根圆/分度圆三圆+中心线，不画真实齿槽侧轮廓），必须生成原生参数表；显式 mode:profile 可画真实齿槽侧轮廓，但会告警“仅作示意而非加工依据”，且该组合默认 rootStyle=none。',
+    }),
+    cutting: Object.freeze({
+      process: 'cutting',
+      label: '切割',
+      mode: 'profile',
+      rootStyle: 'fillet',
+      effect: '内齿轮切割：必须画单条闭合真实齿槽侧轮廓，默认 fillet 齿根圆角（可显式 none 并告警 ROOT_STYLE_NONE），必须生成原生参数表。',
+    }),
+    additive: Object.freeze({
+      process: 'additive',
+      label: '增材/3D打印',
+      mode: 'profile',
+      rootStyle: 'fillet',
+      effect: '内齿轮增材/3D打印：必须画单条闭合真实齿槽侧轮廓，默认 fillet 齿根圆角，参数表建议生成（可 table:false 省略并告警）；齿顶厚不足会拒绝。',
+    }),
+    assembly: Object.freeze({
+      process: 'assembly',
+      label: '装配/示意',
+      mode: 'simplified',
+      rootStyle: 'none',
+      effect: '内齿轮装配/示意：默认简化画法（齿顶圆/齿根圆/分度圆三圆+中心线，不画真实齿槽侧轮廓），禁止 profile 真实齿形；参数表可省略。',
+    }),
+    reference: Object.freeze({
+      process: 'reference',
+      label: '测绘/教学',
+      mode: 'profile',
+      rootStyle: 'fillet',
+      effect: '内齿轮测绘/教学：真实齿槽侧轮廓（默认 fillet 齿根圆角）+ 基圆（必画）+ 参数表（可选）；本版不画啮合线。',
+    }),
+  }),
+  rack: Object.freeze({
+    machining: Object.freeze({
+      process: 'machining',
+      label: '机加工',
+      mode: 'simplified',
+      rootStyle: 'none',
+      effect: '齿条机加工：默认简化画法（外框四线+齿根线+分度线，不画真实齿形），必须生成原生参数表；显式 mode:profile 画直齿廓与固定 0.38m 齿顶圆角，但会告警“仅作示意而非加工依据”。',
+    }),
+    cutting: Object.freeze({
+      process: 'cutting',
+      label: '切割',
+      mode: 'profile',
+      rootStyle: 'none',
+      effect: '齿条切割：必须画单条闭合压力角直齿廓，固定 0.38m 齿顶圆角始终落图（齿条没有可选根过渡档，不发 ROOT_STYLE_NONE 告警），必须生成原生参数表。',
+    }),
+    additive: Object.freeze({
+      process: 'additive',
+      label: '增材/3D打印',
+      mode: 'profile',
+      rootStyle: 'none',
+      effect: '齿条增材/3D打印：必须画单条闭合直齿廓与固定 0.38m 齿顶圆角，参数表建议生成（可 table:false 省略并告警）；齿顶厚不足会拒绝。',
+    }),
+    assembly: Object.freeze({
+      process: 'assembly',
+      label: '装配/示意',
+      mode: 'simplified',
+      rootStyle: 'none',
+      effect: '齿条装配/示意：默认简化画法（外框四线+齿根线+分度线，不画真实齿形），禁止 profile 真实齿形；参数表可省略。',
+    }),
+    reference: Object.freeze({
+      process: 'reference',
+      label: '测绘/教学',
+      mode: 'profile',
+      rootStyle: 'none',
+      effect: '齿条测绘/教学：真实直齿廓（无渐开线）+ 固定 0.38m 齿顶圆角 + 参数表（可选）；不画基圆、不画啮合线。',
+    }),
+  }),
+})
+
 /** 齿轮 params 的全部合法键（未知键一律 UNKNOWN_GEAR_PARAM）。 */
 export const GEAR_PARAM_KEYS = Object.freeze([
   'module',
@@ -149,8 +245,6 @@ const PROCESS_LIST_TEXT = 'machining（机加工）、cutting（切割）、addi
 const WARNING_PROCESS_MODE_OVERRIDE = '[PROCESS_MODE_OVERRIDE] 已按你的要求画真实齿形，请确认这是示意而非加工依据。'
 const WARNING_ROOT_STYLE_NONE = '[ROOT_STYLE_NONE] 切割工艺通常需要齿根过渡，本次按你的要求使用 rootStyle=none（无齿根过渡）；请确认齿根强度满足切割工艺要求。'
 const WARNING_PROCESS_DEFAULT_USED = "[PROCESS_DEFAULT_USED] 已采用用户同意的默认机加工简化画法：process=machining、mode=simplified、rootStyle=none，来源 source='default'（交付检查 gear.process_default 会据此提示）；如非用户本意请改为显式工艺。"
-const WARNING_LEGACY_GEAR_BEHAVIOR = '[LEGACY_GEAR_BEHAVIOR] 已按环境变量 DSH_AUTO_CAD_GEAR_PROCESS=legacy 回退 v0.48 旧齿轮生成路径：使用旧参数默认与旧梯形齿，无原生参数表、无 parts 记录（仅保留一版，v0.50.0 删除）；新图请显式指定 process 或 mode。'
-
 // --------------------------------------------------------------------------- 基础工具
 
 function fail(reason, detail) {
@@ -221,11 +315,22 @@ function invalidProcessError() {
   return fail('INVALID_PROCESS', `process 只接受以下五个合法值：${PROCESS_LIST_TEXT}；不支持 auto、空串、未知值或非字符串（null/数字/boolean 等）。`)
 }
 
-/** 返回某工艺的默认 mode/rootStyle（非法 process 抛 INVALID_PROCESS）。 */
-export function processDefaults(process) {
+/** 返回某工艺的默认 mode/rootStyle（非法 process 抛 INVALID_PROCESS）。type 省略时为旧 gear。 */
+export function processDefaults(process, type = 'gear') {
   const spec = processSpec(process)
   if (!spec) throw invalidProcessError()
-  return { mode: spec.mode, rootStyle: spec.rootStyle }
+  const familyType = normalizeGearFamilyType(type) ?? 'gear'
+  if (familyType === 'gear') return { mode: spec.mode, rootStyle: spec.rootStyle }
+  const typed = TYPED_PROCESS_SPECS[familyType][process]
+  return { mode: typed.mode, rootStyle: typed.rootStyle }
+}
+
+function defaultRootStyleFor(type, process, mode, modeOnly = false) {
+  if (mode === 'simplified') return 'none'
+  if (type === 'rack') return 'none'
+  if (type === 'internalGear') return process === 'machining' ? 'none' : 'fillet'
+  if (modeOnly) return 'fillet'
+  return processSpec(process).rootStyle
 }
 
 // --------------------------------------------------------------------------- 顶层调用参数归一化
@@ -295,7 +400,7 @@ function normalizeRedrawHandles(raw) {
  */
 export function normalizeGearInvocation(args, type = 'gear') {
   const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {}
-  const isGear = String(type ?? '').trim().toLowerCase() === 'gear'
+  const isGear = normalizeGearFamilyType(type) !== null
 
   if (!isGear) {
     // 非 gear：只要六个 gear-only 键中任一存在且值不是 undefined 就拒绝（false/0/''/null 也算“传了”）。
@@ -303,7 +408,7 @@ export function normalizeGearInvocation(args, type = 'gear') {
     if (offending.length > 0) {
       throw fail(
         'GEAR_ONLY_ARGUMENT',
-        `仅 type:'gear' 接受工艺参数 ${offending.join('、')}（process/mode/rootStyle/remember/defaultProcess/redrawHandles 是齿轮专用）；收到 type=${show(type)}。非齿轮零件请移除这些顶层参数。`,
+        `仅齿轮族（gear/internalGear/rack）接受工艺参数 ${offending.join('、')}（process/mode/rootStyle/remember/defaultProcess/redrawHandles 是齿轮族专用）；收到 type=${show(type)}。非齿轮零件请移除这些顶层参数。`,
       )
     }
     return emptyInvocation()
@@ -362,7 +467,11 @@ export function normalizeGearInvocation(args, type = 'gear') {
  * @throws {Error} INVALID_ARGUMENT + INVALID_PROCESS / INVALID_MODE / INVALID_ROOT_STYLE /
  *   PROCESS_MODE_INCOMPATIBLE / ROOT_STYLE_NOT_APPLICABLE
  */
-export function assertProcessCombination(process, mode, rootStyle) {
+export function assertProcessCombination(process, mode, rootStyle, type = 'gear') {
+  const familyType = normalizeGearFamilyType(type)
+  if (familyType === null) {
+    throw fail('INVALID_PART_TYPE', `assertProcessCombination 需要齿轮族 type（gear/internalGear/rack）；收到 ${show(type)}。`)
+  }
   const isModeOnly = process === null || process === undefined
   if (!isModeOnly && !GEAR_PROCESSES.includes(process)) throw invalidProcessError()
   if (!GEAR_MODES.includes(mode)) {
@@ -392,9 +501,26 @@ export function assertProcessCombination(process, mode, rootStyle) {
 
   // 2) simplified 没有齿廓齿根，任何 fillet/trochoid 都不适用（不得静默丢弃）。
   if (mode === 'simplified' && rootStyle !== 'none') {
+    const drawing = familyType === 'rack'
+      ? '只画外框四线/齿根线/分度线（共 6 条 LINE），没有齿根过渡可画'
+      : '只画三圆/中心线，没有齿根过渡可画'
     throw fail(
       'ROOT_STYLE_NOT_APPLICABLE',
-      `mode=simplified 只画三圆/中心线，没有齿根过渡可画，不适用 rootStyle=${show(rootStyle)}，只接受 rootStyle:'none'（可省略并由 mode 派生）；不会静默丢弃显式值。本次未绘图。`,
+      `mode=simplified ${drawing}，不适用 rootStyle=${show(rootStyle)}，只接受 rootStyle:'none'（可省略并由 mode 派生）；不会静默丢弃显式值。本次未绘图。`,
+    )
+  }
+
+  // 2b) 类型化 rootStyle 适用性（F-50-03）：内齿无 trochoid；齿条生效值恒 none。
+  if (familyType === 'internalGear' && rootStyle === 'trochoid') {
+    throw fail(
+      'ROOT_STYLE_NOT_APPLICABLE',
+      "internalGear 的 profile 只支持 rootStyle:'none' 或 'fillet'（默认 fillet，reference 默认也是 fillet）；v0.50 不实现内齿摆线根过渡 trochoid，拒绝而不降级。本次未绘图。",
+    )
+  }
+  if (familyType === 'rack' && rootStyle !== 'none') {
+    throw fail(
+      'ROOT_STYLE_NOT_APPLICABLE',
+      `rack 的生效 rootStyle 恒为 'none'（齿条没有可选的齿根过渡档；固定 0.38m 齿顶圆角是齿顶几何，任何合法 profile 都画）；不接受 rootStyle=${show(rootStyle)}，不会静默丢弃或降级。本次未绘图。`,
     )
   }
 
@@ -405,7 +531,7 @@ export function assertProcessCombination(process, mode, rootStyle) {
     warningCodes.push('PROCESS_MODE_OVERRIDE')
     warnings.push(WARNING_PROCESS_MODE_OVERRIDE)
   }
-  if (process === 'cutting' && mode === 'profile' && rootStyle === 'none') {
+  if (process === 'cutting' && mode === 'profile' && rootStyle === 'none' && familyType !== 'rack') {
     warningCodes.push('ROOT_STYLE_NONE')
     warnings.push(WARNING_ROOT_STYLE_NONE)
   }
@@ -418,7 +544,19 @@ export function assertProcessCombination(process, mode, rootStyle) {
  * `[PROCESS_UNSPECIFIED]` 的结构化 payload（每次返回全新对象/数组）。
  * 不暗示已静默默认：fallback 只在用户明确同意“随便/你定”后、下一次调用传 defaultProcess:true 才生效。
  */
-export function processUnspecifiedPayload() {
+export function processUnspecifiedPayload(type = 'gear') {
+  const familyType = normalizeGearFamilyType(type) ?? 'gear'
+  if (familyType !== 'gear') {
+    const specs = TYPED_PROCESS_SPECS[familyType]
+    const noun = familyType === 'internalGear' ? '内齿轮' : '齿条'
+    return {
+      code: 'PROCESS_UNSPECIFIED',
+      message: `尚未指定${noun}工艺：请先向用户说明可选工艺并等待用户选择，工具不会静默采用 machining 或任何其他默认。`,
+      options: GEAR_PROCESSES.map((process) => ({ process, ...specs[process] })),
+      fallback: '仅当用户明确同意“随便/你定”后，下次 cad_part 调用才传 defaultProcess:true：采用 machining（机加工）+ simplified（简化画法）+ rootStyle:none（无齿根过渡）的默认机加工简化画法（source=default，可同时传 remember:true 写回任务默认）；未获用户明确同意前不得传 defaultProcess:true，也不得静默采用该默认。',
+      nextStep: '先向用户说明五种工艺及其画法后果并请用户选择；用户选定后在下一次 cad_part 传 process（可加 mode/rootStyle）；若用户明确表示“随便/你定”，在下一次调用传 defaultProcess:true。本次不绘图、不写记录、不改任务默认。',
+    }
+  }
   return {
     code: 'PROCESS_UNSPECIFIED',
     message: '尚未指定齿轮工艺：请先向用户说明可选工艺并等待用户选择，工具不会静默采用 machining 或任何其他默认。',
@@ -455,16 +593,17 @@ function readTaskProcess(taskProcess) {
 /**
  * 工艺决策树（schema §2 的唯一顺序）。
  *
- * @param {{invocation?: object, taskProcess?: object|null, envLegacy?: boolean}} options
+ * @param {{invocation?: object, taskProcess?: object|null, type?: string}} options
  *   invocation 必须是 normalizeGearInvocation 的返回；taskProcess 为任务默认对象
- *   {value, source:'user'|'default', setAt, note?}；envLegacy 为布尔（仅 ===true 生效）。
- * @returns {object} legacy 路径：{legacy:true, warnings, warningCodes}；
- *   新路径：{legacy:false, process:{value,source,mode,rootStyle,inherited,modeSource,
+ *   {value, source:'user'|'default', setAt, note?}。
+ * @returns {object} {legacy:false, process:{value,source,mode,rootStyle,inherited,modeSource,
  *   rootStyleSource,setAt?}, warnings, warningCodes, rememberDefault:{value,source}|null}
  * @throws {Error} INVALID_ARGUMENT（CONFLICTING_PROCESS_SIGNAL / REMEMBER_REQUIRES_PROCESS /
  *   PROCESS_MODE_INCOMPATIBLE / ROOT_STYLE_NOT_APPLICABLE / 枚举子码）或 PROCESS_UNSPECIFIED。
  */
-export function resolveGearProcess({ invocation, taskProcess = null, envLegacy = false } = {}) {
+export function resolveGearProcess({ invocation, taskProcess = null, type = 'gear' } = {}) {
+  const familyType = normalizeGearFamilyType(type) ?? 'gear'
+  const specForProcess = (process) => (familyType === 'gear' ? processSpec(process) : TYPED_PROCESS_SPECS[familyType][process])
   const inv = invocation ?? emptyInvocation()
   // normalize 的缺省枚举为 undefined；这里把 null 也视同未传，便于调用方直接构造
   // invocation（“缺省项 undefined 或 null”）时仍走同一决策树；显式 null 的非法性由
@@ -488,7 +627,7 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
     )
   }
 
-  // remember 需要显式 process 或 defaultProcess:true；先于模式/矩阵/任务/legacy 判定。
+  // remember 需要显式 process 或 defaultProcess:true；先于模式/矩阵/任务判定。
   if (remember && processArg === undefined && !defaultProcess) {
     throw fail(
       'REMEMBER_REQUIRES_PROCESS',
@@ -544,11 +683,13 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
     if (processArg !== undefined) {
       // process + mode 都显式：两者都生效，process 记为 user。rootStyle 省略时按
       // F-03/G1.4 取该工艺的默认值（process 默认优先于 mode 派生），来源记 process-default。
-      const spec = processSpec(processArg)
+      const spec = specForProcess(processArg)
       if (!spec) throw invalidProcessError()
-      const rootStyle = rootStyleArg !== undefined ? rootStyleArg : spec.rootStyle
+      const rootStyle = rootStyleArg !== undefined
+        ? rootStyleArg
+        : defaultRootStyleFor(familyType, processArg, mode, false)
       const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'process-default'
-      const matrix = assertProcessCombination(processArg, mode, rootStyle)
+      const matrix = assertProcessCombination(processArg, mode, rootStyle, familyType)
       return finalize({
         value: processArg,
         source: 'user',
@@ -564,9 +705,9 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
     // 仅显式 mode（mode-only，process 未定）：rootStyle 按 mode 派生。
     const rootStyle = rootStyleArg !== undefined
       ? rootStyleArg
-      : (mode === 'simplified' ? 'none' : 'fillet')
+      : defaultRootStyleFor(familyType, null, mode, true)
     const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'mode-default'
-    const matrix = assertProcessCombination(null, mode, rootStyle)
+    const matrix = assertProcessCombination(null, mode, rootStyle, familyType)
     return finalize({
       value: null,
       source: null,
@@ -582,12 +723,14 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
 
   // 3) 显式 process：mode/rootStyle 缺省按该工艺默认；根过渡显式时记 explicit。
   if (processArg !== undefined) {
-    const spec = processSpec(processArg)
+    const spec = specForProcess(processArg)
     if (!spec) throw invalidProcessError()
     const mode = spec.mode
-    const rootStyle = rootStyleArg !== undefined ? rootStyleArg : spec.rootStyle
+    const rootStyle = rootStyleArg !== undefined
+      ? rootStyleArg
+      : defaultRootStyleFor(familyType, processArg, mode, false)
     const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'process-default'
-    const matrix = assertProcessCombination(processArg, mode, rootStyle)
+    const matrix = assertProcessCombination(processArg, mode, rootStyle, familyType)
     return finalize({
       value: processArg,
       source: 'user',
@@ -601,23 +744,16 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
     })
   }
 
-  // 4) 一版旧行为回退：envLegacy===true 且无任何新信号（使用归一化后的有效信号）。
-  if (envLegacy === true && !remember && redrawHandles === null) {
-    return {
-      legacy: true,
-      warnings: [WARNING_LEGACY_GEAR_BEHAVIOR],
-      warningCodes: ['LEGACY_GEAR_BEHAVIOR'],
-    }
-  }
-
-  // 5) 任务默认继承：存储 user → 回显 task；存储 default → 保持 default。
+  // 4) 任务默认继承：存储 user → 回显 task；存储 default → 保持 default。
   const task = readTaskProcess(taskProcess)
   if (task) {
-    const spec = processSpec(task.value)
+    const spec = specForProcess(task.value)
     const mode = spec.mode
-    const rootStyle = rootStyleArg !== undefined ? rootStyleArg : spec.rootStyle
+    const rootStyle = rootStyleArg !== undefined
+      ? rootStyleArg
+      : defaultRootStyleFor(familyType, task.value, mode, false)
     const rootStyleSource = rootStyleArg !== undefined ? 'explicit' : 'process-default'
-    const matrix = assertProcessCombination(task.value, mode, rootStyle)
+    const matrix = assertProcessCombination(task.value, mode, rootStyle, familyType)
     return finalize({
       value: task.value,
       source: task.source,
@@ -632,8 +768,8 @@ export function resolveGearProcess({ invocation, taskProcess = null, envLegacy =
     })
   }
 
-  // 6) 无任何可用信号：绝不静默取默认。
-  throw processUnspecifiedError()
+  // 5) 无任何可用信号：绝不静默取默认。
+  throw processUnspecifiedError(processUnspecifiedPayload(familyType))
 }
 
 // --------------------------------------------------------------------------- 齿轮 params 校验
@@ -666,7 +802,7 @@ function readBooleanField(raw, fallback, reason, label) {
   return raw
 }
 
-/** 轴孔直径 → 标准近似键槽宽度（GB/T 1095 常用值；与 parts/gear.js 旧表一致）。 */
+/** 轴孔直径 → 标准近似键槽宽度（GB/T 1095 常用值）。 */
 function defaultKeywayWidth(bore) {
   if (bore <= 10) return 3
   if (bore <= 12) return 4

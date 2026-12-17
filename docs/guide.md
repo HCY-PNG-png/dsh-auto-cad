@@ -893,7 +893,7 @@ cad_deliver {profile:"delivery"}                                     # 本版唯
 - **判决优先级 `unknown > fail > pass`**：任一 `ok:null` → `unknown`；否则有 error 级 `ok:false` 或非空 `missing` → `fail`；否则 `pass`。warn 不阻断。`ok === (verdict === "pass")` 恒成立。
 - `not_checked` 是去重后的可读字符串原因列表（读图失败、PDF/XLSX 不完整、不支持扩展名、配对歧义、齿轮记录坏、`readback=false` 等）；任何 `ok:null` 都在 `detail` 留因，并不因 `not_checked` 含字面量而自动改判。
 - `pairs[]` 只记录唯一配对 `{drawing, pdf, basis}`，`basis` 为 `same-stem` 或 `title`。同目录多候选/多图纸来源竞争/无标题证据而有歧义时**不放进 `pairs[]`**，对应图纸仍生成两行 `pair.*` 且为 `ok:null`，并写入 `not_checked`。
-- `process?`：仅当至少一张图有**完整回读事实**、真实逐图记录且至少一个齿轮 part 的句柄在当前图纸存在时出现；值来自当前任务 `drawings.<图>.process` 快照与活动 `parts[]`（白名单 `value/source/mode/rootStyle`、`index/handles/process/source/mode/rootStyle/at`），绝不读取任务级默认；只有带可输出白名单字段的 active gear part 才进入 `parts[]`（不会输出空 `parts:[]`）。无记录/坏记录/仅历史句柄/回读不完整时整个键省略。
+- `process?`：仅当至少一张图有**完整回读事实**、真实逐图记录且至少一个齿族 part（`gear`/`internalGear`/`rack`）的句柄在当前图纸存在时出现；值来自当前任务 `drawings.<图>.process` 快照与活动 `parts[]`（白名单 `value/source/mode/rootStyle`、`index/handles/type/process/source/mode/rootStyle/at/modeSource`），绝不读取任务级默认；只有带可输出白名单字段的 active 齿族 part 才进入 `parts[]`（不会输出空 `parts:[]`）。无记录/坏记录/仅历史句柄/回读不完整时整个键省略。
 - `report?`：只有本次发生写盘（清单或 `out`）才出现。清单成功：`{kind:"manifest", ok:true, path:"交付/delivery.json", schema:2, verdict:<清单顶层>, readbackVerdict:<cad_deliver verdict>, generated, bytes, sha256}`；`out` 成功：`{kind:"out", ok:true, path:<out>, bytes, sha256}`；失败：`{kind:"manifest"|"out", ok:false, path, error}`。`bytes/sha256` 按落盘文件实际字节复算，`report` 本身不写进清单或 `out`。**`report.ok` 是写盘回执，不是内容判决**：写盘失败不改变 `ok/verdict/counts`，调用方要同时检查 `report.ok`。
 
 ### 逐文件检查与 24 项注册表
@@ -938,9 +938,9 @@ cad_deliver {profile:"delivery"}                                     # 本版唯
 
 ### 齿轮记录合同（只读）
 
-v0.49.0 起，`cad_part type:"gear"` 自己写入真实的 `tasks.<任务>.drawings.<图纸键>.parts[]` 记录、逐图摘要与（可选的）任务默认（见上文「齿轮」节）。`cad_deliver` 按**当前任务该图纸自己的记录**判定：键按 `交付/` 内相对路径 → 任务相对路径 → basename → stem 顺序查找，DXF 可回退同 stem 的 `.dwg` 记录；活跃集规则为「至少一个几何句柄仍在图纸」且「不被较新 part 的 `replaces` 指向」（D5 六项与 D6 共用；旧记录缺 `id`/`annotationHandles`/`paramsHash`/`modeSource` 仍兼容）。**不读任务级 `process` 默认值，改变任务默认不改变已画图的判定。** 无 `parts[]`/仅历史句柄不推断工艺；部分句柄失效只让依赖几何的行 `null`，不拿旧记录冒充当前。
+v0.49.0 起 `cad_part type:"gear"` 自己写入真实的 `tasks.<任务>.drawings.<图纸键>.parts[]` 记录、逐图摘要与（可选的）任务默认；v0.50.0 起同一合同扩至齿族三型（`gear`/`internalGear`/`rack`，见上文「齿轮」节与下文「内齿轮与齿条」节）。`cad_deliver` 按**当前任务该图纸自己的记录**判定：键按 `交付/` 内相对路径 → 任务相对路径 → basename → stem 顺序查找，DXF 可回退同 stem 的 `.dwg` 记录；活跃集规则为「至少一个几何句柄仍在图纸」且「不被较新齿族 part 的 `replaces` 指向」（D5 六项与 D6 共用；旧记录缺 `id`/`annotationHandles`/`paramsHash`/`modeSource` 仍兼容）。**不读任务级 `process` 默认值，改变任务默认不改变已画图的判定。** 无 `parts[]`/仅历史句柄不推断工艺；部分句柄失效只让依赖几何的行 `null`，不拿旧记录冒充当前。
 
-`delivery.json.process` 的 D6 形状：单活跃且快照与 part 一致时条目顶层带 `value/source/mode/rootStyle` 摘要，同时始终带活跃 `parts[]`；多件/无摘要/mode-only 只带 parts；mode-only part 只有 `modeSource:"explicit"` 而无 `process/source`；改任务默认不改历史交付。v0.48.0 只做只读侧的夹具（D5.5 13 条）现在仍作为回归输入冻结在 `scripts/fixtures/g5-d55/`（12 条原样 + `w6-machining-with-true-profile` 按 F-10 改判 `process_match:ok:null`，书面修订见任务清单）；真实生成→交付证据见 [docs/verification/v0490-gear-spur-helical.md](verification/v0490-gear-spur-helical.md)。**`cad_finalize` 的 13 项硬闸门未同步六项 `gear.*`**，仍只由 `cad_deliver`（及共用判决的 CLI）输出。
+`delivery.json.process` 的 D6 形状：单活跃且快照与 part 一致时条目顶层带 `value/source/mode/rootStyle` 摘要，同时始终带活跃 `parts[]`（v0.50.0 起每项含 `type`，形状为 `index/type/handles?/process?/source?/mode?/rootStyle?/at?/modeSource?`）；多件/无摘要/mode-only 只带 parts；mode-only part 只有 `modeSource:"explicit"` 而无 `process/source`；改任务默认不改历史交付。v0.48.0 只做只读侧的夹具（D5.5 13 条）现在仍作为回归输入冻结在 `scripts/fixtures/g5-d55/`（12 条原样 + `w6-machining-with-true-profile` 按 F-10 改判 `process_match:ok:null`，书面修订见任务清单）；真实生成→交付证据见 [docs/verification/v0490-gear-spur-helical.md](verification/v0490-gear-spur-helical.md)。**`cad_finalize` 的 13 项硬闸门未同步六项 `gear.*`**，仍只由 `cad_deliver`（及共用判决的 CLI）输出。
 
 ### 写盘、退出码与调用方式
 
@@ -965,9 +965,11 @@ node scripts/cad-deliver.mjs --workspace "D:\项目" --args '{"require":["pdf"],
 - 退出码严格来自内容判决：**`0` = pass，`1` = fail，`2` = unknown；参数错误/无法形成判决也是 `2`**，没有第四种。`report.ok:false` 不改变内容判决，所以内容为 pass 但写盘失败时 CLI 仍退 `0`、stderr 报写失败；请同时看 `report.ok`。
 - 任务清单 schema 2 的字段与包内嵌、旧 schema 1 兼容、损坏旧清单 `manifest.previous:unknown` 等口径见上一节「交付清单 `delivery.json` 与文件指纹」；`cad_package` / `cad_file export_pdf` 会重建无 `readback` 的清单，所以打包/出图后要重新跑 `cad_deliver` 才有新的内容判决。
 
-## 齿轮：外啮合直齿 / 斜齿（`cad_part type:"gear"`，v0.49.0）
+## 齿轮：外啮合直齿 / 斜齿（`cad_part type:"gear"`）
 
-v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮合直齿 / 斜齿**子系统：**先定工艺 → 按工艺选简化画法或真实渐开线齿廓 → 写原生参数表与技术要求 → 在任务状态里留逐图记录 → `cad_deliver` 的六项 `gear.*` 按真实记录与实际回读判定**。只做 2D 端视图、6–120 齿；内齿/齿条归 v0.50.0，锥齿/蜗杆归 v1.1，面板交互归 v0.53.0。**不新增工具**：仍 39 个工具（core 17）、16 条面板路由、42 个 worker op；**`cad_finalize` 零改动**，六项齿轮检查只在 `cad_deliver`。完整边界见 [docs/limits.md](limits.md) 的 v0.49.0 段。
+v0.49.0 把齿轮升级为可交付的**外啮合直齿 / 斜齿**子系统：**先定工艺 → 按工艺选简化画法或真实渐开线齿廓 → 写原生参数表与技术要求 → 在任务状态里留逐图记录 → `cad_deliver` 的六项 `gear.*` 按真实记录与实际回读判定**。本节只讲 `type:"gear"` 的外啮合 2D 端视图（6–120 齿）；**v0.50.0 新增的直齿内齿轮 `type:"internalGear"` 与直齿条 `type:"rack"` 见下一节**。锥齿/蜗杆归 v1.1，面板交互归 v0.53.0。**不新增工具**：仍 39 个工具（core 17）、16 条面板路由、42 个 worker op；**`cad_finalize` 零改动**，六项齿轮检查只在 `cad_deliver`。完整边界见 [docs/limits.md](limits.md) 的 v0.49.0 段与 v0.50.0 段。
+
+> **v0.50.0 H4 到期清理（Breaking）**：v0.49.0 的一版回退 `DSH_AUTO_CAD_GEAR_PROCESS=legacy` 及其旧简化齿轮路径已按约定期限删除，**没有新回退开关**。现在设置该变量（包括精确值 `legacy`）没有任何效果；无工艺信号仍按新规则 `[PROCESS_UNSPECIFIED]`，不会恢复旧梯形齿、隐式轴孔或无表无记录的行为。迁移见本节末尾「到期清理与迁移」及 [CHANGELOG.md](../CHANGELOG.md) 的 v0.50.0 段。
 
 ### 先问工艺：五族与默认画法
 
@@ -986,9 +988,10 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 1. **`defaultProcess:true`**：只在用户对「画什么工艺」明确说过「随便 / 你定 / 按默认」后由模型传入。解析为 `machining + simplified + none`，`source:"default"`、`inherited:false`；成功可带 `[PROCESS_DEFAULT_USED]`，交付的 `gear.process_default` 仍会 `warn:false`。它与任一 `process` / `mode` / `rootStyle` 同时出现 → `CONFLICTING_PROCESS_SIGNAL`；`defaultProcess:false` 等同没传。可配 `remember:true`，以后继承仍记 `source:"default"`。
 2. **只显式传 `mode`（mode-only）**：显式画法优先且**不读取任务默认工艺**。本次 `process:null`、`source:null`、`modeSource:"explicit"`；`simplified` 默认 `rootStyle:"none"`（显式给 `fillet`/`trochoid` → `ROOT_STYLE_NOT_APPLICABLE`），`profile` 默认 `fillet`。mode-only 的 `table:false` 被拒 `TABLE_REQUIRED`，`remember:true` 被拒 `REMEMBER_REQUIRES_PROCESS`；逐图 `drawings.<key>.process` 快照省略，记录里不伪造工艺。mode-only 也可以配显式 `rootStyle`/`tablePosition` 等。
 3. **显式 `process`**：`source:"user"`、`inherited:false`。省略 `mode`/`rootStyle` 按上表派生；显式 `process + mode` 而已省略 `rootStyle` 时，`rootStyle` 取该工艺默认（如 `machining + profile` → `none`、`reference + profile` → `trochoid`），并记 `rootStyleSource:"process-default"`。显式只覆盖本次，`remember:true` 才写回任务默认。
-4. **legacy 环境（仅旧调用）**：`DSH_AUTO_CAD_GEAR_PROCESS=legacy`（仅值精确为 `legacy`）且本次没有 `process`/`mode`/`defaultProcess`/`redrawHandles`/`remember` 任一新信号时，**在任务默认之前**直接走 v0.48 旧路径（见下「兼容与一版回退」）；显式新信号不受影响。若已有任务默认，legacy 环境下的旧无信号调用仍走 legacy（判定顺序如此）。
-5. **任务默认**：`cad_workspace {action:"begin", task, process, processNote?}` 设置，或上一次带显式 `process`/`defaultProcess` 的 `remember:true` 写回。之后同任务不传工艺的齿轮继承：`inherited:true`；任务默认存的是用户来源时回显/记录 `source:"task"`，存的是默认来源时保持 `source:"default"`，并带 `setAt`。**换任务不继承**；改任务默不影响已画图的记录、摘要或交付。
-6. **都没有 → `[PROCESS_UNSPECIFIED]`**：`error.code` 为该码、`error.details` 为结构化 payload（五个 `options`，每项含 `process/label/mode/rootStyle/effect`；保守 `fallback` 与 `nextStep`），message 以 `[PROCESS_UNSPECIFIED]` 开头并含该 payload 的 JSON。**工具绝不静默默认 machining**，也不因图上一张旧图或任务说明文本猜工艺。
+4. **任务默认**：`cad_workspace {action:"begin", task, process, processNote?}` 设置，或上一次带显式 `process`/`defaultProcess` 的 `remember:true` 写回。之后同任务不传工艺的齿轮继承：`inherited:true`；任务默认存的是用户来源时回显/记录 `source:"task"`，存的是默认来源时保持 `source:"default"`，并带 `setAt`。**换任务不继承**；改任务默不影响已画图的记录、摘要或交付。
+5. **都没有 → `[PROCESS_UNSPECIFIED]`**：`error.code` 为该码、`error.details` 为结构化 payload（五个 `options`，每项含 `process/label/mode/rootStyle/effect`；保守 `fallback` 与 `nextStep`），message 以 `[PROCESS_UNSPECIFIED]` 开头并含该 payload 的 JSON。**工具绝不静默默认 machining**，也不因图上一张旧图或任务说明文本猜工艺。
+
+> H4 后**不再有环境变量回退这一层**：不读取任何旧齿轮回退开关，设置它不会改变以上 1–5 步的判定；也不会因调用省略工艺而以外齿默认或旧梯形图兜底。
 
 **`remember:true`** 需要显式 `process` 或 `defaultProcess:true`；只继承、mode-only、纯 `mode` 调用会 `REMEMBER_REQUIRES_PROCESS`。它只在整次生成（几何、注释、表、记录）全部成功后才和记录写在同一事务里；任何失败都不改任务默认。记住的 `process` 为 `{value, source:"user", setAt, note?}`，记住的 `defaultProcess` 为 `{value:"machining", source:"default", setAt}`。
 
@@ -1005,7 +1008,7 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 | `defaultProcess` | boolean | `false` | 仅用户同意「随便/你定」后传 `true`；与 `process`/`mode`/`rootStyle` 互斥 |
 | `redrawHandles` | string[]，1–500，去重后非空 | 无 | 显式重画目标句柄（见下）；不传 = 新建，绝不自动找旧齿轮重画 |
 
-这些顶层参数**只接受 `type:'gear'`**；其他零件类型传任一 → `[INVALID_ARGUMENT] GEAR_ONLY_ARGUMENT`。未知 `params` 键（包括把 `process`/`mode` 塞进 `params`）→ `UNKNOWN_GEAR_PARAM`。所有工艺、参数、冲突、表义务校验都在 `cad_draw`/备份/状态写**之前**完成。
+这些顶层参数**只接受齿轮族 `type:'gear' / 'internalGear' / 'rack'`**（v0.49.0 仅 `gear`，v0.50.0 起扩至三型）；其他零件类型传任一 → `[INVALID_ARGUMENT] GEAR_ONLY_ARGUMENT`。未知 `params` 键（包括把 `process`/`mode` 塞进 `params`）→ `UNKNOWN_GEAR_PARAM`。所有工艺、参数、冲突、表义务校验都在 `cad_draw`/备份/状态写**之前**完成。
 
 ### 齿轮 `params` 参数表
 
@@ -1025,7 +1028,7 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 | `tablePosition` | number[2] 有限 | 自动右上方 | 仅 `table:true` 可给；`table:false` → `TABLE_DISABLED` | `[x,y]` 是**最终模型空间绝对坐标** mm（不再随 `position/rotation/scale` 变换）；实际写入位置回显 `meta.tablePositionUsed` |
 | `mateTeeth` | integer | 无 | 6–120 | 仅决定表里是否写「配对齿数 z2」一行；缺则整行省略，不推算 |
 | `centerDistance` | number | 无 | `> 0` mm | 仅决定表里是否写「中心距 a」一行；缺则整行省略，不推算 |
-| `bore` | number | **无（新逻辑无默认孔）** | `0 < bore < df` | 显式提供才画轴孔及派生轮毂/键槽；旧调用的隐式 10 mm 孔只在 legacy 开关下恢复 |
+| `bore` | number | **无（无默认孔）** | `0 < bore < df` | 显式提供才画轴孔及派生轮毂/键槽；没有隐式 10 mm 孔，也没有恢复旧默认的开关，需要旧孔系时请显式传 `bore:10` |
 | `hubDiameter` | number | `min(max(bore*1.8, d*0.35), df*0.95)`（仅 bore 时） | `bore < hub ≤ df` | 仅 `hubR>boreR+1 && hubR<rf` 才画轮毂圆；无 bore 时给 → `[BORE_PARAMS_IGNORED]` |
 | `hubWidth` | number | `8`（仅显式提供时回显） | `> 0` mm | 端视图不画；**仅显式提供**时 `meta.hubWidth` 为归一值并恒告警 `[HUB_WIDTH_NOT_DRAWN]`；不传则 `meta.hubWidth:null` 且无该告警 |
 | `keyway` | boolean | `true`（仅 bore 时有效） | — | 无 bore 时给 → `[BORE_PARAMS_IGNORED]` |
@@ -1054,7 +1057,7 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 
 特殊模式：`defaultProcess:true` 等价 machining 的 simplified/none，但**不**触发 `PROCESS_MODE_OVERRIDE`；mode-only `simplified` 只允许 `rootStyle` 省略或 `none`，mode-only `profile` 的 `none/fillet/trochoid` 都合法且不触发 `ROOT_STYLE_NONE` / `PROCESS_MODE_OVERRIDE`。
 
-**告警码**（`warnings` 每条以 `[代码] ` 开头；`meta.warningCodes` 给代码数组）：`PROCESS_MODE_OVERRIDE`（仅 machining+profile）、`ROOT_STYLE_NONE`（仅 cutting+profile+none）、`TROCHOID_DEGRADED`、`UNDERCUT_RISK`、`TOOTH_TIP_THIN`、`ACCURACY_GRADE_MISSING`、`SPAN_NOT_AVAILABLE`、`GEAR_TABLE_OMITTED`、`HUB_WIDTH_NOT_DRAWN`、`BORE_PARAMS_IGNORED`、`KEYWAY_DEPTH_CLAMPED`、`TABLE_OUT_OF_FRAME_RISK`、`PROCESS_CHANGED_ELSEWHERE`、`PROCESS_DEFAULT_USED`、`LEGACY_GEAR_BEHAVIOR`。
+**告警码**（`warnings` 每条以 `[代码] ` 开头；`meta.warningCodes` 给代码数组）：`PROCESS_MODE_OVERRIDE`（仅 machining+profile）、`ROOT_STYLE_NONE`（仅 cutting+profile+none）、`TROCHOID_DEGRADED`、`UNDERCUT_RISK`、`TOOTH_TIP_THIN`、`ACCURACY_GRADE_MISSING`、`SPAN_NOT_AVAILABLE`、`GEAR_TABLE_OMITTED`、`HUB_WIDTH_NOT_DRAWN`、`BORE_PARAMS_IGNORED`、`KEYWAY_DEPTH_CLAMPED`、`TABLE_OUT_OF_FRAME_RISK`、`PROCESS_CHANGED_ELSEWHERE`、`PROCESS_DEFAULT_USED`。
 
 **几何可行性**：任何 profile 的齿顶厚 `sa≤0` → `[INVALID_ARGUMENT] POINTED_TEETH`；additive profile `sa<0.25mn` → 拒绝 `TOOTH_TIP_TOO_THIN`；其他 profile `0<sa<0.25mn` → 告警 `[TOOTH_TIP_THIN]`；`simplified` 不做齿顶厚拒绝。根切风险告警 `[UNDERCUT_RISK]`（直齿/斜齿口径与 `xMin` 见 limits）。`trochoid` 的切点不收敛/落入根切支等 → 降级 `fillet`，`rootStyle` 记录生效值 `fillet`、`meta.rootStyleRequested:"trochoid"`、`meta.degradedFromTrochoid:true`、告警 `[TROCHOID_DEGRADED]`。个别 schema 合法但几何无可行过渡的参数，profile 由内核如实抛 `ROOT_TRANSITION_INFEASIBLE`（不造假轮廓）；simplified 仍可成功。
 
@@ -1110,8 +1113,8 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 ```
 
 - **图纸 key**：目标图相对当前 taskDir 的 POSIX 路径、保留大小写、含 `交付/` 前缀（如 `交付/齿轮-001.dwg`）。只接受**已保存**且物理位于当前任务 `交付/` 内的 DWG/DXF（经 worker 取真实 FullName 校验，`realpathSync.native` 规范大小写）；未保存/任务外（含 `中间/`）/找不到稳定键 → 绘制前 `[GEAR_RECORD_TARGET_UNRESOLVED]`。重命名/另存后旧 key 记录留在旧图，新图无记录（不迁移、不猜）。
-- **逐图摘要** `drawings.<key>.process`：仅当该图**当前活跃 gear part 恰 1 个且其 `process` 非 null** 时写 `{value, source, mode, rootStyle, at, partId}`；0 个、多个、唯一 part 是 mode-only 时省略该键。权威判定永远看 `parts[]` 每件自己的字段，摘要只是单件方便索引。
-- **活跃 part 规则**（D5 六项与 D6 共用）：part 的 handles 至少一个仍在图纸中才算活跃；只有**较晚追加的 gear part** 的 `replaces` 指向**更早的 gear part** `id` 才使旧 part 视为已替代（即使同句柄仍在，例如 text-only 重画）；自引用、反向（低 index 指向高 index）、以及非 gear 记录上的 `replaces` 都不退役任何 gear part；无 `replaces` 的旧记录沿用 v0.48 兼容规则（旧记录缺 `id`/`annotationHandles`/`paramsHash`/`modeSource` 不算损坏）。
+- **逐图摘要** `drawings.<key>.process`：仅当该图**当前活跃齿族 part（`gear`/`internalGear`/`rack`）恰 1 个且其 `process` 非 null** 时写 `{value, source, mode, rootStyle, at, partId}`；0 个、多个、唯一 part 是 mode-only 时省略该键。权威判定永远看 `parts[]` 每件自己的字段，摘要只是单件方便索引。
+- **活跃 part 规则**（D5 六项与 D6 共用）：part 的 handles 至少一个仍在图纸中才算活跃；只有**较晚追加的齿族 part** 的 `replaces` 指向**更早的齿族 part** `id` 才使旧 part 视为已替代（即使同句柄仍在，例如 text-only 重画）；自引用、反向（低 index 指向高 index）、以及非齿族记录上的 `replaces` 都不退役任何齿族 part；无 `replaces` 的旧记录沿用 v0.48 兼容规则（旧记录缺 `id`/`annotationHandles`/`paramsHash`/`modeSource` 不算损坏）。v0.50.0 起三型可互相 `replaces`（规则细节见下文内齿/齿条节）。
 - **`paramsHash`**：对固定键序的规范 JSON 做 UTF-8 SHA-256（小写 hex）：
   `{"v":1,"type":"gear","module":mn,"teeth":z,"pressureAngle":αn,"profileShift":x,"helixAngle":β,"hand":"none|right|left","mode":"simplified|profile","rootStyle":"生效值","pointsPerFlank":N}`；`pointsPerFlank` 仅 `profile` 含；数字 `-0→0`、非整数四舍五入到 12 位小数、整数原样。`accuracyGrade`、`table`、`tablePosition`、`bore/hub/keyway/label`、`process/source/at/id/replaces` **不入 hash**。两个冻结向量见 [口径冻结.md](../中间/v0.49.0-g0/口径冻结.md) F-07。
 - **成功返回**：`ok:true` 时含 `process{value,source,mode,rootStyle,inherited,modeSource,rootStyleSource[,setAt]}`、顶层 `mode/rootStyle/paramsHash/partId/recorded:true/record{task,key,partId}`、`geometryHandles`、`annotationHandles`、`handles`（全部）、`meta`（`mt/alphaT/d/db/da/df/zv/sa/k/Wk/xMin/accuracyGrade/hand/signedHelixAngle/rootStyleRequested/degradedFromTrochoid/tableHandle/tablePositionUsed/referenceExtras/warningCodes` 等）与 `warnings`。失败不返回 `ok:true`，不写记录/默认。
@@ -1124,33 +1127,31 @@ v0.49.0 把齿轮从「每齿 3 段直线梯形」升级为可交付的**外啮�
 2. 未命中记录 → 按「上次 `cad_part` 返回的全部句柄」回退：先只读校验全部句柄在图纸中存在，才允许继续；`source:"returned-handles"`、`partId:null`、`from` 全 null，保守按几何可能变化处理（无 `replaces`）。
 3. 空数组/不存在/部分失效/无法证明 → 拒绝 `REDRAW_UNAVAILABLE`（或 `INVALID_ARGUMENT`），零删除、零新建、零备份、零记录/默认改动；错误文案提示手动删除旧图元后重新 `cad_part`。
 
-**影响面先算后动**：`modeChanged = old.mode !== new.mode`；`rootStyleChanged = old.rootStyle !== new.rootStyle`；`geometryParamsChanged = !old.paramsHash || old.paramsHash !== new.paramsHash`；`geometryChanged = 前三者任一`；`processChanged = old.process !== new.process || old.source !== new.source`；`annotationsChanged` 恒为 `true`（记录不保存注释参数，一律保守重写注释）。成功返回 `redraw{requested:true,target{partId,handles,annotationHandles,source},from,to,impact,actions,geometryReused,result}`：
+**影响面先算后动**：`typeChanged = old.type !== new.type`；`modeChanged = old.mode !== new.mode`；`rootStyleChanged = old.rootStyle !== new.rootStyle`；`geometryParamsChanged = !old.paramsHash || old.paramsHash !== new.paramsHash`；`referenceBaseCircleChanged`（P-50-001：仅 `gear`/`internalGear` 且 profile 在 `reference` 基圆态进/出时为 true）；`geometryChanged = typeChanged || modeChanged || rootStyleChanged || geometryParamsChanged || referenceBaseCircleChanged`；`processChanged = old.process !== new.process || old.source !== new.source`；`annotationsChanged` 恒为 `true`（记录不保存注释参数，一律保守重写注释）。成功返回 `redraw{requested:true,target{partId,handles,annotationHandles,source},from,to,impact,actions,geometryReused,result}`：
 
 - **`text-only`**（`geometryChanged=false`）：不删不重建旧几何（`geometryReused:true`），新建新注释 → 事务提交新 part 记录（同 `handles`、新 `annotationHandles`/工艺/`paramsHash`/`at`、`replaces:旧 id`，可能同事务 `remember`）→ 提交成功后只删旧 `annotationHandles`。`actions:["update-annotations","append-record"]`。典型：`cutting→additive`（同 profile+fillet+参数）改增材声明；`machining→assembly`；只改 `accuracyGrade` 或 `tablePosition`。
-- **`geometry-redrawn`**（`geometryChanged=true`）：完整新建几何+注释 → 事务提交新记录（`replaces` 旧 id）→ 成功后删旧 `handles ∪ annotationHandles`。`actions:["delete-old","redraw","append-record"]`。典型：`cutting→machining`（profile→simplified）、`cutting→reference`（fillet→trochoid）、改任一几何参数/`pointsPerFlank`/`rootStyle`。
+- **`geometry-redrawn`**（`geometryChanged=true`）：完整新建几何+注释 → 事务提交新记录（`replaces` 旧 id）→ 成功后删旧 `handles ∪ annotationHandles`。`actions:["delete-old","redraw","append-record"]`。典型：`cutting→machining`（profile→simplified）、`cutting→reference`（默认/根式变化，或 P-50-001：进入/离开 reference 基圆态即使 rootStyle/hash 不变）、跨型更换、改任一几何参数/`pointsPerFlank`/`rootStyle`。
 - **失败安全顺序**（G4.1–G4.3）：创建本题新件（首次 draw 时唯一一次预写备份）→ 新件全部成功 → 单一 `workspace.lock` 事务「追加新记录（可带 replaces）+ 同事务 remember」→ 提交成功后才删旧句柄。创建/表/提交失败：只清理本次新建件（不碰旧句柄），旧图/旧注释/旧记录/任务默认保持不变，不返回 `ok:true`。失败清理按可证性分级：worker 错误文本里的 TABLE handle 可精确补偿（`[TABLE_RESIDUE_COMPENSATED]`）；写前只读 Model 全量分页句柄快照 + 写后差集，只有在安全门全过（快照可用、写后查询成功、新增数 ≤ 本次尝试数、对象名多重集 ⊆ 期望）时才删除并标 `[RESIDUAL_COMPENSATED]`（错误对象带 `residualCompensated:true, residualPossible:false, residualCompensation:{stage,via,deletedHandles,diffHandles,objectNames}`）；不可证/并发歧义/查询失败只清可定位句柄并如实披露 `[RESIDUAL_POSSIBLE]` 与 `residualPossible:true`、`residualCompensation`、`residualCandidateHandles`（仅提示，不盲删）。
 - **提交后删旧失败 `REDRAW_CLEANUP_FAILED`**：新记录已在事务中生效（包括可能的 remember 回写），此时删旧句柄失败/部分失败**不回滚、不返回 `ok:true`**，抛顶层 `Error.code='REDRAW_CLEANUP_FAILED'`，message 含 `[CLEANUP_FAILED]`、已提交 partId、replaces 与残留旧句柄；结构化字段 `redrawCommitted:true, redrawCommittedPartId, redrawResult, record, residualOldHandles, cleanupFailed, cleanupResidualHandles, cleanupError`。需要旧图仍可用时按返回的 `record` / 残留句柄人工处理。
 - **text-only 与变换**：`position/rotation/scale` 不入 `paramsHash`，text-only 时调用方需自行保持与旧几何相同的变换（重画只换注释，不会移动已复用几何）。`annotationsChanged` 恒 `true` 属保守口径。
 
-### 兼容与一版回退（legacy）
+### 到期清理与迁移（v0.50.0 H4，Breaking；无一版回退）
 
-**Breaking**：默认环境下 `cad_part {type:'gear'}` 既无 `process`/`mode`/`defaultProcess:true`、任务也无默认工艺 → `[PROCESS_UNSPECIFIED]`，不再静默画旧梯形齿。旧调用可先用下面任一种迁移；临时一版回退：
+**Breaking（按 v0.49.0 约定期限到期）**：v0.50.0 已全部移除 `DSH_AUTO_CAD_GEAR_PROCESS=legacy` 旧回退开关、旧梯形齿轮构建/分流及其专属告警。**没有新的回退开关，也没有续期版本。**
 
-```powershell
-# 仅一版（v0.50.0 删除）：值必须精确为 legacy；只对没有任何新信号的旧 gear 调用恢复 v0.48 路径
-$env:DSH_AUTO_CAD_GEAR_PROCESS = "legacy"
-```
+- 把该环境变量设为 `legacy`、`LEGACY` 或其他任何值都**不再有效果**：不会恢复旧梯形图，不会绕过任务默认/`PROCESS_UNSPECIFIED`，也不会改变显式新参数的结果。
+- 未给 `process`/`mode`/`defaultProcess:true` 且任务无默认时，普通 `cad_part {type:"gear"}`（含 z=20、z=110 等）始终 `[PROCESS_UNSPECIFIED]`：零图元、零原生表、零技术要求、零 `parts[]` 记录、零任务默认；不会“用新参数兜底画一张旧图”。只有显式信号或任务默认才按新路径出图（真实渐开线/三圆、原生 `ACAD_TABLE`、技术要求、`parts[]`、重画与交付检查）。
+- 若仍需旧路径，只能留在 v0.49.0；升级前必须按下方示例改造调用。旧隐式 10 mm 轴孔请显式传 `bore:10`；旧 z>100 只画圆、无表无记录的画法不再存在（新路径的 z=101–120 正常按合法工艺处理）。
+- **老图不迁移、不猜工艺**：没有 `parts[]` 的旧图仍由 `cad_deliver` 按 `gear.process_unrecorded` 处理（warn），不自动补记录、不按几何或任务默认猜工艺，也不自动删改旧图元；缺表/缺字段按既有读取规则如实判错或未知。`cad_finalize` 的 13 项硬闸门不受影响。
 
-legacy **只**在调用未传 `process`/`mode`/`defaultProcess`/`redrawHandles`/`remember` 时生效：恢复旧参数默认（含隐式 `bore:10`、旧梯形齿 z≤100、z101–120 只画三圆、旧告警）、**无原生表、无技术要求、无 `parts[]` 记录**，`warnings` 含 `[LEGACY_GEAR_BEHAVIOR]`，不写任何假的默认来源。显式 `process`/`mode`/`defaultProcess` 在任何环境都走新路径；`redrawHandles`/`remember` 本身视为新信号（配默认环境 → 按新逻辑 `PROCESS_UNSPECIFIED`/`REMEMBER_REQUIRES_PROCESS` 拒绝；配显式 `process` 即走新重画/remember）。legacy 图不享受新交付门禁：交付按老图 `gear.process_unrecorded` warn，缺表/缺字段照旧判。**v0.50.0 删除该开关与旧梯形齿代码。** 老图（无 `parts[]`）不自动补记录、不按几何或任务默认猜工艺。
-
-新逻辑下的旧工业参数：`module/teeth/pressureAngle` 保留并语义升级（法向 mn/αn，z 6–120，αn 真正用于齿形）；`bore` 改为仅显式（不传就是实心圆盘，要旧默认请显式 `bore:10`）；`hubDiameter` 仅 bore 时按新 `df` 校验；`hubWidth` 仅显式提供时进 meta 并 `[HUB_WIDTH_NOT_DRAWN]`（不传为 null、无该告警）；无 bore 传 `keyway*` → 忽略并 `[BORE_PARAMS_IGNORED]`；`keywayDepth` 被夹 → `[KEYWAY_DEPTH_CLAMPED]`；`label` 默认 false，true 文本进 `annotationHandles`。
+新路径下的旧工业参数：`module/teeth/pressureAngle` 保留并语义升级（法向 mn/αn，z 6–120，αn 真正用于齿形）；`bore` 仅显式（不传就是实心圆盘，要轴孔请显式 `bore:10`）；`hubDiameter` 仅 bore 时按新 `df` 校验；`hubWidth` 仅显式提供时进 meta 并 `[HUB_WIDTH_NOT_DRAWN]`（不传为 null、无该告警）；无 bore 传 `keyway*` → 忽略并 `[BORE_PARAMS_IGNORED]`；`keywayDepth` 被夹 → `[KEYWAY_DEPTH_CLAMPED]`；`label` 默认 false，true 文本进 `annotationHandles`。
 
 **迁移示例**：
 
 ```js
-// 机加工零件图：默认 simplified（三圆+中心线）+ 原生参数表
+// 机加工零件图：默认 simplified（三圆+中心线）+ 原生参数表；要轴孔须显式 bore
 cad_part { type: "gear", process: "machining",
-           params: { module: 2, teeth: 20, accuracyGrade: "8-8-7 GB/T 10095.1", bore: 20 } }
+           params: { module: 2, teeth: 20, accuracyGrade: "8-8-7 GB/T 10095.1", bore: 10 } }
 
 // 线切割：默认 profile + fillet，真实渐开线单条闭合轮廓 + 表
 cad_part { type: "gear", process: "cutting", params: { module: 2, teeth: 20, profileShift: 0.3 } }
@@ -1183,7 +1184,7 @@ cad_part { type: "gear", process: "additive", rootStyle: "fillet", redrawHandles
 - **`gear.process_declared`**：技术要求段的工艺声明与记录集合唯一一致 → `true`；任一不一致 → `false`（warn）；多个不同声明/强工艺字段无法唯一映射/记录无工艺可比 → `null`；**同图多个活跃齿轮且带多个不同真实工艺声明 → `null`（unknown，不折成 pass）**；无声明/无记录 → `true`。mode-only 的图上若另有工艺声明而记录无工艺可比 → `null`。
 - **`gear.process_unrecorded`**：有有效活跃记录 → `true`；有齿轮迹象但无有效 `parts[]`（老图/手画/只有失效历史句柄）→ `false`（warn）；记录损坏且有齿轮迹象 → `null`；无齿轮迹象 → `true`。
 
-**D6 `delivery.json.process`**：仅完整回读且存在有效活跃 gear part 时出现；每条 `parts[]` 含 `index/handles/process（若字符串）/source（若字符串）/mode/rootStyle/at/modeSource（若 explicit）`；单活跃且逐图快照与 part 一致时，条目顶层才带 `value/source/mode/rootStyle` 摘要；多件/无摘要/mode-only 不带顶层摘要（只列 parts）。`replaces` 不出现在 D6 parts 字段里（活跃判定已消化）。mode-only part 无 `process/source/value` 键。任务默认不进 delivery 的逐图字段；改任务默认不改历史交付。
+**D6 `delivery.json.process`**：仅完整回读且存在有效活跃齿族 part（`gear`/`internalGear`/`rack`）时出现；每条 `parts[]` 含 `index/type/handles/process（若字符串）/source（若字符串）/mode/rootStyle/at/modeSource（若 explicit）`（v0.50.0 只增 `type`，其余旧字段形状/可选性不变）；单活跃且逐图快照与 part 一致时，条目顶层才带 `value/source/mode/rootStyle` 摘要；多件/无摘要/mode-only 不带顶层摘要（只列 parts）。`replaces` 不出现在 D6 parts 字段里（活跃判定已消化）。mode-only part 无 `process/source/value` 键。任务默认不进 delivery 的逐图字段；改任务默认不改历史交付。
 
 ### 常用错误码与失败语义
 
@@ -1191,6 +1192,243 @@ cad_part { type: "gear", process: "additive", rootStyle: "fillet", redrawHandles
 - 目标/重画：`GEAR_RECORD_TARGET_UNRESOLVED`（未保存/不在当前任务 `交付/`，绘制前拒绝）、`REDRAW_UNAVAILABLE`、`REDRAW_CLEANUP_FAILED`（见上）。
 - 运行时：`GEOMETRY_CREATE_FAILED`、`TABLE_CREATE_FAILED`、`WORKSPACE_STATE_BUSY`（锁被占用则整次失败、清理本次新建件，不写记录/默认）；错误对象可能带 `cleanupFailed/cleanupResidualHandles/cleanupError` 或上述补偿字段。失败不会返回 `ok:true`，也不会留下有效记录或改 remember。
 - 数字/几何边界（点数、齿根可行性、斜齿 `Wk/k`、`xMin`、multi-gear `process_match` 等）见 [docs/limits.md](limits.md) v0.49.0 段；验收证据见 [docs/verification/v0490-gear-spur-helical.md](verification/v0490-gear-spur-helical.md)。
+
+## 齿轮族（二）：内齿轮与齿条（`cad_part type:"internalGear" / "rack"`，v0.50.0）
+
+v0.50.0 在**同一套五族工艺、原生参数表、逐图记录、显式重画和六项 `gear.*` 判定**上新增两个公开类型：**直齿内齿轮 `internalGear`**（2D 端视图）与**直齿条 `rack`**（2D 正视轮廓）。它们与旧 `gear` 是同族但**独立分型**：不会拿外齿公式/根切规则套内齿或齿条，也不自动降级成外齿。工具仍 **39**（core 17）/ 路由 **16** / worker op **42** / `cad_deliver` **24**（15 error + 9 warn）/ `cad_finalize` 13 项；`cad_finalize` 未同步六项齿轮检查，六项仍只在 `cad_deliver` 及共用判决的 CLI。**版本状态**：v0.50.0 源码功能与真机验收已完成，**发布状态以 [CHANGELOG.md](../CHANGELOG.md) 与 [README.md](../README.md) 的版本记录为准**；验收记录见 [docs/verification/v0500-gear-internal-rack.md](verification/v0500-gear-internal-rack.md)。
+
+### 类型、顶层参数与工艺矩阵
+
+- `type` 接受 `internalGear`、`rack`（大小写不敏感：输入 `internalgear` / `INTERNALGEAR` 会归一为规范 `internalGear`；记录、hash、返回与交付永远写规范驼峰，不写全小写）。`gear` 仍是外啮合直/斜齿，三者之间没有 `subtype/gearKind`，也不互为别名。
+- 顶层 `process` / `mode` / `rootStyle` / `remember` / `defaultProcess` / `redrawHandles` 对三型齿轮族同样生效；非齿轮零件传任一 → `GEAR_ONLY_ARGUMENT`。决策顺序与旧 `gear` 相同：`defaultProcess:true` → 显式 `mode`（mode-only）→ 显式 `process` → 任务默认 → `[PROCESS_UNSPECIFIED]`；`remember` 仍只允许显式 `process`/`defaultProcess:true`，且仅整次成功才与记录同事务写回任务默认。**没有任何 legacy 回退开关**（见本节末「到期清理与迁移」）。
+- 十种 `process × mode` 组合在两个新类型上的 60 格逐格结果（`none / fillet / trochoid` 三列；拒绝写子码，合法格若带告警一并标出）：
+
+| process | mode | internalGear `none` / `fillet` / `trochoid` | rack `none` / `fillet` / `trochoid` |
+|---|---|---|---|
+| `machining` | `simplified` | 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 | 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 |
+| `machining` | `profile` | 合法 + `PROCESS_MODE_OVERRIDE` / 合法 + 同告警 / 拒 `ROOT_STYLE_NOT_APPLICABLE` | 合法 + `PROCESS_MODE_OVERRIDE` / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 拒 `ROOT_STYLE_NOT_APPLICABLE` |
+| `cutting` | `simplified` | 拒 `PROCESS_MODE_INCOMPATIBLE`（三格同） | 同左 |
+| `cutting` | `profile` | 合法 + `ROOT_STYLE_NONE` / 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` | 合法（**不发** `ROOT_STYLE_NONE`） / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 |
+| `additive` | `simplified` | 拒 `PROCESS_MODE_INCOMPATIBLE`（三格同） | 同左 |
+| `additive` | `profile` | 合法 / 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` | 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 |
+| `assembly` | `simplified` | 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 | 同左 |
+| `assembly` | `profile` | 拒 `PROCESS_MODE_INCOMPATIBLE`（三格同） | 同左 |
+| `reference` | `simplified` | 拒 `PROCESS_MODE_INCOMPATIBLE`（三格同） | 同左 |
+| `reference` | `profile` | 合法 / 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` | 合法 / 拒 `ROOT_STYLE_NOT_APPLICABLE` / 同左 |
+
+**默认派生**：`machining` → `simplified/none`；`cutting`/`additive` → `profile`，内齿 `rootStyle:fillet`、齿条恒 `none`；`assembly` → `simplified/none`；`reference` → `profile`，内齿默认 **`fillet`（不是外齿的 `trochoid`）**、齿条恒 `none`。`defaultProcess:true` 仍解析 `machining/simplified/none, source:"default"`。mode-only 不读任务默认、`process/source` 记 `null`、`modeSource:"explicit"`：`simplified` 只允许 `none`；内齿 `profile` 默认 `fillet`，可显式 `none`/`fillet`，`trochoid` 拒绝；齿条 `profile` 只接受 `none`。mode-only 不画基圆/啮合线，也不伪造工艺。
+
+**关键区别**：内齿 `profile` 的 `rootStyle` 只允许 `none|fillet`（不实现摆线根过渡 `trochoid`，传即拒绝）；齿条**生效 `rootStyle` 恒为 `none`**，显式 `fillet`/`trochoid` 都拒绝，但**固定 `0.38m` 齿顶圆角属于齿顶几何，任何合法齿条 `profile` 都画**，不受 `rootStyle` 控制。因此齿条 `cutting+profile+none` 不发 `ROOT_STYLE_NONE`；内齿 `cutting+profile+none` 仍发。
+
+### 参数表（`params`）
+
+所有数字须为有限 number（不做字符串隐式转换；整数项须为安全整数）。**允许的键因型而异**：
+
+**`internalGear`（直齿内齿轮）**
+
+| 字段 | 类型 | 默认 | 范围 / 说明 |
+|---|---|---|---|
+| `module` | number | `2` | `0 < m ≤ 10000` mm；直齿轮模数（不是法向模数） |
+| `teeth` | integer | `40` | `20–120`；还须通过几何可行域（齿顶过基圆、根槽未闭、非尖齿等） |
+| `pressureAngle` | number | `20` | `10–45°`；直齿式 α（范围接受不等于每个组合几何可行） |
+| `profileShift` | number | `0` | `−1 ≤ x ≤ 1`；正变位使内齿齿厚减薄、齿顶圆/齿根圆增大 |
+| `accuracyGrade` | string | 无 | 可选，trim 后 1–40 字符，匹配 `^(?:[1-9]|1[0-2])(?:-(?:[1-9]|1[0-2])){0,2}(?:\s+GB\/T\s*10095(?:\.\d)?)?$`；新类型去掉首尾空白后**只允许普通空格**，嵌入 tab/CR/LF/NBSP 等 → `INVALID_ACCURACY_GRADE`（E-50-H2-01） |
+| `pointsPerFlank` | integer | `8` | `4–16`；`profile` 时为每侧渐开线的等参数采样点数 P（含两端点）；`simplified` 接受但忽略、不入 hash |
+| `table` | boolean | `true` | 义务见下；`table:false` 时不得给 `tablePosition`（`TABLE_DISABLED`） |
+| `tablePosition` | number[2] | 自动 | 仅 `table:true` 可用；最终模型空间绝对坐标 mm，不随 `position/rotation/scale` 变换 |
+| `centerDistance` | number | 无 | 可选 `a > 0` mm；只在显式提供时写表 `a`，不由几何反推 |
+| `mateTeeth` | integer | 无 | 可选 `6–120`；只在显式提供时写表 `z2`，不由几何反推 |
+| `label` | boolean | `false` | `true` 时在图形下方居中画 TEXT `m=<m> z=<z>`，只进 `annotationHandles` |
+
+内齿禁止（已知齿轮键但不适用，**含 0/null/false 也拒绝**，`PARAM_NOT_APPLICABLE`）：`helixAngle`、`hand`、`bore`、`hubDiameter`、`hubWidth`、`keyway`、`keywayWidth`、`keywayDepth`。内齿没有轴孔/轮毂/键槽，也不做斜内齿；没有 `spiralAngle`/`gearType`/`subtype` 等别名。
+
+**`rack`（直齿条，仅标准对称齿厚）**
+
+| 字段 | 类型 | 默认 | 范围 / 说明 |
+|---|---|---|---|
+| `module` | number | `2` | `0 < m ≤ 10000` mm |
+| `teeth` | integer | `10` | `1–100`；沿齿距方向的完整齿数 N，决定总宽 `W=Nπm` |
+| `pressureAngle` | number | `20` | `10–29°`；决定直齿侧斜率与圆角切点（29° 是固定 `0.38m` 圆角可行的收紧上界） |
+| `accuracyGrade` | string | 无 | 与内齿相同的精度格式与普通空格边界；缺失不编造 |
+| `pointsPerFlank` | integer | `8` | `4–16`；`profile` 时为**每个 `0.38m` 齿顶圆角弧的等角细分数 P**（直齿侧不插点）；`simplified` 忽略、不入 hash |
+| `table` | boolean | `true` | 义务与 `tablePosition`/`TABLE_DISABLED` 规则同上 |
+| `tablePosition` | number[2] | 自动 | 同内齿 |
+| `label` | boolean | `false` | 同内齿（下方居中 TEXT，仅注释） |
+
+齿条禁止（**含 `profileShift:0`、`helixAngle:0`、`hand:null`**，`PARAM_NOT_APPLICABLE`）：`profileShift`、`helixAngle`、`hand`、`centerDistance`、`mateTeeth`、`bore`、`hubDiameter`、`hubWidth`、`keyway`、`keywayWidth`、`keywayDepth`。齿条没有变位/孔系/配对齿数/螺旋角；没有 `pointsPerArc`、`width`、`backHeight` 等输入别名。
+
+**键归属与校验顺序**：拼错或不在允许集合里的键 → `UNKNOWN_GEAR_PARAM`；已知齿轮键但属于别型的键 → `PARAM_NOT_APPLICABLE`（未知键优先判定）。新类型在 `cad_part` 进入 worker/备份/状态写入**之前**完成键归属与（有显式信号时的）完整纯构建校验；继承任务默认的调用也会在解析后、首个 worker 写操作前完成同一校验，非法输入零图元/零备份/零状态变化。
+
+### 内齿轮几何与出图
+
+直齿内齿轮公式（α 为度数转弧度，`inv(a)=tan a−a`）：
+
+```text
+d = mz                 db = d cos α          rb = db/2
+da = m(z − 2 + 2x)     （里侧齿顶圆）         ra = da/2      ha = (d − da)/2 = m(1 − x)
+df = m(z + 2.5 + 2x)   （外侧齿根圆）         rf = df/2      hf = (df − d)/2 = m(1.25 + x)
+ψ = (π/2 + 2x tan α)/z        s = m(π/2 − 2x tan α)        e = m(π/2 + 2x tan α)
+αr = arccos(rb/r)             γ(r) = ψ + inv α − inv(αr)   （半径 r 处齿槽半角）
+```
+
+`s` 是分度圆齿厚、`e` 是齿槽宽（内齿的正负号与外齿相反）；`ψ` 是分度圆处**齿槽半角**。槽中心线在 `θk=2πk/z`，同槽两侧在 `θk±γ(r)`。**齿廓取齿槽侧**、整圈一条 **CCW 闭合**齿槽侧多段线：齿顶在里、槽底在外，尖端是齿、凹入是槽；切不可套外齿的齿顶/齿根位置或把齿与槽画反。`rootStyle:none` 直接由根/顶圆弧接渐开线侧壁；`rootStyle:fillet` 在每槽左右侧壁与外根圆相接处用 `ρ=0.38m` 圆角，取**槽内空腔支**（`σ=√((rf−ρ)²−rb²)`、`u0=ρ+σ`、`r0=√(rb²+u0²)`、`C=P0−ρn`，须 `θC>0` 且 `θC<γ(rf)`），否则 `ROOT_FILLET_INFEASIBLE`，不静默退化。
+
+- **黄金例** `internalGear {m:3,z:40,α:20°,x:0}`：`d=120, da=114, df=127.5, db=112.7631144943, rb=56.3815572472, ra=57, rf=63.75, ha=3, hf=3.75, s=e=4.7123889804, sa=2.9005379157`；`ψ=2.25°, γ(ra)=3.0422054308°, γ(rf)=0.6897037791°`。**注意 `ha=3`（不是 `m(1−x)=3` 之外的旧示例笔误 2.25）**，`meta.ha/hf` 以公式为准（H0 示例已在 P-50-002 勘误）。
+- **顶点数（含内核闭合尾点；写入 CAD 时去掉尾点并 `closed:true`）**：`none: V=1+z(2P+4)`，`fillet: V=1+z(2P+10)`，硬上限 `≤4000`，超限 `PROFILE_VERTEX_LIMIT_EXCEEDED`（不截断/不降采样）。例：z40 P8 → none 801 / fillet 1041（写图 800 / 1040）；z64 x0 fillet P8 → 1665（写图 1664）；z120 P10 fillet → 3601 可用，z120 P16 → 4321/5041 拒绝。每侧渐开线取 P 个等参数分点（含端点）、根弧/顶弧/圆角弧各固定 2 个内点（1/3、2/3）、左右镜像、z 槽旋转复制；顶点质心等于理论圆心。
+- **可行性**：所有 mode 先验 `ra>rb`（否则 `INTERNAL_TIP_BELOW_BASE`）、`γ(rf)>0`（否则 `INTERNAL_ROOT_SPACE_CLOSED`）、齿顶半齿角 `π/z−γ(ra)>0` 且 `sa>0`（否则 `POINTED_TEETH`）；`profile` 时 `fillet` 还须空腔支有解。`additive` profile 要求 `sa≥0.25m`（否则 `TOOTH_TIP_TOO_THIN`）；其他 profile 若 `0<sa<0.25m` 告警 `[TOOTH_TIP_THIN]`；`simplified` 不做齿尖厚拒绝/告警。`rootStyle:fillet` 的可行正变位上限随 z 变化（如 α20、ρ=0.38m 时 z40 约 x≤0.17561、z50 约 ≤0.29025、z64 约 ≤0.43283）；`m2 z50 x0.3`/`m3 z40 x0.4` 只用于基本量或 `none`，默认 `fillet` 会报 `ROOT_FILLET_INFEASIBLE`。
+- **`simplified` 图纸**：恰三圆 + 两条中心线，**无 polyline/无真实齿形**。里侧齿顶圆 `ra`：`OUTLINE/Continuous/50`（粗实线）；外侧齿根圆 `rf`：`THIN/Continuous/25`（细实线）；分度圆 `d/2`：`CENTER/CENTER/25`（细点画线）；两条过圆心、沿 x/y 的中心线：`CENTER/CENTER/25`，每侧臂长 `rf + clamp(0.06rf, 2, 6)` mm。例：黄金 40 齿 → `rf=63.75`、伸出 3.825、臂长 67.575。**`localBounds` 含中心线伸出**，黄金为 **135.15×135.15**（不是仅外径 127.5；P-50-002 勘误）。
+- **`profile` 图纸**：恰一条闭合齿槽侧 `LWPOLYLINE`（`OUTLINE/Continuous/50`，`closed:true`，去尾重复点）+ 分度圆 `d`（`CENTER/CENTER/25`）+ 两条中心线；**不另画独立 `da`/`df` 圆**。根部圆角属于这唯一闭合轮廓，随轮廓为粗实线；`reference(profile)` 额外画基圆 `rb`（`CENTER/CENTER/25`），其他工艺/mode-only/simplified 不画基圆。**本版不画啮合线**；`referenceExtras={baseCircleDrawn:true|false, meshLineDrawn:false}`。`teethDrawn` 在 profile 为 `true`、simplified 为 `false`。
+
+### 内齿范成干涉检查（替代外齿根切规则）
+
+`internalGear` **不使用**外齿的 `xMin`/根切 `UNDERCUT_RISK` 规则，也不输出 `xMin` 作为放行依据。它在所有 mode（包括 `simplified`）与所有工艺下都计算**固定参考标准直齿插齿刀（`z0=20, x0=0`，齿顶高系数 1.0）的渐开线齿顶—齿根干涉风险**：
+
+```text
+inv(αw) = inv(α) + 2 tan α · (x − 0)/(z − 20)   （仅 z>20 可解；inv 单调增）
+αa = arccos(db/da)          margin = 20/z − [1 − tan αa / tan αw]          τ = 1e−6
+```
+
+| 条件 | `meta.generationInterference.status` | 告警码（`warnings` 非空；不阻断出图/记录） |
+|---|---|---|
+| `margin > +τ` | `clear` | 无 |
+| `margin < −τ` | `hit` | `GENERATION_INTERFERENCE` |
+| `|margin| ≤ τ` | `critical` | `GENERATION_INTERFERENCE_CRITICAL` |
+| z≤20（参考刀齿数不小于工件）、无逆解/非有限、齿顶不高于基圆等无法判定 | `unknown`（`reason` 说明原因） | `GENERATION_INTERFERENCE_UNKNOWN`，**绝不当 clear** |
+
+`meta.generationInterference` 还含 `model:"fixed-standard-pinion-cutter-involute-v1"`、`scope:"involute-interference"`、`margin`、`tau:1e-6`、`cutterTeeth:20`、`cutterProfileShift:0`、`alphaWorkingDeg`、`alphaTipDeg`（可解时）；`meta.referenceCutter={teeth:20,profileShift:0}`。黄金样例：`m3 z40 x0` → **hit**，`margin=−0.0919456367287208`（αw=20°、αa=8.4477958115°）；`m3 z64 x0` → **clear**（+0.0010192539）；`m3 z40 x0.4` → **clear**（+0.0524463940，须 `rootStyle:none`）；临界输入 `m3 z40 x0.202562495818...` → **critical**（|margin|≤1e-6）；产品可构造的 unknown 例：`z20 x0.4 none`（`cutter-teeth-not-less`）、`z21 α30 x−0.4 none`（`inverse-involute-unavailable`），均只告警不阻断。
+
+> **边界**：这只是参考刀模型下的风险筛查，不等同于任意真实插齿刀/修形/机床的加工安全保证，也不参与六项 `gear.*` 的 pass/fail；命中/临界/未知不应被表述为「无干涉」。详见 [docs/limits.md](limits.md)。
+
+### 齿条几何与出图
+
+局部坐标原点在**分度线（基准线）中点**，x 沿齿距方向，y 向上为齿顶。齿条是**压力角 α 的直齿廓**，齿侧为直线（相对 y 轴横向变化率 `|du/dy|=tanα`），**不是渐开线/圆弧近似，不调用渐开线内核**；固定 `0.38m` 齿顶圆角与直侧/齿顶线相切。
+
+```text
+p = πm        W = Nπm        s = e = p/2 = πm/2        ha = m        hf = 1.25m
+ρ = 0.38m     backHeight = m（固定绘图齿背厚，不开放输入）        H = ha+hf+backHeight = 3.25m
+yBottom = −2.25m        δ = ρ(1 − sin α)/cos α        u_tip0 = m(π/4 − tan α)        u_flat = u_tip0 − δ        sa = 2 u_flat
+```
+
+- **黄金例** `rack {m:2,z:10,α:20°}`：`p=6.2831853072, W=62.8318530718, H=6.5, yBottom=−4.5, s=e=π=3.1415926536, ha=2, hf=2.5, ρ=0.76, u_tip0=0.8428558583, δ=0.5321577290, u_flat=0.3106981292, sa=0.6213962584`。**齿距 `p`、齿厚 `s`、齿槽宽 `e` 是独立的三组验收量**，不能只测其中两组。
+- **齿顶圆角**：每个齿的左右两个齿顶角各用 `ρ=0.38m` 凸圆角；每弧按 `pointsPerFlank` 段等角采样（含端点），直侧不插点。`profile` 的 `u_flat>0` 且不能用数值退化顶平；否则 `TIP_FILLET_INFEASIBLE`。`additive` profile 要求 `sa≥0.25m`（否则 `TOOTH_TIP_TOO_THIN`）；其他 profile `0<sa<0.25m` 告警 `[TOOTH_TIP_THIN]`（如 `m2 z10 α25°`：`sa≈0.308015<0.5` → 非 additive 告警、additive 拒绝）；`simplified` 不做齿顶厚拒绝/告警。α=29° 可行；α 超出 `10–29°` → `INVALID_PRESSURE_ANGLE`。
+- **闭合轮廓顶点数（含尾点）**：`V=5+z(2P+4)`（去尾写图少 1）。例：`z10 P8 → 205`（写图 204）；`z1 P4 → 17`（16）；`z100 P16 → 3605`（3604）均 ≤4000；超限防御为 `PROFILE_VERTEX_LIMIT_EXCEEDED`。单条 **CCW** 闭合轮廓由齿背底边、左右边界、根线、直齿侧、圆角弧、齿顶平台构成，无自交/无零长。
+- **`simplified` 图纸**：恰 **6 条 LINE**（无 polyline/圆/真实齿形）——外框 4 条 `OUTLINE/Continuous/50`（顶 `y=+ha`、底 `y=yBottom`、左右边 `x=±W/2`）；齿根线 `y=−hf` 为 `THIN/Continuous/25`；分度/基准线 `y=0` 为 `CENTER/CENTER/25`，两端各伸出 `ext=clamp(0.02W,2,6)`。`localBounds` 按这些几何实体求包围盒（含伸出线）。
+- **`profile` 图纸**：恰一条闭合直齿廓 `LWPOLYLINE`（`OUTLINE/Continuous/50`）+ 分度/基准线 `y=0`（`CENTER/CENTER/25`，`ext=clamp(0.02W,2,6)`）；不另画独立根线/外框。`reference(profile)` 几何与 profile 相同：**无基圆、无啮合线**，`referenceExtras={baseCircleDrawn:false,meshLineDrawn:false}`。`teethDrawn` 在 profile 为 true、simplified 为 false。
+
+### 原生参数表、技术要求与层边界
+
+两型都复用已有原生 `ACAD_TABLE`（`bom_table`，不新增 op）：Model 空间、图层 `TEXT`、3 列、行高 8；`row0=[标题,"",""]`、`row1=["参数","符号","数值"]`，数据行 `[中文名, ASCII 符号, 纯文本值]`。`tablePosition` 省略时表放**放置后全部几何句柄** bbox 右上方 `[maxX+5,maxY]`；显式提供时直接用该绝对坐标。能识别 GB-A3 内框时，落表后 bbox 越框/压标题栏仍追加 `[TABLE_OUT_OF_FRAME_RISK]`（不阻断、不自动挪）。原生表句柄只进 `annotationHandles`。
+
+**内齿轮参数表**（标题 `内齿轮参数表`）行序：
+
+| 顺序 | 中文名 | 符号 | 值 / 格式 | 出现条件 |
+|---:|---|---|---|---|
+| 2 | 模数 | `m` | 精确普通十进制 | 总是（必填） |
+| 3 | 齿数 | `z` | 正整数 | 总是（必填） |
+| 4 | 压力角 | `alpha` | 普通十进制，度 | 总是（必填） |
+| 5 | 变位系数 | `x` | 普通十进制，0 写 `0` | 总是（必填） |
+| 6 | 精度等级 | `grade` | `accuracyGrade` 原文 | 仅提供时；缺失整行省略 |
+| 7 | 齿顶圆直径 | `da` | 4 位小数、去尾零 | 总是（必填） |
+| 8 | 分度圆直径 | `d` | 4 位小数、去尾零 | 总是（必填） |
+| 9 | 齿根圆直径 | `df` | 4 位小数、去尾零 | 总是（必填） |
+| 10 | 中心距 | `a` | 普通十进制 | 仅显式 `centerDistance` |
+| 11 | 配对齿数 | `z2` | 正整数 | 仅显式 `mateTeeth` |
+
+**齿条参数表**（标题 `齿条参数表`）行序：`m` 模数、`z` 齿数、`alpha` 压力角、可选 `grade` 精度等级（在 alpha 后）、`p` 齿距、`s` 齿厚、`e` 齿槽宽、`ha` 齿顶高、`hf` 齿根高。必填 `m,z,alpha,p,s,e,ha,hf`；`p/s/e/ha/hf` 显示 6 位小数、四舍五入去尾零（m2 → `p=6.283185, s=e=3.141593, ha=2, hf=2.5`）。**永不出现** `x,beta,hand,Wk,k,a,z2`；`rho`、基准线、`sa` 不入表。
+
+**表义务**：`machining` / `cutting` / mode-only 必须（`table:false` → `TABLE_REQUIRED`）；`additive` 建议（可 `false` 并告警 `[GEAR_TABLE_OMITTED]`）；`assembly`/`reference` 可选（可 `false` 不告警）。`machining` 缺 `accuracyGrade` 只告警 `[ACCURACY_GRADE_MISSING]`、不编造行/文字，不是拒绝条件。已提供的表总须按型严格校验。
+
+**技术要求**：两条独立 TEXT（`技术要求` + 一条条款），Layer `TEXT`、`Continuous/25`，位于几何下方，只进 `annotationHandles`。冻结逐型/逐工艺文案：
+
+| 工艺 | `internalGear` 条款 | `rack` 条款 |
+|---|---|---|
+| `machining` | `1. 内齿轮，齿部插齿。`；提供 grade 时为 `1. 内齿轮，齿部插齿，精度 <grade>。` | `1. 齿条，齿部铣齿。`；提供 grade 时为 `1. 齿条，齿部铣齿，精度 <grade>。` |
+| `cutting` | `1. 内齿轮，齿部线切割。` | `1. 齿条，齿部线切割。` |
+| `additive` | `1. 内齿轮，齿部采用增材制造（3D打印）。` | `1. 齿条，齿部采用增材制造（3D打印）。` |
+| `assembly` | `1. 内齿轮，装配示意。` | `1. 齿条，装配示意。` |
+| `reference` | `1. 内齿轮，测绘/教学。` | `1. 齿条，测绘/教学。` |
+| mode-only（process=null） | `1. 内齿轮；未注公差按 GB/T 1804-m；去除毛刺，锐边倒钝。` | `1. 齿条；未注公差按 GB/T 1804-m；去除毛刺，锐边倒钝。` |
+
+只有 `machining` 会把 `accuracyGrade` 写进技术要求；其他工艺即使表中有 `grade` 行，条款也不追加精度。mode-only 条款不含工艺触发词；读取侧按齿型名 + 工艺词（插齿/铣齿归 machining）识别，不把 grade 数字当工艺。`label:true` 额外在图形下方居中写 `m=<m> z=<z>`，也只入注释。
+
+### 写侧记录、`paramsHash` 与显式重画
+
+两型与旧 `gear` 共用成功返回/记录流水线：`ok:true` 返回 `type`（规范值）、`partId`、`recorded:true`、`record`、`paramsHash`、`process{value,source,mode,rootStyle,inherited,modeSource,rootStyleSource}`、`mode`、`rootStyle`、`handles`（全部=几何∪注释）、`geometryHandles`（=part.handles）、`annotationHandles`、`meta`、`localBounds`、`backup`、`warnings?`、可选 `redraw`。`parts[]` append-only，每条记录 `{id,type,handles,annotationHandles,paramsHash,process,source,mode,rootStyle,modeSource,at,replaces?}`：`type` 为 `internalGear`/`rack`（或旧 `gear`）；`handles` 只含几何（内齿：三圆+中心线或轮廓+分度圆+中心线+reference基圆；齿条：simplified 六线或轮廓+分度线）；`annotationHandles` 只含 TABLE、两条技术要求 TEXT、可选 label；两集合互斥，顶层 `handles` 为并集。逐图 `drawings.<key>.process` 摘要只在**恰一个活跃齿族 part 且 process 非 null** 时写；多件/混合型/唯一 mode-only 省略。`cad_status.workspace.gearDrawings` 统计含任一齿族记录（含被替代历史）的图纸数。
+
+**`paramsHash`（小写 hex SHA-256 over UTF-8 无空格固定键序规范 JSON，`v:1`）**：
+
+```text
+internalGear profile    : {"v":1,"type":"internalGear","module":m,"teeth":z,"pressureAngle":α,"profileShift":x,"mode":"profile","rootStyle":"none|fillet","pointsPerFlank":n}
+internalGear simplified : {"v":1,"type":"internalGear","module":m,"teeth":z,"pressureAngle":α,"profileShift":x,"mode":"simplified","rootStyle":"none"}
+rack profile            : {"v":1,"type":"rack","module":m,"teeth":N,"pressureAngle":α,"mode":"profile","rootStyle":"none","pointsPerFlank":n}
+rack simplified         : {"v":1,"type":"rack","module":m,"teeth":N,"pressureAngle":α,"mode":"simplified","rootStyle":"none"}
+```
+
+数字规范化 `-0→0`、整数原样、非整数按既有规则舍入到 12 位；`rootStyle` 写生效值。`process/source/modeSource`、`accuracyGrade`、`table/tablePosition`、`centerDistance/mateTeeth`、`label`、`position/rotation/scale`、`id/replaces/at`、告警、全部派生量都**不入 hash**；`pointsPerFlank` 只在 profile 入；改 type/几何/mode/生效 rootStyle/profile P 必变。旧 `gear` 规范、hash 与 G-OLD 向量不变；新五条冻结向量（I-1/I-2/I-3/R-1/R-2）见 H0 schema 冻结。
+
+**显式重画 `redrawHandles`**：三步定位、失败安全顺序、补偿与 `REDRAW_CLEANUP_FAILED` 语义沿用旧 `gear`（同活跃 part 的几何或几何∪注释全集匹配 → 全句柄存在回退 → 否则 `REDRAW_UNAVAILABLE` 零改动）。三型 `parts[]` 共用活跃集：只有**较晚追加的齿族 part** 的 `replaces` 指向**更早的齿族 part** id 才使旧件退役（自引用/反向/非齿族不退役）。**允许跨型重画**（`gear ↔ internalGear ↔ rack`）但一律 `geometry-redrawn`、`impact.typeChanged=true`、`from.to` 各只增 `type`。影响面：
+
+- `typeChanged`、`modeChanged`、`rootStyleChanged`、`geometryParamsChanged = 旧 paramsHash 缺失或不等` 任一为真 → `geometry-redrawn`（建全新几何+注释 → 提交带 `replaces` 的新记录 → 成功后删旧全套）。
+- `processChanged`（process 或 source 变化）与 `annotationsChanged` 恒保守为 true；`text-only` 仅在 `geometryChanged=false`（同型、同生效 mode/rootStyle/hash，且未触发 reference 基圆变化）时发生：复用旧几何、重建注释/表、提交新记录（同几何 handles、新 `annotationHandles`/process/hash/`replaces`）、成功后才删旧注释。例：内齿/齿条 `cutting→additive`（同 profile/rootStyle）、`machining→assembly`、仅改 grade/tablePosition/label。
+- **P-50-001**：`gear`/`internalGear` 的 profile **进入或离开 `reference`**（实际基圆 rb 增删）时即使 type/mode/rootStyle/hash 全同也强制 `geometry-redrawn`；`paramsHash` 仍不含 process，公开 `impact` 不新增字段；`rack` 无基圆不受影响。
+- **text-only 与变换**：`position/rotation/scale` 不入 hash，调用方须自行保持与旧几何相同的变换；`annotationsChanged` 恒 true。写侧失败清理只处理本次新件，旧图/旧记录/任务默认不变；提交后删旧失败抛 `REDRAW_CLEANUP_FAILED` 并披露已提交 partId/记录，不返回 `ok:true`。
+
+### `cad_deliver` 六项 `gear.*` 对新齿型的判定
+
+六项 ID/severity/24 项总数/聚合优先级/CLI 退出码不变；`cad_deliver` 只读取证，读侧新增 `lib/gear-read-typed.js` 为**零 import** 独立模块（不 import 写侧内核/hash/record），公式独立重算。`unknown(ok:null) > fail(error:false) > warn(false) > pass`；unknown 不折 pass，并把每个 unknown `gear.*` 的原因写入 `not_checked`。读取无 AutoCAD 或回读不完整（`drawing.complete!==true`）→六项 unknown，不缓存 pass。
+
+- **`gear.process_match`（warn）**：只检查活跃记录为 `machining`/`assembly` 的齿族 part 是否夹带真齿廓；`cutting/additive/reference` 不告警，合法 mode-only 不适用 `true`。新类型绝不套外齿 `>8z`/半径带/`df−da` 判据：
+  - **内齿真齿槽侧**：从唯一合法同型参数集取 m,z,α,x；对每条 polyline（闭合/开均候选）取有效顶点质心 C，要求顶点数 `≥2z+4`、`r_i∈[ra−tol,rf+tol]`（`tol=1e-9·max(1,df)`）、`max r−min r≥0.5·depth`、按循环点序至少有 z 个显著峰与 z 个显著谷（显著度≥0.25·depth，同半径平台先合并）。再用全局相位 `θ0` 与 `γ(r)` 匹配槽两侧渐开线：`none` 检查全内区 `ra+tol<r<rf−tol`，要求有效顶点 ≥`max(4,2z)`、匹配率 ≥95%、左右两侧符号均出现；`fillet` 先独立算空腔支 `r0/θC`，内区检查渐开线，外区 `r0+radTol<r<rf−tol` 必须**正向**有不少于 `4z` 个圆角顶点、其中 ≥95% 到理论 `ρ=0.38m` 圆角圆（圆心模 `rf−ρ`、相位 `θ0+kh±θC`）的距离误差 ≤`radTol=1e-6·max(1,rf)`。分支只看几何和参数、不信任记录的 `rootStyle`；`none` 或 `fillet` 命中都认作真齿廓。
+  - **齿条真直齿廓**：从唯一合法同型参数集取 m,z,α；点集最小外接矩形两边**无序**匹配 `{W=zπm, H=3.25m}`（`tol=1e-6·max(1,W,H)`；N=1 时 W<H，必须用 z 个齿顶平台确定齿距轴，不能硬取长边）；沿齿距轴/齿高轴检查：恰 z 个齿顶平台（每段≥2 个不同顶点）、齿高为 m 处的根线顶点 ≥2z、满足纵向跨度与 α 斜率（`| |Δu|/|Δv| − tanα |≤1e-3`）的长直齿侧边 ≥2z、恰 2z 个齿顶平台端点由远离平台的相邻两点定圆且半径 `ρ=0.38m`（`radTol=max(1e-4,1e-3·ρ)`）；任一 polyline 命中即真齿廓。
+  - **无 polyline**：内齿 `handles` 内 LINE/ARC 数 `>8` → unknown（疑似炸开）；齿条 `>2z+4`（无唯一 z 时 `>6`）→ unknown。有 polyline 但同型唯一合法参数集缺/非法/多组、点不可读、含自由曲线/区域或判定异常 → unknown；unknown 优先于违规。真正合法 simplified（内齿 3 圆+2 线、齿条 6 LINE）→ true。
+- **`gear.contour_closed`（error）**：适用活跃 `mode:profile` 且工艺为 `cutting`/`additive`/`reference` 或合法 mode-only profile。先过结构门：`handles` 内恰一条 `LWPOLYLINE/POLYLINE`、`closed:true`、顶点有限可读、去重顶点 ≥3；再追加同型真形门（同上）与**记录一致**：内齿记录 `rootStyle` 必须是 `none|fillet` 且落入实测 `matchedBranches`（记录 fillet 但实测只有 none → error；记录 none 而实测带圆角 fillet → error）；齿条记录 `rootStyle` 必须为 `none` 并通过齿条特征门。只有结构+真形+声明分支全部匹配才 `true`；参数证据缺/非法/多组/读表失败→unknown；假三角/无齿矩形/错型齿廓/错分支/开口/多轮廓/退化→error。`machining`/`assembly` 的 profile 不适用（按 `process_match` 查）；合法 mode-only simplified 无 polyline→true，却塞入 polyline→error。旧 `gear` 不加 typed 真形门。
+- **`gear.params`（error）**：先按原生表标题分型（`内齿轮参数表` 优先于通用 `齿轮参数表`；`齿条参数表` 独立），新增类型**只认真实 `cells[r][2]`**，标题/句柄/TEXT/块/label 不补字段；旧 `gear` 的原生+TEXT/块兼容保持。内齿必填 `m,z,alpha,x,da,d,df`；可选 `grade,a,z2` 出现即验；禁用 `beta,hand,Wk,k` 以及别型专用符号（如 `mn,alpha_n,p,s,e,ha,hf`，出现即 invalid）。齿条必填 `m,z,alpha,p,s,e,ha,hf`；可选 `grade`；禁用 `x,beta,hand,Wk,k,a,z2` 以及别型专用符号（如 `mn,alpha_n,da,d,df`；未知说明行如 `b/rho` 忽略）。重复同值去重、冲突/非法→invalid；**读侧值域按冻结读侧口径**：`m>0`（不加写侧 `≤10000` 上限）、内齿 `z` 整数 20–120、`α` 10–45°、`x` ∈[−1,1]、`da/d/df` 正有限，齿条 `z` 整数 1–100、`α` 10–29°、`p/s/e/ha/hf` 正有限；可选 `a>0`、`z2` 整数 6–120，`grade` 合法格式。写侧公式自洽容差：内齿 `d=mz, da=m(z−2+2x), df=m(z+2.5+2x)` 用 `5e-5 + 1e-9·max(1,期望)` mm；齿条 `p=πm, s=e=πm/2, ha=m, hf=1.25m`（**p/s/e 三组分别验**）用 `5e-7 + 1e-9·max(1,期望)` mm。义务/按型计数：machining/cutting/mode-only 必须、additive 建议、assembly/reference 可选；每个必需活跃 part 须由其**同型**合格原生表覆盖（同型 N 件至少 N 张，混合型取并集、不跨型借证），额外合法表允许；无活跃记录的老图至少一张合法表。已给可读但非法（含可选/建议）→error；读表失败/截断/`complete:false`/相关 `tableReadErrors`/旧 worker `tablesReported:false` 且合法表不足必需数 → unknown+`not_checked`；合法完整表已足够覆盖必需数时，无关坏表/截断只声明未采用，不阻断；`readFailed` 在「无齿轮迹象→true」之前（非齿轮图带不可读坏表可能被保守拖成 unknown，是既有已接受边界）。
+- **profile 档坏表与聚合（H6-I-01）**：`profile` 的 typed 真形校验依赖唯一合法 TABLE 参数证据。真实篡改参数表可同时产生 `gear.params=false(error)` 与 `gear.contour_closed=ok:null(unknown，缺唯一参数证据并写入 not_checked)`；按 `unknown > fail(error) > warn > pass`，整单是 `unknown`/CLI **exit 2**，不是 fail/exit1，更不是 pass。machining/simplified（轮廓不依赖表）篡改表才是 fail/exit1；两种都如实记违规、不假通过。
+- **`gear.process_default` / `gear.process_declared` / `gear.process_unrecorded`**：三型共用旧语义并纳入新类型/技术声明/hint。`process_default`：任一有效记录或一致单件快照 `source:"default"`→false warn；`user/task`→true；mode-only 合法签名→true；缺/非法→unknown。`process_declared`：技术要求只从同列段取证；唯一可映射声明且与全部有效记录一致→true；矛盾→false warn；多值/不可映射/模式无工艺可比/记录坏→unknown。`process_unrecorded`：有任一活跃齿族记录→true；有齿族证据但无有效活跃记录（老图/replaced 历史）→false warn，不补记录不猜工艺；记录损坏→unknown；无证据→true。新类型的纯几何 hint（内齿齿槽侧径向周期、齿条线性齿带 W×3.25m/z 顶平台）只用于提醒，不充当参数硬证据。
+- **合法可选无表的必然边界**：新类型 `additive`/`reference`（或 `assembly` 等）选择 `table:false` 且画 profile 时，`gear.params` 可为 true（advisory/optional），但 `parts[]` 只有 hash、没有独立 m/z/α 参数证据；此时 `gear.contour_closed` 必须 **unknown + not_checked**，不能凭结构闭合猜 true。要六项全 true 的正例请用默认 `table:true`。这是已冻结的读取边界。
+- **D6 `delivery.json.process`**：只增 `type`；单活跃一致摘要才有顶层 `value/source/mode/rootStyle`，多件/混合只列 `parts`；mode-only 无 `process/source/value`，任务默认永不进交付；`replaces` 不出现在 D6 part 字段里。`readback.process` 与顶层同源。CLI `0/1/2` 严格按 verdict。
+
+### 常用告警码、错误子码与示例
+
+**告警（`warnings` 每条 `[代码] …`，`meta.warningCodes` 同步）**：`GENERATION_INTERFERENCE`、`GENERATION_INTERFERENCE_CRITICAL`、`GENERATION_INTERFERENCE_UNKNOWN`、`PROCESS_MODE_OVERRIDE`（仅 machining+profile）、`ROOT_STYLE_NONE`（仅内齿 cutting+profile+none；齿条不发）、`TOOTH_TIP_THIN`（非 additive profile 齿顶尖薄；内齿为合法域不可达的防御分支）、`ACCURACY_GRADE_MISSING`、`GEAR_TABLE_OMITTED`、`TABLE_OUT_OF_FRAME_RISK`、`PROCESS_CHANGED_ELSEWHERE`、`PROCESS_DEFAULT_USED`。
+
+**错误子码**（`error.code='INVALID_ARGUMENT'` 时看 `error.reason`）：`UNKNOWN_GEAR_PARAM`、`PARAM_NOT_APPLICABLE`、`INVALID_MODULE`、`INVALID_TEETH`、`INVALID_PRESSURE_ANGLE`、`INVALID_PROFILE_SHIFT`、`INVALID_ACCURACY_GRADE`、`INVALID_POINTS_PER_FLANK`、`INVALID_TABLE`、`INVALID_TABLE_POSITION`、`TABLE_REQUIRED`、`TABLE_DISABLED`、`INVALID_CENTER_DISTANCE`、`INVALID_MATE_TEETH`、`INVALID_LABEL`、`INVALID_PROCESS`/`INVALID_MODE`/`INVALID_ROOT_STYLE`、`PROCESS_MODE_INCOMPATIBLE`、`ROOT_STYLE_NOT_APPLICABLE`、`CONFLICTING_PROCESS_SIGNAL`、`REMEMBER_REQUIRES_PROCESS`、`INTERNAL_TIP_BELOW_BASE`、`INTERNAL_ROOT_SPACE_CLOSED`、`POINTED_TEETH`、`TOOTH_TIP_TOO_THIN`、`ROOT_FILLET_INFEASIBLE`、`TIP_FILLET_INFEASIBLE`、`PROFILE_VERTEX_LIMIT_EXCEEDED`、`GEAR_ENTITY_LIMIT_EXCEEDED`；运行/目标/重画失败沿用 `GEAR_RECORD_TARGET_UNRESOLVED`、`REDRAW_UNAVAILABLE`、`REDRAW_CLEANUP_FAILED`、`GEOMETRY_CREATE_FAILED`、`TABLE_CREATE_FAILED`、`WORKSPACE_STATE_BUSY`。失败不返回 `ok:true`，不写假记录/默认。
+
+```js
+// 内齿轮：机加工简化图（三圆+中心线）+ 必须的原生表
+cad_part { type: "internalGear", process: "machining",
+           params: { module: 3, teeth: 40, accuracyGrade: "8-8-7 GB/T 10095.1" } }
+
+// 内齿轮：线切割真实齿槽侧轮廓，默认 fillet；黄金 z40 会带 [GENERATION_INTERFERENCE] 告警但仍出图
+cad_part { type: "internalGear", process: "cutting", params: { module: 3, teeth: 40 } }
+
+// 内齿轮：正变位 + 测绘/教学 reference（默认 fillet，额外画基圆 rb，无啮合线）
+cad_part { type: "internalGear", process: "reference", params: { module: 2, teeth: 64, profileShift: 0.3 } }
+
+// 内齿轮：显式无根过渡（切割发 ROOT_STYLE_NONE），或者增材省表（contour 将按冻结边界记 unknown）
+cad_part { type: "internalGear", process: "cutting", rootStyle: "none", params: { module: 3, teeth: 64 } }
+cad_part { type: "internalGear", process: "additive", params: { module: 3, teeth: 64, table: false } }
+
+// 齿条：机加工简化图恰 6 LINE + 原生表
+cad_part { type: "rack", process: "machining", params: { module: 2, teeth: 10, accuracyGrade: "9 GB/T 10095.1" } }
+
+// 齿条：真实直齿廓 + 固定 0.38m 齿顶圆角（默认 rootStyle:none，不发 ROOT_STYLE_NONE）
+cad_part { type: "rack", process: "cutting", params: { module: 2, teeth: 10 } }
+
+// 齿条：单齿 / α25 薄齿仍合法（非 additive profile 仅告警 [TOOTH_TIP_THIN]）
+cad_part { type: "rack", process: "cutting", params: { module: 2, teeth: 1, pointsPerFlank: 4 } }
+cad_part { type: "rack", process: "cutting", params: { module: 2, teeth: 10, pressureAngle: 25 } }
+
+// mode-only：不伪造工艺、不读任务默认；内齿 profile 默认 fillet，齿条恒 none
+cad_part { type: "internalGear", mode: "profile", params: { module: 3, teeth: 64 } }
+cad_part { type: "rack", mode: "simplified", params: { module: 2, teeth: 10 } }
+
+// 显式重画：同派生 cutting→additive 为 text-only；reference 基圆进出或跨型必 geometry-redrawn
+cad_part { type: "internalGear", process: "additive", redrawHandles: ["2A1","2A2","..."], params: { module: 3, teeth: 64 } }
+cad_part { type: "internalGear", process: "reference", rootStyle: "fillet", redrawHandles: ["2A1","2A2","..."], params: { module: 3, teeth: 64 } }
+```
+
+> 参数范围、默认与表义务以本节与 [docs/limits.md](limits.md) v0.50.0 段为准；口径冻结、数学黄金与版本间边界见 H0 冻结文档及 [v0.50.0 验收记录](verification/v0500-gear-internal-rack.md)。
 
 ## 布局批量出图、明细表回写与 PDF 水印（v0.9）
 

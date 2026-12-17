@@ -609,9 +609,9 @@ const closedGc = (handle = 'GC') => polyEntity(handle, denseClosed())
   check('G4.5 F-02 D6 AC-F02-2: mode-only entry has ONLY parts (+modeSource) and no top-level value/source/mode/rootStyle even when a tampered summary exists',
     `${Object.keys(d6Entry).join(',')}|${['value', 'source', 'mode', 'rootStyle'].map(key => Object.hasOwn(d6Entry, key)).join(',')}`,
     'parts|false,false,false,false')
-  check('G4.5 F-02 D6: mode-only part = {index,handles,mode,rootStyle,at,modeSource:explicit}; no value/process/source keys',
+  check('G4.5 F-02 D6 + H3: mode-only part = {index,type,handles,mode,rootStyle,at,modeSource:explicit}; no value/process/source keys',
     `${Object.keys(d6Entry.parts?.[0] ?? {}).join(',')}|${d6Entry.parts?.[0]?.modeSource}|${Object.hasOwn(d6Entry.parts?.[0] ?? {}, 'process')}|${Object.hasOwn(d6Entry.parts?.[0] ?? {}, 'source')}|${Object.hasOwn(d6Entry.parts?.[0] ?? {}, 'value')}`,
-    'index,handles,mode,rootStyle,at,modeSource|explicit|false|false|false')
+    'index,type,handles,mode,rootStyle,at,modeSource|explicit|false|false|false')
   const modeOnlyD6NoSummary = __test.deliverRecordedProcesses(
     [{ path: '交付/gear.dwg', kind: 'dwg' }],
     new Map([['交付/gear.dwg', okRecord([profilePart])]]),
@@ -1392,7 +1392,7 @@ function centroidAndRadii(points) {
     'value,source,mode,rootStyle,parts|cutting|user|profile|fillet|false|false|false')
   check('G4.5 D6 single active part: parts[0] lists index/handles/process/source/mode/rootStyle/at/modeSource; handles keep original case and dedupe; extra/value fields are not leaked',
     `${Object.keys(singleOut?.parts?.[0] ?? {}).join(',')}|${singleOut?.parts?.[0]?.index}|${singleOut?.parts?.[0]?.handles?.join('/')}|${singleOut?.parts?.[0]?.process}|${singleOut?.parts?.[0]?.modeSource}|${Object.hasOwn(singleOut?.parts?.[0] ?? {}, 'extra')}|${Object.hasOwn(singleOut?.parts?.[0] ?? {}, 'value')}`,
-    'index,handles,process,source,mode,rootStyle,at,modeSource|0|GC/g2|cutting|process-default|false|false')
+    'index,type,handles,process,source,mode,rootStyle,at,modeSource|0|GC/g2|cutting|process-default|false|false')
   const legacySnapshotOut = d6Call(okRecord([singlePart], { process: { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet' } }), simpleD6Dwg)?.['交付/gear.dwg']
   check('G4.5 D6: an old summary without partId is still copied when its values agree with the single active part (legacy compat)',
     `${legacySnapshotOut?.value}|${legacySnapshotOut?.source}|${legacySnapshotOut?.mode}|${legacySnapshotOut?.rootStyle}`, 'cutting|user|profile|fillet')
@@ -1400,7 +1400,7 @@ function centroidAndRadii(points) {
   const legacyD6Out = d6Call(okRecord([legacyPartD6], { process: { value: 'cutting', source: 'user', mode: 'profile', rootStyle: 'fillet' } }), simpleD6Dwg)?.['交付/gear.dwg']
   check('G4.5 D6 old-record compat: a v0.48 part without id/annotationHandles/paramsHash/modeSource stays listed with its real string fields (no source key invented); legacy summary still tops the single part',
     `${Object.keys(legacyD6Out ?? {}).join(',')}|${Object.keys(legacyD6Out?.parts?.[0] ?? {}).join(',')}|${legacyD6Out?.parts?.[0]?.process}|${legacyD6Out?.source}`,
-    'value,source,mode,rootStyle,parts|index,handles,process,mode,rootStyle,at|cutting|user')
+    'value,source,mode,rootStyle,parts|index,type,handles,process,mode,rootStyle,at|cutting|user')
   // I-2: D5 now treats a missing part.process as invalid, but D6's single-part
   // snapshot helper keeps its legacy display compat (it is not a D5 verdict).
   const oldMissingProcess = { id: 'old-no-proc', type: 'gear', handles: ['GC'], at: '2026-12-15T00:00:00Z' }
@@ -1408,7 +1408,7 @@ function centroidAndRadii(points) {
   const oldMissingOut = d6Call(okRecord([oldMissingProcess], { process: oldMissingSnap }), simpleD6Dwg)?.['交付/gear.dwg']
   check('G4.5 I-2 D6 compat: an old part WITHOUT its own process field + a matching stored five-family snapshot still yields top summary + parts (D5 classifies the record invalid; D6 snapshot display is separate)',
     `${Object.keys(oldMissingOut ?? {}).join(',')}|${oldMissingOut?.value}|${oldMissingOut?.source}|${oldMissingOut?.parts?.length}|${Object.keys(oldMissingOut?.parts?.[0] ?? {}).join(',')}`,
-    'value,source,mode,rootStyle,parts|cutting|user|1|index,handles,at')
+    'value,source,mode,rootStyle,parts|cutting|user|1|index,type,handles,at')
   const oldMissingBadSnap = d6Call(okRecord([oldMissingProcess], { process: { ...oldMissingSnap, value: 'laser' } }), simpleD6Dwg)?.['交付/gear.dwg']
   check('G4.5 I-2 D6 compat boundary: an old process-less part only accepts a stored FIVE-FAMILY snapshot value; a bogus snapshot value is omitted (parts only)',
     `${Object.keys(oldMissingBadSnap ?? {}).join(',')}|${Object.hasOwn(oldMissingBadSnap ?? {}, 'value')}|${oldMissingBadSnap?.parts?.length}`, 'parts|false|1')
@@ -1630,8 +1630,9 @@ function centroidAndRadii(points) {
   const start = indexSource.indexOf('function deliverGearRangeFromEvidence')
   const end = indexSource.indexOf('/** Human-readable reason why a single paramSet', start)
   const rangeSource = start >= 0 && end > start ? indexSource.slice(start, end) : ''
+  const forbiddenRangeCall = new RegExp(['gearParamsHash', 'gearOutline', ['build', 'Gear'].join(''), 'gearRecord'].join('|'))
   check('G4.5 AC-F10-5 static: deliverGearRangeFromEvidence is implemented with Math only (mt/αt/d/da/df formula, no kernel call)',
-    `${rangeSource.length > 400}|${rangeSource.includes('Math.cos')}|${rangeSource.includes('Math.atan')}|${rangeSource.includes('Math.tan')}|${rangeSource.includes('Math.PI')}|${rangeSource.includes('2 * mn * (1 + x)')}|${rangeSource.includes('2 * mn * (1.25 - x)')}|${/from\s+['"]\.\/parts/.test(rangeSource)}|${/gearParamsHash|gearOutline|buildGear|gearRecord/.test(rangeSource)}`,
+    `${rangeSource.length > 400}|${rangeSource.includes('Math.cos')}|${rangeSource.includes('Math.atan')}|${rangeSource.includes('Math.tan')}|${rangeSource.includes('Math.PI')}|${rangeSource.includes('2 * mn * (1 + x)')}|${rangeSource.includes('2 * mn * (1.25 - x)')}|${/from\s+['"]\.\/parts/.test(rangeSource)}|${forbiddenRangeCall.test(rangeSource)}`,
     'true|true|true|true|true|true|true|false|false')
 }
 

@@ -156,8 +156,11 @@ check('D1: per-kind plans are dwg 18, dxf 18, pdf 2, xlsx 1',
   'dwg:18,dxf:18,pdf:2,xlsx:1')
 const deliverFace = String(deliverEntry?.description ?? '').length + Number(deliverEntry?.schemaChars ?? 0)
 check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
-check('G1: 39-tool face after G0.5 wording is 33,425 <= 33,500', totalDescription + totalSchema, 33425)
-check('G1: trimmed descriptions after G0.5 wording sum to 3,836 chars', totalDescription, 3836)
+// v0.50.0 H2: cad_part adds internalGear/rack to type.enum (+20 schema) and the
+// frozen H0 descriptions grow by +16 chars -> 33,461 (headroom 39), limit unchanged.
+check('H2: 39-tool face after H0 budget is 33,461 <= 33,500', totalDescription + totalSchema, 33461)
+check('H2: trimmed descriptions sum to 3,852 chars', totalDescription, 3852)
+check('H2: schemas sum to 29,609 chars', totalSchema, 29609)
 checkTrue('D1: trimmed safety/negative descriptions remain present',
   deliverTool.description.includes('unknown')
   && finalizeEntry.description.includes('[DELIVERY_BLOCKED]')
@@ -3804,6 +3807,15 @@ checkTrue('G5: A3 frame/table-risk helpers exist (TABLE_OUT_OF_FRAME_RISK)',
 checkTrue('G5: 技术要求 extraction is column-scoped (no cross-column mixing between gears)',
   source.includes('const columnTolerance = Math.max(30, 8 * (node.height || 3.5))')
   && source.includes('Math.abs(item.x - node.x) <= columnTolerance'))
+
+// v0.50.0 H3: typed records/redraw/read-side suites join the same offline gate.
+checkTrue('H3: pure records/hash/predicate, typed read/delivery and stateful host suites run in test:offline',
+  packageJson.scripts['test:offline'].includes('test-gear-h3.mjs')
+  && packageJson.scripts['test:offline'].includes('test-gear-h3-deliver.mjs')
+  && packageJson.scripts['test:offline'].includes('test-gear-h3-host.mjs'))
+checkTrue('H3: typed gear types share the H3 write pipeline and dead H2 redraw placeholder is gone',
+  !source.includes('function executeTypedGearPartV2(') && !source.includes('function typedGearRedrawNotAvailableError(')
+  && source.includes('async function executeGearPartV3('))
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

@@ -44,12 +44,22 @@ import { checkDshVersion, detectDshVersion } from './dsh-version.js'
 import { detectFilesystemTemplateDirs, installGbTemplates } from './gb-templates.js'
 import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
-import { gearParamsHash } from './parts/gear-record.js'
+import { gearFamilyParamsHash, gearParamsHash } from './parts/gear-record.js'
+import { assertTypedGearParamKeys, buildTypedGearPart } from './parts/typed-gear.js'
+import {
+  analyzeInternalGearPolyline,
+  analyzeRackPolyline,
+  detectRackHint,
+  looksLikeInternalGearHint,
+  parseTypedGearTable,
+  typedGearTableTypeFromTitle,
+} from './lib/gear-read-typed.js'
 import {
   GEAR_ONLY_ARGUMENTS,
   GEAR_MODES,
   GEAR_PROCESSES,
   GEAR_ROOT_STYLES,
+  normalizeGearFamilyType,
   normalizeGearInvocation,
   processUnspecifiedPayload,
   resolveGearProcess,
@@ -67,6 +77,7 @@ import {
   pickNewerProcess,
   readWorkspaceState,
   releaseWorkspaceLock,
+  rememberTaskProcess,
   acquireWorkspaceLock,
   stateFilePath,
   withWorkspaceTransaction,
@@ -9037,33 +9048,50 @@ function gearArgumentError(reason, detail) {
   return error
 }
 
-/** True only for the one-release legacy escape hatch (exact env value + no new gear signal). */
-function gearLegacyEligible(args, invocation) {
-  if (process.env.DSH_AUTO_CAD_GEAR_PROCESS !== 'legacy') return false
-  return invocation.process === undefined
-    && invocation.mode === undefined
-    && invocation.remember !== true
-    && invocation.defaultProcess !== true
-    && !invocation.redrawHandles
-}
-
 /**
  * v0.49.0 G1 cad_part arguments. Top-level enums/booleans are validated for every
- * call; new gear params are validated here (before any worker/backup/state
- * access) whenever the strict new path applies. The legacy escape hatch keeps
- * v0.48 parameter semantics for old calls. Table obligations that depend on an
- * inherited task default are re-checked after process resolution in execute().
+ * call; gear params are validated here (before any worker/backup/state access).
+ * v0.50.0 H4 removed the one-release env escape hatch: all gear calls use these
+ * strict rules. Table obligations that depend on an inherited task default are
+ * re-checked after process resolution in execute().
  */
+const PART_TYPE_BY_LOWER = new Map(PART_TYPES.map(partType => [partType.toLowerCase(), partType]))
+
+function canonicalPartType(rawType) {
+  return PART_TYPE_BY_LOWER.get(String(rawType ?? '').trim().toLowerCase()) ?? null
+}
+
 function validateCadPartArgs(args) {
-  const type = String(args.type ?? '').trim().toLowerCase()
-  const invocation = normalizeGearInvocation(args, type)
-  if (type !== 'gear' || !invocation) return
-  if (gearLegacyEligible(args, invocation)) return
-  let context = {}
-  if (invocation.defaultProcess === true) context = { process: 'machining', mode: 'simplified' }
-  else if (invocation.mode !== undefined) context = { process: invocation.process ?? null, mode: invocation.mode }
-  else if (invocation.process !== undefined) context = { process: invocation.process }
-  validateGearParams(args.params, context)
+  const rawType = String(args.type ?? '').trim()
+  const rawLower = rawType.toLowerCase()
+  const familyType = rawType ? normalizeGearFamilyType(rawLower) : null
+  const invocation = normalizeGearInvocation(args, familyType ?? rawLower)
+  if (!familyType) return
+  if (familyType === 'gear') {
+    let context = {}
+    if (invocation.defaultProcess === true) context = { process: 'machining', mode: 'simplified' }
+    else if (invocation.mode !== undefined) context = { process: invocation.process ?? null, mode: invocation.mode }
+    else if (invocation.process !== undefined) context = { process: invocation.process }
+    validateGearParams(args.params, context)
+    return
+  }
+  // v0.50.0 H2 — internalGear/rack preflight. 1) params key ownership is checked
+  // before any process/default lookup (F-50-01/02); 2) when the invocation already
+  // carries an explicit process/mode/defaultProcess signal, resolve (without task
+  // default) and run the full pure builder so range/geometry/table errors reject
+  // here, still before any worker/backup/state write. A call with no signal may
+  // inherit the task default; its remaining validation happens in H3's shared
+  // executeGearPartV3() preflight after resolution, still before any worker
+  // write, backup or state mutation.
+  assertTypedGearParamKeys(familyType, args.params)
+  if (invocation.defaultProcess === true || invocation.mode !== undefined || invocation.process !== undefined) {
+    const resolution = resolveGearProcess({ invocation, taskProcess: null, type: familyType })
+    buildTypedGearPart(familyType, args.params, {
+      process: resolution.process.value,
+      mode: resolution.process.mode,
+      rootStyle: resolution.process.rootStyle,
+    })
+  }
 }
 
 /**
@@ -19795,11 +19823,24 @@ function deliverGearParseParameters(lines) {
   return { m, z, moduleValues, teethValues, problem: '', ...extras }
 }
 
+/**
+ * v0.50.0 H3: type-aware geometry key for new-family parameter sets. The type
+ * is part of the key so a rack table can never deduplicate or substitute an
+ * internal-gear table with coincidentally equal m/z values.
+ */
+function deliverGearTypedGeometryKey(type, fields) {
+  const values = [type, deliverGearGeometryNumber(fields?.m), deliverGearGeometryNumber(fields?.z), deliverGearGeometryNumber(fields?.alpha)]
+  if (type === 'internalGear') values.push(deliverGearGeometryNumber(fields?.x))
+  return values.join('|')
+}
+
 function deliverGearParameterAnalysis(drawing, nodesInput) {
   const nodes = Array.isArray(nodesInput) ? nodesInput : deliverTextNodes(drawing)
   const tables = []
   const labels = []
   const paramSets = new Map()
+  const typedParamSets = { internalGear: [], rack: [] }
+  const typedGeometryKeys = { internalGear: new Set(), rack: new Set() }
   const nativeMzKeys = new Set()
   const nativeGeometryKeys = new Set()
   const addLegacyParams = params => {
@@ -19848,7 +19889,35 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
   const tableReadErrors = Array.isArray(drawing?.tableReadErrors) ? drawing.tableReadErrors.map(String) : []
   for (const table of drawingTables) {
     if (!table || typeof table !== 'object') continue
-    if (!deliverGearNativeTableTitle(table).includes('齿轮参数表')) continue
+    const title = deliverGearNativeTableTitle(table)
+    // Frozen precedence: 内齿轮参数表 contains the old 齿轮参数表 substring, so
+    // classify the dedicated titles BEFORE the legacy generic-title path.
+    const typedType = typedGearTableTypeFromTitle(title)
+    if (typedType !== null) {
+      const item = {
+        ...parseTypedGearTable({ type: typedType, table, tableReadErrors }),
+        layout: deliverGearNativeTableLayout(drawing, table),
+      }
+      tables.push(item)
+      if (item.complete === true) {
+        const key = deliverGearTypedGeometryKey(typedType, item.fields)
+        if (!typedGeometryKeys[typedType].has(key)) {
+          typedGeometryKeys[typedType].add(key)
+          const paramSet = {
+            type: typedType,
+            m: item.fields.m,
+            z: item.fields.z,
+            alpha: item.fields.alpha,
+            sourceTableHandle: item.handle,
+            complete: true,
+          }
+          if (typedType === 'internalGear') paramSet.x = item.fields.x
+          typedParamSets[typedType].push(paramSet)
+        }
+      }
+      continue
+    }
+    if (!title.includes('齿轮参数表')) continue
     const item = deliverGearNativeTableItem(drawing, table, tableReadErrors)
     tables.push(item)
     if (item.complete === true) {
@@ -19939,7 +20008,7 @@ function deliverGearParameterAnalysis(drawing, nodesInput) {
   const allParamSets = [...paramSets.values()]
   const completeMzKeys = new Set(allParamSets.filter(item => item.complete === true).map(item => `${item.m}|${item.z}`))
   const finalParamSets = allParamSets.filter(item => item.complete === true || !completeMzKeys.has(`${item.m}|${item.z}`))
-  return { tables, labels, paramSets: finalParamSets }
+  return { tables, labels, paramSets: finalParamSets, typedParamSets }
 }
 
 function deliverGearDeclaredMap(rawText, options = {}) {
@@ -20051,9 +20120,9 @@ function deliverReadGearRecordContexts(taskPaths, files) {
 
 /**
  * v0.49.0 G4.5 — shared active-gear-part rule for D5 and D6 (F-07).
- * - only type.trim().toLowerCase() === 'gear' parts are considered;
- * - only a *later* gear part's non-empty `replaces` pointing at an *earlier*
- *   gear part's id retires that id (same semantics as
+ * - only gear-family parts (gear/internalGear/rack) are considered;
+ * - only a *later* family part's non-empty `replaces` pointing at an *earlier*
+ *   family part's id retires that id (same semantics as
  *   lib/workspace-state.js activeGearParts and gearActivePartList).
  *   Self-reference, backwards pointers (lower index -> later id) and non-gear
  *   records never retire a part (G6.2 M-1 hardening; F-07 "较新的 part");
@@ -20072,19 +20141,19 @@ function deliverGearActiveParts(partsRaw, entityIndex) {
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
     if (!deliverPlainObject(part)) continue
-    if (String(part.type ?? '').trim().toLowerCase() !== 'gear') continue
+    if (gearFamilyRecordType(part) === null) continue
     if (typeof part.replaces !== 'string' || part.replaces === '' || part.replaces === part.id) continue
     for (let earlierIndex = 0; earlierIndex < index; earlierIndex += 1) {
       const earlier = parts[earlierIndex]
       if (!deliverPlainObject(earlier)) continue
-      if (String(earlier.type ?? '').trim().toLowerCase() !== 'gear') continue
+      if (gearFamilyRecordType(earlier) === null) continue
       if (earlier.id === part.replaces) { replacedIds.add(part.replaces); break }
     }
   }
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
     if (!deliverPlainObject(part)) { recordErrors.push(`parts[${index}] 不是对象`); continue }
-    if (String(part.type ?? '').trim().toLowerCase() !== 'gear') continue
+    if (gearFamilyRecordType(part) === null) continue
     const partId = typeof part.id === 'string' ? part.id : ''
     if (partId !== '' && replacedIds.has(partId)) { replacedParts.push({ index, part }); continue }
     if (!Array.isArray(part.handles) || part.handles.length === 0
@@ -20115,12 +20184,13 @@ function deliverGearActiveParts(partsRaw, entityIndex) {
  */
 function deliverGearClassifyPart(part, drawingProcess) {
   const own = key => Object.prototype.hasOwnProperty.call(part, key)
+  const partType = gearFamilyRecordType(part) ?? 'gear'
   // I-2: only the part's own `process` key is evidence. A missing key or
   // process===undefined is an invalid record (do NOT read drawing.process).
   const rawProcess = own('process') && part.process !== undefined ? part.process : undefined
   const processText = typeof rawProcess === 'string' ? rawProcess.trim().toLowerCase() : null
   if (typeof rawProcess === 'string' && DELIVER_GEAR_PROCESSES.has(processText)) {
-    return { kind: 'process', process: processText, modeSource: typeof part.modeSource === 'string' ? part.modeSource : null, fromPart: true }
+    return { kind: 'process', type: partType, process: processText, modeSource: typeof part.modeSource === 'string' ? part.modeSource : null, fromPart: true }
   }
   const mode = typeof part.mode === 'string' ? part.mode.trim().toLowerCase() : null
   const rootStyle = typeof part.rootStyle === 'string' ? part.rootStyle.trim().toLowerCase() : null
@@ -20138,17 +20208,23 @@ function deliverGearClassifyPart(part, drawingProcess) {
     if (modeValid && mode === 'simplified' && rootStyleValid && rootStyle !== 'none') {
       reasons.push("mode-only simplified 只允许 rootStyle 'none'（F-03 ROOT_STYLE_NOT_APPLICABLE）")
     }
-    if (reasons.length === 0) {
-      return { kind: 'mode-only', process: null, mode, rootStyle, modeSource: 'explicit', fromPart: true }
+    if (partType === 'internalGear') {
+      if (rootStyleValid && rootStyle === 'trochoid') reasons.push("internalGear 不接受 rootStyle 'trochoid'")
+      if (mode === 'profile' && rootStyleValid && rootStyle !== 'none' && rootStyle !== 'fillet') reasons.push("internalGear profile 只允许 rootStyle none/fillet")
+    } else if (partType === 'rack') {
+      if (rootStyleValid && rootStyle !== 'none') reasons.push("rack 的生效 rootStyle 恒为 'none'")
     }
-    return { kind: 'invalid', process: null, mode, rootStyle, problem: `process=null 但 mode-only 签名不完整（${reasons.join('、')}）` }
+    if (reasons.length === 0) {
+      return { kind: 'mode-only', type: partType, process: null, mode, rootStyle, modeSource: 'explicit', fromPart: true }
+    }
+    return { kind: 'invalid', type: partType, process: null, mode, rootStyle, problem: `process=null 但 mode-only 签名不完整（${reasons.join('、')}）` }
   }
   let rawLabel
   if (rawProcess === undefined) rawLabel = '缺失'
   else if (rawProcess === null) rawLabel = 'null'
   else if (typeof rawProcess === 'string') rawLabel = rawProcess.trim() || '空字符串'
   else rawLabel = `类型非法（${typeof rawProcess}）`
-  return { kind: 'invalid', process: null, mode, rootStyle, problem: `记录工艺「${rawLabel}」不是五个合法值之一` }
+  return { kind: 'invalid', type: partType, process: null, mode, rootStyle, problem: `记录工艺「${rawLabel}」不是五个合法值之一` }
 }
 
 /** Defensive list of table read errors; malformed non-array values become a diagnostic. */
@@ -20213,14 +20289,42 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
   for (const message of activeInfo.recordErrors) recordErrors.push(message)
   const recordProblem = recordErrors[0] ?? ''
   const gearEvidence = []
+  const typedHintTypes = new Set()
   if (activeParts.length > 0) gearEvidence.push(`有效 parts[] 记录 ${activeParts.length} 条`)
   if (parameterAnalysis.tables.length > 0) gearEvidence.push(`齿轮参数表 ${parameterAnalysis.tables.length} 个`)
   if (parameterAnalysis.labels.length > 0) gearEvidence.push(`m/z 参数标注 ${parameterAnalysis.labels.length} 处`)
   const toothContourHandles = []
+  const internalHintHandles = []
+  const rackHintHandles = []
   for (const { entity } of deliverLayoutRows(drawing)) {
     if (deliverGearLooksLikeToothContour(entity)) toothContourHandles.push(String(entity?.handle ?? '').trim() || '无句柄')
+    if (deliverGearPolyline(entity) && deliverGearClosedFlag(entity)) {
+      const points = deliverGearPolylinePoints(entity)
+      if (points) {
+        const handle = String(entity?.handle ?? '').trim() || '无句柄'
+        let internalHint = false
+        let rackHint = false
+        try { internalHint = looksLikeInternalGearHint(points) === true } catch { internalHint = false }
+        try { rackHint = detectRackHint(points)?.matched === true } catch { rackHint = false }
+        // Radial periodicity alone cannot tell an internal tooth-space outline
+        // from an old external gear outline, so it is only generic evidence
+        // (process_unrecorded); it never switches the table obligation family.
+        // detectRackHint is type-specific (W=zπm, H=3.25m, z plateaus, fillets).
+        if (internalHint) internalHintHandles.push(handle)
+        else if (rackHint) { rackHintHandles.push(handle); typedHintTypes.add('rack') }
+      }
+    }
   }
-  const gearPresent = gearEvidence.length > 0
+  // Radial tooth-space periodicity is evidence for process_unrecorded only
+  // (same conservative role as the legacy tooth-contour hint); it is NOT a
+  // hard parameter proof and cannot distinguish internal from old external
+  // gear. It therefore never enters typedHintTypes/table obligations.
+  // gearPresent intentionally excludes the ambiguous radial hint so legacy
+  // pure-geometry drawings keep params=true (D5.4 review N5); only the
+  // type-specific rack linear-band hint raises hard presence here.
+  const gearPresent = gearEvidence.length > 0 || rackHintHandles.length > 0
+  if (internalHintHandles.length > 0) gearEvidence.push(`径向周期齿形几何 hint ${internalHintHandles.length} 条（handle ${internalHintHandles.slice(0, 4).join('、')}）`)
+  if (rackHintHandles.length > 0) gearEvidence.push(`齿条直齿带几何 hint ${rackHintHandles.length} 条（handle ${rackHintHandles.slice(0, 4).join('、')}）`)
   const noGear = '未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。'
 
   // v0.49.0 G4.5: classify every active part once (five-family process, legal
@@ -20237,6 +20341,7 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
     let relevant = 0
     let passedParts = 0
     let modeOnlyCount = 0
+    let typedRelevant = 0
     const processes = new Set()
     for (const part of activeParts) {
       const info = part.classification
@@ -20253,6 +20358,88 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
       relevant += 1
       if (part.missingHandles.length > 0) {
         unknowns.push(`parts[${part.index}] 的 handles 有 ${part.missingHandles.length} 个在当前图纸中找不到（${part.missingHandles.slice(0, 4).join('、')}），不能确认完整齿廓`)
+        continue
+      }
+      const partType = gearFamilyRecordType(part.part) ?? 'gear'
+      if (partType !== 'gear') {
+        // v0.50.0 H3: type-specific positive-evidence gates. Never reuse the
+        // external >8z/df-da ball for annular tooth spaces or linear racks.
+        typedRelevant += 1
+        const typedEntities = part.handles.map(handle => entityIndex.get(handle).entity)
+        const typedFreeform = typedEntities.filter(entity => DELIVER_GEAR_FREEFORM_TYPES.has(String(entity?.type ?? '')))
+        if (typedFreeform.length > 0) {
+          unknowns.push(`parts[${part.index}]（${partType}）含回读事实不提供顶点/闭合信息的图元（${typedFreeform.slice(0, 3).map(entity => entity.type).join('、')}），无法判定是否真齿廓`)
+          continue
+        }
+        const typedPolylines = typedEntities.filter(deliverGearPolyline)
+        const typedSegments = typedEntities.filter(entity => entity?.type === 'LINE' || entity?.type === 'ARC').length
+        const typedSets = parameterAnalysis.typedParamSets?.[partType] ?? []
+        if (typedPolylines.length === 0) {
+          // Frozen thresholds: internalGear >8 LINE/ARC; rack >2z+4 (or >6 when
+          // no unique z is provable). Exceeding either is unverifiable → unknown.
+          const lineLimit = partType === 'internalGear'
+            ? 8
+            : (typedSets.length === 1 ? 2 * typedSets[0].z + 4 : 6)
+          if (typedSegments > lineLimit) {
+            unknowns.push(`parts[${part.index}]（${partType}）无多段线，但 handles 含 ${typedSegments} 条 LINE/ARC（超过 ${partType === 'internalGear' ? '8' : '2z+4'} 可验证简化上限 ${lineLimit}），疑似炸开齿廓，当前事实无法确认无真齿廓`)
+            continue
+          }
+          passedParts += 1
+          continue
+        }
+        if (typedSets.length === 0) {
+          unknowns.push(`parts[${part.index}]（${partType}）有 ${typedPolylines.length} 条多段线，但缺少唯一合法的同型原生参数表参数证据，无法按类型化真形特征门判定`)
+          continue
+        }
+        if (typedSets.length > 1) {
+          unknowns.push(`parts[${part.index}]（${partType}）有 ${typedPolylines.length} 条多段线，但同型原生参数表给出 ${typedSets.length} 组不同参数集合（${typedSets.slice(0, 4).map(set => set.sourceTableHandle ? `handle ${set.sourceTableHandle}` : '无句柄').join('、')}），无法确定唯一几何，不任选其一`)
+          continue
+        }
+        const typedSet = typedSets[0]
+        let typedViolation = null
+        let typedUnknown = ''
+        for (const poly of typedPolylines) {
+          const points = deliverGearPolylinePoints(poly)
+          if (!points) {
+            typedUnknown = `parts[${part.index}]（${partType}）的多段线 ${String(poly.handle ?? '') || '无句柄'} 顶点不可读`
+            continue
+          }
+          let verdict
+          try {
+            verdict = partType === 'internalGear'
+              ? analyzeInternalGearPolyline(points, typedSet)
+              : analyzeRackPolyline(points, typedSet)
+          } catch (error) {
+            typedUnknown = `parts[${part.index}]（${partType}）的多段线 ${String(poly.handle ?? '') || '无句柄'} 类型化特征判定异常：${preflightClip(String(error?.message ?? error), 100)}`
+            continue
+          }
+          const hit = partType === 'internalGear'
+            ? Array.isArray(verdict?.matchedBranches) && verdict.matchedBranches.length > 0
+            : verdict?.matched === true
+          if (hit && typedViolation === null) {
+            typedViolation = { handle: String(poly.handle ?? '').trim() || '无句柄', vertices: points.length, verdict }
+          }
+          // Keep scanning: a later unreadable/exception polyline is unknown,
+          // which outranks this already-found violation (F-50-08 §8.2).
+        }
+        let typedViolationText = ''
+        if (typedViolation) {
+          const v = typedViolation.verdict
+          const tableRef = typedSet.sourceTableHandle ? `表 handle ${typedSet.sourceTableHandle}` : '原生表'
+          if (partType === 'internalGear') {
+            typedViolationText = `type=internalGear handle ${typedViolation.handle} 有 ${typedViolation.vertices} 个顶点，通过冻结内齿齿槽侧真形特征门（命中分支 ${v.matchedBranches.join('+')}；m=${deliverPlainNumber(typedSet.m)}, z=${typedSet.z}, α=${deliverPlainNumber(typedSet.alpha)}, x=${deliverPlainNumber(typedSet.x)}，参数来自${tableRef}；相对顶点质心的半径范围 ${deliverPlainNumber(v.minRadius)}–${deliverPlainNumber(v.maxRadius)}）`
+          } else {
+            const b = v.bounds ?? {}
+            typedViolationText = `type=rack handle ${typedViolation.handle} 有 ${typedViolation.vertices} 个顶点，通过冻结直齿廓特征门（m=${deliverPlainNumber(typedSet.m)}, z=${typedSet.z}, α=${deliverPlainNumber(typedSet.alpha)}，参数来自${tableRef}；实测矩形边 ${deliverPlainNumber(b.A)}×${deliverPlainNumber(b.B)}，齿顶平台 ${v.topPlateaus} 个、根线顶点 ${v.rootVertices} 个、α 长斜边 ${v.longFlanks} 条、0.38m 圆角 ${v.filletCorners} 处）`
+          }
+        }
+        if (typedUnknown) {
+          if (typedViolationText) violations.push(typedViolationText)
+          unknowns.push(typedUnknown)
+          continue
+        }
+        if (typedViolationText) violations.push(typedViolationText)
+        else passedParts += 1
         continue
       }
       const entities = part.handles.map(handle => entityIndex.get(handle).entity)
@@ -20339,6 +20526,9 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
       const labels = [...processes].map(value => DELIVER_GEAR_PROCESS_LABEL[value] ?? value)
       if (modeOnlyCount > 0) labels.push(`合法 mode-only ${modeOnlyCount} 个（不适用：没有记录 machining/assembly 禁止性工艺）`)
       return { ok: true, detail: `当前有效齿轮记录的工艺为 ${labels.join('、')}，不触发 machining/assembly 真齿廓告警。` }
+    }
+    if (typedRelevant > 0) {
+      return { ok: true, detail: `已检查 ${relevant} 个 machining/assembly 齿族零件（${passedParts} 个通过、${violations.length} 个冲突；其中新齿型 ${typedRelevant} 个）：新齿型未命中各自冻结的类型化真形特征门（不外推外齿 >8z / df–da 判据）${relevant - typedRelevant > 0 ? `；旧外齿 ${relevant - typedRelevant} 个按原规则独立重算，未发现满足「顶点数 > 8z 且全部顶点半径在 df–da 之间」的真齿廓多段线` : ''}。` }
     }
     return { ok: true, detail: `已检查 ${relevant} 个 machining/assembly 齿轮零件（${passedParts} 个通过、${violations.length} 个冲突）：未发现满足「顶点数 > 8z 且全部顶点半径在 df–da 之间」的真齿廓多段线；范围按表内 mn/z/αn/β/hand/x 独立重算。` }
   }
@@ -20427,6 +20617,52 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
         violations.push(`parts[${part.index}]（${modeLabel}）的轮廓多段线 handle ${polyHandle} 仅 ${points.length} 个顶点（不同顶点 ${distinct} 个），退化轮廓不能算单条闭合`)
         continue
       }
+      const partType = gearFamilyRecordType(part.part) ?? 'gear'
+      if (partType !== 'gear') {
+        // v0.50.0 H3: structural closure is necessary but not sufficient for
+        // new types. The same-type unique native-table parameter set must prove
+        // the typed shape, and the recorded branch must be positively matched.
+        const recordedRootStyle = typeof part.part.rootStyle === 'string' ? part.part.rootStyle.trim().toLowerCase() : null
+        if (partType === 'internalGear') {
+          if (recordedRootStyle !== 'none' && recordedRootStyle !== 'fillet') {
+            unknowns.push(`parts[${part.index}] internalGear 的记录 rootStyle=${JSON.stringify(part.part.rootStyle ?? null)} 不是 none/fillet，无法确认声明的轮廓根式`)
+            continue
+          }
+        } else if (recordedRootStyle !== 'none') {
+          unknowns.push(`parts[${part.index}] rack 的记录 rootStyle=${JSON.stringify(part.part.rootStyle ?? null)} 不是 none，无法确认声明的轮廓根式`)
+          continue
+        }
+        const typedSets = parameterAnalysis.typedParamSets?.[partType] ?? []
+        if (typedSets.length !== 1) {
+          unknowns.push(`parts[${part.index}]（${partType}）的闭合多段线 handle ${polyHandle} 缺少唯一合法的同型原生参数表参数证据（当前 ${typedSets.length} 组；合法 table:false 的可选表场景也不得凭闭合猜过），无法验证类型化真形`)
+          continue
+        }
+        const typedSet = typedSets[0]
+        let verdict
+        try {
+          verdict = partType === 'internalGear'
+            ? analyzeInternalGearPolyline(points, typedSet)
+            : analyzeRackPolyline(points, typedSet)
+        } catch (error) {
+          unknowns.push(`parts[${part.index}]（${partType}）的类型化轮廓判定异常：${preflightClip(String(error?.message ?? error), 100)}`)
+          continue
+        }
+        const tableRef = typedSet.sourceTableHandle ? `原生表 handle ${typedSet.sourceTableHandle}` : '原生表'
+        if (partType === 'internalGear') {
+          const matched = Array.isArray(verdict?.matchedBranches) ? verdict.matchedBranches : []
+          if (matched.includes(recordedRootStyle)) {
+            passed += 1
+          } else {
+            violations.push(`parts[${part.index}] internalGear 的 handle ${polyHandle} 闭合但轮廓根式与记录不符/不是声明的真齿槽侧（记录 rootStyle=${recordedRootStyle}，实测正命中分支 [${matched.join(',') || '无'}]；参数 m=${deliverPlainNumber(typedSet.m)}, z=${typedSet.z}, α=${deliverPlainNumber(typedSet.alpha)}, x=${deliverPlainNumber(typedSet.x)} 来自${tableRef}${verdict?.reason ? `；${preflightClip(String(verdict.reason), 140)}` : ''}）`)
+          }
+        } else if (verdict?.matched === true) {
+          passed += 1
+        } else {
+          const b = verdict?.bounds ?? {}
+          violations.push(`parts[${part.index}] rack 的 handle ${polyHandle} 虽闭合，但不是冻结直齿廓特征门所认可的真齿形（m=${deliverPlainNumber(typedSet.m)}, z=${typedSet.z}, α=${deliverPlainNumber(typedSet.alpha)} 来自${tableRef}；实测矩形边 ${deliverPlainNumber(b.A)}×${deliverPlainNumber(b.B)}，平台 ${String(verdict?.topPlateaus ?? '?')}、根线顶点 ${String(verdict?.rootVertices ?? '?')}、α 长斜边 ${String(verdict?.longFlanks ?? '?')}、圆角 ${String(verdict?.filletCorners ?? '?')}${verdict?.reason ? `；${preflightClip(String(verdict.reason), 140)}` : ''}）`)
+        }
+        continue
+      }
       passed += 1
     }
     if (unknowns.length > 0) {
@@ -20442,7 +20678,235 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
     return { ok: true, detail: `${partsDetail.join('；')}。` }
   }
 
+  /**
+   * v0.50.0 H3 — typed/mixed table obligations. This path activates only when
+   * a new-family native table, typed active record or typed parameter set is
+   * present; pure legacy drawings stay on the byte-for-byte old branch below.
+   *
+   * Counting is per type: each required internalGear/rack part is covered only
+   * by its own type's complete native TABLE cells. Old TEXT/block tables only
+   * cover old gear. A broken/unreadable table can never be used as pass
+   * evidence when valid tables cannot cover the required records.
+   */
+  const evaluateTypedFamilyParams = () => {
+    const typedTypeLabel = type => type === 'internalGear' ? '内齿轮 internalGear' : type === 'rack' ? '齿条 rack' : '外齿轮 gear'
+    const rawTables = deliverTablesReported(drawing) && Array.isArray(drawing.tables) ? drawing.tables : []
+    const tableReadErrors = deliverGearTableReadErrorList(drawing)
+    const brokenRaw = rawTables.filter(table => !table || typeof table !== 'object'
+      || table.complete !== true || String(table.readError ?? '').trim() !== '')
+    const readFailed = deliverTablesReported(drawing) && (brokenRaw.length > 0 || tableReadErrors.length > 0
+      || drawing.tableReadErrorsMalformed === true || drawing.summary?.truncated === true)
+    const oldNative = parameterAnalysis.tables.filter(table => table.native === true && (table.type ?? 'gear') === 'gear')
+    const oldLegacy = parameterAnalysis.tables.filter(table => table.native !== true && (table.type ?? 'gear') === 'gear')
+    const typedTables = parameterAnalysis.tables.filter(table => table.native === true && (table.type === 'internalGear' || table.type === 'rack'))
+    const validOldNatives = oldNative.filter(table => table.complete === true)
+    const validOldLegacy = oldLegacy.filter(table => table.validParams === true)
+    const oldNativePresent = oldNative.length > 0
+    const oldCoverage = oldNativePresent ? validOldNatives.length : validOldLegacy.length
+    const validTyped = { internalGear: [], rack: [] }
+    for (const table of typedTables) {
+      if (table.complete === true && (table.type === 'internalGear' || table.type === 'rack')) validTyped[table.type].push(table)
+    }
+    const typedActive = activeParts.filter(part => gearFamilyRecordType(part.part) !== 'gear')
+    const obligationOf = info => {
+      if (info.kind === 'mode-only') return 'required'
+      if (info.kind !== 'process') return 'invalid'
+      if (info.process === 'machining' || info.process === 'cutting') return 'required'
+      if (info.process === 'additive') return 'advisory'
+      return 'optional'
+    }
+    const entries = activeParts.map(part => ({
+      part,
+      info: part.classification,
+      family: gearFamilyRecordType(part.part) ?? 'gear',
+      obligation: obligationOf(part.classification),
+    }))
+    const entryLabel = item => `${typedTypeLabel(item.family)} parts[${item.part.index}] ${item.info.kind === 'mode-only' ? `mode-only(${item.info.mode})` : item.info.kind === 'process' ? item.info.process : `无效工艺/签名（${item.info.problem}）`}`
+    const requiredByType = { gear: 0, internalGear: 0, rack: 0 }
+    for (const item of entries) if (item.obligation === 'required') requiredByType[item.family] += 1
+    const requiredEntries = entries.filter(item => item.obligation === 'required')
+    const advisoryEntries = entries.filter(item => item.obligation === 'advisory')
+    const optionalEntries = entries.filter(item => item.obligation === 'optional')
+    const invalidEntries = entries.filter(item => item.obligation === 'invalid')
+    // Unrecorded drawings (or a present invalid signature) keep at-least-one
+    // legal table per evidenced family. Typed evidence is only its own native
+    // table cells; old gear keeps native or legacy TEXT/block compatibility.
+    if (requiredEntries.length === 0 || activeParts.length === 0) {
+      if (activeParts.length === 0 || invalidEntries.length > 0) {
+        const evidenceTypes = new Set()
+        for (const table of typedTables) if (table.type === 'internalGear' || table.type === 'rack') evidenceTypes.add(table.type)
+        for (const type of typedHintTypes) evidenceTypes.add(type)
+        for (const table of oldNative) evidenceTypes.add('gear')
+        if (oldLegacy.length > 0 || parameterAnalysis.paramSets.length > 0) evidenceTypes.add('gear')
+        if (evidenceTypes.size === 0) {
+          for (const item of invalidEntries) evidenceTypes.add(item.family)
+        }
+        if (evidenceTypes.size === 0 && typedActive.length > 0) for (const item of typedActive) {
+          const family = gearFamilyRecordType(item.part) ?? 'gear'
+          if (family !== 'gear') evidenceTypes.add(family)
+        }
+        for (const family of evidenceTypes) if (requiredByType[family] === 0) requiredByType[family] = 1
+      }
+    }
+    const requirementByType = []
+    for (const family of ['gear', 'internalGear', 'rack']) {
+      if (requiredByType[family] <= 0) continue
+      const linked = requiredEntries.filter(item => item.family === family)
+      requirementByType.push(`${typedTypeLabel(family)} 必需 ${requiredByType[family]} 张${linked.length ? `（${linked.map(entryLabel).join('、')}）` : activeParts.length === 0 ? '（无活跃记录的老图/仅历史，按至少 1 张合法表）' : '（无效签名不豁免，按至少 1 张合法表）'}`)
+    }
+    const advisoryNotes = []
+    for (const item of advisoryEntries) advisoryNotes.push(`${entryLabel(item)} 为 additive 建议项（缺表不阻断，已给表仍须合法）`)
+    for (const item of optionalEntries) advisoryNotes.push(`${entryLabel(item)} 为 assembly/reference 可选（无表可省，已给表仍须合法）`)
+    for (const item of invalidEntries) advisoryNotes.push(`${entryLabel(item)} 为无效记录签名，不按可选豁免`)
+    const requirementSummary = requirementByType.length > 0
+      ? `按类型化记录工艺参数表义务：${requirementByType.join('；')}${advisoryNotes.length ? `；${advisoryNotes.join('；')}` : ''}`
+      : `当前有效记录均为建议/可选表类型：${advisoryNotes.join('；') || '无需强制参数表'}`
+    const coverageFor = family => family === 'gear' ? oldCoverage : validTyped[family].length
+    const shortageTypes = ['gear', 'internalGear', 'rack'].filter(family => coverageFor(family) < requiredByType[family])
+    const place = table => `原生 TABLE handle ${table.handle || '（空句柄）'}（${table.containerName || table.layoutName || '未知容器'}，${typedTypeLabel(table.type ?? 'gear')}）`
+    const describeFields = table => {
+      const bits = []
+      if (table.missingFields.length > 0) bits.push(`缺失字段 ${table.missingFields.join('、')}`)
+      if (table.invalidFields.length > 0) bits.push(`非法字段 ${table.invalidFields.join('、')}`)
+      if (Array.isArray(table.forbiddenFields) && table.forbiddenFields.length > 0) bits.push(`禁用字段 ${table.forbiddenFields.join('、')}`)
+      return bits.join('；') || '字段不合格'
+    }
+    const describeReadFailure = () => {
+      const evidence = []
+      for (const table of brokenRaw) {
+        const handle = String(table?.handle ?? '').trim()
+        const why = String(table?.readError ?? '').trim()
+        evidence.push(`handle ${handle || '（空）'}${why ? `：${why}` : ''}`)
+      }
+      for (const message of tableReadErrors) {
+        const text = String(message ?? '').trim()
+        if (text) evidence.push(text.startsWith('handle ') ? text : `handle ${text}`)
+      }
+      if (drawing.summary?.truncated === true) evidence.push('回读被行数上限截断，可能有表未读全')
+      return [...new Set(evidence)].slice(0, 4).join('；')
+    }
+    // A pre-ACAD_TABLE worker (no tables field at all) is not evidence of a
+    // missing table; for a required new type it is an unverifiable capability
+    // gap and must stay unknown. Reported-zero tables (tablesReported:true with
+    // []) is positive evidence of absence and is judged as a real shortage below.
+    if (!deliverTablesReported(drawing) && (requiredByType.internalGear > 0 || requiredByType.rack > 0)) {
+      return {
+        ok: null,
+        detail: `当前回读事实来自不支持 ACAD_TABLE cells 的旧 worker（tablesReported:false，未报告任何表），而记录要求内齿轮 ${requiredByType.internalGear} 张、齿条 ${requiredByType.rack} 张原生参数表；无法确认表是否存在/合法，gear.params 记为 unknown 并写 not_checked，不因“未读到新类型表”降级成 error 或 pass。${requirementSummary}。`,
+      }
+    }
+    // Read capability failure outranks count errors: a broken table may be the
+    // exact missing required table. With valid tables already covering every
+    // required part it is only unused evidence and does not block.
+    const unresolvedAnnotations = []
+    if (deliverTablesReported(drawing)) {
+      const visibleTableHandles = new Set()
+      for (const table of rawTables) {
+        if (!table || typeof table !== 'object') continue
+        const handle = String(table.handle ?? '').trim().toUpperCase()
+        if (handle) visibleTableHandles.add(handle)
+      }
+      for (const item of entries) {
+        const rawAnnotations = Array.isArray(item.part.part.annotationHandles) ? item.part.part.annotationHandles : []
+        for (const rawHandle of rawAnnotations) {
+          if (typeof rawHandle !== 'string' || !rawHandle.trim()) continue
+          const handle = rawHandle.trim().toUpperCase()
+          if (visibleTableHandles.has(handle) || entityIndex.has(handle)) continue
+          unresolvedAnnotations.push(`parts[${item.part.index}] ${handle}`)
+        }
+      }
+    }
+    if (readFailed) {
+      // Only insufficient valid coverage makes a read failure unknown. If the
+      // complete valid tables already cover every required part, broken/extra
+      // tables and missing non-table annotation TEXT handles are declared
+      // unused instead of blocking (F-50-08 §8.4). This applies to optional /
+      // advisory records with required count 0 as well: an unrelated broken
+      // BOM table must not turn a legal table:false drawing into unknown.
+      if (shortageTypes.length > 0) {
+        const shown = describeReadFailure()
+        const unresolved = [...new Set(unresolvedAnnotations)].slice(0, 4).join('、')
+        return {
+          ok: null,
+          detail: `回读发现 ACAD_TABLE 读表失败/回读不完整${shown ? `（${shown}）` : ''}${drawing.summary?.truncated === true && !shown.includes('截断') ? '（summary.truncated=true）' : ''}${unresolved ? `，且 active part 的 annotationHandles 有当前 facts 不可见句柄 ${unresolved}` : ''}；当前合法完整参数表：内齿轮 ${validTyped.internalGear.length} 张、齿条 ${validTyped.rack.length} 张、旧外齿原生 ${validOldNatives.length} 张${oldNativePresent ? '' : `（遗留 TEXT/块 ${validOldLegacy.length} 张）`}，不能补足必需项（${shortageTypes.map(family => `${typedTypeLabel(family)} 需 ${requiredByType[family]}、有 ${coverageFor(family)}`).join('；') || '存在无法排除的隐藏参数表'}）。坏表可能正是缺少/读错的那张，gear.params 记为 unknown 并写 not_checked，不折成 pass。${requirementSummary}。`,
+        }
+      }
+    }
+    const readableInvalidTyped = typedTables.filter(table => table.readable === true && table.complete !== true)
+    const readableInvalidOld = oldNative.filter(table => table.readable === true && table.complete !== true)
+    const readableInvalid = [...readableInvalidTyped, ...readableInvalidOld]
+    if (readableInvalid.length > 0) {
+      const details = readableInvalid.slice(0, 4).map(table => `${place(table)}：${describeFields(table)}${table.problem ? `（${table.problem}）` : ''}`).join('；')
+      return {
+        ok: false,
+        detail: `原生 ACAD_TABLE 参数表参数行不完整或非法（字段/自洽校验失败，error）：${details}${readableInvalid.length > 4 ? '…' : ''}。参数只来自真实 cells；新类型必须按各自必填/可选/禁用/自洽规则成立，旧外齿仍按原 14 字段规则。已给的可选/建议表同样必须合法，原生表缺失字段不能由旧 TEXT 标注/块属性补足。${requirementSummary}。`,
+      }
+    }
+    // Old gear legacy TEXT/block compatibility is unchanged: when such tables
+    // are present but none parses to a legal table, they are a known invalid
+    // provided table (error), even when the old gear obligation is optional or
+    // when typed records/tables are also present in the same drawing.
+    if (!oldNativePresent && oldLegacy.length > 0 && validOldLegacy.length === 0) {
+      const legacyBad = oldLegacy.slice(0, 4).map(table => `${table.handle ? `handle ${table.handle}` : (table.blockName || '未命名')}：${table.problem || '参数行不完整或冲突'}`).join('；')
+      const typedShort = shortageTypes.length > 0 ? `；另有按型必需表不足（${shortageTypes.map(family => `${typedTypeLabel(family)} 需 ${requiredByType[family]}、有 ${coverageFor(family)}`).join('；')}）` : ''
+      return {
+        ok: false,
+        detail: `旧外齿遗留 TEXT/块齿轮参数表已提供但不完整或冲突（error）：${legacyBad}${oldLegacy.length > 4 ? '…' : ''}；没有任何一张旧外齿遗留表解析出合法参数，旧 gear 的 TEXT/块兼容规则不变，不因混合了新类型或其表已足够而忽略该坏表。${typedShort}${requirementSummary}。`,
+      }
+    }
+    if (shortageTypes.length > 0) {
+      const detailBits = shortageTypes.map(family => {
+        const have = coverageFor(family)
+        const where = family === 'internalGear'
+          ? `实际合格原生内齿轮表 ${have} 张${have ? `（handles ${validTyped.internalGear.map(t => t.handle || '（空句柄）').join('、')}）` : ''}`
+          : family === 'rack'
+            ? `实际合格原生齿条表 ${have} 张${have ? `（handles ${validTyped.rack.map(t => t.handle || '（空句柄）').join('、')}）` : ''}`
+            : `实际合格外齿表 ${have} 张（${oldNativePresent ? `原生 ${validOldNatives.length}` : `遗留 TEXT/块 ${validOldLegacy.length}`}）`
+        return `${typedTypeLabel(family)} 必需 ${requiredByType[family]} 张、${where}、缺 ${requiredByType[family] - have} 张`
+      }).join('；')
+      return {
+        ok: false,
+        detail: `按类型化记录工艺参数表义务不足（error）：${detailBits}。按型计数、不跨型借证，一张表不能掩盖另一必填件缺表；新类型只认各自原生 ACAD_TABLE 真实 cells，旧 TEXT/块只兼容旧外齿。${requirementSummary}。`,
+      }
+    }
+    // Every required part is covered by same-type legal tables. Summarize real
+    // handles/types and note any unused broken/extra evidence honestly.
+    const typedSummary = []
+    for (const type of ['internalGear', 'rack']) {
+      for (const table of validTyped[type]) {
+        const f = table.fields
+        const values = type === 'internalGear'
+          ? [`m=${f.m}`, `z=${f.z}`, `alpha=${f.alpha}`, `x=${f.x}`, `da=${f.da}`, `d=${f.d}`, `df=${f.df}`]
+          : [`m=${f.m}`, `z=${f.z}`, `alpha=${f.alpha}`, `p=${f.p}`, `s=${f.s}`, `e=${f.e}`, `ha=${f.ha}`, `hf=${f.hf}`]
+        if (f.grade) values.push(`grade=${f.grade}`)
+        typedSummary.push(`${place(table)}核心字段齐全且自洽：${values.join(', ')}`)
+      }
+    }
+    const oldSummary = []
+    for (const table of validOldNatives) oldSummary.push(`${place(table)}旧外齿原生核心字段齐全`)
+    for (const table of validOldLegacy.filter(table => table.validParams === true)) oldSummary.push(`${table.handle ? `handle ${table.handle}` : (table.blockName || '未命名')}旧外齿遗留表合法`)
+    let note = ''
+    if (readFailed || rawTables.some(table => !table || typeof table !== 'object' || table.complete !== true)) {
+      const unused = [...new Set(brokenRaw.map(table => `handle ${String(table?.handle ?? '').trim() || '（空）'}`))].slice(0, 4).join('、')
+      note = `；另有回读不完整/读表失败的表${unused ? `（${unused}）` : ''}未采用，不以坏表补字段或作为通过依据`
+    }
+    if (typedSummary.length === 0 && oldSummary.length === 0) {
+      const notes = []
+      for (const item of advisoryEntries) notes.push(`${entryLabel(item)} 参数表为建议项，本次未提供，不阻断`)
+      for (const item of optionalEntries) notes.push(`${entryLabel(item)} 参数表可省/可选`)
+      return { ok: true, detail: `有齿轮族实体/记录，未提供参数表：${notes.join('；') || '无必需参数表'}。${requirementSummary}；已提供的参数表均合法${note}。` }
+    }
+    return {
+      ok: true,
+      detail: `有齿轮族实体/记录，参数表校验通过：${[...typedSummary, ...oldSummary].join('；')}${note}。合格表计数：内齿轮 ${validTyped.internalGear.length} 张、齿条 ${validTyped.rack.length} 张、旧外齿 ${oldCoverage} 张（${oldNativePresent ? '原生' : '遗留 TEXT/块'}）。${requirementSummary}；已提供的参数表均合法。`,
+    }
+  }
+
   const evaluateParams = () => {
+    const typedTablesPresent = parameterAnalysis.tables.some(table => table.native === true && (table.type === 'internalGear' || table.type === 'rack'))
+    const typedActivePresent = activeParts.some(part => gearFamilyRecordType(part.part) !== 'gear')
+    const typedSetsPresent = Object.values(parameterAnalysis.typedParamSets ?? {}).some(list => Array.isArray(list) && list.length > 0)
+    if (typedTablesPresent || typedActivePresent || typedSetsPresent || typedHintTypes.size > 0) return evaluateTypedFamilyParams()
     // v0.49.0 G4.5 / F-04: real table evidence first (native ACAD_TABLE cells
     // strictly from readback; legacy TEXT/block compatibility never fills a
     // native field), then the recorded-process table obligations:
@@ -20455,8 +20919,8 @@ function evaluateDeliverGear(drawing, filePath = '图纸', recordContextInput = 
     const rawTables = tablesReported && Array.isArray(drawing.tables) ? drawing.tables : []
     const tableReadErrors = deliverGearTableReadErrorList(drawing)
     const tableReadErrorsMalformed = drawing.tableReadErrorsMalformed === true
-    const nativeTables = parameterAnalysis.tables.filter(table => table.native === true)
-    const legacyTables = parameterAnalysis.tables.filter(table => table.native !== true)
+    const nativeTables = parameterAnalysis.tables.filter(table => table.native === true && (table.type ?? 'gear') === 'gear')
+    const legacyTables = parameterAnalysis.tables.filter(table => table.native !== true && (table.type ?? 'gear') === 'gear')
     // FR-M3: only an explicit complete === true is a readable table; any other
     // raw table (including a missing complete flag) counts as broken evidence.
     const brokenRaw = rawTables.filter(table => !table || typeof table !== 'object'
@@ -20995,7 +21459,7 @@ function deliverGearSinglePartSnapshot(drawingProcess, part, info) {
  * must omit `process` rather than fabricate a placeholder value.
  *
  * Shape: { "<drawing relative path>": { ...drawing.process snapshot fields (only when exactly ONE active part has a consistent summary),
- *          parts?: [{ index, handles?, process?, source?, mode?, rootStyle?, at?, modeSource? }] } }
+ *          parts?: [{ index, type, handles?, process?, source?, mode?, rootStyle?, at?, modeSource? }] } }
  */
 function deliverRecordedProcesses(files, gearRecords, factsByPath = {}) {
   const out = {}
@@ -21035,7 +21499,10 @@ function deliverRecordedProcesses(files, gearRecords, factsByPath = {}) {
     }
     const parts = []
     for (const { index, part, rawHandles } of activeParts) {
-      const item = { index }
+      // v0.50.0 H3: each delivery part gains exactly `type`; the historical
+      // index/handles/process/source/mode/rootStyle/at/modeSource fields keep
+      // their shapes and optionality.
+      const item = { index, type: gearFamilyRecordType(part) ?? 'gear' }
       const handles = Array.isArray(rawHandles) ? rawHandles : [...new Set(part.handles.map(handle => handle.trim()))]
       if (handles.length > 0) item.handles = handles
       for (const key of DELIVER_PROCESS_PART_KEYS) {
@@ -21128,6 +21595,15 @@ async function runDeliver(args, exec) {
   const presentKinds = new Set(scan.files.map(file => file.kind))
   const missing = options.require.filter(kind => !(DELIVER_REQUIRE_KINDS[kind] ?? []).some(k => presentKinds.has(k)))
   const notChecked = []
+  // v0.50.0 H3 / F-50-08 common rule: every gear.* row that ends unknown must
+  // leave its reason in not_checked, including typed-table read failures,
+  // truncated readback and missing/ambiguous typed parameter evidence.
+  for (const row of files) {
+    for (const check of Array.isArray(row?.checks) ? row.checks : []) {
+      if (!String(check?.id ?? '').startsWith('gear.') || check.ok !== null) continue
+      notChecked.push(`${row.path}: ${check.id} 记为 unknown（未检查完成）：${preflightClip(String(check.detail ?? '原因未提供'), 260)}`)
+    }
+  }
   for (const item of scan.unsupported) {
     notChecked.push(`${item.path}: 不支持的类型「${path.posix.extname(item.path)}」，未做内容回读。`)
   }
@@ -21213,8 +21689,8 @@ async function runDeliver(args, exec) {
 // ---------------------------------------------------------------------------
 // v0.49.0 G3.7 — cad_part new gear path helpers
 //
-// New gear calls (type=gear, not the env legacy escape hatch) go through
-// executeGearPartV3(): pure resolve/validate/build first, then the planned
+// All gear-family calls go through executeGearPartV3(): pure
+// resolve/validate/build first, then the planned
 // entity limit, then the read-only record-target preflight, then one backup +
 // one draw, one internal `bom_table` write (no backupDir), and finally ONE
 // workspace.lock transaction that appends the real parts[] record and the
@@ -21936,33 +22412,74 @@ function gearDrawingPartsForRedraw(root, task, key) {
 }
 
 /** Same active-set rule as lib/workspace-state.js activeGearParts: only a later gear part's `replaces` retires an earlier gear part id; self/backwards/non-gear never retire. */
+function gearFamilyRecordType(part) {
+  if (!part || typeof part !== 'object' || Array.isArray(part) || typeof part.type !== 'string') return null
+  // D5/D6 read tolerance: v0.49 accepted any case/outer spaces of legacy
+  // 'gear' in append-only history (covered by scripts/test-host.mjs). New
+  // H3 types are exact canonical camelCase values only.
+  const raw = part.type.trim()
+  if (raw.toLowerCase() === 'gear') return 'gear'
+  if (raw === 'internalGear' || raw === 'rack') return raw
+  return null
+}
+
+/** Writer-side canonical-only family predicate, aligned with lib/workspace-state.js. */
+function gearWriteRecordType(part) {
+  if (!part || typeof part !== 'object' || Array.isArray(part) || typeof part.type !== 'string') return null
+  return part.type === 'gear' || part.type === 'internalGear' || part.type === 'rack' ? part.type : null
+}
+
 function gearActivePartList(parts) {
   if (!Array.isArray(parts)) return []
   const replaced = new Set()
   for (let index = 0; index < parts.length; index += 1) {
     const part = parts[index]
     if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
-    if (part.type !== 'gear') continue
+    if (gearWriteRecordType(part) === null) continue
     if (typeof part.replaces !== 'string' || part.replaces === '' || part.replaces === part.id) continue
     for (let earlierIndex = 0; earlierIndex < index; earlierIndex += 1) {
       const earlier = parts[earlierIndex]
       if (earlier === null || typeof earlier !== 'object' || Array.isArray(earlier)) continue
-      if (earlier.type === 'gear' && earlier.id === part.replaces) { replaced.add(part.replaces); break }
+      if (gearWriteRecordType(earlier) !== null && earlier.id === part.replaces) { replaced.add(part.replaces); break }
     }
   }
   const active = []
   for (const part of parts) {
     if (part === null || typeof part !== 'object' || Array.isArray(part)) continue
-    if (part.type !== 'gear') continue
+    if (gearWriteRecordType(part) === null) continue
     if (typeof part.id === 'string' && part.id !== '' && replaced.has(part.id)) continue
     active.push(part)
   }
   return active
 }
 
+/**
+ * Every handle already owned by a gear-family record (active, retired or stale
+ * append-only history). The returned-handles fallback is only for drawings
+ * with unknown/absent metadata; a set that belongs to a recorded part must
+ * match that active part's exact geometry/all-handle set instead. Without this
+ * guard, handles left behind by a post-commit delete failure (retired record)
+ * or a subset of an active record could be adopted as "unknown" and append a
+ * second active part alongside the existing one.
+ */
+function gearRecordedHandles(parts) {
+  if (!Array.isArray(parts)) return new Set()
+  const out = new Set()
+  for (const part of parts) {
+    if (!part || typeof part !== 'object' || Array.isArray(part) || gearWriteRecordType(part) === null) continue
+    for (const list of [part.handles, part.annotationHandles]) {
+      for (const raw of Array.isArray(list) ? list : []) {
+        const handle = normalizeGearHandle(raw)
+        if (handle) out.add(handle)
+      }
+    }
+  }
+  return out
+}
+
 /** Normalized view of a stored gear part usable as a redraw target (null = malformed/not usable). */
 function gearPartRedrawRecordInfo(part) {
-  if (!part || typeof part !== 'object' || Array.isArray(part) || part.type !== 'gear') return null
+  if (!part || typeof part !== 'object' || Array.isArray(part) || gearWriteRecordType(part) === null) return null
   if (typeof part.id !== 'string' || part.id.trim() === '') return null
   if (!Array.isArray(part.handles) || part.handles.length === 0) return null
   if (part.handles.some(item => typeof item !== 'string' || item.trim() === '')) return null
@@ -22131,10 +22648,21 @@ function gearRedrawCommittedCleanupError({ result, target, partId, record, resid
 function computeGearRedrawImpact({ from, to }) {
   const old = from && typeof from === 'object' ? from : {}
   const next = to && typeof to === 'object' ? to : {}
+  const typeChanged = (old.type ?? null) !== (next.type ?? null)
   const modeChanged = (old.mode ?? null) !== (next.mode ?? null)
   const rootStyleChanged = (old.rootStyle ?? null) !== (next.rootStyle ?? null)
   const geometryParamsChanged = !old.paramsHash || old.paramsHash !== next.paramsHash
-  const geometryChanged = modeChanged || rootStyleChanged || geometryParamsChanged
+  // H3 execution-time contract correction (中间/v0.50.0-h0/补丁记录.md):
+  // reference+profile adds a real base circle to old gear/internalGear
+  // geometry. Moving into or out of reference with otherwise identical hash /
+  // mode / rootStyle changes geometry handles, so it must be geometry-redrawn;
+  // paramsHash still excludes process and its frozen vectors are unchanged.
+  // rack reference never adds a circle, so it is not affected.
+  const drawsReferenceBaseCircle = (type, mode, process) => (type === 'gear' || type === 'internalGear')
+    && mode === 'profile' && process === 'reference'
+  const referenceBaseCircleChanged = drawsReferenceBaseCircle(old.type ?? null, old.mode ?? null, old.process ?? null)
+    !== drawsReferenceBaseCircle(next.type ?? null, next.mode ?? null, next.process ?? null)
+  const geometryChanged = typeChanged || modeChanged || rootStyleChanged || geometryParamsChanged || referenceBaseCircleChanged
   const processChanged = (old.process ?? null) !== (next.process ?? null)
     || (old.source ?? null) !== (next.source ?? null)
   const annotationsChanged = true
@@ -22143,7 +22671,7 @@ function computeGearRedrawImpact({ from, to }) {
     ? ['update-annotations', 'append-record']
     : ['delete-old', 'redraw', 'append-record']
   return {
-    impact: { modeChanged, rootStyleChanged, geometryParamsChanged, processChanged, annotationsChanged, geometryChanged },
+    impact: { typeChanged, modeChanged, rootStyleChanged, geometryParamsChanged, processChanged, annotationsChanged, geometryChanged },
     actions,
     result,
     geometryReused: result === 'text-only',
@@ -22173,16 +22701,29 @@ function noteGearDefaultObservationAfterCommit({ gearRoot, target, remember, pro
  * build → 3000 budget → placement/derived echo/hash → warnings → table request.
  * No worker call, backup or state write happens here.
  */
-async function prepareGearPartOperation({ params, position, rotation, scaleFactor, resolution, preValidated, gearRoot, observedTask }) {
+async function prepareGearPartOperation({ type: familyType = 'gear', params, position, rotation, scaleFactor, resolution, preValidated, gearRoot, observedTask }) {
   // 1) Pure G2/G3 build: every parameter/geometry/table-obligation/profile limit
   //    error surfaces here, before any worker call, backup or state write.
-  const built = await buildPart('gear', params, {
-    gear: {
+  let built
+  if (familyType === 'gear') {
+    built = await buildPart('gear', params, {
+      gear: {
+        process: resolution.process.value,
+        mode: resolution.process.mode,
+        rootStyle: resolution.process.rootStyle,
+      },
+    })
+  } else {
+    // v0.50.0 H3: the H2 typed builders already take the fully resolved,
+    // effective control plane; keys are screened first so unknown/not-applicable
+    // keys retain their frozen precedence over range/geometry errors.
+    assertTypedGearParamKeys(familyType, params)
+    built = buildTypedGearPart(familyType, params, {
       process: resolution.process.value,
       mode: resolution.process.mode,
       rootStyle: resolution.process.rootStyle,
-    },
-  })
+    })
+  }
 
   // 2) R6 planned entity limit (geometry + annotations + TABLE when enabled) —
   //    still before the read-only fingerprint worker call and any write.
@@ -22201,11 +22742,17 @@ async function prepareGearPartOperation({ params, position, rotation, scaleFacto
   const mode = built.mode
   const effectiveRootStyle = built.rootStyle
   const processEcho = { ...resolution.process, rootStyle: effectiveRootStyle }
-  const paramsHash = gearParamsHash(params, {
-    mode: built.mode,
-    rootStyle: effectiveRootStyle,
-    process: resolution.process.value,
-  })
+  const paramsHash = familyType === 'gear'
+    ? gearParamsHash(params, {
+        mode: built.mode,
+        rootStyle: effectiveRootStyle,
+        process: resolution.process.value,
+      })
+    : gearFamilyParamsHash(familyType, params, {
+        mode: built.mode,
+        rootStyle: effectiveRootStyle,
+        process: resolution.process.value,
+      })
 
   // 5) Warnings: G1 process warnings (resolution order + changed elsewhere) →
   //    builder warnings (G2 core order → G3 accuracy/table/hub/bore/clamp).
@@ -22239,16 +22786,19 @@ async function prepareGearPartOperation({ params, position, rotation, scaleFacto
   let columnWidths = null
   if (tableEnabled) {
     columnWidths = bomTableColumnWidths(tableRows, 3)
-    const explicitPosition = Array.isArray(preValidated?.tablePosition)
-      && preValidated.tablePosition.length === 2
-      && Number.isFinite(preValidated.tablePosition[0])
-      && Number.isFinite(preValidated.tablePosition[1])
-      ? [preValidated.tablePosition[0], preValidated.tablePosition[1]]
+    const rawTablePosition = familyType === 'gear'
+      ? preValidated?.tablePosition
+      : built.normalizedParams?.tablePosition
+    const explicitPosition = Array.isArray(rawTablePosition)
+      && rawTablePosition.length === 2
+      && Number.isFinite(rawTablePosition[0])
+      && Number.isFinite(rawTablePosition[1])
+      ? [rawTablePosition[0], rawTablePosition[1]]
       : null
     insertion = explicitPosition ?? [geomBox.maxX + 5, geomBox.maxY]
   }
   return {
-    built, plannedCount, geometryCount, localGeometry, localBox, placed, placedGeometry, geomBox,
+    type: familyType, built, plannedCount, geometryCount, localGeometry, localBox, placed, placedGeometry, geomBox,
     mode, effectiveRootStyle, processEcho, paramsHash, warnings, warningCodes,
     tableEnabled, tableRows, columnWidths, insertion,
   }
@@ -22257,7 +22807,7 @@ async function prepareGearPartOperation({ params, position, rotation, scaleFacto
 /** Assemble the frozen cad_part success value (schema §3, plus `redraw` on a redraw). */
 function buildGearPartSuccess({ params, position, rotation, scaleFactor, prepared, partId, target, handles, geometryHandles, annotationHandles, tableHandle, tablePositionUsed, backup, redraw }) {
   const round3 = value => Math.round(value * 1000) / 1000
-  const { built, localBox, mode, effectiveRootStyle, processEcho, paramsHash, warnings, warningCodes, tableEnabled } = prepared
+  const { type: familyType = 'gear', built, localBox, mode, effectiveRootStyle, processEcho, paramsHash, warnings, warningCodes, tableEnabled } = prepared
   const meta = {
     ...built.meta,
     mode,
@@ -22277,7 +22827,7 @@ function buildGearPartSuccess({ params, position, rotation, scaleFactor, prepare
   }
   const value = {
     ok: true,
-    type: 'gear',
+    type: familyType,
     params,
     position,
     rotation,
@@ -22316,7 +22866,7 @@ function buildGearPartSuccess({ params, position, rotation, scaleFactor, prepare
  * throws REDRAW_CLEANUP_FAILED disclosing the committed partId and residual old
  * handles (never returns ok:true).
  */
-async function executeGearRedrawV3({ args, params, position, rotation, scaleFactor, prepared, partId, target, resolution, gearRoot, observedTaskNow, remember, invocation, exec }) {
+async function executeGearRedrawV3({ args, params, position, rotation, scaleFactor, prepared, partId, target, resolution, gearRoot, observedTaskNow, remember, invocation, exec, type: familyType = 'gear' }) {
   const {
     plannedCount, geometryCount, placed, mode, effectiveRootStyle, processEcho, paramsHash,
     tableEnabled, tableRows, columnWidths, insertion,
@@ -22338,6 +22888,11 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
     }
     targetInfo = { source: 'parts', partId: hit.partId, handles: hit.handles, annotationHandles: hit.annotationHandles, record: hit.record }
   } else {
+    const recorded = gearRecordedHandles(parts)
+    const recordedOverlap = requestedHandles.filter(handle => recorded.has(handle))
+    if (recordedOverlap.length > 0) {
+      throw gearRedrawUnavailableError(`按上次返回句柄回退前检测到 ${recordedOverlap.length} 个句柄已属于目标图的 parts[] 记录（${recordedOverlap.slice(0, 6).join(', ')}${recordedOverlap.length > 6 ? '…' : ''}），但输入集合既未匹配任一活跃件的几何句柄，也未匹配其几何∪注释全集；不把历史、残留旧件或活跃件句柄子集当成未知元数据重画，请传入上次返回的完整句柄或检查残留旧件`)
+    }
     const existence = await verifyGearHandlesExist(requestedHandles, args.drawing, exec)
     if (!existence.ok) {
       const missingText = existence.missing.length > 0 ? existence.missing.join(', ') : '(未知)'
@@ -22355,8 +22910,10 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
   // Never delete (during cleanup) any handle that belongs to the old part.
   const newOnly = handles => uniqueGearHandles(handles).filter(handle => !oldHandleSet.has(handle))
 
+  const oldType = targetInfo.source === 'parts' ? gearWriteRecordType(targetInfo.record) : null
   const from = targetInfo.source === 'parts'
     ? {
+        type: oldType,
         process: typeof targetInfo.record.process === 'string' ? targetInfo.record.process : null,
         source: typeof targetInfo.record.source === 'string' ? targetInfo.record.source : null,
         mode: typeof targetInfo.record.mode === 'string' ? targetInfo.record.mode : null,
@@ -22365,8 +22922,9 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
           ? targetInfo.record.paramsHash
           : null,
       }
-    : { process: null, source: null, mode: null, rootStyle: null, paramsHash: null }
+    : { type: null, process: null, source: null, mode: null, rootStyle: null, paramsHash: null }
   const to = {
+    type: familyType,
     process: resolution.process.value ?? null,
     source: resolution.process.source ?? null,
     mode,
@@ -22382,7 +22940,7 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
   const makeRecordPart = (geometryList, annotationList) => {
     const record = {
       id: partId,
-      type: 'gear',
+      type: familyType,
       handles: geometryList,
       annotationHandles: annotationList,
       paramsHash,
@@ -22721,10 +23279,10 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
 }
 
 /**
- * The whole new-path body of cad_part for type=gear (non-legacy).
- * Called only after G1 normalize/resolve/re-validate succeeded.
+ * The whole cad_part body for the gear family (gear/internalGear/rack).
+ * Called only after normalize/resolve/re-validate succeeded.
  */
-async function executeGearPartV3({ args, params, position, rotation, scaleFactor, resolution, preValidated, gearRoot, observedTask, observedTaskProcess = null, invocation = null, exec }) {
+async function executeGearPartV3({ args, params, position, rotation, scaleFactor, resolution, preValidated, gearRoot, observedTask, observedTaskProcess = null, invocation = null, exec, type: familyType = 'gear' }) {
   // 1-6) Pure preflight (build → 3000 budget → placement/hash/warnings/table
   //      request), shared with the redraw paths. Order preserved: builder errors
   //      surface before any worker call, backup or state write.
@@ -22732,7 +23290,7 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
   let activePreValidated = preValidated
   let activeObservedTask = observedTask
   let prepared = await prepareGearPartOperation({
-    params, position, rotation, scaleFactor,
+    type: familyType, params, position, rotation, scaleFactor,
     resolution: activeResolution, preValidated: activePreValidated, gearRoot, observedTask: activeObservedTask,
   })
 
@@ -22745,14 +23303,15 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
   // the target task's own default and rebuild — mode inheritance never comes
   // from another task and no fake record can be written to the wrong task.
   if (target.task !== observedTask || gearTaskProcessSignature(observedTaskProcess) !== gearTaskProcessSignature(target.taskProcess ?? null)) {
-    const rebound = resolveGearProcess({ invocation, taskProcess: target.taskProcess ?? null, envLegacy: false })
-    if (rebound.legacy === true) throw processUnspecifiedError()
-    const reboundPreValidated = validateGearParams(params, { process: rebound.process.value, mode: rebound.process.mode })
+    const rebound = resolveGearProcess({ invocation, taskProcess: target.taskProcess ?? null, type: familyType })
+    const reboundPreValidated = familyType === 'gear'
+      ? validateGearParams(params, { process: rebound.process.value, mode: rebound.process.mode })
+      : null
     activeResolution = rebound
     activePreValidated = reboundPreValidated
     activeObservedTask = target.task
     prepared = await prepareGearPartOperation({
-      params, position, rotation, scaleFactor,
+      type: familyType, params, position, rotation, scaleFactor,
       resolution: activeResolution, preValidated: activePreValidated, gearRoot, observedTask: activeObservedTask,
     })
   }
@@ -22773,6 +23332,7 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
     return await executeGearRedrawV3({
       args, params, position, rotation, scaleFactor, prepared, partId, target,
       resolution: resolutionNow, gearRoot, observedTaskNow: activeObservedTask, remember, invocation, exec,
+      type: familyType,
     })
   }
 
@@ -22931,7 +23491,7 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
   const at = new Date().toISOString()
   const recordPart = {
     id: partId,
-    type: 'gear',
+    type: familyType,
     handles: geometryHandles,
     annotationHandles,
     paramsHash,
@@ -25236,13 +25796,13 @@ const tools = [
   },
   {
     name: 'cad_part',
-        description: '参数化零件（GB）：gear、shaft、bolt/nut/washer/key/pin、bearing、spring；gear 须给 process/mode 或经同意的 defaultProcess；params 按类型。',
+        description: '参数化零件（GB）：gear/internalGear/rack、shaft、bolt/nut/washer/key/pin、bearing、spring；齿轮族须给 process/mode 或经同意的 defaultProcess；params 按类型。',
     parameters: {
       type: {
         type: 'string',
         required: true,
         enum: PART_TYPES,
-        description: '零件类型；gear 工艺见 process/mode。',
+        description: '零件类型；齿轮族工艺见 process/mode。',
       },
       params: {
         type: 'object',
@@ -25300,8 +25860,8 @@ const tools = [
     timeoutMs: 300000,
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
-      const type = String(args.type ?? '').trim().toLowerCase()
-      if (!PART_TYPES.includes(type)) throw new Error(`type 必须是 ${PART_TYPES.join('、')} 之一。`)
+      const type = canonicalPartType(args.type)
+      if (!type) throw new Error(`type 必须是 ${PART_TYPES.join('、')} 之一。`)
       const params = args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? args.params : {}
       const position = Array.isArray(args.position) && args.position.length >= 2
         ? [Number(args.position[0]), Number(args.position[1])]
@@ -25312,18 +25872,55 @@ const tools = [
       if (scaleFactor < 0.01 || scaleFactor > 100) throw new Error('scale 必须在 0.01-100 之间。')
 
       // v0.49.0 G1/G3: resolve/validate the gear process BEFORE building or
-      // touching the worker/backup/workspace. Non-legacy gear calls then enter
+      // touching the worker/backup/workspace. All gear-family calls then enter
       // executeGearPartV3() (pure build → entity limit → target preflight →
       // one backup + draw → one native table → atomic record + remember).
-      // The code below is the unchanged legacy-gear / non-gear flow.
+      // The code below is the unchanged non-gear flow.
       let invocation = null
       let resolution = null
-      let legacyGear = false
       let gearWorkspaceDir = null
       let gearRoot = null
       let observedTask = null
       let observedTaskProcess = null
       let preValidated = null
+      if (type === 'internalGear' || type === 'rack') {
+        // v0.50.0 H3: new types now use the same G3/G4 pipeline as gear:
+        // pure preflight -> target qualification -> one backup + draw -> one
+        // native TABLE -> atomic append-only parts[] + optional remember, and
+        // the frozen explicit-redraw path (including cross-type redraw).
+        invocation = normalizeGearInvocation(args, type)
+        gearWorkspaceDir = resolveWorkspaceDir(exec)
+        gearRoot = path.join(gearWorkspaceDir, outputRootName())
+        const typedState = readWorkspaceState(gearRoot)
+        const current = typeof typedState?.current === 'string' && typedState.current ? typedState.current : ''
+        const entry = current && typedState?.tasks ? typedState.tasks[current] : null
+        const earlyTaskProcess = current && entry && existsSync(path.join(gearRoot, current))
+          && isValidTaskProcess(entry.process)
+          ? entry.process
+          : null
+        observedTask = current || null
+        observedTaskProcess = earlyTaskProcess
+        resolution = resolveGearProcess({
+          invocation,
+          taskProcess: earlyTaskProcess,
+          type,
+        })
+        return await executeGearPartV3({
+          args,
+          params,
+          position,
+          rotation,
+          scaleFactor,
+          resolution,
+          preValidated: null,
+          gearRoot,
+          observedTask,
+          observedTaskProcess,
+          invocation,
+          exec,
+          type,
+        })
+      }
       if (type === 'gear') {
         invocation = normalizeGearInvocation(args, type)
         gearWorkspaceDir = resolveWorkspaceDir(exec)
@@ -25340,42 +25937,35 @@ const tools = [
         resolution = resolveGearProcess({
           invocation,
           taskProcess: earlyTaskProcess,
-          envLegacy: process.env.DSH_AUTO_CAD_GEAR_PROCESS === 'legacy',
         })
-        legacyGear = resolution.legacy === true
-        if (!legacyGear) {
-          // Re-check with the resolved effective process/mode so table obligations
-          // are enforced for explicit, mode-only, default and inherited paths.
-          preValidated = validateGearParams(params, { process: resolution.process.value, mode: resolution.process.mode })
-          // G3: the new gear path owns build/placement/table/record/remember.
-          // G4: executeGearPartV3() itself handles explicit redrawHandles
-          // (locate → read-only verify → text-only or geometry-redrawn) and the
-          // target-task rebind of the G4.3 observation window.
-          // Nothing has touched the worker, backup or workspace state yet.
-          return await executeGearPartV3({
-            args,
-            params,
-            position,
-            rotation,
-            scaleFactor,
-            resolution,
-            preValidated,
-            gearRoot,
-            observedTask,
-            observedTaskProcess,
-            invocation,
-            exec,
-          })
-        }
+        // Re-check with the resolved effective process/mode so table obligations
+        // are enforced for explicit, mode-only, default and inherited paths.
+        preValidated = validateGearParams(params, { process: resolution.process.value, mode: resolution.process.mode })
+        // G3: the new gear path owns build/placement/table/record/remember.
+        // G4: executeGearPartV3() itself handles explicit redrawHandles
+        // (locate → read-only verify → text-only or geometry-redrawn) and the
+        // target-task rebind of the G4.3 observation window.
+        // Nothing has touched the worker, backup or workspace state yet.
+        return await executeGearPartV3({
+          args,
+          params,
+          position,
+          rotation,
+          scaleFactor,
+          resolution,
+          preValidated,
+          gearRoot,
+          observedTask,
+          observedTaskProcess,
+          invocation,
+          exec,
+        })
       }
 
-      // Non-gear parts and the env legacy gear escape hatch keep the old
-      // v0.48 builder / output shape (no table, no technical notes, no record,
-      // no new process/mode/rootStyle/part fields). Only the non-legacy gear
-      // path above uses the G3 helpers.
+      // Non-gear parts keep their builder / output shape. All gear-family calls
+      // returned above through the single controlled pipeline.
       const built = await buildPart(type, params)
-      // Parts builders report simplifications (e.g. legacy z>100) through
-      // `warnings`; the tool passes them through unchanged for this old path.
+      // Non-gear builders may report simplifications through `warnings`; pass them through.
       const builderWarnings = Array.isArray(built.warnings)
         ? built.warnings.filter(item => typeof item === 'string' && item.trim())
         : []
@@ -25394,7 +25984,6 @@ const tools = [
       }, exec)
       const created = Array.isArray(draw.created) ? draw.created : []
       const failed = Array.isArray(draw.failed) ? draw.failed : []
-      const processWarnings = type === 'gear' && Array.isArray(resolution?.warnings) ? resolution.warnings : []
       const value = {
         ok: true,
         type,
@@ -25414,7 +26003,6 @@ const tools = [
         const failureText = `有 ${failed.length} 个图元创建失败：${JSON.stringify(failed.slice(0, 3))}`
         warnings.push(failureText)
       }
-      if (type === 'gear') warnings.push(...processWarnings)
       warnings.push(...builderWarnings)
       if (warnings.length > 0) value.warnings = warnings
       return value
@@ -27527,6 +28115,7 @@ export const __test = {
   withWorkspaceTransaction,
   appendDrawingPart,
   appendDrawingPartAndRemember,
+  rememberTaskProcess,
   countGearDrawings,
   isValidTaskProcess,
   pickNewerProcess,

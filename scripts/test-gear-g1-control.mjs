@@ -6,14 +6,14 @@
  *  - F-01 defaultProcess + remember / PROCESS_UNSPECIFIED payload
  *  - F-02 mode-only / task-default non-inheritance / remember rejection
  *  - F-03 full 30-cell shell matrix through cad_part (in addition to the pure suite)
- *  - F-09 legacy escape hatch + explicit-signal precedence + G1 redraw rejection
+ *  - H4 retired-env reverse assertions + explicit-signal precedence + G1 redraw rejection
  *  - F-12 request bounds, cad_workspace process/processNote, status echo
  *  - G-C01 real two-process cad_workspace begin concurrency, G-C03 cross-window default change,
  *    G-C04 deleted state, G-C05 corrupt state refusal
  *
  * G3 upgraded this suite to the new cad_part contract while keeping every G1
  * control-plane assertion (signal resolution, 30-cell matrix, inheritance /
- * cross-window, remember atomicity, legacy gate and state semantics):
+ * cross-window, remember atomicity, retired-env gate and state semantics):
  *  - the new path needs a saved deliverable in the current task and a fake
  *    worker that answers fingerprint / bom_table / edit as well as draw;
  *  - successful new-path calls now really append a parts[] record (and may
@@ -204,7 +204,6 @@ process.env.DSH_FAKE_G1_TARGET_FILE = targetPathFile
 process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE = '1'
 delete process.env.DSH_AUTO_CAD_NO_DAEMON
 delete process.env.DSH_AUTO_CAD_NO_BACKUP
-delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
 
 const { __test } = await import(pathToFileURL(path.join(root, 'index.js')).href)
 const statePath = ws => path.join(ws, 'CAD输出', '.dsh-cad-workspace.json')
@@ -273,9 +272,9 @@ try {
     const desc = tools.reduce((sum, tool) => sum + tool.description.length, 0)
     const schemaChars = tools.reduce((sum, tool) => sum + tool.schemaChars, 0)
     check('G1 catalog: 39 tools', tools.length, 39)
-    check('G1 catalog: description chars = 3836', desc, 3836)
-    check('G1 catalog: schema chars = 29589', schemaChars, 29589)
-    check('G1 catalog: tool face = 33425 <= 33500', desc + schemaChars, 33425)
+    check('H2 catalog: description chars = 3852', desc, 3852)
+    check('H2 catalog: schema chars = 29609', schemaChars, 29609)
+    check('H2 catalog: tool face = 33461 <= 33500', desc + schemaChars, 33461)
     check('G1 catalog: core tools = 17', __test.coreToolNames().length, 17)
     check('G1 catalog: routes = 16', __test.panelRoutePaths().length, 16)
     check('G1 catalog: cad_part new params', Object.keys(schemas.cad_part.properties).slice(-6).join(','), 'process,mode,rootStyle,remember,defaultProcess,redrawHandles')
@@ -284,7 +283,7 @@ try {
     checkTrue('G1 catalog: cad_status advertises process/gear count',
       __test.findTool('cad_status').description.includes('任务工艺默认') && __test.findTool('cad_status').description.includes('齿轮图数'))
     check('G1 catalog: cad_part exact description', __test.findTool('cad_part').description,
-      '参数化零件（GB）：gear、shaft、bolt/nut/washer/key/pin、bearing、spring；gear 须给 process/mode 或经同意的 defaultProcess；params 按类型。')
+      '参数化零件（GB）：gear/internalGear/rack、shaft、bolt/nut/washer/key/pin、bearing、spring；齿轮族须给 process/mode 或经同意的 defaultProcess；params 按类型。')
     check('G1 catalog: cad_workspace exact description', __test.findTool('cad_workspace').description,
       '管理输出目录：begin 新建/切换任务（交付/ 与 中间/，可带 process/processNote），current/list/forget；相对路径落任务目录，根目录可用 DSH_AUTO_CAD_OUTPUT_DIR 改。')
   }
@@ -630,56 +629,61 @@ try {
       Date.parse(afterRemember.tasks[afterRemember.current].updatedAt), Math.max(...Object.values(afterRemember.tasks).map(entry => Date.parse(entry.updatedAt))))
   }
 
-  // -------------------------------------------------------- legacy + G1 redraw rejection
+  // -------------------------------------------------------- H4 retired env + G1 redraw rejection
   {
-    const ws = freshWorkspace('legacy')
-    const savedEnv = process.env.DSH_AUTO_CAD_GEAR_PROCESS
-    const beginLegacy = await run('cad_workspace', { action: 'begin', task: 'L' })
-    check('legacy: setup task L created', beginLegacy.created, true)
-    const targetLegacy = prepareTarget(ws)
-    const stateTextBeforeLegacy = readFileSync(statePath(ws), 'utf8')
-    clearLog()
+    const ws = freshWorkspace('retired-env')
+    const envKey = ['DSH_AUTO_CAD_GEAR', 'PROCESS'].join('_')
+    const savedEnv = process.env[envKey]
+    const retiredWarning = ['LEGACY', 'GEAR', 'BEHAVIOR'].join('_')
+    const begin = await run('cad_workspace', { action: 'begin', task: 'L' })
+    check('H4 env: setup task L created', begin.created, true)
+    const target = prepareTarget(ws)
     try {
-      process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'legacy'
-      const old = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } })
-      checkTrue('legacy: warnings include LEGACY_GEAR_BEHAVIOR', (old.warnings ?? []).some(w => w.startsWith('[LEGACY_GEAR_BEHAVIOR] ')))
-      check('legacy: no process echo', Object.hasOwn(old, 'process'), false)
-      check('legacy: one draw', draws().length, 1)
-      const oldState = taskEntry(ws).task
-      check('legacy: no task default fabricated', oldState.process, undefined)
-      check('legacy: no parts record', oldState.drawings, undefined)
-      check('legacy: state bytes unchanged by old builder', readFileSync(statePath(ws), 'utf8'), stateTextBeforeLegacy)
+      // H4: every env value, including the retired exact token, is inert.
+      // No signal → PROCESS_UNSPECIFIED; zero worker/state/record writes.
+      for (const value of ['legacy', 'LEGACY', 'legacy ', '1', 'true']) {
+        process.env[envKey] = value
+        clearLog()
+        const beforeState = readFileSync(statePath(ws), 'utf8')
+        await expectError(`H4 env ${JSON.stringify(value)}: no signal → PROCESS_UNSPECIFIED`, () => run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
+        check(`H4 env ${JSON.stringify(value)}: zero draw`, draws().length, 0)
+        check(`H4 env ${JSON.stringify(value)}: zero worker requests`, logRows().length, 0)
+        check(`H4 env ${JSON.stringify(value)}: state bytes unchanged`, readFileSync(statePath(ws), 'utf8'), beforeState)
+        check(`H4 env ${JSON.stringify(value)}: no parts record`, partsOf(ws, target.task, target.key).length, 0)
+      }
 
-      // G3: z>100 old-builder disclosure (TEETH_NOT_DRAWN) belongs to legacy only.
+      process.env[envKey] = 'legacy'
       clearLog()
-      const bytesBeforeOldOver = readFileSync(statePath(ws), 'utf8')
-      const oldOver = await run('cad_part', { type: 'gear', params: { module: 2, teeth: 110 } })
-      checkTrue('legacy: z>100 keeps the old no-teeth warning text', (oldOver.warnings ?? []).some(w => /100/.test(w) && /齿形/.test(w)))
-      check('legacy: z>100 exposes no G1-transition [TEETH_NOT_DRAWN] code (that mapping was new-path only)', (oldOver.warnings ?? []).some(w => w.startsWith('[TEETH_NOT_DRAWN] ')), false)
-      checkTrue('legacy: z>100 still discloses [LEGACY_GEAR_BEHAVIOR]', (oldOver.warnings ?? []).some(w => w.startsWith('[LEGACY_GEAR_BEHAVIOR] ')))
-      check('legacy: z>100 old builder leaves state bytes unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforeOldOver)
-      check('legacy: z>100 old builder appends no parts', partsOf(ws, targetLegacy.task, targetLegacy.key).length, 0)
-      clearLog()
+      const bytesBeforeZ110 = readFileSync(statePath(ws), 'utf8')
+      await expectError('H4 env legacy: z=110 no signal still PROCESS_UNSPECIFIED', () => run('cad_part', { type: 'gear', params: { module: 2, teeth: 110 } }), 'PROCESS_UNSPECIFIED')
+      check('H4 env legacy: z=110 zero draw', draws().length, 0)
+      check('H4 env legacy: z=110 zero worker requests', logRows().length, 0)
+      check('H4 env legacy: z=110 state bytes unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforeZ110)
+      check('H4 env legacy: z=110 appends no parts', partsOf(ws, target.task, target.key).length, 0)
 
+      clearLog()
       const explicit = await run('cad_part', { type: 'gear', process: 'machining', params: { module: 2, teeth: 20 } })
-      check('legacy env: explicit process still uses new path', `${explicit.process.value}/${explicit.process.source}`, 'machining/user')
-      check('legacy env: explicit new call has no LEGACY warning', codes(explicit).includes('LEGACY_GEAR_BEHAVIOR'), false)
-      check('legacy env: explicit new call records a part', partsOf(ws, targetLegacy.task, targetLegacy.key).length, 1)
-      check('legacy env: explicit new call uses the native table', /^G1T\d+$/.test(explicit.meta?.tableHandle ?? ''), true)
-      check('legacy env: explicit new call still does not write task default', taskEntry(ws).task.process, undefined)
+      check('H4 env: explicit process uses the new path', `${explicit.process.value}/${explicit.process.source}`, 'machining/user')
+      check('H4 env: explicit new call has no retired warning', codes(explicit).includes(retiredWarning), false)
+      check('H4 env: explicit new call records a part', partsOf(ws, target.task, target.key).length, 1)
+      check('H4 env: explicit new call uses the native table', /^G1T\d+$/.test(explicit.meta?.tableHandle ?? ''), true)
+      check('H4 env: explicit new call writes table + technical text', Array.isArray(explicit.annotationHandles) && explicit.annotationHandles.length === 3, true)
+      check('H4 env: explicit new call does not write task default', taskEntry(ws).task.process, undefined)
       const explicitModeOnly = await run('cad_part', { type: 'gear', mode: 'simplified', params: { module: 2, teeth: 20 } })
-      check('legacy env: mode-only new call records a second part with null process', `${partsOf(ws, targetLegacy.task, targetLegacy.key).length}/${partsOf(ws, targetLegacy.task, targetLegacy.key)[1]?.process}`, '2/null')
-      check('legacy env: mode-only new call omits the single-active summary', drawingEntry(ws, targetLegacy.task, targetLegacy.key)?.process, undefined)
-      const before = draws().length
-      await expectError('legacy env: remember without process rejected', () => run('cad_part', { type: 'gear', remember: true, params: { module: 2, teeth: 20 } }), 'INVALID_ARGUMENT', 'REMEMBER_REQUIRES_PROCESS')
-      await expectError('legacy env: redrawHandles is a new signal', () => run('cad_part', { type: 'gear', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
-      check('legacy env: rejected new signals make zero draw', draws().length, before)
-      check('legacy env: rejected new signals keep default absent', taskEntry(ws).task.process, undefined)
-
-      process.env.DSH_AUTO_CAD_GEAR_PROCESS = 'LEGACY'
-      await expectError('non-exact legacy env is ignored', () => run('cad_part', { type: 'gear', params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
-      check('non-exact legacy env: zero draw', draws().length, before)
-      delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
+      check('H4 env: mode-only new call records a second part with null process', `${partsOf(ws, target.task, target.key).length}/${partsOf(ws, target.task, target.key)[1]?.process}`, '2/null')
+      check('H4 env: mode-only new call still builds the native table', /^G1T\d+$/.test(explicitModeOnly.meta?.tableHandle ?? ''), true)
+      check('H4 env: mode-only new call omits the single-active summary', drawingEntry(ws, target.task, target.key)?.process, undefined)
+      clearLog()
+      const bytesBeforeReject = readFileSync(statePath(ws), 'utf8')
+      await expectError('H4 env: remember without process rejected', () => run('cad_part', { type: 'gear', remember: true, params: { module: 2, teeth: 20 } }), 'INVALID_ARGUMENT', 'REMEMBER_REQUIRES_PROCESS')
+      check('H4 env: remember rejection makes zero draw', draws().length, 0)
+      check('H4 env: remember rejection zero worker requests', logRows().length, 0)
+      check('H4 env: remember rejection keeps state unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforeReject)
+      await expectError('H4 env: redrawHandles without process → PROCESS_UNSPECIFIED', () => run('cad_part', { type: 'gear', redrawHandles: ['2A1'], params: { module: 2, teeth: 20 } }), 'PROCESS_UNSPECIFIED')
+      check('H4 env: redraw without process zero draw', draws().length, 0)
+      check('H4 env: redraw without process zero worker requests', logRows().length, 0)
+      check('H4 env: redraw without process keeps state unchanged', readFileSync(statePath(ws), 'utf8'), bytesBeforeReject)
+      check('H4 env: rejected signals keep default absent', taskEntry(ws).task.process, undefined)
 
       const ws2 = freshWorkspace('redraw-g1')
       const beforeState = existsSync(path.join(ws2, 'CAD输出'))
@@ -693,8 +697,8 @@ try {
       check('G1→G4 redraw: zero draw', draws().length, 0)
       check('G1→G4 redraw: zero state/backup write', existsSync(path.join(ws2, 'CAD输出')), beforeState)
     } finally {
-      if (savedEnv === undefined) delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
-      else process.env.DSH_AUTO_CAD_GEAR_PROCESS = savedEnv
+      if (savedEnv === undefined) delete process.env[envKey]
+      else process.env[envKey] = savedEnv
     }
   }
 
@@ -961,7 +965,6 @@ try {
   delete process.env.DSH_FAKE_G1_TARGET_FILE
   delete process.env.DSH_AUTO_CAD_NO_PWSH7_NOTICE
   delete process.env.DSH_AUTO_CAD_NO_BACKUP
-  delete process.env.DSH_AUTO_CAD_GEAR_PROCESS
   try { rmSync(temp, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }) } catch { /* best effort */ }
 }
 
