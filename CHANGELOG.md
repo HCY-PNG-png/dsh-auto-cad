@@ -2,9 +2,9 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
-## v0.49.0 齿轮 · 直齿/斜齿（2026-12-17 已完成、待发版）
+## v0.49.0 齿轮 · 直齿/斜齿
 
-> 发布状态（2026-12-17）：**未发版**。G0–G5、G6.1 文档、G6.2 独立只读复审与 G6.3 最终验收门禁已完成；**G6.4 发版未执行**（用户明确要求本轮不发版）：`package.json` 仍 `0.48.0`，未 bump、未 tag、未 push、未 npm publish、未创建 GitHub/CNB Release。README/architecture 的当前版本标记仍为已发布的 `0.48.0`，并以「v0.49.0 已完成、待发版」标注。待授权后再按既有 Trusted Publishing 流程发 **v0.49.0**。验收记录见 [docs/verification/v0490-gear-spur-helical.md](docs/verification/v0490-gear-spur-helical.md)；边界见 [docs/limits.md](docs/limits.md) 的 v0.49.0 段。
+> 发布说明（2026-12-17）：v0.49.0「齿轮 · 直齿/斜齿」交付 G0–G6——工艺控制面与状态层、独立渐开线内核、两模式出图 + 原生 ACAD_TABLE 参数表/技术要求、真实写侧记录/显式重画/读取对齐、真机全矩阵、G6.1 文档、G6.2 独立只读复审与 G6.3 最终验收门禁。tag 为 **`v0.49.0`**；双端附件、npm latest 与 Actions 发布回读见 [docs/verification/v0490-gear-spur-helical.md](docs/verification/v0490-gear-spur-helical.md) §10 与仓库发布记录（npm 包内文档为发版前快照，状态以本页与验收记录为准）。验收记录：[docs/verification/v0490-gear-spur-helical.md](docs/verification/v0490-gear-spur-helical.md)；边界：[docs/limits.md](docs/limits.md) v0.49.0 段。
 
 本版把「每齿 3 段直线梯形」的齿轮画法升级为可交付的**外啮合直齿 / 斜齿**子系统：先问五族工艺 → 按工艺画简化三圆或真实渐开线单条闭合齿廓 → 写真实原生 `ACAD_TABLE` 参数表与技术要求 → 写真实逐图 `parts[]` 记录 → `cad_deliver` 六项 `gear.*` 按真实记录与真实回读判定。只做 2D 端视图与外啮合直/斜（6–120 齿）；内齿/齿条归 v0.50.0，锥齿/蜗杆归 v1.1，面板交互归 v0.53.0。工具仍 **39**（core 17）/ 面板路由 **16** / worker op **42** / `cad_deliver` 检查 **24**（15 error / 9 warn）/ `cad_finalize` 13 项；工具面 **33,425 ≤ 33,500**（描述 3,836 + schema 29,589，余 75）；`cad_finalize` 零改动，**六项 `gear.*` 只在 `cad_deliver`（及共用判决的 CLI）生效**。最终离线 **25 入口 / 24 计数套件 12,972 项 / 0 FAIL**（G5 收口 12,970 + G6.2 M-1 收紧新增 2 条回归）；真实 AutoCAD 2026 矩阵 **5,846 / 0 FAIL**（G-01…G-19 正例、G-R1…R12 重画、G-T01…T20 反例/安全）；`test:integration` exit 0。
 
