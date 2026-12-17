@@ -1,0 +1,276 @@
+{
+  "name": "non-gear-dense-circle",
+  "group": "gear",
+  "description": "H3 regression: a plain 32-vertex circular polyline with no record/table/label is not classified as gear",
+  "syntheticContractStub": true,
+  "input": {
+    "drawing": {
+      "schema": "deliver-readback-1",
+      "format": "dwg",
+      "complete": true,
+      "variables": {
+        "INSUNITS": 4
+      },
+      "variablesMissing": [],
+      "layouts": [
+        {
+          "name": "Model",
+          "isModel": true,
+          "kind": "model",
+          "entities": [
+            {
+              "type": "LWPOLYLINE",
+              "handle": "P1",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 0,
+              "y1": 0,
+              "z1": 0,
+              "text": "",
+              "height": 3.5,
+              "rotation": 0,
+              "closed": true,
+              "vertexCount": 32,
+              "area": null,
+              "points": [
+                [
+                  25,
+                  0
+                ],
+                [
+                  24.51963201,
+                  4.87725805
+                ],
+                [
+                  23.096988313,
+                  9.567085809
+                ],
+                [
+                  20.786740308,
+                  13.889255825
+                ],
+                [
+                  17.67766953,
+                  17.67766953
+                ],
+                [
+                  13.889255825,
+                  20.786740308
+                ],
+                [
+                  9.567085809,
+                  23.096988313
+                ],
+                [
+                  4.87725805,
+                  24.51963201
+                ],
+                [
+                  0,
+                  25
+                ],
+                [
+                  -4.87725805,
+                  24.51963201
+                ],
+                [
+                  -9.567085809,
+                  23.096988313
+                ],
+                [
+                  -13.889255825,
+                  20.786740308
+                ],
+                [
+                  -17.67766953,
+                  17.67766953
+                ],
+                [
+                  -20.786740308,
+                  13.889255825
+                ],
+                [
+                  -23.096988313,
+                  9.567085809
+                ],
+                [
+                  -24.51963201,
+                  4.87725805
+                ],
+                [
+                  -25,
+                  0
+                ],
+                [
+                  -24.51963201,
+                  -4.87725805
+                ],
+                [
+                  -23.096988313,
+                  -9.567085809
+                ],
+                [
+                  -20.786740308,
+                  -13.889255825
+                ],
+                [
+                  -17.67766953,
+                  -17.67766953
+                ],
+                [
+                  -13.889255825,
+                  -20.786740308
+                ],
+                [
+                  -9.567085809,
+                  -23.096988313
+                ],
+                [
+                  -4.87725805,
+                  -24.51963201
+                ],
+                [
+                  0,
+                  -25
+                ],
+                [
+                  4.87725805,
+                  -24.51963201
+                ],
+                [
+                  9.567085809,
+                  -23.096988313
+                ],
+                [
+                  13.889255825,
+                  -20.786740308
+                ],
+                [
+                  17.67766953,
+                  -17.67766953
+                ],
+                [
+                  20.786740308,
+                  -13.889255825
+                ],
+                [
+                  23.096988313,
+                  -9.567085809
+                ],
+                [
+                  24.51963201,
+                  -4.87725805
+                ]
+              ],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": []
+            }
+          ]
+        }
+      ],
+      "blocks": [],
+      "layers": [],
+      "textStyles": [],
+      "dimStyles": [],
+      "summary": {
+        "entCount": 1,
+        "skipped": 0,
+        "truncated": false,
+        "attrCount": 0
+      },
+      "counts": {
+        "modelEntities": 1,
+        "paperEntities": 0,
+        "blockDefinitions": 0,
+        "blockEntities": 0,
+        "attributes": 0,
+        "dimensions": 0,
+        "modelDimensions": 0,
+        "paperDimensions": 0,
+        "blockDimensions": 0,
+        "texts": 0
+      },
+      "sectionErrors": [],
+      "rowMismatches": [],
+      "coverageNotes": [],
+      "layoutMetaError": "",
+      "cleanup": {
+        "openedByUs": true,
+        "closed": true,
+        "activeRestored": true,
+        "previousActive": "user.dwg",
+        "activeAfter": "user.dwg",
+        "closeError": "",
+        "restoreError": ""
+      }
+    },
+    "record": {
+      "status": "none"
+    }
+  },
+  "expected": {
+    "gear.process_match": true,
+    "gear.contour_closed": true,
+    "gear.params": true,
+    "gear.process_default": true,
+    "gear.process_declared": true,
+    "gear.process_unrecorded": true
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "gear.process_match": true,
+    "gear.contour_closed": true,
+    "gear.params": true,
+    "gear.process_default": true,
+    "gear.process_declared": true,
+    "gear.process_unrecorded": true
+  },
+  "rows": [
+    {
+      "id": "gear.process_match",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.process_match] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    },
+    {
+      "id": "gear.contour_closed",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.contour_closed] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    },
+    {
+      "id": "gear.params",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.params] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    },
+    {
+      "id": "gear.process_default",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.process_default] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    },
+    {
+      "id": "gear.process_declared",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.process_declared] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    },
+    {
+      "id": "gear.process_unrecorded",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/non-gear-dense-circle.dwg [gear.process_unrecorded] 未发现齿轮参数表、齿轮参数标注或有效齿轮记录（纯几何推断不作为硬判定依据），本项不适用。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

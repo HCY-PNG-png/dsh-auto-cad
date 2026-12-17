@@ -1,0 +1,131 @@
+{
+  "name": "standards-all-invalid",
+  "group": "standards",
+  "description": "D5.2 negative anchors: unknown material, unknown fit half g5, non-preferred Ra3.25, out-of-table 盐浴渗氮 → four error:false rows",
+  "syntheticContractStub": true,
+  "input": {
+    "drawing": {
+      "schema": "deliver-readback-1",
+      "format": "dwg",
+      "complete": true,
+      "variables": {
+        "INSUNITS": 4
+      },
+      "variablesMissing": [],
+      "layouts": [
+        {
+          "name": "Model",
+          "isModel": true,
+          "kind": "model",
+          "entities": [
+            {
+              "type": "TEXT",
+              "handle": "REQ",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 10,
+              "y1": 150,
+              "z1": 0,
+              "text": "技术要求：1. 材料：不锈铁；2. 配合：φ40H7/g5；3. Ra3.25；4. 热处理：盐浴渗氮。",
+              "height": 4,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": []
+            }
+          ]
+        }
+      ],
+      "blocks": [],
+      "layers": [],
+      "textStyles": [],
+      "dimStyles": [],
+      "summary": {
+        "entCount": 1,
+        "skipped": 0,
+        "truncated": false,
+        "attrCount": 0
+      },
+      "counts": {
+        "modelEntities": 1,
+        "paperEntities": 0,
+        "blockDefinitions": 0,
+        "blockEntities": 0,
+        "attributes": 0,
+        "dimensions": 0,
+        "modelDimensions": 0,
+        "paperDimensions": 0,
+        "blockDimensions": 0,
+        "texts": 0
+      },
+      "sectionErrors": [],
+      "rowMismatches": [],
+      "coverageNotes": [],
+      "layoutMetaError": "",
+      "cleanup": {
+        "openedByUs": true,
+        "closed": true,
+        "activeRestored": true,
+        "previousActive": "user.dwg",
+        "activeAfter": "user.dwg",
+        "closeError": "",
+        "restoreError": ""
+      }
+    },
+    "record": {
+      "status": "none"
+    }
+  },
+  "expected": {
+    "standard.material": false,
+    "standard.fit": false,
+    "standard.ra": false,
+    "standard.heat_treatment": false
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "standard.material": false,
+    "standard.fit": false,
+    "standard.ra": false,
+    "standard.heat_treatment": false
+  },
+  "rows": [
+    {
+      "id": "standard.material",
+      "ok": false,
+      "severity": "error",
+      "detail": "交付/standards-all-invalid.dwg [standard.material] 锚定材料缺失或不在 30 条材料表内：技术要求 「材料:不锈铁」 → 表外/不识别；表外值不猜测、不临场补默认。"
+    },
+    {
+      "id": "standard.fit",
+      "ok": false,
+      "severity": "error",
+      "detail": "交付/standards-all-invalid.dwg [standard.fit] 配合标注缺失/拆不出两半或任一半不在 40 条公差带表内：技术要求 「2. 配合:φ40H7/g5」 → H7/g5：g5 不在配合表内或不是轴公差带；任一半缺值即 fail。"
+    },
+    {
+      "id": "standard.ra",
+      "ok": false,
+      "severity": "error",
+      "detail": "交付/standards-all-invalid.dwg [standard.ra] 锚定 Ra 缺失、无有效数字或不在 14 个优先值内：技术要求 「Ra3.25」 → 数值 3.25 不在 Ra 优先数系内；不把任意浮点数当优先数。"
+    },
+    {
+      "id": "standard.heat_treatment",
+      "ok": false,
+      "severity": "error",
+      "detail": "交付/standards-all-invalid.dwg [standard.heat_treatment] 锚定热处理缺失或不在 15 条热处理表内：技术要求 「热处理:盐浴渗氮」 → 缺值/表外值；不猜测工艺。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

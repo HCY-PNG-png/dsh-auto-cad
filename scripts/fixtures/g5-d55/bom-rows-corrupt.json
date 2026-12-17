@@ -1,0 +1,30 @@
+{
+  "name": "bom-rows-corrupt",
+  "group": "bom",
+  "description": "D5.3 bom.rows corrupt XLSX fact → ok:null (unknown)",
+  "syntheticContractStub": true,
+  "input": {
+    "fact": {
+      "ok": false,
+      "error": "不是有效的 XLSX",
+      "sheets": []
+    }
+  },
+  "expected": {
+    "bom.rows": null
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "bom.rows": null
+  },
+  "rows": [
+    {
+      "id": "bom.rows",
+      "ok": null,
+      "severity": "error",
+      "detail": "交付/bom-rows-corrupt.xlsx [bom.rows] XLSX 读取失败：不是有效的 XLSX；无法读取明细表行数（unknown，不判 0 行）。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

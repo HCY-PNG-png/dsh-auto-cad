@@ -1,0 +1,38 @@
+{
+  "name": "bom-rows-zero",
+  "group": "bom",
+  "description": "D5.3 bom.rows zero data rows → error:false",
+  "syntheticContractStub": true,
+  "input": {
+    "fact": {
+      "ok": true,
+      "complete": true,
+      "sheets": [
+        {
+          "name": "明细表",
+          "ok": true,
+          "headerRow": 1,
+          "headerScore": 20,
+          "dataRows": 0
+        }
+      ]
+    }
+  },
+  "expected": {
+    "bom.rows": false
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "bom.rows": false
+  },
+  "rows": [
+    {
+      "id": "bom.rows",
+      "ok": false,
+      "severity": "error",
+      "detail": "交付/bom-rows-zero.xlsx [bom.rows] 识别到明细表表头但数据行为 0：「明细表」第 1 行表头、0 行数据；空明细表判 error。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

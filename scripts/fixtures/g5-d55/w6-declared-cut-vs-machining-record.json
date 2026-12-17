@@ -1,0 +1,221 @@
+{
+  "name": "w6-declared-cut-vs-machining-record",
+  "group": "gear",
+  "description": "W6 warning: technical requirement declares 线切割 but drawing record is machining → process_declared warn:false only",
+  "syntheticContractStub": true,
+  "input": {
+    "drawing": {
+      "schema": "deliver-readback-1",
+      "format": "dwg",
+      "complete": true,
+      "variables": {
+        "INSUNITS": 4
+      },
+      "variablesMissing": [],
+      "layouts": [
+        {
+          "name": "Model",
+          "isModel": true,
+          "kind": "model",
+          "entities": [
+            {
+              "type": "TEXT",
+              "handle": "GT",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 10,
+              "y1": 120,
+              "z1": 0,
+              "text": "齿轮参数表：模数 m=2，齿数 z=20",
+              "height": 4,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": []
+            },
+            {
+              "type": "CIRCLE",
+              "handle": "GC",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 0,
+              "y1": 0,
+              "z1": 0,
+              "text": "",
+              "height": 3.5,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": [],
+              "radius": 22
+            },
+            {
+              "type": "TEXT",
+              "handle": "REQ",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 10,
+              "y1": 150,
+              "z1": 0,
+              "text": "技术要求：齿轮采用线切割加工。",
+              "height": 4,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": []
+            }
+          ]
+        }
+      ],
+      "blocks": [],
+      "layers": [],
+      "textStyles": [],
+      "dimStyles": [],
+      "summary": {
+        "entCount": 3,
+        "skipped": 0,
+        "truncated": false,
+        "attrCount": 0
+      },
+      "counts": {
+        "modelEntities": 3,
+        "paperEntities": 0,
+        "blockDefinitions": 0,
+        "blockEntities": 0,
+        "attributes": 0,
+        "dimensions": 0,
+        "modelDimensions": 0,
+        "paperDimensions": 0,
+        "blockDimensions": 0,
+        "texts": 0
+      },
+      "sectionErrors": [],
+      "rowMismatches": [],
+      "coverageNotes": [],
+      "layoutMetaError": "",
+      "cleanup": {
+        "openedByUs": true,
+        "closed": true,
+        "activeRestored": true,
+        "previousActive": "user.dwg",
+        "activeAfter": "user.dwg",
+        "closeError": "",
+        "restoreError": ""
+      }
+    },
+    "record": {
+      "status": "ok",
+      "key": "contract-fixture",
+      "drawing": {
+        "process": {
+          "value": "machining",
+          "source": "user",
+          "mode": "simplified",
+          "rootStyle": "none"
+        },
+        "parts": [
+          {
+            "type": "gear",
+            "handles": [
+              "GC"
+            ],
+            "process": "machining",
+            "mode": "simplified",
+            "rootStyle": "none",
+            "at": "2026-12-15T00:00:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "expected": {
+    "gear.process_match": true,
+    "gear.contour_closed": true,
+    "gear.params": true,
+    "gear.process_default": true,
+    "gear.process_declared": false,
+    "gear.process_unrecorded": true
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "gear.process_match": true,
+    "gear.contour_closed": true,
+    "gear.params": true,
+    "gear.process_default": true,
+    "gear.process_declared": false,
+    "gear.process_unrecorded": true
+  },
+  "rows": [
+    {
+      "id": "gear.process_match",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.process_match] 已检查 1 个 machining/assembly 齿轮零件（1 个通过、0 个冲突）：未发现满足「顶点数 > 8z 且全部顶点半径在 df–da 之间」的真齿廓多段线。"
+    },
+    {
+      "id": "gear.contour_closed",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.contour_closed] 当前有效齿轮记录中没有 cutting/additive 工艺，本项不适用。"
+    },
+    {
+      "id": "gear.params",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.params] 有齿轮实体/记录，找到 1 个齿轮参数表（显式表头或齿轮参数块）：handle GT：m=2, z=20。"
+    },
+    {
+      "id": "gear.process_default",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.process_default] 记录工艺来源为 user，不是工具兜底的 source='default'。"
+    },
+    {
+      "id": "gear.process_declared",
+      "ok": false,
+      "severity": "warn",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.process_declared] 技术要求声明工艺「切割 cutting」与图记录「机加工 machining」不一致（warn，不按任务默认改写历史记录）。"
+    },
+    {
+      "id": "gear.process_unrecorded",
+      "ok": true,
+      "severity": "warn",
+      "detail": "交付/w6-declared-cut-vs-machining-record.dwg [gear.process_unrecorded] 有齿轮实体/记录，且存在 1 条当前有效的 parts[] 齿轮记录。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

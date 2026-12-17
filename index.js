@@ -18589,8 +18589,15 @@ function deliverTechnicalRequirementSections(drawing, nodesInput) {
       continue
     }
     // Label-only heading: gather contiguous TEXT/MTEXT rows below in this layout.
+    // G5: each gear writes its own 技术要求 heading+clause column. Rows aligned
+    // under a DIFFERENT heading (e.g. another gear at the same Y) must not be
+    // mixed into this section, and a same-row foreign heading must not abort it.
+    // Bound the column generously relative to the heading height so ordinary
+    // slightly-indented/wrapped text is still collected.
+    const columnTolerance = Math.max(30, 8 * (node.height || 3.5))
     const siblings = nodes
-      .filter(item => item.kind === 'text' && item.layoutIndex === node.layoutIndex && item.handle !== node.handle && Number.isFinite(item.y) && Number.isFinite(item.x))
+      .filter(item => item.kind === 'text' && item.layoutIndex === node.layoutIndex && item.handle !== node.handle
+        && Number.isFinite(item.y) && Number.isFinite(item.x) && Math.abs(item.x - node.x) <= columnTolerance)
       .sort((a, b) => b.y - a.y || a.x - b.x || a.order - b.order)
     if (!Number.isFinite(node.y) || !Number.isFinite(node.x)) continue
     const collected = []
@@ -21578,6 +21585,7 @@ function gearExpectedObjectNameCounts(specs) {
  */
 async function readGearModelEntitySnapshot(drawing, exec) {
   const objectNames = new Map()
+  const frameSegments = []
   let offset = 0
   let pages = 0
   let reportedTotal = null
@@ -21598,6 +21606,28 @@ async function readGearModelEntitySnapshot(drawing, exec) {
       const handle = normalizeGearHandle(item?.handle)
       if (!handle) return { ok: false, error: 'query entities 回包含无句柄项，快照不可信', handles: new Set(), objectNames, pages }
       if (!objectNames.has(handle)) objectNames.set(handle, typeof item?.type === 'string' ? item.type.trim() : '')
+      // G5.3: keep only axis-aligned FRAME-layer LINE endpoints for the optional
+      // post-table A3 frame check. Fake/other workers without those fields simply
+      // yield no frame evidence (the check is then skipped; no extra worker calls).
+      const layerName = typeof item?.layer === 'string' ? item.layer.trim().toUpperCase() : ''
+      const typeName = typeof item?.type === 'string' ? item.type.trim().toLowerCase() : ''
+      if (layerName === 'FRAME' && (typeName === 'acdbline' || typeName === 'line')) {
+        let x1 = null
+        let y1 = null
+        let x2 = null
+        let y2 = null
+        if (Array.isArray(item.start) && Array.isArray(item.end) && item.start.length >= 2 && item.end.length >= 2) {
+          x1 = Number(item.start[0]); y1 = Number(item.start[1])
+          x2 = Number(item.end[0]); y2 = Number(item.end[1])
+        } else if (Number.isFinite(Number(item.x1)) && Number.isFinite(Number(item.y1))
+          && Number.isFinite(Number(item.x2)) && Number.isFinite(Number(item.y2))) {
+          x1 = Number(item.x1); y1 = Number(item.y1)
+          x2 = Number(item.x2); y2 = Number(item.y2)
+        }
+        if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+          frameSegments.push([x1, y1, x2, y2])
+        }
+      }
     }
     if (result.truncated !== true) break
     const nextRaw = result.nextOffset
@@ -21616,7 +21646,94 @@ async function readGearModelEntitySnapshot(drawing, exec) {
   if (reportedTotal !== null && objectNames.size < reportedTotal) {
     return { ok: false, error: `query entities 快照不完整（唯一句柄 ${objectNames.size} < total ${reportedTotal}）`, handles: new Set(), objectNames, pages }
   }
-  return { ok: true, error: '', handles: new Set(objectNames.keys()), objectNames, pages }
+  return { ok: true, error: '', handles: new Set(objectNames.keys()), objectNames, pages, frameSegments }
+}
+
+/**
+ * G5.3 / G3.4: the frozen GB-A3 template (and cad_frame A3 defaults) draws the
+ * paper, inner frame and title-block boundary as LINEs on layer FRAME. Detect
+ * exactly that standard frame from the pre-write model snapshot; arbitrary
+ * drawings (or fake workers without geometry) have no frame evidence and skip
+ * this optional warning. Returns inner/title-block rectangles in model mm.
+ */
+function gearDetectStandardA3Frame(snapshot) {
+  const segments = Array.isArray(snapshot?.frameSegments) ? snapshot.frameSegments : []
+  if (segments.length < 8) return null
+  const tol = 1e-3
+  const same = (a, b) => Math.abs(Number(a) - Number(b)) <= tol
+  const hasSegment = (ax, ay, bx, by) => segments.some(([x1, y1, x2, y2]) =>
+    (same(x1, ax) && same(y1, ay) && same(x2, bx) && same(y2, by))
+    || (same(x1, bx) && same(y1, by) && same(x2, ax) && same(y2, ay)))
+  const paper = [[0, 0, 420, 0], [420, 0, 420, 297], [420, 297, 0, 297], [0, 297, 0, 0]]
+  const inner = [[25, 5, 415, 5], [415, 5, 415, 292], [415, 292, 25, 292], [25, 292, 25, 5]]
+  if (!paper.every(line => hasSegment(...line)) || !inner.every(line => hasSegment(...line))) return null
+  return {
+    inner: [25, 5, 415, 292],
+    titleBlock: [235, 5, 415, 61],
+  }
+}
+
+/**
+ * Pure table-frame risk decision for a standard A3 sheet. The table is at risk
+ * when its real bbox leaves the inner frame or overlaps the title-block region.
+ */
+function gearTableFrameRisk(frame, bbox) {
+  if (!frame || !Array.isArray(bbox) || bbox.length !== 4) return null
+  const values = bbox.map(Number)
+  if (!values.every(Number.isFinite)) return null
+  const [minX, minY, maxX, maxY] = values
+  const tol = 1e-3
+  const [ix1, iy1, ix2, iy2] = frame.inner
+  const [tx1, ty1, tx2, ty2] = frame.titleBlock
+  const outside = minX < ix1 - tol || minY < iy1 - tol || maxX > ix2 + tol || maxY > iy2 + tol
+  const overlapsTitle = maxX > tx1 + tol && minX < tx2 - tol && maxY > ty1 + tol && minY < ty2 - tol
+  if (!outside && !overlapsTitle) return { risk: false, outside: false, overlapsTitle: false }
+  const sides = []
+  if (minX < ix1 - tol) sides.push(`越过内框左边 x=${ix1}`)
+  if (maxX > ix2 + tol) sides.push(`越过内框右边 x=${ix2}`)
+  if (minY < iy1 - tol) sides.push(`越过内框下边 y=${iy1}`)
+  if (maxY > iy2 + tol) sides.push(`越过内框上边 y=${iy2}`)
+  if (overlapsTitle) sides.push('与右下角标题栏区域重叠')
+  return { risk: true, outside, overlapsTitle, sides }
+}
+
+/**
+ * Append [TABLE_OUT_OF_FRAME_RISK] when the just-written native TABLE is outside
+ * the standard A3 inner frame (or overlaps its title block). Never throws: a
+ * missing table bbox or query failure only turns into an explicit risk warning
+ * when a real A3 frame was detected; non-A3 drawings make no extra worker call.
+ */
+async function noteGearTableFrameRisk({ prepared, tableHandle, snapshot, drawing, exec }) {
+  if (!tableHandle) return false
+  const frame = gearDetectStandardA3Frame(snapshot)
+  if (!frame) return false
+  let bbox = null
+  let problem = ''
+  try {
+    const answer = await callCad('query', { what: 'bbox', handles: [tableHandle], drawing }, exec)
+    const row = Array.isArray(answer?.bboxes)
+      ? answer.bboxes.find(item => normalizeGearHandle(item?.handle) === normalizeGearHandle(tableHandle))
+      : null
+    if (row && Array.isArray(row.bbox) && row.bbox.length === 4 && row.bbox.every(value => Number.isFinite(Number(value)))) {
+      bbox = row.bbox.map(Number)
+    } else {
+      problem = row ? 'bbox 回包含空值或非法值' : 'bbox 回包未包含该表句柄'
+    }
+  } catch (error) {
+    problem = String(error?.message ?? error).slice(0, 200)
+  }
+  const decision = bbox ? gearTableFrameRisk(frame, bbox) : null
+  if (decision && !decision.risk) return false
+  const round = value => Math.round(Number(value) * 1000) / 1000
+  const detail = bbox
+    ? `参数表 handle ${tableHandle} 实测包围盒 [${bbox.map(round).join(', ')}] ${decision.sides.join('、')}；A3 内框 [25, 5, 415, 292]、标题栏区域 [235, 5, 415, 61]。不静默叠放，请调整齿轮位置或 tablePosition。`
+    : `检测到标准 A3 图框，但无法确认参数表 handle ${tableHandle} 是否压框（${problem || '无法读取 bbox'}）；不静默假定安全，请人工检查或调整 tablePosition。`
+  const warning = `[TABLE_OUT_OF_FRAME_RISK] ${detail}`
+  if (!Array.isArray(prepared.warnings)) prepared.warnings = []
+  if (!prepared.warnings.some(item => String(item).startsWith('[TABLE_OUT_OF_FRAME_RISK] '))) prepared.warnings.push(warning)
+  if (!Array.isArray(prepared.warningCodes)) prepared.warningCodes = []
+  if (!prepared.warningCodes.includes('TABLE_OUT_OF_FRAME_RISK')) prepared.warningCodes.push('TABLE_OUT_OF_FRAME_RISK')
+  return true
 }
 
 /** Append an honest `[RESIDUAL_POSSIBLE]` disclosure (no deletion was attempted for candidates). */
@@ -22393,6 +22510,7 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
         && typeof writtenInsertion[1] === 'number' && Number.isFinite(writtenInsertion[1])
         ? [writtenInsertion[0], writtenInsertion[1]]
         : [insertion[0], insertion[1]]
+      await noteGearTableFrameRisk({ prepared, tableHandle, snapshot: textSnapshot, drawing: args.drawing, exec })
     }
     const annotationHandles = uniqueGearHandles([...newAnnotationDrawHandles, ...(tableHandle ? [tableHandle] : [])])
     const oldOverlap = annotationHandles.filter(handle => oldHandleSet.has(handle))
@@ -22540,6 +22658,7 @@ async function executeGearRedrawV3({ args, params, position, rotation, scaleFact
       && typeof writtenInsertion[1] === 'number' && Number.isFinite(writtenInsertion[1])
       ? [writtenInsertion[0], writtenInsertion[1]]
       : [insertion[0], insertion[1]]
+    await noteGearTableFrameRisk({ prepared, tableHandle, snapshot: geometrySnapshot, drawing: args.drawing, exec })
   }
 
   const geometryHandles = uniqueGearHandles(createdRawHandles.slice(0, geometryCount))
@@ -22765,6 +22884,7 @@ async function executeGearPartV3({ args, params, position, rotation, scaleFactor
       && typeof writtenInsertion[1] === 'number' && Number.isFinite(writtenInsertion[1])
       ? [writtenInsertion[0], writtenInsertion[1]]
       : [insertion[0], insertion[1]]
+    await noteGearTableFrameRisk({ prepared, tableHandle, snapshot: modelSnapshot, drawing: args.drawing, exec })
   }
 
   // 10) Handle buckets: geometry = first geometryEntityCount created handles;
@@ -27408,6 +27528,8 @@ export const __test = {
   gearPlannedEntityCount,
   assertGearEntityLimit,
   gearEntityLimit: () => GEAR_ENTITY_LIMIT,
+  gearDetectStandardA3Frame,
+  gearTableFrameRisk,
   validateCadPartArgs,
   validateCadWorkspaceArgs,
   textBoundingBox,

@@ -1,0 +1,38 @@
+{
+  "name": "bom-rows-valid",
+  "group": "bom",
+  "description": "D5.3 bom.rows positive shape (real-workbook case lives in test-host): recognized 明细表 with 2 data rows",
+  "syntheticContractStub": true,
+  "input": {
+    "fact": {
+      "ok": true,
+      "complete": true,
+      "sheets": [
+        {
+          "name": "明细表",
+          "ok": true,
+          "headerRow": 1,
+          "headerScore": 20,
+          "dataRows": 2
+        }
+      ]
+    }
+  },
+  "expected": {
+    "bom.rows": true
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "bom.rows": true
+  },
+  "rows": [
+    {
+      "id": "bom.rows",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/bom-rows-valid.xlsx [bom.rows] 经 bom-tools 解析工作簿（共 1 个可读工作表），明细表「明细表」第 1 行表头（表头得分 20），读到 2 行非空数据。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}

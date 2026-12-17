@@ -7140,26 +7140,32 @@ function Open-DocumentByPath {
     $null = Com { $App.Documents.Open($full) }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $doc = $null
+    # G5: Documents.Count grows before ActiveDocument finishes switching on this
+    # AutoCAD build. Trusting ActiveDocument here returned the previously active
+    # drawing and broke callers (export_dxf, plots) that opened the new copy.
+    # Resolve the returned document by its exact FullName in the collection.
     while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
-        if ([int](Com { $App.Documents.Count }).Value -gt $before) {
-            try { $maybe = $App.ActiveDocument } catch { $maybe = $null }
-            if ($null -ne $maybe -and $null -ne (Wait-ModelSpace -Document $maybe -TimeoutMs 600)) { $doc = $maybe; break }
+        $countNow = 0
+        try { $countNow = [int](Com { $App.Documents.Count }).Value } catch { $countNow = 0 }
+        if ($countNow -gt $before) {
+            for ($i = 0; $i -lt $countNow; $i++) {
+                $candidate = $null
+                try { $candidate = (Com { $App.Documents.Item($i) }).Value } catch { $candidate = $null }
+                if ($null -eq $candidate) { continue }
+                $candidatePath = ''
+                try { $candidatePath = [string](Com { $candidate.FullName }).Value } catch { $candidatePath = '' }
+                if ($candidatePath -and $candidatePath.Equals($full, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if ($null -ne (Wait-ModelSpace -Document $candidate -TimeoutMs 600)) { $doc = $candidate; break }
+                }
+            }
         }
+        if ($null -ne $doc) { break }
         Start-Sleep -Milliseconds 200
     }
     if ($null -eq $doc) {
         # Never fall back to "whatever document happens to be active": callers
-        # plot/save/close the returned document, so the old fallback handed them
-        # the user's own drawing after a timeout. The active document is only
-        # accepted when it really is the file this helper was asked to open.
-        $fallback = $null
-        try { $fallback = $App.ActiveDocument } catch { $fallback = $null }
-        $fallbackPath = ''
-        if ($null -ne $fallback) { try { $fallbackPath = [string](Com { $fallback.FullName }).Value } catch { $fallbackPath = '' } }
-        if ($null -eq $fallback -or -not $fallbackPath -or -not $fallbackPath.Equals($full, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw ("AutoCAD did not open '" + $full + "' within " + [int]($TimeoutMs / 1000) + " s (a dialog may be open or the file is in use); the currently active drawing was NOT used instead")
-        }
-        $doc = $fallback
+        # plot/save/close the returned document, so only the exact file is valid.
+        throw ("AutoCAD did not open '" + $full + "' within " + [int]($TimeoutMs / 1000) + " s (a dialog may be open or the file is in use); the currently active drawing was NOT used instead")
     }
     return [pscustomobject]@{ Document = $doc; Opened = $true }
 }

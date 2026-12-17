@@ -3794,6 +3794,16 @@ checkTrue('G4: D6 copies modeSource into delivery process parts and keeps replac
 checkTrue('G4: reader active-part/replaces logic is shared by D5 and D6 (one helper, no generation-kernel import)',
   source.includes('function deliverGearActiveParts(') && source.includes('const active = deliverGearActiveParts(rawParts, entityIndex)')
   && !/involute/.test(source))
+// v0.49.0 G5: the G5 acceptance closure suite joins the offline chain; the A3
+// table-risk helper and the column-scoped technical-requirement extraction are
+// shared by the real G5.3/G5.5 evidence and must stay in the product source.
+checkTrue('G5: offline acceptance closure suite runs in test:offline', packageJson.scripts['test:offline'].includes('test-gear-g5.mjs'))
+checkTrue('G5: A3 frame/table-risk helpers exist (TABLE_OUT_OF_FRAME_RISK)',
+  source.includes('function gearDetectStandardA3Frame(') && source.includes('function gearTableFrameRisk(')
+  && source.includes('TABLE_OUT_OF_FRAME_RISK'))
+checkTrue('G5: 技术要求 extraction is column-scoped (no cross-column mixing between gears)',
+  source.includes('const columnTolerance = Math.max(30, 8 * (node.height || 3.5))')
+  && source.includes('Math.abs(item.x - node.x) <= columnTolerance'))
 
 if (failures > 0) {
   console.error(`${failures} test(s) failed`)

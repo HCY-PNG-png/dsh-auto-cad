@@ -1,0 +1,172 @@
+{
+  "name": "standards-all-valid",
+  "group": "standards",
+  "description": "D5.2 positive anchors: title-block material + technical-requirement heat / fit / Ra; all four standard rows pass",
+  "syntheticContractStub": true,
+  "input": {
+    "drawing": {
+      "schema": "deliver-readback-1",
+      "format": "dwg",
+      "complete": true,
+      "variables": {
+        "INSUNITS": 4
+      },
+      "variablesMissing": [],
+      "layouts": [
+        {
+          "name": "Model",
+          "isModel": true,
+          "kind": "model",
+          "entities": [
+            {
+              "type": "TEXT",
+              "handle": "REQ",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 10,
+              "y1": 150,
+              "z1": 0,
+              "text": "技术要求：1. 热处理：调质处理；2. 配合：φ40H7/g6；3. 表面粗糙度 Ra3.2；4. 未注公差按 GB/T 1804-m。",
+              "height": 4,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "",
+              "effectiveName": "",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": []
+            },
+            {
+              "type": "INSERT",
+              "handle": "TB1",
+              "layer": "0",
+              "color": null,
+              "linetype": "",
+              "lineweight": null,
+              "x1": 0,
+              "y1": 0,
+              "z1": 0,
+              "text": "",
+              "height": 3.5,
+              "rotation": 0,
+              "closed": null,
+              "vertexCount": null,
+              "area": null,
+              "points": [],
+              "blockName": "GB_TITLE",
+              "effectiveName": "GB_TITLE",
+              "dimKind": null,
+              "measurement": null,
+              "dimStyleName": "ISO-25",
+              "flags": null,
+              "textStyleName": "Standard",
+              "attributes": [
+                {
+                  "tag": "TITLE",
+                  "value": "齿轮零件图",
+                  "x": 0,
+                  "y": 0,
+                  "height": 3.5
+                },
+                {
+                  "tag": "材料",
+                  "value": "Q235-A",
+                  "x": 0,
+                  "y": 0,
+                  "height": 3.5
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "blocks": [],
+      "layers": [],
+      "textStyles": [],
+      "dimStyles": [],
+      "summary": {
+        "entCount": 2,
+        "skipped": 0,
+        "truncated": false,
+        "attrCount": 0
+      },
+      "counts": {
+        "modelEntities": 2,
+        "paperEntities": 0,
+        "blockDefinitions": 0,
+        "blockEntities": 0,
+        "attributes": 0,
+        "dimensions": 0,
+        "modelDimensions": 0,
+        "paperDimensions": 0,
+        "blockDimensions": 0,
+        "texts": 0
+      },
+      "sectionErrors": [],
+      "rowMismatches": [],
+      "coverageNotes": [],
+      "layoutMetaError": "",
+      "cleanup": {
+        "openedByUs": true,
+        "closed": true,
+        "activeRestored": true,
+        "previousActive": "user.dwg",
+        "activeAfter": "user.dwg",
+        "closeError": "",
+        "restoreError": ""
+      }
+    },
+    "record": {
+      "status": "none"
+    }
+  },
+  "expected": {
+    "standard.material": true,
+    "standard.fit": true,
+    "standard.ra": true,
+    "standard.heat_treatment": true
+  },
+  "expectedAggregate": null,
+  "actual": {
+    "standard.material": true,
+    "standard.fit": true,
+    "standard.ra": true,
+    "standard.heat_treatment": true
+  },
+  "rows": [
+    {
+      "id": "standard.material",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/standards-all-valid.dwg [standard.material] 锚定材料 1 处均在材料表（30 条）内：标题栏 材料=「Q235-A」=Q235A。"
+    },
+    {
+      "id": "standard.fit",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/standards-all-valid.dwg [standard.fit] 配合标注 1 处，孔/轴两半分别查表均通过（共同 40 条表）：H7/g6 → H7（孔）✓ + g6（轴）✓。"
+    },
+    {
+      "id": "standard.ra",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/standards-all-valid.dwg [standard.ra] 锚定 Ra 1 处均在优先数系（14 个值）内：Ra 3.2 μm；来源：技术要求。"
+    },
+    {
+      "id": "standard.heat_treatment",
+      "ok": true,
+      "severity": "error",
+      "detail": "交付/standards-all-valid.dwg [standard.heat_treatment] 锚定热处理 1 处均在热处理表（15 条）内：「调质」（来源：技术要求）。"
+    }
+  ],
+  "aggregate": null,
+  "passed": true
+}
