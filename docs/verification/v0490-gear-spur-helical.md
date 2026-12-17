@@ -1,14 +1,15 @@
 # v0.49.0 齿轮 · 直齿/斜齿 · 验收与复验记录
 
-> 日期：**2026-12-17**　｜　范围：**G0–G6.3**（口径冻结、工艺控制面、渐开线内核、出图/原生表、写侧记录/重画/读取对齐、真机全矩阵、文档、独立复审、最终门禁）
-> 状态：**G0–G5 与 G6.1–G6.3 已完成；v0.49.0 尚未发版**。用户明确要求本轮只做除发版外的工作：未执行 G6.4，未 bump `package.json`（仍 `0.48.0`）、未 tag、未 push、未 npm publish、未建 GitHub/CNB Release。待授权后再按既有 Trusted Publishing 流程发布。
+> 日期：**2026-12-17**　｜　范围：**G0–G6.4**（口径冻结、工艺控制面、渐开线内核、出图/原生表、写侧记录/重画/读取对齐、真机全矩阵、文档、独立复审、最终门禁）
+> 状态：**G0–G6 全部完成，v0.49.0 已于 2026-12-17 发布**。tag **`v0.49.0`** → 发布提交 **`a0ef07fcbc8b0e67f32a70b0a05d441156c92a55`**（`chore: v0.49.0`）；GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.49.0.tgz` **2,083,504 字节**，SHA-256 `B29E0191026495273557A978344F7FAEB1684C78ADF962669A481BFE7C14F369`；npm `@hcykksk/dsh-auto-cad@0.49.0` 已是 `latest`；publish run 49946706047 success。发布回读见 §10。
+> 说明：§1–§9 是 G6.3 最终门禁时点（发布前，版本 0.48.0）的实测记录；G6.4 发布与发布后状态见 §10。
 > 依据：[v0.49.0 任务清单](../../v0.49.0-齿轮直斜-任务清单.md)、[G0 口径冻结](../../中间/v0.49.0-g0/口径冻结.md) / [schema 冻结](../../中间/v0.49.0-g0/schema冻结.md)、[G4 ledger](../../中间/v0.49.0-g4/ledger.md)、[G5 总览](../../中间/v0.49.0-g5/G5总览.md)，以及 `中间/v0.49.0-g6/` 的复审与最终门禁证据。`中间/` 为 gitignored 本地证据；本文只引用其中可复核的数字与路径。
 
 ## 1. 结论与范围
 
 - **v0.49.0 = 外啮合直齿 / 斜齿、2D 端视图、6–120 齿**。实现了五族工艺询问与任务默认（工艺决策树、`defaultProcess`、mode-only、`remember`、30 格矩阵、`workspace.lock` 并发事务）；独立的纯函数渐开线内核（直/斜齿、三档齿根、自交/可行性/点数/哈希）；两种画法、`reference` 基圆、真实原生 `ACAD_TABLE` 参数表与技术要求；真实逐图 `parts[]` 记录、`handles`/`annotationHandles`/`paramsHash`、显式 `redrawHandles` + `replaces`、失败安全与句柄差集补偿；读取侧 D5 六项与 D6 按记录工艺对齐（含斜齿/变位独立范围、TABLE 真实 cells 取证、reference 轮廓）；一版 legacy 回退。
 - **不在本版**：内齿轮/齿条（v0.50.0）、直齿锥/蜗杆/蜗轮（v1.1）、面板双工作面/`client.js`/路由 17/输入框（v0.53.0）。`cad_finalize` **未同步**六项齿轮检查（描述/schema/13 项硬闸门零改动；六项只在 `cad_deliver` 及共用判决的 CLI）。
-- **计数（G5 最终、G6 未改产品/测试/计数）**：工具 **39**（core 17）/ 面板路由 **16** / worker op **42** / `cad_deliver` 检查 **24**（15 error / 9 warn）/ `cad_finalize` 13 项；工具面 **33,425 ≤ 33,500**（描述 3,836 + schema 29,589，余 75）；`cad_finalize` 面 649、`cad_deliver` 面 628。版本仍 `0.48.0`。
+- **计数（G6.3 最终实测；发布后版本 0.49.0）**：工具 **39**（core 17）/ 面板路由 **16** / worker op **42** / `cad_deliver` 检查 **24**（15 error / 9 warn）/ `cad_finalize` 13 项；工具面 **33,425 ≤ 33,500**（描述 3,836 + schema 29,589，余 75）；`cad_finalize` 面 649、`cad_deliver` 面 628。G6.3 时点版本 `0.48.0`；G6.4 发布后为 `0.49.0`（见 §10）。
 - **验收数字**：离线 **25 入口 / 24 计数套件 12,972 项 / 0 FAIL**（G5 收口 12,970 + G6.2 M-1 收紧新增 2 条回归；G6 最终门禁见 §7）；真实 AutoCAD 2026 矩阵 **5,846 checks / 0 FAIL**（正例 4,324 + 重画 905 + 反例/安全 617）；`DSH_AUTO_CAD_IT=1 npm run test:integration` exit 0（末行 `ALL WORKER INTEGRATION TESTS PASSED`）；双 PowerShell AST 0 错、worker/LISP 非 ASCII 0；`npm pack --dry-run` 103 项（G5 102 + 新增验收文档）。
 - **合成夹具 vs 真实生成**：v0.48 D5.5 的 13 条合同夹具只作回归（冻结副本在 `scripts/fixtures/g5-d55/`：12 条原样 + `w6-machining-with-true-profile` 按 F-10 改判 `process_match:ok:null`，书面修订在任务清单/ledger）；**真实生成→交付的证据来自 G5 的 G-01…G-19 与真机重画/反例**，不把合成夹具冒充真机。整体 `verdict` 因 GB-A3 模板缺 DIMENSION/scale 等通用项为 `fail`，**未声称整体 pass**——逐例六项 `gear.*` 与其它断言按期望通过。
 
@@ -22,7 +23,7 @@
 | G3 出图 / 原生表 | `feat/v0.49.0-g3` → `755b31f`；文档 `2b8ddea` | 22 套件 / 11,018 检查 / 0 FAIL；`test-gear-output` 32、`test-deliver-readback` 235、`test-gear-g3-host` 1171；真实单例 cutting/profile/fillet 斜齿 β15 right x0.3 生成/回读 TABLE 14×3 逐格一致（补充证据，不替代 G5）。 |
 | G4 写侧与读取对齐 | `feat/v0.49.0-g4` → `3b15fa2`；文档 `7d12eda` | 24 入口 / 23 计数套件 12,761 项 / 0 FAIL；`test-gear-g4-deliver` 193、`test-gear-g4-host` 1536；读侧首轮 Changes requested（I-1…I-4）→ scoped re-review Approved with minor（N-1/N-2）；写侧 Approved with minor（M1–M6）；`cad_finalize`/`cad_deliver` 定义 SHA 与 G3 基线逐字节一致。 |
 | G5 真机与总门槛 | `feat/v0.49.0-g5` → `41324a3`；文档 `d1eda9d`、`202ec6a` | 25 入口 / 24 计数套件 **12,970** 项 / 0 FAIL（82.21 s）；真机矩阵 **5,846** / 0 FAIL；`test:integration` exit 0（67.39 s）；双 AST 0 错、ASCII 0；`npm pack --dry-run` 102 项；修复 3 个真实缺陷；G0 误覆盖披露 + 隔离重放。详见 §4–§6。 |
-| G6 文档 / 复审 / 门禁 | `feat/v0.49.0-g6`（基于 `202ec6a`） | G6.1 文档、G6.2 两位独立只读复审（见 §8；audit M-1 收紧 3 处活跃集函数 + `test-gear-g4-deliver` 193→195，总计数 12,970→12,972）、G6.3 最终门禁（见 §7）。**未做 G6.4 发版**：版本仍 0.48.0。 |
+| G6 文档 / 复审 / 门禁 / 发布 | `feat/v0.49.0-g6`（基于 `202ec6a`）；master ff 到 `c6580a9` → `a0ef07f`（v0.49.0） | G6.1 文档、G6.2 两位独立只读复审（见 §8；audit M-1 收紧 3 处活跃集函数 + `test-gear-g4-deliver` 193→195，总计数 12,970→12,972）、G6.3 最终门禁（见 §7）、G6.4 发版与回读（见 §10：tag `v0.49.0` → `a0ef07f`；npm 0.49.0 latest；双端附件 2,083,504 B / SHA-256 `B29E0191…`；发布后测试夹具 locale 修复 `58eb83e` 后 CI success）。 |
 
 ## 3. G6.1 文档清单（本轮）
 
@@ -80,7 +81,7 @@
 | 改动范围审计 | `git diff --name-only 202ec6a..HEAD`：G6.1 文档 + G6.2 M-1 修复 3 处函数 + 1 个测试文件 + 任务清单/升级方案/验收文档；**无依赖、无工具面/schema/路由/op、无 worker/LISP 改动** | `git diff --stat 202ec6a..HEAD` |
 
 - 复跑约束（实测）：`test-host-safety` 的 A2 断言扫全局 `%TEMP%` 下裸 `dsh-cad-XXXXXX` 目录——同一台机器**不能同时跑两份 `test:offline`**（G6.2 main 首轮因与 audit 并发误报 1 条；audit 单独跑 85.45 s exit 0、main 单独重跑 81.72 s exit 0，均 0 真失败）。G6.3 最终门禁在无并发时单独通过。
-- 本节为「G6.3 最终门禁」；G6.4 未执行见 §10。
+- 本节为「G6.3 最终门禁」（发布前实测）；G6.4 发布回读见 §10。
 
 ## 8. G6.2 独立只读复审（2026-12-17）
 
@@ -119,7 +120,7 @@
 | 并发 %TEMP% 误报 | Info（main L-6） | §7 复跑约束 + G6口径补记第 6 条；不改测试（非本版回归） | 记录在案 |
 | 合成 readError 形状 detail | Info（main L-7） | 真实 worker 字符串不触发；合成对象形状会出 `[object Object]`（不改变 ok/severity）；记录为已接受低风险 | 记录在案 |
 
-**独立复审结论**：两条线均无 Blocker/High；2 项 Medium（audit）已修复并由 audit scoped re-review 确认 **ADDRESSED**；main 的 Medium（文档）在本节/§7/§15 回填后关闭；剩余 Low/Info 已修正或记入 limits/本记录。**G6.2 可收口，G6.3 最终门禁通过；G6.4 未执行。**
+**独立复审结论**：两条线均无 Blocker/High；2 项 Medium（audit）已修复并由 audit scoped re-review 确认 **ADDRESSED**；main 的 Medium（文档）在本节/§7/§15 回填后关闭；剩余 Low/Info 已修正或记入 limits/本记录。**G6.2 可收口，G6.3 最终门禁通过；G6.4 随后发布成功，见 §10。**
 
 **收尾复核**：两位复审者的最终只读确认均确认原 Medium 已关闭（audit `review/audit/rereview-final.md`：L-1 可关闭、无未关闭 Blocker/High/Medium；main `review/main/rereview-final.md`：原 Medium 已关闭、Blocker 0/High 0）。main 最终确认另指出四处回填残留旧数字（任务清单 §15 的 12,970/计数表述、CHANGELOG 的 82.09 s/744,680 B/SHA `12cb7983…`），已由 docs-only 提交 `69ed802` 改为最终值（12,972、11,798、79.92 s、744,679 B、SHA `8033c71a…`），`verify-g6` 复跑 **102/102**；不涉及行为或门禁结论变化。
 
@@ -131,6 +132,11 @@
 - G6：`中间/v0.49.0-g6/`（`review/main/`、`review/audit/`、`suites/`、`toolface.json`、离线/集成/AST/pack 原始输出、`verify-g6.*`、`G6口径补记.md`——见 §7）。
 - 文档：`docs/guide.md`、`docs/limits.md`、`CHANGELOG.md`、`docs/verification/v0480-delivery-readback.md`（v0.48 已发布对照）。
 
-## 10. 发布状态（未发版）
+## 10. G6.4 发版与回读（2026-12-17 完成）
 
-v0.49.0 **未发版**：未 bump `package.json`（仍 `0.48.0`）、未 tag、未 push、未 npm publish、未创建 GitHub/CNB Release。G6.4 发版与回读（`node scripts/release.mjs minor --yes --no-npm --verify-download`、双远端附件/SHA-256/npm tarball/Actions/回填 `升级方案.md`）留待用户授权后执行。在此之前不得把任务清单 G6.4 或 DoD 的「已发布」项勾为完成，也不得声称 v0.49.0 已发布。
+- **授权与命令**：G6.1–G6.3 完成并交付待发版后，用户 2026-12-17 回复「发吧」授权 G6.4。master 从 `bc2828b` fast-forward 到发布前 `c6580a9`（保留 G1–G6 线性提交），运行 `node scripts/release.mjs minor --yes --no-npm --verify-download` → **exit 0**（原始日志 `中间/v0.49.0-g6/release.log` 748,014 B、`release-exit.txt`）。脚本完成 bump 0.48.0→0.49.0、同步 `README.md` 3 处与 `docs/architecture.html` 4 处版本标记、离线测试全过、提交 **`a0ef07fcbc8b0e67f32a70b0a05d441156c92a55`**（`chore: v0.49.0`）、annotated tag **`v0.49.0`**（对象 `1b653478d491b0810ab6c5d9bd634dfa9e16bea2`）、推 GitHub/CNB master+tag、创建双端 Release 并上传附件/下载回读校验。
+- **GitHub Release**：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.49.0 （name `v0.49.0 — 齿轮 · 直齿/斜齿`，draft false / prerelease false，created 2026-12-17T01:00:35Z）；附件 `hcykksk-dsh-auto-cad-0.49.0.tgz` **2,083,504 字节**，digest `sha256:B29E0191026495273557A978344F7FAEB1684C78ADF962669A481BFE7C14F369`；`gh release download` 本地复核 SHA-256 一致。
+- **CNB Release**：id `2133366775122825216`，name `v0.49.0 — 齿轮 · 直齿/斜齿`，is_latest true，created 2026-12-17T01:00:49Z；附件同名、2,083,504 字节、hash_value `b29e0191026495273557a978344f7faeb1684c78adf962669a481bfe7c14f369`（与 GitHub 同一字节）；API 回读 `中间/v0.49.0-g6/cnb-release.json`。
+- **npm（Trusted Publishing / OIDC）**：tag 推送触发 publish workflow **run 49946706047 success**（https://github.com/HCY-PNG-png/dsh-auto-cad/actions/runs/49946706047；日志确认 `npm publish` 带 provenance，103 files）。registry：`@hcykksk/dsh-auto-cad@0.49.0` 为 **`latest`**，publish time **2026-12-17T01:07:19.947Z**；`npm pack @hcykksk/dsh-auto-cad@0.49.0` 下载复核：**2,077,310 B**、SHA-256 `D15759A360B20D2CECF46EF525BCE58C86D1FC65B82E46F52AE89781433FF819`、shasum `6e24ccb782c86784313a2e218374c777abe343de`、integrity `sha512-OJOZd2Dzy+LQNIIhJa+yHEH61bqxyT5TMUEMINytmYYBkuoaNtjECjCD0yJmTWjUcykixSub7D8Nw5Bxclg0jw==`、fileCount 103、unpackedSize 7,174,716；与 GitHub 附件**文件清单 103 项完全一致**、字节不同（CI 重打包，沿用既有披露口径）。包内 package.json=0.49.0、README 徽章=0.49.0、CHANGELOG 有 v0.49.0 段；包内文档为 tag `a0ef07f` 的快照（部分验收/limits 行仍为发版前状态）。
+- **Actions / CI**：publish run 49946706047 success。release 提交 `a0ef07f` 的 CI run **49946698235 failure**：Node 20/22 的 `test-deliver-readback` 用 en-US windows-latest（ACP 1252）把合成夹具里的中文写成 `?`（8 checks；本地 zh-CN ACP 936 通过）——**非产品缺陷**。修复提交 **`58eb83e`** 仅改 `scripts/test-deliver-readback.mjs`（宿主 ACP 不能表示中文时测试夹具回退 CP936，模拟 zh-CN AutoCAD 环境；不改产品/行为/版本）。push 后 CI run **49947205846 success**：Node 22、PowerShell 语法成功；Node 20 首跑 `test-gear-g1-host` J 并发锁 2 s 重试窗口偶发超时（子进程 A exit 1），`gh run rerun 49947205846 --failed` 后 Node 20 success（最终 run conclusion success）。发布后仅上述测试夹具修复与 docs 回填，产品代码/行为在 tag 后无改动。
+- **发版后状态**：`package.json` 0.49.0；README 版本标记/徽章 0.49.0；`docs/architecture.html` 四处版本标记 0.49.0；`docs/limits.md`/验收记录/CHANGELOG/任务清单/升级方案回填为已发布；任务清单 G6.4 与 DoD `[x]`。回填 docs 提交为 docs-only（hash 见 `git log master`）。证据：`中间/v0.49.0-g6/release.log`、`release-exit.txt`、`release-summary.json`、`npm-verify/`（npm/github tarball、文件清单、抽取的 package.json 等）、`cnb-release.json`。

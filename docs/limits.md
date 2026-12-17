@@ -469,7 +469,7 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 
 ## v0.49.0 齿轮直/斜齿（行为变化与已接受边界）
 
-> 状态（2026-12-17）：G6.1–G6.3 文档/独立复审/终审门禁已完成，**待发版**；未执行 G6.4（未 bump 版本、未 tag、未 push、未 npm publish、未建 Release），`package.json` 仍 `0.48.0`。验收证据见 [docs/verification/v0490-gear-spur-helical.md](verification/v0490-gear-spur-helical.md)。工具仍 **39**（core 17）/ 面板路由 **16** / worker op **42** / `cad_deliver` 检查 **24**（15 error / 9 warn）/ `cad_finalize` 13 项；工具面 **33,425 ≤ 33,500**（描述 3,836 + schema 29,589，余 75）。**六项 `gear.*` 只在 `cad_deliver` 生效，`cad_finalize` 的 13 项硬闸门零改动、不同步。**
+> 状态（2026-12-17）：**v0.49.0 已发布**（G0–G6.4 全部完成；tag `v0.49.0` → `a0ef07fc…`，npm latest 0.49.0，GitHub/CNB Release 附件 2,083,504 B / SHA-256 `B29E0191026495273557A978344F7FAEB1684C78ADF962669A481BFE7C14F369`；发布回读见验收记录 §10）。验收证据见 [docs/verification/v0490-gear-spur-helical.md](verification/v0490-gear-spur-helical.md)。工具仍 **39**（core 17）/ 面板路由 **16** / worker op **42** / `cad_deliver` 检查 **24**（15 error / 9 warn）/ `cad_finalize` 13 项；工具面 **33,425 ≤ 33,500**（描述 3,836 + schema 29,589，余 75）。**六项 `gear.*` 只在 `cad_deliver` 生效，`cad_finalize` 的 13 项硬闸门零改动、不同步。**
 
 ### 范围、几何与表达
 
@@ -528,4 +528,4 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 - **G0 历史证据披露（不得隐瞒）**：G5 在 2026-12-17 07:48:47 误直接运行原 `verify-g0.mjs`，覆盖了 `中间/v0.49.0-g0/g0-selfcheck.txt` 为 G5 时点的 **128 checks / 123 ok / 5 FAIL**（5 项为历史时点漂移）。**原始 G0 128/128 输出文件因此丢失**；原脚本与其余 15 个 G0 文件字节未改（`static/g0-hashes-before.json`），G0 区段哈希 `9aba0518…`、6 勾选、14 文档引用完好，`baseline.log` 仍 5,348/0/314,453 B/哈希一致。已在隔离 detached `bc2828b` worktree 用未改原脚本重放，exit 0、`checks:128 ok=128 FAIL=0`（`g0-replay/replay.stdout.txt`、`replay-meta.json`，明确 **replay @ 2026-12-17T00:09:02Z，非原始输出**）。不篡改、不伪造 128/128 原件；G5 语义门 `verify-g5.mjs` 66/66。**后续若复核 G0，请用隔离重放，不要直接运行 G0 原自证脚本。**
 - **G5 最终门禁**：离线 `25` 入口 / `24` 计数套件 **12,970** 项 / 0 FAIL（82.21 s，日志 744,311 B）；`DSH_AUTO_CAD_IT=1 npm run test:integration` exit 0（67.39 s，末行 `ALL WORKER INTEGRATION TESTS PASSED`）；双 AST 0 错、worker/LISP ASCII 0；`npm pack --dry-run` 102 项；工具/路由/op/检查/面不变；`cad_finalize`/`cad_deliver` 定义 SHA 未变。详见验收记录与 `中间/v0.49.0-g5/final/`。
 - **合成夹具 vs 真实生成**：v0.48 D5.5 的 13 条合同夹具冻结副本在 `scripts/fixtures/g5-d55/`（SHA-256 锁定；12 原样 + `w6` 按 F-10 改判 `process_match:ok:null`，书面修订在任务清单），仅作回归；**真实生成→交付证据来自 G5 的 G-01…G-19 与真机重画/反例，不把合成夹具冒充真机**。
-- **G6 未做发版**：G6.1–G6.3 完成；G6.4 发版按用户明确要求未执行：版本仍 `0.48.0`、未 tag/push/npm/Release。README/架构页版本标记仍指当前已发布的 `0.48.0`，并以「v0.49.0 已完成、待发版」标注；`package.json` 未 bump，待授权发版后再走 release 流程（会同步 README/architecture 标记）。
+- **G6.4 已发布（2026-12-17）**：G6.1–G6.3 完成后用户授权「发吧」；`node scripts/release.mjs minor --yes --no-npm --verify-download` exit 0 → `package.json` 0.49.0、tag `v0.49.0` → `a0ef07f`、GitHub/CNB Release 附件 2,083,504 B / SHA-256 `B29E0191…`、npm 0.49.0 `latest`（publish run 49946706047 success）。发布后 CI 夹具 locale 修复 `58eb83e` 后 success。详见验收记录 §10。
