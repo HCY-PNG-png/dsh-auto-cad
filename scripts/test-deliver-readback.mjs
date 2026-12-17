@@ -439,6 +439,14 @@ if (process.platform !== 'win32') {
     ...functionSources,
     '',
     '$script:AnsiEncoding = Get-CadAnsiEncoding',
+    // The synthetic dumps contain Chinese table text and simulate the zh-CN
+    // AutoCAD/Windows host (ACP 936). GitHub's windows-latest runner is en-US
+    // (ACP 1252): writing these fixtures through the host ACP turns every CJK
+    // character into "?" and fails parser assertions for a reason unrelated to
+    // the parser. Keep the real Get-CadAnsiEncoding call, but fall back to
+    // CP936 for the synthetic fixtures when the host ACP cannot represent them.
+    "$probeText = '齿轮参数表 右旋 左旋 法向模数 布局1'",
+    'if ($script:AnsiEncoding.GetString($script:AnsiEncoding.GetBytes($probeText)) -ne $probeText) { $script:AnsiEncoding = [System.Text.Encoding]::GetEncoding(936) }',
     `$loadedCases = Get-Content -LiteralPath ${quote(casesPath)} -Raw -Encoding UTF8 | ConvertFrom-Json`,
     // Windows PowerShell 5.1 returns a top-level JSON array as one object[]; the
     // ForEach-Object hop enumerates it in both 5.1 and 7 (no nested array).
