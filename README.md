@@ -14,7 +14,7 @@ Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 �
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026%2F2027-red.svg" alt="AutoCAD 2026/2027">
-  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0%20RC1--RC3-4B6BFB.svg" alt="DeepSeek Harness 0.3.0 RC1–RC3">
+  <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.3.0%20RC1--RC4-4B6BFB.svg" alt="DeepSeek Harness 0.3.0 RC1–RC4">
   <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/stargazers"><img src="https://img.shields.io/github/stars/HCY-PNG-png/dsh-auto-cad" alt="GitHub stars"></a>
 </p>
 
@@ -22,7 +22,7 @@ Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 �
 > 你用平时说话的方式提要求——"体检一下这张图""按 1:1 出一份 A3 PDF""把明细表导成 Excel"——
 > AI 就会真的去操作 AutoCAD：读图元、查图层、改文字、套国标图框、出图、打交付包。
 > **不用写 AutoLISP，不用记命令，也不用在 CAD 菜单里反复点。**
-> 免费开源（MIT），只支持 **Windows + AutoCAD 2026 / 2027**；这是一个 DSH 插件，不能单独运行。**已适配 DeepSeek Harness 0.3.0 RC1–RC3。**
+> 免费开源（MIT），只支持 **Windows + AutoCAD 2026 / 2027**；这是一个 DSH 插件，不能单独运行。**已适配 DeepSeek Harness 0.3.0-rc.4（覆盖 RC1–RC4）。**
 > 与 DeepSeek、Autodesk 官方均无隶属或背书关系（见文末）。
 
 <p align="center"><a href="README.en.md">English</a> | <b>中文</b></p>
@@ -55,12 +55,12 @@ Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 �
 
 ```text
 帮我安装 dsh-auto-cad（npm 包 @hcykksk/dsh-auto-cad）：https://github.com/HCY-PNG-png/dsh-auto-cad
-先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026/2027 + DSH 0.3.0。
+先读 README 的「安装」：只支持 Windows 10/11 + AutoCAD 2026/2027 + DSH 0.3.0 RC1–RC4。
 优先用 npm 包 @hcykksk/dsh-auto-cad 安装；不能用 npm 就从最新 Release 下载 hcykksk-dsh-auto-cad-<版本>.tgz，把 tgz 的绝对路径和「插件 → 添加插件」步骤告诉我。
 装完用 cad_status 验证版本和 AutoCAD 连接；已有旧版先记录版本再升级。不要改我其它 profile 配置；需要退出或重启 DSH 时先告诉我，重启我自己来。
 ```
 
-**前置条件**：Windows 10 / 11；AutoCAD 2026 或 2027（安装并至少启动过一次）；DeepSeek Harness **0.3.0**（已适配 **0.3.0 RC1–RC3**；0.2.x 与 0.3.1 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
+**前置条件**：Windows 10 / 11；AutoCAD 2026 或 2027（安装并至少启动过一次）；DeepSeek Harness **0.3.0**（已适配 **0.3.0-rc.4**，兼容 0.3.0 RC1–RC4；0.2.x 与 0.3.1 及以上会被拒绝）。本插件运行在 DSH 里，不能单独启动。
 
 ### 方式一：DSH 界面（推荐）
 
@@ -81,7 +81,7 @@ dsh plugin --profile desktop add "D:\dsh-auto-cad"
 dsh plugin --profile desktop add "https://github.com/HCY-PNG-png/dsh-auto-cad.git"
 ```
 
-- 只支持 DSH 0.3.0（已适配 RC1–RC3）；npm 包名是 `@hcykksk/dsh-auto-cad`（注意 scope），也可以装 tgz / 目录 / Git 地址；版本不符会安装失败或无法启用。
+- 只支持 DSH 0.3.0（已适配 0.3.0-rc.4 / RC1–RC4）；npm 包名是 `@hcykksk/dsh-auto-cad`（注意 scope），也可以装 tgz / 目录 / Git 地址；版本不符会安装失败或无法启用。
 - 装完重新打开 DSH，用 `dsh plugin --profile desktop list @hcykksk/dsh-auto-cad` 确认版本；如果插件在「已安装」里但没启用，打开开关。
 
 ### 安装会改什么，怎么确认

@@ -2,6 +2,13 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.50.2 DSH 0.3.0-rc.4 适配（未发布）
+
+- **兼容声明**：已适配 **DeepSeek Harness 0.3.0-rc.4**（同一 `0.3.0` 核心的 RC1–RC4；0.2.x 与 0.3.1 及以上仍被拒绝）。README / README.en 的 DSH 徽章与兼容说明、`package.json` 描述、中英文 `locale`、`docs/architecture.html` 统一更新为 RC1–RC4 / rc.4。
+- **版本识别**：`dsh-version.js` 的 `VERIFIED_DSH_VERSION` 由 `0.3.0-rc.1` 更新为 `0.3.0-rc.4`；`COMPATIBLE_DSH_VERSION = 0.3.0`、`COMPATIBLE_DSH_RANGE = >=0.3.0-0 <0.3.1-0` 与 `package.json.engines.dsh` 保持不变，所以 RC1–RC3 继续按同核心 `same-base` 兼容，后续同核心 rc 仍被接受，0.2.x / 0.3.1+ 仍不兼容。在 rc.4 上 `checkDshVersion` 返回 `relation:"same"`、`expectedVersion:"0.3.0-rc.4"`；已有常驻进程需重载插件后才会读取新常量。
+- **升级指南核对**：运行时 `cordis_inspect` → Runtime.getVersion 与安装包 `package.json` 均为 `0.3.0-rc.4`，当前 profile 的 `@hcykksk/dsh-auto-cad` bundle 已启用且 `cad_status` 可运行。从 rc.1 到 rc.4 的已安装官方升级指南只有 `v0.3.0-rc.1`（CUA 组合包移入内置插件配置）和 `v0.3.0-rc.2`（聊天模式工具与工作目录上下文、computer-use skill、CUA 默认开启、旧 CUA 构建清理），没有 rc.3 / rc.4 目录；这些变更均未涉及本插件使用的 `ctx.tools`、`ctx.webServer`、Client slot / `window.__ModuleLoader__` 等面，无代码迁移项。
+- **回归**：`test-dsh-version` 更新验证版本与 `expectedVersion` 断言，补 RC1–RC3 仍 ok / `same-base`、后续 rc 继续同核心接受、以及 rc.4 manifest 探测；`test-host` 健康 fixture 同步 rc.4。完整 `npm test` exit 0，**9,388 ok / 0 FAIL**（v0.50.1 基线 9,381，+7）；`git diff --check` 通过。
+
 ## v0.50.1 AutoCAD 2027 兼容
 
 > 发布状态（2026-12-17）：**已发布**（用户授权「发v0.50.1吧」后执行 `node scripts/release.mjs patch --yes --no-npm --verify-download` exit 0）。tag **`v0.50.1`**（annotated tag 对象 `11cfefdeab3b4ee8f6be4dc246b966d1c1d1a18f`）→ 发布提交 **`3239325394bfb977d2e749549a0d9d16fa597b81`**（`chore: v0.50.1`；功能提交 `7c65972`，发布说明准备 `68d62cb`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.50.1.tgz` **2,329,293 字节**，SHA-256 `4116E4D09D8D27CA909BDA48B9B67669F96550DB44E3DE96C1DC8D056A85FFA6`，双端下载回读一致；GitHub Actions `publish` run **50089472924** success（Trusted Publishing/OIDC，`@hcykksk/dsh-auto-cad@0.50.1` 为 npm **`latest`**，117 文件 / 8,024,364 B unpacked / shasum `d4513f18734dba5a3586ad37394551f6775639ba` / integrity `sha512-IN5vGDR60I5ddwzmOBTiwsTO4madrLns+RPKWwMXCGOL7BkXOIPK7nK6zvfQ9lKcX/1+GK5EqkymdhtdifF5kA==`，registry publish 时间 `2026-12-17T15:38:27.445Z`；workflow 完成时提示正在处理，数分钟后 `npm view` 可见）。CI：发版提交 run **50089457380** 首轮在 GitHub Windows runner 上因 `test-host-safety` 的 exclusive lock helper 未就绪失败 6 项、功能提交 run **50083622253** 首轮因并发子进程夹具失败 3 项（中间的发布说明提交 run **50089007785** success）；两次失败均用 `gh run rerun --failed` 重跑后 success，最终 `ci` 与 `publish` 全绿。GitHub Release：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.50.1 。npm 包内 README 已回读版本标记 v0.50.1 与 AutoCAD 2026/2027 徽章。

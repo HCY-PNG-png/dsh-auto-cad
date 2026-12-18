@@ -2211,7 +2211,7 @@ try {
     host: {
       platform: 'win32 x64',
       node: '24.21.0',
-      dsh: { status: 'ok', message: 'DSH 0.3.0-rc.1 与本插件验证版本一致。', runtimeVersion: '0.3.0-rc.1' },
+      dsh: { status: 'ok', message: 'DSH 0.3.0-rc.4 与本插件验证版本一致。', runtimeVersion: '0.3.0-rc.4' },
       powershell: { label: 'PowerShell 7' },
     },
   }
