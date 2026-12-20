@@ -1,7 +1,7 @@
 # v0.51.0 可观测与查询 · 整版验收记录（C0–C5）
 
 > 日期：**2026-12-20**　｜　范围：**v0.51.0「可观测与查询」C0–C5**（C0 基线/口径、C1 预览、C2 查询、C3 体检、C4 LISP、C5 收口）
-> 状态：**C0–C5 已完成并已发布 v0.51.0（2026-12-20）**。用户于 2026-12-20 明确授权发布；功能提交 `5fd7e13`，后续版本 bump/tag/双端 Release/npm 与回读记录回填到 §9。
+> 状态：**C0–C5 已完成并已发布 v0.51.0（2026-12-20）**。用户于 2026-12-20 明确授权发布；功能提交 `5fd7e13` → 发布说明 `2b8c5fe` → 发布提交 **`867eab0`**（annotated tag `v0.51.0`，tag 对象 `94268adf…`）；GitHub/CNB Release 与 npm `latest=0.51.0` 均已回读，详见 §9。以下最终门禁数字采集自发布前最终树；随后 `release.mjs` 在 bump 到 0.51.0 的树上又跑了一遍完整离线测试（全绿，见 `release.log`），代码与测试零改动。
 > 依据：本地任务清单 `v0.51.0-可观测与查询-任务清单.md`（gitignore，不随公开仓库发布）、[C0 口径冻结](../../中间/v0.51.0-c0/口径冻结.md)（F-01–F-06）、[C0 验收矩阵](../../中间/v0.51.0-c0/验收矩阵.md)（C1-01…C4-04、R-01…R-06）、`升级方案.md` §8/§13/§14/§19/§21.8–§21.11。
 > 基线：`HEAD 928bad8` / `package.json 0.50.1`；工具 **39** / core **17** / 面板路由 **16** / worker op **42**；工具面 **33,461 / 33,500**（描述 3,852 + schema 29,609，余 39）。C0 只读基线保存在 [中间/v0.51.0-c0/](../../中间/v0.51.0-c0/验收记录.md)，不随当前树改写。
 > 各阶段完整验收记录：[C0](../../中间/v0.51.0-c0/验收记录.md)｜[C1](../../中间/v0.51.0-c1/验收记录.md)｜[C2](../../中间/v0.51.0-c2/验收记录.md)｜[C3](../../中间/v0.51.0-c3/验收记录.md)｜[C4](../../中间/v0.51.0-c4/验收记录.md)｜C5 证据在本目录同名 `中间/v0.51.0-c5/`。
@@ -173,7 +173,7 @@
 - 主复审 `c5-reviewer`：**仍可收口；C5-L01 / L02 / L03 全部 closed；仅 C5-L04 保留 Low（记录类，已缓解）；无新发现、无新 B/H/M**。复核实测：`node scripts/test-c5-closure.mjs` exit 0、26 ok/0 FAIL（5.477 s）；自写 `probe-contracts.mjs` **46 PASS / 0 FAIL**（原 42 PASS 保留，3 旧 FAIL 转 PASS）、`probe-boundary-e2e.mjs` 2 PASS/0 FAIL、`probe-tool-path.mjs` **12 PASS / 0 FAIL**（首轮 2 PASS/3 FAIL；独立验证越界/错回显/缺回显/非法 extents 拒绝且哨兵未改，合规/近回显/窗口 slack 内容差均成功）；`npm run test:offline` exit 0、**119.877 s、38 入口、9,976 ok / 2,795 PASS / 0 FAIL**（+26 = 新 closure 套件）；独立 C1 真机门（备份/还原包装）exit 0、**58 ok / 0 FAIL**、node gate 72.933 s（wrapper 73.796 s）、AutoCAD 2026 `25.1s (LMS Tech)`，新证据 `reviewer/round2-real-c1/`，c1 原件 24/24 还原一致；`measure-cost` 33,486；PS 5.1/7 AST 各 **129,082 tokens / 0 errors**；`node --check` 48/0；pack **127 条目 / 2,480,467 B** 含 closure 脚本无 `中间/` 泄漏。
 - 文档审计 `c5-docs-auditor` 第二轮：**仍可收口、无新增 B/H/M**；6 份文档内部链接 198 条，真实失效 0（当时 3 条缺失指向尚待生成的最终门禁证据文件 `final-evidence.json`/`offline-full-final.log`，由总控最终回填补齐）；锚点 1 条 0 失效；D-01–D-05 与 I-01/I-04 全部确认关闭（D-04 按保留 Low + pathMap 披露）；新增的唯一 Info（C5 复跑 refresh maxX 终值 ≈900.017）已修正。
 
-**整版独立复审最终结论**：**可收口**——Blocker 0 / High 0 / Medium 0；未关闭 Low 仅 **C5-L04**（证据副本内嵌路径的记录类问题，已用 pathMap README 与本文披露缓解，不影响任何验收数字/合同结论）；文档/证据角度 0 Blocker / 0 High / 0 Medium，Low 5 全关。报告：[独立复审.md](../../中间/v0.51.0-c5/独立复审.md)（`c5-reviewer`，含首轮与第二轮复核）、[文档审计.md](../../中间/v0.51.0-c5/文档审计.md)（`c5-docs-auditor`，含第二轮复核）。**“可收口”不等于已发版；发版已于 2026-12-20 获用户明确授权，执行与回读见 §9。**
+**整版独立复审最终结论**：**可收口**——Blocker 0 / High 0 / Medium 0；未关闭 Low 仅 **C5-L04**（证据副本内嵌路径的记录类问题，已用 pathMap README 与本文披露缓解，不影响任何验收数字/合同结论）；文档/证据角度 0 Blocker / 0 High / 0 Medium，Low 5 全关。报告：[独立复审.md](../../中间/v0.51.0-c5/独立复审.md)（`c5-reviewer`，含首轮与第二轮复核）、[文档审计.md](../../中间/v0.51.0-c5/文档审计.md)（`c5-docs-auditor`，含第二轮复核）。**“可收口”不等于已发版；发版已于 2026-12-20 获用户明确授权并完成，执行与回读见 §9。**
 
 ## 8. 复盘（C5.5）
 
@@ -210,7 +210,19 @@
 
 ## 9. 发版记录（C5.4）
 
-**状态：已获用户明确授权（2026-12-20），正在执行 v0.51.0 发版。** 用户在发版授权问答中明确选择「授权发布 v0.51.0」。流程：先提交功能/文档，再执行 `node scripts/release.mjs minor --yes --no-npm --verify-download`（bump `package.json` 0.50.1→0.51.0、同步 README.md/architecture 版本标记、提交 `chore: v0.51.0`、annotated tag、推 GitHub/CNB 并创建双端 Release；npm 由 tag 触发的 GitHub Actions `publish` Trusted Publishing/OIDC 发布）。发布执行与回读结果（tag/提交、双端附件 SHA-256、Actions、npm latest）在完成后回填本节与 `中间/v0.51.0-c5/` 的 release 证据。
+**状态：已发布 v0.51.0（2026-12-20）。** 用户在发版授权问答中明确选择「授权发布 v0.51.0」。流程与回读：
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 提交链 | 功能 `5fd7e13d8a0ffdcfa49f7e1dc2137369a13496d9`（`feat: v0.51.0 可观测与查询（C1–C5 收口）`）→ 发布说明 `2b8c5fe2f1f92ddd78f37ba102c9a186ace4c3c8`（`docs: 准备 v0.51.0 发布说明`）→ 发布提交 **`867eab0a83653fbdbf51e9cc956c951430889eed`**（`chore: v0.51.0`：`package.json` 0.51.0 + README.md/architecture 版本标记）→ 本发布记录回填提交（`docs: 回填 v0.51.0 发布记录`，哈希见 `git log`） | `git log` |
+| tag | annotated **`v0.51.0`**，tag 对象 `94268adf43758d2fbc1e5aa222c1298ad8485e79` → `867eab0`；GitHub 与 CNB 的 `git ls-remote` 回读 tag 对象与 peeled commit 均一致 | `git ls-remote origin、cnb refs/tags/v0.51.0` |
+| 发版命令 | `node scripts/release.mjs minor --yes --no-npm --verify-download` **exit 0**，197.21 s（2026-12-20T15:08:48Z→15:12:05Z）；日志 822,406 B，SHA-256 `7f76f56c00d1e7baec18dfd4fc50839e57972a04d71e654353b89738596ccd50`；bump 后测试段（`npm test`，0.51.0 树）全绿，随后 commit/tag/push/附件双端校验 | [release.meta.json](../../中间/v0.51.0-c5/release.meta.json)、[release.log](../../中间/v0.51.0-c5/release.log) |
+| 双端 Release 附件 | `hcykksk-dsh-auto-cad-0.51.0.tgz` **2,486,342 B**，SHA-256 **`47E5FD3481FFFD6AD7A4325B2E5859815EA066F5B849D79F741C44C1617E1313`**；独立下载 GitHub/CNB 附件哈希一致 | `release-verify/asset-github.tgz`、`asset-cnb.tgz`、[github-release-v0.51.0.json](../../中间/v0.51.0-c5/github-release-v0.51.0.json) |
+| GitHub Release | 名称 `v0.51.0 — 可观测与查询`，`publishedAt 2026-12-20T15:11:06Z`，非 draft/prerelease，附件 digest `sha256:47e5fd34…17e1313`；https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.51.0 | [github-release-v0.51.0.json](../../中间/v0.51.0-c5/github-release-v0.51.0.json) |
+| CNB Release | id `2134667892431605760`；附件下载回读通过（2,486,342 B，同 SHA-256）；发版日志记「已创建 Release / 已上传并校验 / 下载回读校验通过」 | [release.log](../../中间/v0.51.0-c5/release.log)、`release-verify/asset-cnb.tgz` |
+| GitHub Actions | `publish` run **50642041052** **success**（15:11:00Z→15:11:36Z，head `867eab0`；OIDC + provenance）；tag 提交 `ci` run **50642033517** **success**（15:10:56Z→15:13:44Z，Node 20/22 + PowerShell 语法/ASCII） | [publish-run-50642041052.json](../../中间/v0.51.0-c5/publish-run-50642041052.json)、[publish 日志](../../中间/v0.51.0-c5/publish-run-50642041052.log)、`gh run view` |
+| npm | `@hcykksk/dsh-auto-cad@0.51.0` 为 **`latest`**；registry publish time `2026-12-20T15:16:41.682Z`（run success 后约 5 分钟可见）；`dist.shasum 50f1cca8924d657a206240902e745b9df7dd3cb3`，`dist.integrity sha512-KTN9R/kpp/6wVjR6YPuq0XSWkgMcnnmnEuSCzOMxQR38w/xK0N/Z0Exhs8WBf+Tu9D1UdqmfwL5tI4t9LSMAWA==`，`dist.fileCount 127`，`dist.unpackedSize 8,539,052`。npm tarball 独立下载 2,477,512 B / SHA-256 `e88bb175e4910a0e8405e3e44a86508ca4edeb63c9949e0652371bde9eb956c1`（由 OIDC 从源码重新打包，与 GitHub/CNB 附件哈希不同属正常）；解包验证 `package.json.version=0.51.0`、README 含 v0.51.0 标记、含 `docs/verification/v0510-observability-query.md` 与 `scripts/test-c5-closure.mjs`、CHANGELOG 标题 `## v0.51.0 可观测与查询`、127 文件 | [npm-registry-0.51.0.json](../../中间/v0.51.0-c5/npm-registry-0.51.0.json)、`release-verify/asset-npm.tgz`、`release-verify/npm-extract/` |
+| 说明快照 | GitHub/CNB Release 说明为 tag 时点 CHANGELOG 快照（其中发布状态为准备文本，未含事后回读）；npm 包内 README/CHANGELOG/验收文档同为 tag 快照；后续发布回填提交只更新仓库文档，不改 tag 或已发制品 | [release.log](../../中间/v0.51.0-c5/release.log)、`release-verify/npm-extract/package/CHANGELOG.md` |
 
 ## 10. 已知残余与未验证项
 
@@ -226,5 +238,5 @@
 - 离线：[offline-full-final.log](../../中间/v0.51.0-c5/offline-full-final.log)（最终）、`offline-full-final.meta.json`、`offline-final-suites.json`；起草期首轮 [offline-full.log](../../中间/v0.51.0-c5/offline-full.log)、失败留痕 [offline-full-prereview.log](../../中间/v0.51.0-c5/offline-full-prereview.log)（后修复）、[test-catalog-prereview.log](../../中间/v0.51.0-c5/test-catalog-prereview.log)。
 - 真机：[real-c1-preview.log](../../中间/v0.51.0-c5/real-c1-preview.log)（+`real-c1/` JSON/PNG）、[real-c2-query.log](../../中间/v0.51.0-c5/real-c2-query.log)、[real-c3-inspect.log](../../中间/v0.51.0-c5/real-c3-inspect.log)、[real-worker-integration.log](../../中间/v0.51.0-c5/real-worker-integration.log)、[real-gates-results.json](../../中间/v0.51.0-c5/real-gates-results.json)、[run-real-gates.ps1](../../中间/v0.51.0-c5/run-real-gates.ps1)。
 - 静态/预算：[static-hygiene.json](../../中间/v0.51.0-c5/static-hygiene.json)、[static-hygiene.log](../../中间/v0.51.0-c5/static-hygiene.log)、[measure-cost-final.json](../../中间/v0.51.0-c5/measure-cost-final.json)、[npm-pack-dry-run.json](../../中间/v0.51.0-c5/npm-pack-dry-run.json)、[final-evidence.json](../../中间/v0.51.0-c5/final-evidence.json)、[collect-final-evidence.mjs](../../中间/v0.51.0-c5/collect-final-evidence.mjs)。
-- 复审/发版：[独立复审.md](../../中间/v0.51.0-c5/独立复审.md)、[文档审计.md](../../中间/v0.51.0-c5/文档审计.md)；发布回读见 §9 与 `中间/v0.51.0-c5/release-*.json`。
+- 复审/发版：[独立复审.md](../../中间/v0.51.0-c5/独立复审.md)、[文档审计.md](../../中间/v0.51.0-c5/文档审计.md)；发布回读见 §9 与 `中间/v0.51.0-c5/` 的 [release.log](../../中间/v0.51.0-c5/release.log)、[release.meta.json](../../中间/v0.51.0-c5/release.meta.json)、[github-release-v0.51.0.json](../../中间/v0.51.0-c5/github-release-v0.51.0.json)、[publish-run-50642041052.json](../../中间/v0.51.0-c5/publish-run-50642041052.json)、[npm-registry-0.51.0.json](../../中间/v0.51.0-c5/npm-registry-0.51.0.json) 与 `release-verify/`。
 - 历史阶段：[C0](../../中间/v0.51.0-c0/验收记录.md)、[C1](../../中间/v0.51.0-c1/验收记录.md)、[C2](../../中间/v0.51.0-c2/验收记录.md)、[C3](../../中间/v0.51.0-c3/验收记录.md)、[C4](../../中间/v0.51.0-c4/验收记录.md)。
