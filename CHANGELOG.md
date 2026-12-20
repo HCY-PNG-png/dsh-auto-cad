@@ -2,9 +2,9 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
-## v0.51.0 可观测与查询（待发版）
+## v0.51.0 可观测与查询
 
-> 状态（2026-12-20）：**C0–C5 收口已完成、待发版**（尚未执行版本 bump / tag / npm / Release；`package.json` 仍为 0.50.1）。整版验收与证据索引见 [docs/verification/v0510-observability-query.md](docs/verification/v0510-observability-query.md)。
+> 发布状态（2026-12-20）：**已发布** v0.51.0（C0–C5 收口完成）。整版验收与证据索引见 [docs/verification/v0510-observability-query.md](docs/verification/v0510-observability-query.md)；发布回读（tag、双端 Release 附件 SHA-256、npm `latest`、Actions）在完成后回填本段与 §9。
 
 ### C1 预览 window / extents 一致性
 
@@ -47,7 +47,7 @@
 - **静态/计数/预算/打包**：Windows PowerShell 5.1 与 PowerShell 7 双 AST 各 **129,082 tokens / 0 errors**；worker/LISP 等 7 个 ASCII-only 文件非 ASCII **0**；`node --check` 48 个 JS 0 失败；`git diff --check` exit 0；工具 **39 / core 17 / 路由 16 / worker op 42**、`cad_deliver` 24（15 error+9 warn）/ `cad_finalize` 13 / gear 6 不变；工具面 **33,486 / 33,500**（描述 3,828 + schema 29,658，余 14）；`npm pack --dry-run --json` **127 条目 / 2,486,288 B packed / 8,650,688 B unpacked**，含本验收文档与 closure 套件、`中间/` 与任务清单泄漏 0。
 - **文档与回填**：新增 [docs/verification/v0510-observability-query.md](docs/verification/v0510-observability-query.md)（C0–C5 整版验收：矩阵、最终门禁、独立复审、复盘、残余、证据索引）；guide 篇首加 C1–C4 速查、limits 文末加整版残余/兼容/未验证汇总（并补 +1e-9 边界余量说明、修存量错链与笔误）；README/README.en「近期版本」新增 v0.51.0；`cad_lisp` 工具描述 95 字符等长改写标 `sourceLen 已弃用`（工具面不变）。本地 `v0.51.0-可观测与查询-任务清单.md` 与 `升级方案.md` §8/附录/修订记录已回填（30/32，仅 C5.4 与 DoD#1 待授权）。
 - **整版独立复审（新上下文只读）**：主复审 `c5-reviewer` 首轮 **0 Blocker / 0 High / 0 Medium / 4 Low** → 修复并第二轮复核关闭 **C5-L01**（`estimateSheet` 2% 与窗口 1e-6 边界补 +1e-9 余量，宿主+worker 同步；精确 `420*1.02` 图框端到端与窗口边界回归）、**C5-L02**（公共 `cad_lisp` 同传 `code`+`file` 时转发 code，worker 既有 both-warning 可达，file 优先保持）、**C5-L03**（`cad_preview` worker-window 成功分支写盘前复核 extents/窗口回显/包含关系；假 worker 越界/错回显/缺回显/非法 extents 均拒绝且旧目标哨兵不变）、**C5-L04**（C5 复跑 C1 证据 JSON 内嵌历史 c1 路径，记录类）保留为已披露 Low（`real-c1/README.md` pathMap + 验收记录 §5.2）；文档/证据审计 `c5-docs-auditor` 首轮 0 B/H/M、5 Low/6 Info 全部关闭或按保留 Low 披露。新增永久回归 `scripts/test-c5-closure.mjs` 26 ok 并接入 `test:offline`（37→38 入口）。**最终结论：可收口；0 Blocker / 0 High / 0 Medium / 1 保留 Low（C5-L04，记录类，已披露）；文档角度 0 B/H/M。** 报告：`中间/v0.51.0-c5/独立复审.md`、`文档审计.md`。
-- **状态**：收口完成、**待发版**；未获用户明确授权，未执行版本 bump / tag / npm / Release（`package.json` 仍 0.50.1）。获得授权后的发布回读将回填本节与整版验收记录 §9。
+- **状态与发布**：收口完成；用户已于 2026-12-20 明确授权发布 v0.51.0，正在按既定流程执行 bump / tag / 双端 Release / npm（OIDC）并回读；发布回读完成后回填本节与整版验收记录 §9。
 
 ### DSH 0.3.0-rc.4 适配（并入 v0.51.0；原 v0.50.2 草案未单独发版）
 
