@@ -9,11 +9,21 @@
 ;;   0 type 1 handle 2 layer 3 color 4 linetype 5 lineweight 6 x1 7 y1 8 x2
 ;;   9 y2 10 radius 11 text 12 height 13 closed 14 points 15 block
 ;;   16 attrsEmpty 17 attrsTotal 18 measurement 19 rotation
+;;   20 bbox 21 startAngle 22 endAngle
 ;; Column 19 (v0.45.1 B6) is APPEND-ONLY: the worker reads it when present and
 ;; treats a missing/empty value as "rotation unknown" (host: horizontal), so an
 ;; old worker paired with this file still parses everything before it. It carries
 ;; the TEXT/MTEXT rotation (DXF 50, degrees) used by the text-vs-line check; other
 ;; entity rows keep it empty (no such property to report).
+;; Columns 20-22 (v0.51.0 C3) are APPEND-ONLY too:
+;;   20 TEXT/MTEXT measured bounding box as "xMin,yMin,xMax,yMax" from
+;;      vla-GetBoundingBox (WCS millimetres). Empty when the call fails or the
+;;      object is empty; the host falls back to its estimate only when unrotated.
+;;   21/22 ARC start/end angle in degrees (DXF 50/51 are radians, converted by
+;;      dsh-deg), so the host can compute the exact partial-arc box without
+;;      guessing the full circle. Other rows keep these cells empty.
+;; Native LEADER vertices reuse column 14 (points) as 2D x,y pairs; the host
+;; computes the polyline length from them. MULTILEADER is not exported.
 ;; Append-only: never remove or reorder the columns above (the worker maps them by
 ;; position); adding another column at the END is the only compatible change.
 ;; Legacy POLYLINE (2D/3D/mesh) coordinates are normalized to x,y pairs so the
@@ -74,6 +84,48 @@
   ;; (dump.lsp defines its own dsh-deg; each dump/review runs as its own LISP
   ;; program, so the two definitions never share a load.)
   (if (numberp r) (dsh-rnum (* r (/ 180.0 pi))) "")
+)
+
+(defun dsh-text-bbox (en / res)
+  ;; One failed bounding-box call must never abort the whole review: catch every
+  ;; COM conversion error and return an empty cell instead.
+  (setq res (vl-catch-all-apply
+    '(lambda (/ obj mn mx)
+       (setq obj (vlax-ename->vla-object en))
+       (setq mn nil mx nil)
+       (vla-GetBoundingBox obj 'mn 'mx)
+       (if (= (type mn) 'variant) (setq mn (vlax-variant-value mn)))
+       (if (= (type mx) 'variant) (setq mx (vlax-variant-value mx)))
+       (if (and (= (type mn) 'safearray) (= (type mx) 'safearray))
+         (progn
+           (setq mn (vlax-safearray->list mn) mx (vlax-safearray->list mx))
+           (if (and (listp mn) (listp mx)
+                    (>= (length mn) 2) (>= (length mx) 2)
+                    (numberp (car mn)) (numberp (cadr mn))
+                    (numberp (car mx)) (numberp (cadr mx)))
+             (strcat (dsh-rnum (car mn)) "," (dsh-rnum (cadr mn)) ","
+                     (dsh-rnum (car mx)) "," (dsh-rnum (cadr mx)))
+             ""
+           )
+         )
+         ""
+       )
+     )
+    nil
+  ))
+  (if (vl-catch-all-error-p res) "" (if (= (type res) 'STR) res ""))
+)
+
+(defun dsh-leader-points (ed / p out)
+  (setq out "")
+  (foreach p ed
+    (if (and (= (car p) 10) (listp (cdr p))
+             (numberp (car (cdr p))) (numberp (cadr (cdr p))))
+      (setq out (strcat out (dsh-rnum (car (cdr p))) "," (dsh-rnum (cadr (cdr p))) ","))
+    )
+  )
+  (if (> (strlen out) 0) (setq out (substr out 1 (1- (strlen out)))))
+  out
 )
 
 (defun dsh-text (s)
@@ -180,8 +232,8 @@
 )
 
 ;; Appends one row per attribute value owned by an INSERT. The row keeps the same
-;; 20 columns as a primary entity so the worker can map it by position (column 19
-;; rotation stays empty: attribute rows never take part in the overlap check); it
+;; 23 columns as a primary entity so the worker can map it by position (columns
+;; 19-22 stay empty: attribute rows never take part in the geometry checks); it
 ;; is written after every primary row and the worker keeps it out of the entity
 ;; list/count (only text search and the attribute summary read it).
 (defun dsh-write-attr-rows (en / ed at ad p)
@@ -207,7 +259,8 @@
                       (dsh-rnum (cdr (assoc 40 ad))) (chr 9)
                       "" (chr 9) "" (chr 9)
                       (dsh-text (cdr (assoc 2 ad))) (chr 9)
-                      "" (chr 9) "" (chr 9) "" (chr 9) "")
+                      "" (chr 9) "" (chr 9) "" (chr 9) "" (chr 9)
+                      "" (chr 9) "" (chr 9) "")
               *dsh-f*)
           )
         )
@@ -242,7 +295,7 @@
         (setq *dsh-x1* "" *dsh-y1* "" *dsh-x2* "" *dsh-y2* "" *dsh-rad* "")
         (setq *dsh-txt* "" *dsh-hgt* "" *dsh-cls* "" *dsh-pts* "")
         (setq *dsh-blk* "" *dsh-aem* "" *dsh-att* "" *dsh-mes* "")
-        (setq *dsh-rot* "")
+        (setq *dsh-rot* "" *dsh-bbox* "" *dsh-sa* "" *dsh-ea* "")
         (cond
           ((= *dsh-typ* "LINE")
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
@@ -256,7 +309,11 @@
           ((= *dsh-typ* "ARC")
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*))
-           (setq *dsh-rad* (dsh-rnum (cdr (assoc 40 *dsh-ed*)))))
+           (setq *dsh-rad* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
+           (setq *dsh-sa* (dsh-deg (cdr (assoc 50 *dsh-ed*))))
+           (setq *dsh-ea* (dsh-deg (cdr (assoc 51 *dsh-ed*)))))
+          ((= *dsh-typ* "LEADER")
+           (setq *dsh-pts* (dsh-leader-points *dsh-ed*)))
           ((wcmatch *dsh-typ* "*POLYLINE")
            ;; Legacy POLYLINE keeps DXF type "POLYLINE" for 2D, 3D and mesh
            ;; variants; the DXF 70 flag says how many numbers describe a vertex
@@ -301,12 +358,14 @@
            (setq *dsh-txt* (dsh-text (cdr (assoc 1 *dsh-ed*))))
            (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
            (setq *dsh-rot* (dsh-deg (cdr (assoc 50 *dsh-ed*))))
+           (setq *dsh-bbox* (dsh-text-bbox *dsh-en*))
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
           ((= *dsh-typ* "MTEXT")
            (setq *dsh-txt* (dsh-mtext *dsh-ed*))
            (setq *dsh-hgt* (dsh-rnum (cdr (assoc 40 *dsh-ed*))))
            (setq *dsh-rot* (dsh-deg (cdr (assoc 50 *dsh-ed*))))
+           (setq *dsh-bbox* (dsh-text-bbox *dsh-en*))
            (setq *dsh-p* (dsh-point (cdr (assoc 10 *dsh-ed*))))
            (setq *dsh-x1* (car *dsh-p*) *dsh-y1* (cadr *dsh-p*)))
           ((= *dsh-typ* "INSERT")
@@ -327,8 +386,9 @@
                   *dsh-x1* (chr 9) *dsh-y1* (chr 9) *dsh-x2* (chr 9) *dsh-y2* (chr 9)
                   *dsh-rad* (chr 9) *dsh-txt* (chr 9) *dsh-hgt* (chr 9)
                   *dsh-cls* (chr 9) *dsh-pts* (chr 9) *dsh-blk* (chr 9)
-                  *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes* (chr 9)
-                  *dsh-rot*)
+                   *dsh-aem* (chr 9) *dsh-att* (chr 9) *dsh-mes* (chr 9)
+                   *dsh-rot* (chr 9) *dsh-bbox* (chr 9) *dsh-sa* (chr 9)
+                   *dsh-ea*)
           *dsh-f*)
       )
     )

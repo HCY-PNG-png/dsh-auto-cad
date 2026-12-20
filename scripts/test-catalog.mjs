@@ -156,13 +156,12 @@ check('D1: per-kind plans are dwg 18, dxf 18, pdf 2, xlsx 1',
   'dwg:18,dxf:18,pdf:2,xlsx:1')
 const deliverFace = String(deliverEntry?.description ?? '').length + Number(deliverEntry?.schemaChars ?? 0)
 check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
-// v0.50.0 H2: cad_part adds internalGear/rack to type.enum (+20 schema) and the
-// frozen H0 descriptions grow by +16 chars -> 33,461 (headroom 39), limit unchanged.
-// v0.50.1 adds AutoCAD 2027 to cad_connect while trimming the wording in place,
-// so the same 33,461 face and 33,500 ceiling still hold.
-check('H2: 39-tool face after H0 budget is 33,461 <= 33,500', totalDescription + totalSchema, 33461)
-check('H2: trimmed descriptions sum to 3,852 chars', totalDescription, 3852)
-check('H2: schemas sum to 29,609 chars', totalSchema, 29609)
+// v0.51.0 C2 adds cad_query.maxChars/summary and the two offset semantics, then
+// trims older wording to stay inside the unchanged 33,500 ceiling: 33,486
+// (headroom 14), descriptions 3,828 + schemas 29,658.
+check('C2: 39-tool face stays inside 33,500 at 33,486', totalDescription + totalSchema, 33486)
+check('C2: trimmed descriptions sum to 3,828 chars', totalDescription, 3828)
+check('C2: schemas sum to 29,658 chars', totalSchema, 29658)
 checkTrue('D1: trimmed safety/negative descriptions remain present',
   deliverTool.description.includes('unknown')
   && finalizeEntry.description.includes('[DELIVERY_BLOCKED]')
@@ -3697,7 +3696,7 @@ function scanLispSource(text) {
   const reviewScan = scanLispSource(reviewText)
   check('B6: review.lsp parentheses balance to zero', reviewScan.depth === 0 && reviewScan.negative === false, true)
   check('B6: review.lsp has no unterminated string', reviewScan.unterminated, false)
-  // 20 columns per row: 19 tab separators between the fields.
+  // 23 columns per row (C3 appended bbox/startAngle/endAngle after B6's rotation).
   const reviewRowFields = anchor => {
     const lines = reviewText.split('\n')
     const start = lines.findIndex(line => line.includes(anchor))
@@ -3707,19 +3706,41 @@ function scanLispSource(text) {
     const block = lines.slice(start, end + 1).join('\n')
     return (block.match(/\(chr 9\)/g) ?? []).length + 1
   }
-  check('B6: review.lsp primary entity rows keep 20 columns', reviewRowFields('(strcat *dsh-typ*'), 20)
-  check('B6: review.lsp ATTRIB rows keep the same 20 columns', reviewRowFields('(strcat "ATTRIB"'), 20)
+  check('B6→C3: review.lsp primary entity rows keep the 20 legacy columns and append 3 = 23', reviewRowFields('(strcat *dsh-typ*'), 23)
+  check('B6→C3: review.lsp ATTRIB rows keep the same 23 columns', reviewRowFields('(strcat "ATTRIB"'), 23)
   checkTrue('B6: review.lsp documents the appended rotation column', /18 measurement 19 rotation/.test(reviewText))
+  checkTrue('C3: review.lsp documents appended columns 20 bbox / 21 startAngle / 22 endAngle',
+    /20 bbox 21 startAngle 22 endAngle/.test(reviewText) && reviewText.includes('Columns 20-22 (v0.51.0 C3) are APPEND-ONLY'))
   checkTrue('B6: review.lsp marks the column append-only (old worker compatibility)',
     reviewText.includes('APPEND-ONLY') && reviewText.includes('Append-only: never remove or reorder'))
   checkTrue('B6: review.lsp converts DXF 50 radians to degrees like dump.lsp',
     reviewText.includes('(defun dsh-deg (r)') && reviewText.includes('(* r (/ 180.0 pi))'))
   check('B6: review.lsp exports rotation for TEXT and MTEXT',
     (reviewText.match(/\(setq \*dsh-rot\* \(dsh-deg \(cdr \(assoc 50 \*dsh-ed\*\)\)\)\)/g) ?? []).length, 2)
-  checkTrue('B6: review.lsp appends the rotation column to every entity row',
-    /\*dsh-mes\* \(chr 9\)\s*\n\s*\*dsh-rot\*\)/.test(reviewText))
-  checkTrue('B6: worker reads the appended rotation column with a bounds guard',
-    workerText.includes('rotation    = $(if ($fields.Count -gt 19) { Convert-ToDoubleOrNull $fields[19] } else { $null })'))
+  checkTrue('B6→C3: review.lsp appends rotation then bbox/startAngle/endAngle to every entity row',
+    /\*dsh-rot\* \(chr 9\) \*dsh-bbox\* \(chr 9\) \*dsh-sa\* \(chr 9\)\s*\n\s*\*dsh-ea\*\)/.test(reviewText))
+  checkTrue('B6→C3: worker helper reads the appended rotation column with a bounds guard and Op-Review consumes it',
+    workerText.includes('function Convert-ReviewAppendedFields([string[]]$Fields)')
+    && workerText.includes('if ($Fields.Count -gt 19) { $rotation = Convert-ToDoubleOrNull $Fields[19] }')
+    && workerText.includes('rotation    = $reviewAppended.rotation'))
+  checkTrue('C3: review.lsp measures TEXT/MTEXT with vla-GetBoundingBox (one caught call helper)',
+    reviewText.includes("(defun dsh-text-bbox (en / res)") && reviewText.includes("(vla-GetBoundingBox obj 'mn 'mx)")
+    && (reviewText.match(/\(setq \*dsh-bbox\* \(dsh-text-bbox \*dsh-en\*\)\)/g) ?? []).length === 2
+    && reviewText.includes('(if (vl-catch-all-error-p res) ""'))
+  checkTrue('C3: review.lsp exports ARC start/end angles in degrees (DXF 50/51)',
+    reviewText.includes('(setq *dsh-sa* (dsh-deg (cdr (assoc 50 *dsh-ed*))))')
+    && reviewText.includes('(setq *dsh-ea* (dsh-deg (cdr (assoc 51 *dsh-ed*))))'))
+  checkTrue('C3: review.lsp exports native LEADER vertices as 2D pairs into points',
+    reviewText.includes('(defun dsh-leader-points (ed / p out)') && reviewText.includes('((= *dsh-typ* "LEADER")')
+    && reviewText.includes('(setq *dsh-pts* (dsh-leader-points *dsh-ed*))'))
+  checkTrue('C3: worker parses bbox with finite/order validation and reads angle columns with guards',
+    workerText.includes('function Convert-ReviewBbox([string]$Value)') && workerText.includes('[double]::IsNaN($number)')
+    && workerText.includes('$values[2] -lt $values[0]') && workerText.includes('$reviewAppended = Convert-ReviewAppendedFields $fields')
+    && workerText.includes('bbox        = $reviewAppended.bbox') && workerText.includes('startAngle  = $reviewAppended.startAngle')
+    && workerText.includes('endAngle    = $reviewAppended.endAngle')
+    && workerText.includes('if ($Fields.Count -gt 20 -and $Fields[20]) { $bbox = Convert-ReviewBbox $Fields[20] }')
+    && workerText.includes('if ($Fields.Count -gt 21) { $startAngle = Convert-ToDoubleOrNull $Fields[21] }')
+    && workerText.includes('if ($Fields.Count -gt 22) { $endAngle = Convert-ToDoubleOrNull $Fields[22] }'))
   // Host rules: layers, threshold, clipped length, rotation skip and issue fields.
   checkTrue('B6: the host ignores FRAME/DEFPOINTS lines in the overlap check',
     source.includes("const TEXT_OVERLAP_IGNORED_LAYERS = new Set(['frame', 'defpoints'])"))
@@ -3730,44 +3751,77 @@ function scanLispSource(text) {
   checkTrue('B6: the overlap check measures the clipped length inside the box',
     source.includes('function segmentInsideRectLength')
     && source.includes('const penetration = segmentInsideRectLength('))
-  checkTrue('B6: off/frozen layers are filtered and locked layers stay in',
+  checkTrue('B6→C3: off/frozen layers are filtered and locked layers stay in',
     /const off = Number\.isFinite\(color\) && color < 0/.test(source)
     && source.includes('(flags & 1) === 1')
-    && /Locked layers stay|locked layers stay|锁定层不排除/.test(source))
+    && /Locked layers are kept|locked layers stay|锁定层不排除/.test(source))
   const textOverlapBlock = source.slice(
     source.indexOf('const layerByName = new Map()'),
     source.indexOf('const circles = entities'),
   )
-  checkTrue('B6: text-line-overlap carries confidence:low and skippedRotated',
-    textOverlapBlock.includes("confidence: 'low'")
-    && textOverlapBlock.includes('skippedRotated,')
-    && /疑似压线/.test(textOverlapBlock))
-  // Review L3: a plain "count appears before the box call" comparison also
-  // passed the v1 code (the count lived inside the box loop), so the gate is
-  // structural: the COUNT loop runs over texts BEFORE the box loop and neither
-  // estimates a box nor breaks early; the BOX loop owns textBoundingBox.
-  const countLoopStart = textOverlapBlock.indexOf('let skippedRotated = 0')
-  const boxLoopStart = textOverlapBlock.indexOf('const boxedTexts = []')
-  const countLoop = countLoopStart >= 0 && boxLoopStart > countLoopStart
-    ? textOverlapBlock.slice(countLoopStart, boxLoopStart)
+  // v0.51.0 C3 rewrites the old B6 confidence/rotation gates to the new
+  // contract: no confidence/skippedRotated/疑似 in the issue, measured boxes
+  // first, only summary.textBoxes owns the skipped count, and the 800-box cap
+  // counts boxes that actually entered the judging loop.
+  checkTrue('C3: text-line-overlap drops confidence/skippedRotated/疑似 and emits bbox provenance',
+    !textOverlapBlock.includes("confidence: 'low'")
+    && !textOverlapBlock.includes('skippedRotated')
+    && !/疑似压线|近似检测/.test(textOverlapBlock)
+    && textOverlapBlock.includes('bboxSource: bboxSourceLabel(measuredBoxes, estimatedBoxes)')
+    && textOverlapBlock.includes('measuredBoxes,') && textOverlapBlock.includes('estimatedBoxes,')
+    && textOverlapBlock.includes('文字框优先用 AutoCAD 实测包围盒')
+    && textOverlapBlock.includes('TEXT_OVERLAP_MIN_PENETRATION_MM')
+    && textOverlapBlock.includes('TEXT_OVERLAP_MAX_BOXES'))
+  const provenanceStart = source.indexOf('const textGeometry = new Map()')
+  const overlapBlockStart = source.indexOf('// --- overlap checks (text/line and circle only')
+  const provenanceBlock = provenanceStart >= 0 && overlapBlockStart > provenanceStart
+    ? source.slice(provenanceStart, overlapBlockStart)
     : ''
-  const boxLoop = boxLoopStart >= 0 ? textOverlapBlock.slice(boxLoopStart) : ''
-  checkTrue('B6: the rotation count loop is separate from the 800-box loop',
-    countLoop.includes('skippedRotated += 1')
-    && !countLoop.includes('textBoundingBox')
-    && !countLoop.includes('break')
-    && boxLoop.includes('const box = textBoundingBox(entity)')
-    && !boxLoop.includes('skippedRotated +='))
+  const boxLoopStart = textOverlapBlock.indexOf('const boxedTexts = []')
+  const textHitsStart = textOverlapBlock.indexOf('const textHits = []')
+  const boxLoop = boxLoopStart >= 0 && textHitsStart > boxLoopStart ? textOverlapBlock.slice(boxLoopStart, textHitsStart) : ''
+  const sourceLf = source.replace(/\r\n/g, '\n')
+  checkTrue('C3: all text boxes are classified once for summary; measured wins, rotation gates estimation',
+    provenanceBlock.includes('resolveReviewTextBox(entity)')
+    && provenanceBlock.includes('textBoxes[resolved.source] += 1')
+    && provenanceBlock.includes('textBoxes.skipped += 1')
+    && sourceLf.includes("const measured = measuredTextBBox(entity)\n  if (measured) return { box: measured, source: 'measured' }")
+    && sourceLf.includes("const rotationMissing = rawRotation === undefined || rawRotation === null || rawRotation === ''")
+    && sourceLf.includes('if (!Number.isFinite(rotation) || Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG + REVIEW_COMPARISON_SLACK) {')
+    && sourceLf.includes('const estimated = textBoundingBox(entity)'))
+  checkTrue('C3: overlap judging consumes resolved boxes under the 800 cap, never calls the estimator again',
+    boxLoop.includes('textGeometry.get(entity)') && boxLoop.includes('TEXT_OVERLAP_MAX_BOXES')
+    && !boxLoop.includes('textBoundingBox') && !boxLoop.includes('resolveReviewTextBox')
+    && textOverlapBlock.includes('measuredBoxes += 1') && textOverlapBlock.includes('estimatedBoxes += 1'))
+  checkTrue('C3: circle-overlap uses the 20% radius ratio, 0.01mm partial-overlap band and lens-area ratio',
+    source.includes('const REVIEW_CIRCLE_RADIUS_RATIO = 0.2')
+    && source.includes('const REVIEW_CIRCLE_DISTANCE_TOLERANCE_MM = 0.01')
+    && source.includes('function circleIntersectionArea(r1, r2, distance)')
+    && source.includes('area / (Math.PI * smaller * smaller)')
+    && source.includes('radiusA: roundReviewNumber(pair.radiusA, 3)')
+    && source.includes('radiusB: roundReviewNumber(pair.radiusB, 3)')
+    && source.includes('overlapRatio: pair.overlapRatio')
+    && source.includes('radiusToleranceRatio: 0.2') && source.includes('distanceToleranceMm: 0.01'))
+  checkTrue('C3: new checks are outside the overlapChecks switch (F-03.2/F-04.5)',
+    /addIssue\(\s*'entity-outside-sheet'/.test(source)
+    && /addIssue\(\s*'leader-too-long'/.test(source)
+    && source.indexOf("'entity-outside-sheet'") > source.indexOf('// --- recognized sheet, outside-sheet and leader length')
+    && source.indexOf("'leader-too-long'") > source.indexOf('// --- recognized sheet, outside-sheet and leader length')
+    && source.indexOf('// --- recognized sheet, outside-sheet and leader length') > source.indexOf('if (args.overlapChecks !== false)'))
   // Docs + acceptance record: the four task-list fixtures, the B6GRAZE boundary
   // fixture and the new fields are named.
   const verificationPath = path.join(root, 'docs', 'verification', 'v0451-safety-state.md')
   const verificationText = existsSync(verificationPath) ? readFileSync(verificationPath, 'utf8') : ''
-  checkTrue('B6: guide documents confidence/skippedRotated and the approximation',
-    guideText.includes('skippedRotated') && guideText.includes('confidence') && guideText.includes('0.3 mm'))
-  checkTrue('B6: limits documents the threshold, skipped rotation and layer filter',
-    limitsText.includes('v0.45.1 B6') && limitsText.includes('0.3 mm')
-    && limitsText.includes('FRAME') && limitsText.includes('DEFPOINTS')
-    && limitsText.includes('skippedRotated'))
+  checkTrue('C3: guide documents measured boxes, bboxSource/summary and all new checks',
+    guideText.includes('实测文字框与压线口径（v0.51.0 C3）') && guideText.includes('vla-GetBoundingBox')
+    && guideText.includes('bboxSource') && guideText.includes('summary.textBoxes')
+    && guideText.includes('entity-outside-sheet') && guideText.includes('leader-too-long')
+    && guideText.includes('overlapRatio') && guideText.includes('0.3 mm')
+    && guideText.includes('overlapChecks:false') && guideText.includes('circle-overlap'))
+  checkTrue('C3: limits documents the new boundaries and marks the old B6 confidence fields historical',
+    limitsText.includes('v0.51.0 C3') && limitsText.includes('实测框') && limitsText.includes('v0.45.1 B6')
+    && limitsText.includes('0.3 mm') && limitsText.includes('FRAME') && limitsText.includes('DEFPOINTS')
+    && limitsText.includes('MULTILEADER') && limitsText.includes('20.0001%') && limitsText.includes('当前实现不再返回这些字段'))
   checkTrue('B6: CHANGELOG has the B6 section with the review.lsp column change',
     /^## v0\.45\.1 B6/m.test(changelogText) && changelogText.includes('rotation'))
   checkTrue('B6: the acceptance record names the task-list fixtures and the B6GRAZE boundary case',

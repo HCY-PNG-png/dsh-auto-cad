@@ -11,6 +11,9 @@ $ErrorActionPreference = 'Stop'
 $script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 $script:Warnings = New-Object System.Collections.Generic.List[string]
 $script:AutoRecovered = $false
+# v0.51.0 C1: structured preview failure details (kind/window/extents) for the
+# host's error wording. Reset per request so an old failure never leaks.
+$script:PreviewErrorDetails = $null
 # Name of the op currently running; snapshot sidecars record it when no explicit
 # label is given.
 $script:CurrentOp = ''
@@ -2391,11 +2394,41 @@ function Invoke-LispCode {
             acadMs     = $acadMs
             overheadMs = $overheadMs
             elapsedMs  = $(if ($null -ne $acadMs) { [int]$acadMs } else { $overheadMs })
+            # Deprecated since v0.51.0 C4 (kept for compatibility): this is the
+            # length of the code handed to AutoCAD, not the source file size.
             sourceLen  = $Code.Length
         }
     } finally {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# v0.51.0 C4: line-count rule shared by code and file mode. A line break is one
+# CRLF, CR or LF sequence; a trailing line break does not add an extra empty
+# line. Empty text has zero lines; a whitespace-only single line is 1.
+function Get-LispLineCount {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return 0 }
+    $breaks = [regex]::Matches($Text, '\r\n|\r|\n').Count
+    $lastCode = [int]$Text[$Text.Length - 1]
+    if ($lastCode -ne 13 -and $lastCode -ne 10) { $breaks += 1 }
+    return $breaks
+}
+
+# v0.51.0 C4: whole-drawing entity count via (sslength (ssget "_X")) as frozen
+# in F-05. Returns $null when the count cannot be read, so the caller can report
+# entityDelta:null + LISP_ENTITY_COUNT_UNAVAILABLE instead of faking zero.
+function Get-LispEntityTotal {
+    param($Document, [int]$TimeoutMs = 4000)
+    $probe = '(if (setq *dsh-c4-ss* (ssget "_X")) (itoa (sslength *dsh-c4-ss*)) "0")'
+    try {
+        $invoke = Invoke-LispCode -Document $Document -Code $probe -TimeoutMs $TimeoutMs
+    } catch { return $null }
+    $text = ([string]$invoke.result).Trim()
+    $count = 0
+    if (-not [int]::TryParse($text, [ref]$count)) { return $null }
+    if ($count -lt 0) { return $null }
+    return $count
 }
 
 function Op-Lisp {
@@ -2407,6 +2440,8 @@ function Op-Lisp {
     if ($null -ne $a.file -and ([string]$a.file).Trim()) { $filePath = ([string]$a.file).Trim() }
     $code = ''
     $loadedFile = ''
+    $fileBytes = $null
+    $sourceLineCount = 0
     if ($filePath) {
         $inline = [string]$a.code
         if ($inline -and $inline.Trim()) { Warn 'both code and file were passed; the file is used' }
@@ -2417,6 +2452,19 @@ function Op-Lisp {
         if ($extension -ne '.lsp' -and $extension -ne '.lisp') {
             throw ("the LISP file must end with .lsp or .lisp (got '" + $extension + "')")
         }
+        # v0.51.0 C4: file metadata is read here, BEFORE the backup and the
+        # load. An unreadable or empty/whitespace-only file must fail without
+        # creating a restore point or executing anything.
+        try {
+            $fileBytes = [long](Get-Item -LiteralPath $full -ErrorAction Stop).Length
+            $sourceText = [System.IO.File]::ReadAllText($full, $script:AnsiEncoding)
+        } catch {
+            throw ('cannot read LISP file: ' + $full + ': ' + $_.Exception.Message)
+        }
+        if ([string]::IsNullOrEmpty($sourceText) -or -not $sourceText.Trim()) {
+            throw ('LISP_FILE_EMPTY: the LISP file is empty or contains only whitespace: ' + $full)
+        }
+        $sourceLineCount = Get-LispLineCount -Text $sourceText
         # Invoke-LispCode lowers SECURELOAD for exactly this load, so the same
         # sandbox escape hatch used for inline code also allows (load ...).
         $code = '(load ' + (Format-LispString $full) + ')'
@@ -2424,6 +2472,7 @@ function Op-Lisp {
     } else {
         $code = [string]$a.code
         if (-not $code -or -not $code.Trim()) { throw 'code must contain at least one LISP form (or pass file)' }
+        $sourceLineCount = Get-LispLineCount -Text $code
     }
     # v0.45.1 B3.2: LISP can write arbitrary drawing content and the host can
     # never predict it, so the backup happens BEFORE the code runs (a broken
@@ -2437,6 +2486,8 @@ function Op-Lisp {
     }
     # B2: the pre-op counter record is written centrally by the dispatcher (it
     # covers every write op); nothing extra is needed here.
+    # v0.51.0 C4: entityDelta is measured around the user code only.
+    $beforeEntities = Get-LispEntityTotal -Document $doc
     try {
         $result = Invoke-LispCode -Document $doc -Code $code -TimeoutMs $timeout
     } catch {
@@ -2447,7 +2498,32 @@ function Op-Lisp {
         }
         throw
     }
-    if ($loadedFile) { $result['file'] = $loadedFile }
+    $afterEntities = Get-LispEntityTotal -Document $doc
+    $entityDelta = $null
+    if ($null -ne $beforeEntities -and $null -ne $afterEntities) {
+        $entityDelta = [int]($afterEntities - $beforeEntities)
+    } else {
+        Warn 'LISP_ENTITY_COUNT_UNAVAILABLE: could not read the whole-drawing entity count before/after the LISP; entityDelta is null'
+    }
+    if ($loadedFile) {
+        # v0.51.0 C4: file mode returns a metadata summary instead of the load
+        # return value (which used to be just the last entmake table).
+        $summary = [ordered]@{
+            loaded      = $true
+            file        = $loadedFile
+            fileBytes   = $fileBytes
+            lineCount   = [int]$sourceLineCount
+            elapsedMs   = $result['elapsedMs']
+            acadMs      = $result['acadMs']
+            overheadMs  = $result['overheadMs']
+            entityDelta = $entityDelta
+            sourceLen   = $result['sourceLen']
+        }
+        if ($backupPath) { $summary['backup'] = $backupPath }
+        return $summary
+    }
+    $result['lineCount'] = [int]$sourceLineCount
+    $result['entityDelta'] = $entityDelta
     if ($backupPath) { $result['backup'] = $backupPath }
     return $result
 }
@@ -3891,11 +3967,19 @@ function Op-Query($app, $a) {
             $offset = 0
             if ($null -ne $a.offset) { $offset = ConvertTo-IntStrict -Value $a.offset -Label 'offset' }
             if ($offset -lt 0) { $offset = 0 }
+            $maxChars = 16000
+            if ($null -ne $a.maxChars) { $maxChars = ConvertTo-IntStrict -Value $a.maxChars -Label 'maxChars' }
+            if ($maxChars -lt 1) { $maxChars = 1 }
+            if ($maxChars -gt 40000) { $maxChars = 40000 }
             $hits = New-Object System.Collections.Generic.List[object]
-            $matched = 0
-            $truncated = $false
-            # Same pagination semantics as before: offset/limit count matching
-            # text entities (not raw space positions).
+            $total = 0
+            $usedChars = 0
+            $accepting = $true
+            # offset counts matching text entities (not raw space positions).
+            # Scan every row so total is exact even when the page fills early;
+            # maxChars sums the returned raw text in UTF-16 code units. The page
+            # is a prefix: once one item does not fit, later shorter items do
+            # not jump ahead of it. The first item of the page is always kept.
             foreach ($row in $rows) {
                 $type = [string]$row[0]
                 # ATTRIB rows are appended after every primary row; text search is
@@ -3910,9 +3994,15 @@ function Op-Query($app, $a) {
                     if ($type -eq 'MTEXT') { $matchText = Remove-MTextFormatCodes $text }
                     if (-not $matchText.ToLowerInvariant().Contains($needle)) { continue }
                 }
-                $matched += 1
-                if ($matched -le $offset) { continue }
-                if ($hits.Count -ge $limit) { $truncated = $true; break }
+                $total += 1
+                if ($total -le $offset) { continue }
+                if (-not $accepting) { continue }
+                if ($hits.Count -ge $limit) { $accepting = $false; continue }
+                $textLength = $text.Length
+                if ($hits.Count -gt 0 -and ($usedChars + $textLength) -gt $maxChars) {
+                    $accepting = $false
+                    continue
+                }
                 $record = [ordered]@{
                     index    = [int]$row[28]
                     type     = [string]$row[27]
@@ -3921,18 +4011,31 @@ function Op-Query($app, $a) {
                     position = @((Convert-DumpDouble ([string]$row[6])), (Convert-DumpDouble ([string]$row[7])), (Convert-DumpDouble ([string]$row[8])))
                 }
                 $hits.Add($record)
+                $usedChars += $textLength
             }
-            $data.matches = $hits
-            $data.count = $hits.Count
+            $returnedCount = $hits.Count
+            $hasMore = $total -gt ($offset + $returnedCount)
+            $nextOffsetValue = $null
+            if ($hasMore) { $nextOffsetValue = $offset + $returnedCount }
+            # Keep pagination metadata ahead of matches so a prefix-only reader
+            # can decide whether and where to continue.
             # contains is matched against the visible text (MTEXT formatting codes
             # stripped), while the text field returns the stored raw value.
-            $data.containsMatchesVisibleText = $true
-            $data.textIsRaw = $true
-            $data.offset = $offset
-            $data.limit = $limit
-            $data.truncated = $truncated
-            if ($truncated) { $data.nextOffset = $offset + $hits.Count } else { $data.nextOffset = $null }
-            $data.dump = [ordered]@{ hit = $dump.CacheHit; rows = $rows.Count; lispMs = $dump.LispMs; parseMs = $dump.ParseMs }
+            $data = [ordered]@{
+                what                       = $what
+                total                      = $total
+                truncated                  = $hasMore
+                nextOffset                 = $nextOffsetValue
+                done                       = (-not $hasMore)
+                matches                    = $hits
+                count                      = $returnedCount
+                offset                     = $offset
+                limit                      = $limit
+                maxChars                   = $maxChars
+                containsMatchesVisibleText = $true
+                textIsRaw                  = $true
+                dump                       = [ordered]@{ hit = $dump.CacheHit; rows = $rows.Count; lispMs = $dump.LispMs; parseMs = $dump.ParseMs }
+            }
         }
         'entities' {
             $queryClock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3946,13 +4049,18 @@ function Op-Query($app, $a) {
             if ($mainTotal -lt 0) { $mainTotal = 0 }
             $limit = 100
             if ($null -ne $a.limit) { $limit = ConvertTo-IntStrict -Value $a.limit -Label 'limit' }
+            if ($limit -lt 1) { $limit = 1 }
             if ($limit -gt 1000) { $limit = 1000 }
-            if ($limit -lt 0) { $limit = 0 }
             $offset = 0
             if ($null -ne $a.offset) { $offset = ConvertTo-IntStrict -Value $a.offset -Label 'offset' }
             if ($offset -lt 0) { $offset = 0 }
             $wantBbox = $false
             if ($null -ne $a.bbox -and (ConvertTo-BoolStrict -Value $a.bbox -Label 'bbox')) { $wantBbox = $true }
+            $wantSummary = $false
+            if ($null -ne $a.summary) {
+                $summaryValue = ConvertTo-BoolStrict -Value $a.summary -Label 'summary'
+                if ($null -ne $summaryValue) { $wantSummary = [bool]$summaryValue }
+            }
             $window = $null
             if ($null -ne $a.window) {
                 # Window is exactly four numbers; a missing component must fail
@@ -3961,12 +4069,11 @@ function Op-Query($app, $a) {
                 if ($window[2] -lt $window[0]) { $swap = $window[0]; $window[0] = $window[2]; $window[2] = $swap }
                 if ($window[3] -lt $window[1]) { $swap = $window[1]; $window[1] = $window[3]; $window[3] = $swap }
                 $wantBbox = $true
-                $data.window = $window
             }
             $typeWanted = [string]$a.type
             $layerWanted = [string]$a.layer
             $queryClock.Restart()
-            $matched = New-Object System.Collections.Generic.List[object]
+            $filtered = New-Object System.Collections.Generic.List[object]
             foreach ($row in $rows) {
                 # Attribute rows are not entities: enumerating them would change
                 # counts, pagination and edit targets (K3).
@@ -3976,82 +4083,150 @@ function Op-Query($app, $a) {
                     $objectName = [string]$row[27]
                     if (-not (Match-Type -ObjectName $objectName -Wanted $typeWanted)) { continue }
                 }
-                $matched.Add($row)
+                $filtered.Add($row)
             }
+            $matchedCount = $filtered.Count
+            $summaryRows = $filtered
             $bboxMap = $null
             $page = New-Object System.Collections.Generic.List[object]
-            # Rows carry the original space index, so offset/nextOffset keep the
-            # exact pre-dump semantics (offset is a space position, not a match
-            # count): scan from that index, add matches until the limit, and
-            # report the position after the last added entity.
-            $scanned = $offset
+            $windowScan = $null
+            $nextOffsetValue = $null
             if ($null -ne $window) {
-                # Stream the window candidates in handle chunks and stop as soon as
-                # the page is full. The old code took the bounding box of EVERY
-                # matching entity before paginating, so the cost of one page did not
-                # depend on limit and every page paid it again. Rows before offset
-                # cannot enter this page and are skipped before their bbox is read.
-                $bboxMap = @{}
-                $chunkSize = 400
-                # Hard ceiling per page: a window over a mostly-empty region would
-                # otherwise walk the whole drawing (hundreds of LISP calls) inside
-                # one call. The caller can continue from nextOffset.
+                # Window hits need a bounding box. Scan at most 12000 filtered
+                # candidates from the layout start for the full matched count and
+                # summary. When the filter leaves more than that, matched and
+                # summary are honest lower bounds and carry the existing warning.
                 $windowCandidateLimit = 12000
-                $windowCandidatesScanned = 0
-                $windowCandidatesTruncated = $false
+                $windowCountCap = [Math]::Min($filtered.Count, $windowCandidateLimit)
+                $bboxMap = @{}
+                $windowCountHits = New-Object System.Collections.Generic.List[object]
+                $countPos = 0
+                while ($countPos -lt $windowCountCap) {
+                    $chunkLast = [Math]::Min($countPos + 400, $windowCountCap)
+                    $chunkHandles = New-Object System.Collections.Generic.List[string]
+                    for ($ci = $countPos; $ci -lt $chunkLast; $ci++) {
+                        $handle = [string]$filtered[$ci][1]
+                        $chunkHandles.Add($handle)
+                        $bboxMap[$handle] = $null
+                    }
+                    $chunkBoxes = Get-HandlesBoundingBoxes -Document $doc -Handles $chunkHandles.ToArray()
+                    for ($ci = $countPos; $ci -lt $chunkLast; $ci++) {
+                        $row = $filtered[$ci]
+                        $box = $chunkBoxes[[string]$row[1]]
+                        if ($null -eq $box) { continue }
+                        $bboxMap[[string]$row[1]] = $box
+                        if ($box[2] -lt $window[0] -or $box[0] -gt $window[2] -or $box[3] -lt $window[1] -or $box[1] -gt $window[3]) { continue }
+                        $windowCountHits.Add($row)
+                    }
+                    $countPos = $chunkLast
+                }
+                $summaryRows = $windowCountHits
+                $matchedCount = $windowCountHits.Count
                 $candidates = New-Object System.Collections.Generic.List[object]
-                foreach ($row in $matched) {
+                foreach ($row in $filtered) {
                     if ([int]$row[28] -lt $offset) { continue }
                     $candidates.Add($row)
                 }
-                $candidatePos = 0
-                while ($candidatePos -lt $candidates.Count -and $page.Count -lt $limit) {
-                    $chunkLast = [Math]::Min($candidatePos + $chunkSize, $candidates.Count)
-                    $chunkHandles = New-Object System.Collections.Generic.List[string]
-                    for ($ci = $candidatePos; $ci -lt $chunkLast; $ci++) { $chunkHandles.Add([string]$candidates[$ci][1]) }
-                    $chunkBoxes = Get-HandlesBoundingBoxes -Document $doc -Handles $chunkHandles.ToArray()
-                    $examinedInChunk = 0
-                    for ($ci = $candidatePos; $ci -lt $chunkLast; $ci++) {
-                        $row = $candidates[$ci]
-                        $examinedInChunk += 1
-                        $box = $chunkBoxes[[string]$row[1]]
-                        $bboxMap[[string]$row[1]] = $box
-                        if ($null -eq $box) { continue }
-                        if ($box[2] -lt $window[0] -or $box[0] -gt $window[2] -or $box[3] -lt $window[1] -or $box[1] -gt $window[3]) { continue }
-                        $page.Add($row)
-                        $scanned = [int]$row[28] + 1
-                        if ($page.Count -ge $limit) { break }
+                $sliceCount = [Math]::Min($candidates.Count, $windowCandidateLimit)
+                $sliceLast = $sliceCount
+                $windowCountTruncated = $filtered.Count -gt $windowCandidateLimit
+                $pageCapHit = $candidates.Count -gt $sliceCount
+                if (-not $windowCountTruncated) {
+                    # Every filtered row was examined for the count above. Its
+                    # hits already are the full page candidate list.
+                    foreach ($hitRow in $windowCountHits) {
+                        if ([int]$hitRow[28] -lt $offset) { continue }
+                        if ($page.Count -lt $limit) { $page.Add($hitRow) }
+                        else { $nextOffsetValue = [int]$hitRow[28]; break }
                     }
-                    $candidatePos += $examinedInChunk
-                    $windowCandidatesScanned += $examinedInChunk
-                    if ($page.Count -ge $limit) { break }
-                    if ($windowCandidatesScanned -ge $windowCandidateLimit -and $candidatePos -lt $candidates.Count) {
-                        $windowCandidatesTruncated = $true
-                        # Move past the last examined candidate so paging advances
-                        # instead of scanning the same chunk again.
-                        $lastIndex = [int]$candidates[$candidatePos - 1][28] + 1
-                        if ($lastIndex -gt $scanned) { $scanned = $lastIndex }
-                        break
+                } else {
+                    # The count pass covered only the first 12000 filtered rows.
+                    # Scan the page window from offset separately (at most 12000
+                    # candidates) so deep pages stay reachable.
+                    $pageSliceHits = New-Object System.Collections.Generic.List[object]
+                    if ($sliceCount -gt 0) {
+                        $pos = 0
+                        while ($pos -lt $sliceCount) {
+                            $chunkLast = [Math]::Min($pos + 400, $sliceCount)
+                            $missingHandles = New-Object System.Collections.Generic.List[string]
+                            for ($ci = $pos; $ci -lt $chunkLast; $ci++) {
+                                $handle = [string]$candidates[$ci][1]
+                                if (-not $bboxMap.ContainsKey($handle)) {
+                                    $missingHandles.Add($handle)
+                                    $bboxMap[$handle] = $null
+                                }
+                            }
+                            if ($missingHandles.Count -gt 0) {
+                                $moreBoxes = Get-HandlesBoundingBoxes -Document $doc -Handles $missingHandles.ToArray()
+                                foreach ($handle in $missingHandles) { $bboxMap[$handle] = $moreBoxes[$handle] }
+                            }
+                            for ($ci = $pos; $ci -lt $chunkLast; $ci++) {
+                                $row = $candidates[$ci]
+                                $box = $bboxMap[[string]$row[1]]
+                                if ($null -eq $box) { continue }
+                                if ($box[2] -lt $window[0] -or $box[0] -gt $window[2] -or $box[3] -lt $window[1] -or $box[1] -gt $window[3]) { continue }
+                                $pageSliceHits.Add($row)
+                            }
+                            $pos = $chunkLast
+                        }
+                    }
+                    # matched/summary are a lower bound here, but they must still
+                    # include every hit returned by this page slice. Union the
+                    # layout-head count slice with the page slice (dedupe by
+                    # handle) so matched >= returned and summary covers it.
+                    $unionHits = New-Object System.Collections.Generic.List[object]
+                    $seenSummary = @{}
+                    foreach ($countRow in $windowCountHits) {
+                        $countHandle = [string]$countRow[1]
+                        if (-not $seenSummary.ContainsKey($countHandle)) {
+                            $seenSummary[$countHandle] = $true
+                            $unionHits.Add($countRow)
+                        }
+                    }
+                    foreach ($sliceRow in $pageSliceHits) {
+                        $sliceHandle = [string]$sliceRow[1]
+                        if (-not $seenSummary.ContainsKey($sliceHandle)) {
+                            $seenSummary[$sliceHandle] = $true
+                            $unionHits.Add($sliceRow)
+                        }
+                    }
+                    $summaryRows = $unionHits
+                    $matchedCount = $unionHits.Count
+                    foreach ($hitRow in $pageSliceHits) {
+                        if ($page.Count -lt $limit) { $page.Add($hitRow) }
+                        else { $nextOffsetValue = [int]$hitRow[28]; break }
+                    }
+                    if ($null -eq $nextOffsetValue -and $pageCapHit -and $sliceCount -gt 0) {
+                        # More candidates remain beyond this page's scan window;
+                        # resume right after the last examined candidate.
+                        $nextOffsetValue = [int]$candidates[$sliceLast - 1][28] + 1
                     }
                 }
-                if ($windowCandidatesTruncated) {
-                    Warn ('window query scanned the first ' + $windowCandidateLimit + ' matching entities only; pass layer/type to narrow the search or continue with offset=' + $scanned)
-                }
-                $data.windowScan = [ordered]@{
+                $windowCandidatesTruncated = $windowCountTruncated -or $pageCapHit
+                $scannedForWindow = $sliceCount
+                if (-not $windowCountTruncated) { $scannedForWindow = $candidates.Count }
+                $windowScan = [ordered]@{
                     candidates          = $candidates.Count
-                    scanned             = $windowCandidatesScanned
+                    scanned             = $scannedForWindow
                     limit               = $windowCandidateLimit
                     candidatesTruncated = $windowCandidatesTruncated
                 }
+                if ($windowCandidatesTruncated) {
+                    if ($null -ne $nextOffsetValue) {
+                        Warn ('window query scanned the first ' + $windowCandidateLimit + ' matching entities only; pass layer/type to narrow the search or continue with offset=' + [int]$nextOffsetValue)
+                    } else {
+                        Warn ('window query scanned the first ' + $windowCandidateLimit + ' matching entities only; pass layer/type to narrow the search for a full count.')
+                    }
+                }
             } else {
-                foreach ($row in $matched) {
+                foreach ($row in $filtered) {
                     $rowIndex = [int]$row[28]
                     if ($rowIndex -lt $offset) { continue }
-                    if ($page.Count -ge $limit) { break }
-                    $page.Add($row)
-                    $scanned = $rowIndex + 1
+                    if ($page.Count -lt $limit) { $page.Add($row) }
+                    else { $nextOffsetValue = $rowIndex; break }
                 }
             }
+            $truncated = $null -ne $nextOffsetValue
             if ($wantBbox -and $null -eq $bboxMap) {
                 $pageHandles = New-Object System.Collections.Generic.List[string]
                 foreach ($row in $page) { $pageHandles.Add([string]$row[1]) }
@@ -4065,14 +4240,35 @@ function Op-Query($app, $a) {
                 if ($wantBbox) { $box = $bboxMap[[string]$row[1]] }
                 $list.Add((Convert-DumpRowToEntity -Row $row -Index ([int]$row[28]) -Bbox $box -WantBbox $wantBbox))
             }
+            $summaryObject = $null
+            if ($wantSummary) {
+                $byType = @{}
+                $byLayer = @{}
+                foreach ($summaryRow in $summaryRows) {
+                    $summaryType = [string]$summaryRow[27]
+                    $summaryLayer = [string]$summaryRow[2]
+                    if ($byType.ContainsKey($summaryType)) { $byType[$summaryType]++ } else { $byType[$summaryType] = 1 }
+                    if ($byLayer.ContainsKey($summaryLayer)) { $byLayer[$summaryLayer]++ } else { $byLayer[$summaryLayer] = 1 }
+                }
+                $summaryObject = [ordered]@{ byType = $byType; byLayer = $byLayer }
+            }
             $buildMs = [int]$queryClock.ElapsedMilliseconds
-            $data.entities = $list
-            $data.returned = $list.Count
-            $data.total = $mainTotal
-            $data.offset = $offset
-            $truncated = $scanned -lt $mainTotal
-            $data.truncated = $truncated
-            if ($truncated) { $data.nextOffset = $scanned }
+            # truncated/nextOffset/done only describe unreturned HITS, never
+            # unexamined space positions after the last hit.
+            $data = [ordered]@{
+                what       = $what
+                total      = $mainTotal
+                matched    = $matchedCount
+                returned   = $list.Count
+                truncated  = $truncated
+                nextOffset = $nextOffsetValue
+                done       = (-not $truncated)
+                entities   = $list
+                offset     = $offset
+                limit      = $limit
+            }
+            if ($wantSummary) { $data.summary = $summaryObject }
+            if ($null -ne $window) { $data.window = $window; $data.windowScan = $windowScan }
             $data.dump = [ordered]@{
                 hit            = $dump.CacheHit
                 rows           = $rows.Count
@@ -4595,7 +4791,8 @@ function Resolve-PlotToggles {
 }
 
 # Build the answer list for one profile. Spec keys: layout, device, media,
-# orientation (_L/_P), upsideDown (_Y/_N), area (_E/_D/_L/_W), scale (_F or
+# orientation (_L/_P), upsideDown (_Y/_N), area (_E/_D/_L/_W), areaPoints
+# (two "x,y" strings for _W, lower-left then upper-right), scale (_F or
 # N:M), offset (_C or ''), fileName, plotStyles, styleSheet, lineweights,
 # scaleLineweights.
 function New-PlotAnswers {
@@ -4612,7 +4809,20 @@ function New-PlotAnswers {
     if ($Profile -ne 'raster') { $answers.Add('_M') }    # paper units: millimetres (raster has no such question)
     $answers.Add([string]$Spec.orientation)             # _L / _P
     $answers.Add([string]$Spec.upsideDown)              # _Y / _N
-    $answers.Add([string]$Spec.area)                    # _E / _D / _L / _W
+    $areaAnswer = [string]$Spec.area
+    $answers.Add($areaAnswer)                           # _E / _D / _L / _W
+    # v0.51.0 C1: -PLOT's Window area asks for two opposite corners right after
+    # the area option. Keep them in this one builder so every prompt stays in
+    # one place; the model/paper call sites do not pass _W or areaPoints.
+    if ($areaAnswer -ieq '_W') {
+        $points = @()
+        if ($null -ne $Spec.areaPoints) { $points = @($Spec.areaPoints) }
+        if ($points.Count -ne 2 -or -not ([string]$points[0]).Trim() -or -not ([string]$points[1]).Trim()) {
+            throw '[INVALID_ARGUMENT] a _W plot area needs two areaPoints (lower-left, upper-right).'
+        }
+        $answers.Add([string]$points[0])
+        $answers.Add([string]$points[1])
+    }
     $answers.Add([string]$Spec.scale)                   # _F or N:M
     $answers.Add([string]$Spec.offset)                  # _C, or '' (a paper layout has no Center option)
     $plotStyles = [bool]$Spec.plotStyles
@@ -5706,10 +5916,77 @@ function Convert-ToDoubleOrNull([string]$Value) {
     return $null
 }
 
+# v0.51.0 C3: review.lsp column 20 carries a measured TEXT/MTEXT bounding box
+# as "xMin,yMin,xMax,yMax". Return four finite doubles in min/max order, or
+# $null for an empty/malformed/reversed cell (the host then treats it as no
+# measured box and applies its documented fallback).
+function Convert-ReviewBbox([string]$Value) {
+    if (-not $Value) { return $null }
+    $parts = $Value.Split(',')
+    if ($parts.Count -ne 4) { return $null }
+    $values = New-Object System.Collections.Generic.List[double]
+    foreach ($part in $parts) {
+        $number = 0.0
+        if (-not [double]::TryParse($part, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number)) { return $null }
+        if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return $null }
+        $values.Add($number)
+    }
+    if ($values[2] -lt $values[0] -or $values[3] -lt $values[1]) { return $null }
+    return $values.ToArray()
+}
+
+# v0.51.0 C3: read append-only columns 19-22 from one review row with bounds
+# guards. Kept as a pure helper so the offline suite can exercise 19/20/21/22/23
+# column rows (old workers through current review.lsp) without AutoCAD.
+function Convert-ReviewAppendedFields([string[]]$Fields) {
+    $rotation = $null
+    if ($Fields.Count -gt 19) { $rotation = Convert-ToDoubleOrNull $Fields[19] }
+    $bbox = $null
+    if ($Fields.Count -gt 20 -and $Fields[20]) { $bbox = Convert-ReviewBbox $Fields[20] }
+    $startAngle = $null
+    if ($Fields.Count -gt 21) { $startAngle = Convert-ToDoubleOrNull $Fields[21] }
+    $endAngle = $null
+    if ($Fields.Count -gt 22) { $endAngle = Convert-ToDoubleOrNull $Fields[22] }
+    return [ordered]@{
+        rotation   = $rotation
+        bbox       = $bbox
+        startAngle = $startAngle
+        endAngle   = $endAngle
+    }
+}
+
 # --------------------------------------------------------------- PNG preview
 # PublishToWeb PNG.pc3 ships with the raster plotter, so a preview needs no
 # external tool. The layout's previous plot device and media are restored after
 # the plot; only the PNG file is new.
+
+function Format-PlotNumber([double]$Value) {
+    return $Value.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# v0.51.0 C1: the one parser for cad_preview's optional window. Returns $null
+# when the caller did not pass one; otherwise the four doubles plus the two
+# "x,y" strings -PLOT's _W prompt expects (lower-left, then upper-right).
+function ConvertTo-PreviewWindow {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if (-not ($Value -is [System.Collections.IList]) -or ($Value -is [string])) {
+        throw '[INVALID_ARGUMENT] window must be [x0,y0,x1,y1].'
+    }
+    $raw = @($Value)
+    if ($raw.Count -ne 4) { throw '[INVALID_ARGUMENT] window must be [x0,y0,x1,y1].' }
+    $values = @()
+    for ($index = 0; $index -lt 4; $index++) {
+        try { $values += [double](ConvertTo-NumberStrict -Value $raw[$index] -Label ('window[' + $index + ']')) }
+        catch { throw ('[INVALID_ARGUMENT] ' + $_.Exception.Message) }
+    }
+    if (-not ($values[2] -gt $values[0] -and $values[3] -gt $values[1])) {
+        throw '[INVALID_ARGUMENT] window requires x1>x0 and y1>y0.'
+    }
+    $lowerLeft = (Format-PlotNumber -Value $values[0]) + ',' + (Format-PlotNumber -Value $values[1])
+    $upperRight = (Format-PlotNumber -Value $values[2]) + ',' + (Format-PlotNumber -Value $values[3])
+    return [ordered]@{ values = $values; points = @($lowerLeft, $upperRight) }
+}
 
 function Op-Preview {
     param($App, $a)
@@ -5746,12 +6023,51 @@ function Op-Preview {
         throw ("preview only supports the Model layout in this version (requested '$layoutName'). Switch AutoCAD to the Model layout and retry, or use cad_file export_pdf for a paper-space layout.")
     }
 
+    $view = 'extents'
+    if ($a.view) { $view = ([string]$a.view).ToLowerInvariant() }
+    $areaFlag = '_E'
+    if ($view -eq 'display') { $areaFlag = '_D' }
+    elseif ($view -eq 'limits') { $areaFlag = '_L' }
+    elseif ($view -ne 'extents') { throw "unknown preview view '$view' (use extents|display|limits)" }
+    $windowInfo = ConvertTo-PreviewWindow -Value $a.window
+    $requestedWindowMode = ''
+    if ($null -ne $windowInfo) {
+        if ($view -ne 'extents') {
+            throw '[INVALID_ARGUMENT] window only works with view="extents".'
+        }
+        if ($null -ne $a.windowMode -and ([string]$a.windowMode).Trim()) {
+            $requestedWindowMode = ([string]$a.windowMode).Trim().ToLowerInvariant()
+            if (@('worker-window', 'pixel-crop') -notcontains $requestedWindowMode) {
+                throw '[INVALID_ARGUMENT] windowMode must be worker-window or pixel-crop.'
+            }
+        } else {
+            # A direct worker caller that passes window means the real _W path.
+            $requestedWindowMode = 'worker-window'
+        }
+    }
+    $rotation = 0
+    if ($null -ne $a.rotation) { $rotation = ConvertTo-IntStrict -Value $a.rotation -Label 'rotation' }
+    if ($null -ne $windowInfo -and $rotation -ne 0) {
+        throw '[INVALID_ARGUMENT] window only supports rotation=0.'
+    }
+
+    # v0.51.0 C1: refresh:true means a real regeneration BEFORE EXTMIN/EXTMAX are
+    # read, so the fresh extents drive window validation, automatic size choice
+    # and the mapping returned to the host. Non-refresh keeps the old behaviour.
+    $refresh = ($null -ne $a.refresh -and [bool]$a.refresh)
+    if ($refresh) {
+        try { $null = (Com -TimeoutMs 30000 -Block { $doc.Regen(0) }).Value }
+        catch { throw ('PREVIEW_REFRESH_FAILED: AutoCAD Regen failed before reading extents: ' + $_.Exception.Message) }
+    }
+
     # Model-space extents decide the automatic preview size and are handed back to
-    # the caller. An empty/unreadable drawing must not abort the preview: warn and
-    # fall back to the legacy size.
+    # the caller. extentsAt is stamped when this read completes; display/limits
+    # may continue without extents (their extentsAt is null).
     $previewExtents = $null
+    $extentsAt = $null
     try {
         $extentsInfo = Get-DocumentExtents -Document $doc
+        $extentsAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
         $previewExtents = [ordered]@{
             min      = @([double]$extentsInfo.min[0], [double]$extentsInfo.min[1])
             max      = @([double]$extentsInfo.max[0], [double]$extentsInfo.max[1])
@@ -5760,15 +6076,36 @@ function Op-Preview {
         }
     } catch {
         $previewExtents = $null
+        $extentsAt = $null
         Warn ('preview extents: ' + $_.Exception.Message)
     }
-
-    $view = 'extents'
-    if ($a.view) { $view = ([string]$a.view).ToLowerInvariant() }
-    $areaFlag = '_E'
-    if ($view -eq 'display') { $areaFlag = '_D' }
-    elseif ($view -eq 'limits') { $areaFlag = '_L' }
-    elseif ($view -ne 'extents') { throw "unknown preview view '$view' (use extents|display|limits)" }
+    if ($view -eq 'extents' -and $null -eq $previewExtents) {
+        $script:PreviewErrorDetails = [ordered]@{ kind = 'no-extents' }
+        throw 'PREVIEW_NO_EXTENTS: the drawing has no usable model-space extents (empty drawing or no geometry). Add geometry in model space or confirm the target drawing/layout, then retry.'
+    }
+    if ($null -ne $windowInfo) {
+        $windowValues = $windowInfo.values
+        $extMin = $previewExtents.min
+        $extMax = $previewExtents.max
+        # v0.51.0 C5 (review C5-L01): 1e-6 mm tolerance plus the same 1e-9 slack
+        # used by the host helper, so a mathematically exact boundary stays inside.
+        $windowTolerance = 1e-6 + 1e-9
+        $outside = ($windowValues[0] -lt ([double]$extMin[0] - $windowTolerance)) -or
+            ($windowValues[1] -lt ([double]$extMin[1] - $windowTolerance)) -or
+            ($windowValues[2] -gt ([double]$extMax[0] + $windowTolerance)) -or
+            ($windowValues[3] -gt ([double]$extMax[1] + $windowTolerance))
+        if ($outside) {
+            $windowTextParts = @()
+            foreach ($entry in $windowValues) { $windowTextParts += (Format-PlotNumber -Value ([double]$entry)) }
+            $extentText = 'min[' + (Format-PlotNumber -Value ([double]$extMin[0])) + ',' + (Format-PlotNumber -Value ([double]$extMin[1])) + '] max[' + (Format-PlotNumber -Value ([double]$extMax[0])) + ',' + (Format-PlotNumber -Value ([double]$extMax[1])) + ']'
+            $script:PreviewErrorDetails = [ordered]@{
+                kind     = 'window-outside-extents'
+                window   = @($windowValues)
+                extents  = $previewExtents
+            }
+            throw ('PREVIEW_WINDOW_OUTSIDE_EXTENTS: window=[' + ($windowTextParts -join ',') + ']; extents=' + $extentText + '; the window is not fully inside the current extents (tolerance 1e-6 mm).')
+        }
+    }
 
     $sizeMap = @{
         'preview'  = 'Sun_Hi-Res_(1600.00_x_1280.00_Pixels)'
@@ -5800,8 +6137,6 @@ function Op-Preview {
         # Explicit media: report the matching preset name when one matches.
         foreach ($key in $sizeMap.Keys) { if ($sizeMap[$key] -eq $media) { $size = $key; break } }
     }
-    $rotation = 0
-    if ($null -ne $a.rotation) { $rotation = ConvertTo-IntStrict -Value $a.rotation -Label 'rotation' }
     $orientation = '_L'
     $upsideDown = '_N'
     switch ($rotation) {
@@ -5831,13 +6166,24 @@ function Op-Preview {
     try { $previewLayout = (Com { $doc.Layouts.Item($layoutName) }).Value } catch { $previewLayout = $null }
     $previewToggles = Resolve-PlotToggles -Explicit $a -LayoutSettings (Get-LayoutPlotSettings -Layout $previewLayout) -Profile 'raster'
     foreach ($plotWarning in @($previewToggles.warnings)) { if ($plotWarning) { Warn ([string]$plotWarning) } }
+    $plotArea = $areaFlag
+    $areaPoints = @()
+    if ($null -ne $windowInfo -and $requestedWindowMode -eq 'worker-window') {
+        # v0.51.0 C1 true-window path: -PLOT's Window area takes the lower-left
+        # and upper-right corners directly, so the PNG itself only contains the
+        # requested window. pixel-crop deliberately keeps the extents area and
+        # lets the host crop it.
+        $plotArea = '_W'
+        $areaPoints = @($windowInfo.points[0], $windowInfo.points[1])
+    }
     $previewPlot = New-PlotAnswers -Profile 'raster' -Spec ([ordered]@{
         layout           = $layoutName
         device           = 'PublishToWeb PNG.pc3'
         media            = $media
         orientation      = $orientation
         upsideDown       = $upsideDown
-        area             = $areaFlag
+        area             = $plotArea
+        areaPoints       = $areaPoints
         scale            = '_F'
         offset           = '_C'
         fileName         = $plotBase.Replace('\', '/')
@@ -5852,13 +6198,27 @@ function Op-Preview {
     # plot leaves them at 0 and the next cad_* call restores them.
     $plotVarsBefore = Read-PlotVars -Document $doc
     Write-PlotVarJournal -Vars $plotVarsBefore
+    $ucsWorldEnter = ''
+    $ucsWorldLeave = ''
+    if ($null -ne $windowInfo -and $requestedWindowMode -eq 'worker-window') {
+        # -PLOT's _W corners are interpreted in the current UCS, while the host
+        # window is always WCS (same system as extents and scale/origin). Switch
+        # to World only around the plot command and restore the previous UCS
+        # right afterwards, so plotting never depends on or changes the user's
+        # current UCS. (The '#' prefix is not accepted by this prompt; verified
+        # on AutoCAD 2026 with a translated + rotated UCS.)
+        $ucsWorldEnter = '(command "_.UCS" "_World")'
+        $ucsWorldLeave = '(command "_.UCS" "_Previous")'
+    }
     try {
     $code = @"
 (setq *dsh-p-oldf* (getvar "FILEDIA"))
 (setq *dsh-p-oldb* (getvar "BACKGROUNDPLOT"))
 (setvar "FILEDIA" 0)
 (setvar "BACKGROUNDPLOT" 0)
+$ucsWorldEnter
 (setq *dsh-p-r* (vl-catch-all-apply '(lambda () (command "_.-PLOT" $previewArgText))))
+$ucsWorldLeave
 (setvar "FILEDIA" *dsh-p-oldf*)
 (setvar "BACKGROUNDPLOT" *dsh-p-oldb*)
 (if (vl-catch-all-error-p *dsh-p-r*) (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*)) "OK")
@@ -5958,7 +6318,7 @@ function Op-Preview {
     } catch { }
     if ($modified) { Warn 'the preview was produced, but AutoCAD now reports the drawing as modified; check the plot settings before closing it.' }
 
-    return [ordered]@{
+    $result = [ordered]@{
         path            = $full
         bytes           = $bytes
         width           = $width
@@ -5967,6 +6327,7 @@ function Op-Preview {
         media           = $media
         size            = $size
         extents         = $previewExtents
+        extentsAt       = $extentsAt
         layout          = $layoutName
         view            = $view
         rotation        = $rotation
@@ -5977,6 +6338,11 @@ function Op-Preview {
         drawingModified = $modified
         elapsedMs       = [int]$sw.ElapsedMilliseconds
     }
+    if ($null -ne $windowInfo) {
+        $result['windowMode'] = $requestedWindowMode
+        $result['window'] = @($windowInfo.values)
+    }
+    return $result
     } finally {
         # The plot LISP restores the variables itself; verify and repair them when
         # this attempt was interrupted (the journal stays for the next call when
@@ -6947,6 +7313,9 @@ function Op-Review {
                 }
                 default {
                     if ($entities.Count -ge 20000) { $hitLimit = $true; continue }
+                    # v0.51.0 C3: columns 20-22 are append-only. Missing columns
+                    # (old review.lsp) stay null so the host can degrade safely.
+                    $reviewAppended = Convert-ReviewAppendedFields $fields
                     $entities.Add([ordered]@{
                             type        = $fields[0]
                             handle      = $fields[1]
@@ -6967,11 +7336,15 @@ function Op-Review {
                             attrsEmpty  = (Convert-ToIntOrNull $fields[16])
                             attrsTotal  = (Convert-ToIntOrNull $fields[17])
                             measurement = (Convert-ToDoubleOrNull $fields[18])
-                            # v0.45.1 B6: TEXT/MTEXT rotation (DXF 50, degrees) used by the
-                            # text-vs-line approximation. The column is append-only: an older
-                            # review.lsp stops at column 18, so a missing value stays $null
-                            # (host: treat as horizontal).
-                            rotation    = $(if ($fields.Count -gt 19) { Convert-ToDoubleOrNull $fields[19] } else { $null })
+                            # v0.51.0 C3 (F-03/F-04): measured text box and ARC
+                            # sweep angles, plus B6 rotation (column 19). Missing
+                            # columns from older review.lsp stay $null so the host
+                            # can degrade safely; LEADER vertices already arrive
+                            # in points (column 14). Old columns keep their meaning.
+                            rotation    = $reviewAppended.rotation
+                            bbox        = $reviewAppended.bbox
+                            startAngle  = $reviewAppended.startAngle
+                            endAngle    = $reviewAppended.endAngle
                         })
                 }
             }
@@ -15919,6 +16292,7 @@ function Invoke-CadRequest {
     try {
         $op = [string]$request.op
         $script:CurrentOp = $op
+        $script:PreviewErrorDetails = $null
         $a = $request.args
         if ($null -eq $a) { $a = [pscustomobject]@{} }
         # K1: derive the per-session state paths and take the cross-process lock
@@ -16296,13 +16670,17 @@ function Invoke-CadRequest {
 
     } catch {
         $msg = $_.Exception.Message
-        return [ordered]@{
+        $failurePayload = [ordered]@{
             ok       = $false
             error    = $msg
             line     = $_.InvocationInfo.ScriptLineNumber
             statement = ("$($_.InvocationInfo.Line)").Trim()
             warnings = $script:Warnings.ToArray()
         }
+        if ($op -eq 'preview' -and $null -ne $script:PreviewErrorDetails) {
+            $failurePayload['errorDetails'] = $script:PreviewErrorDetails
+        }
+        return $failurePayload
     } finally {
         # Release the cross-session lock for every request (success, error or
         # exception); the bypass mode leaves the lock file untouched.

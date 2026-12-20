@@ -1341,7 +1341,7 @@ function handleDaemonLine(line) {
   clearTimeout(entry.timer)
   entry.signal?.removeEventListener('abort', entry.onAbort)
   if (payload.ok === true) entry.resolve(payload)
-  else entry.reject(new Error(payload.error || 'AutoCAD 操作失败'))
+  else entry.reject(workerPayloadError(payload))
   if (daemon.pending.size === 0) scheduleDaemonIdleStop()
 }
 
@@ -1568,9 +1568,10 @@ function runWorkerOnce(op, args, signal, limitMs, startedAt) {
         return
       }
       if (payload?.ok !== true) {
-        const message = payload?.error || 'AutoCAD 操作失败'
+        const failure = workerPayloadError(payload)
+        const message = failure.message
         if (isPromptStuckError(message)) markRecoverNeeded(message)
-        settle(reject, new Error(message))
+        settle(reject, failure)
         return
       }
       settle(resolve, payload)
@@ -1622,6 +1623,25 @@ function mergeWorkerWarnings(value, payload) {
   }
   value.warnings = existing
   return value
+}
+
+/**
+ * v0.51.0 C1: keep a failed worker payload's top-level warnings (and the
+ * preview's structured error details) on the Error handed to the tool layer.
+ * Both transports previously rebuilt `new Error(payload.error)` and silently
+ * lost them, so cad_preview could not list upstream warnings on failure.
+ * Classification, timeouts and watchdog paths still see the same message/code.
+ */
+function workerPayloadError(payload) {
+  const error = new Error(payload?.error || 'AutoCAD 操作失败')
+  if (Array.isArray(payload?.warnings)) {
+    error.workerWarnings = payload.warnings.filter(item => typeof item === 'string')
+  }
+  if (payload?.errorDetails && typeof payload.errorDetails === 'object') {
+    error.details = payload.errorDetails
+  }
+  if (typeof payload?.code === 'string' && payload.code) error.code = payload.code
+  return error
 }
 
 /**
@@ -1812,8 +1832,15 @@ const CAD_ERROR_CODES = [
   ['PLOT_CONTENT_CLIPPED', /PLOT_CONTENT_CLIPPED/i],
   ['BATCH_PLOT_SCALE_UNSUPPORTED', /BATCH_PLOT_SCALE_UNSUPPORTED/i],
   ['PLOT_STYLE_NOT_FOUND', /PLOT_STYLE_NOT_FOUND|plot\s+style\s+table?.*(?:was\s+)?not\s+found|打印样式表.*(?:不存在|找不到)/i],
+  // v0.51.0 C1: preview contract errors raised by the worker/host.
+  ['PREVIEW_WINDOW_OUTSIDE_EXTENTS', /PREVIEW_WINDOW_OUTSIDE_EXTENTS/],
+  ['PREVIEW_NO_EXTENTS', /PREVIEW_NO_EXTENTS/],
+  ['PREVIEW_REFRESH_FAILED', /PREVIEW_REFRESH_FAILED/],
   ['LAYER_NOT_FOUND', /target\s+layer\s+.*does\s+not\s+exist|layer\s+.*does\s+not\s+exist|图层.*不存在/i],
   ['DIMSTYLE_NOT_FOUND', /dim\s+style\s+.*does\s+not\s+exist|标注样式.*不存在/i],
+  // v0.51.0 C4: cad_lisp file= rejects an empty/whitespace-only .lsp before
+  // backup or load; keep its stable code instead of folding it into CAD_ERROR.
+  ['LISP_FILE_EMPTY', /LISP_FILE_EMPTY/i],
   ['FILE_LOCKED', /being\s+used\s+by\s+another\s+process|cannot\s+access\s+the\s+file|文件被占用|另一个程序|正在使用/i],
   ['FILE_NOT_FOUND', /file\s+not\s+found|does\s+not\s+exist|cannot\s+find|不存在|找不到/i],
   ['BRIDGE_UNAVAILABLE', /DAEMON_UNAVAILABLE|无法启动常驻|worker\s+is\s+unavailable/i],
@@ -2405,14 +2432,198 @@ async function getReviewSnapshot(args, exec, refresh) {
   return { raw, hit: false, ageMs: 0, fingerprint }
 }
 
+// v0.51.0 C2 (F-06): over MAX_TEXT the result stays valid JSON. Only
+// top-level data arrays are reduced to a prefix; every other member is kept
+// verbatim. `warnings` is an array by type but pagination/message metadata by
+// contract, so it is deliberately never a trim candidate.
+const RENDER_PROTECTED_ARRAY_KEYS = new Set(['warnings', 'omitted', 'budgetExceeded'])
+
+/** The only legal shape for a value JSON.stringify could not serialize. */
+function renderUnserializableResult() {
+  return [{
+    type: 'text',
+    text: JSON.stringify({ ok: false, error: 'RESULT_NOT_SERIALIZABLE', truncated: true }, null, 2),
+  }]
+}
+
+function renderQueryWhat(_args, value) {
+  const fromArgs = _args && typeof _args === 'object' ? _args.what : undefined
+  const fallback = value && typeof value === 'object' && !Array.isArray(value) ? value.what : undefined
+  return String(fromArgs ?? fallback ?? '').toLowerCase()
+}
+
+function renderQueryMinKeep(key, what, originalLength) {
+  if (originalLength <= 0) return 0
+  if (what === 'text' && key === 'matches') return 1
+  if (what === 'entities' && key === 'entities') return 1
+  return 0
+}
+
+function renderOffsetBase(_args, out) {
+  if (Number.isInteger(out.offset) && out.offset >= 0) return out.offset
+  const raw = Number(_args?.offset)
+  return Number.isFinite(raw) ? Math.max(0, Math.trunc(raw)) : 0
+}
+
+/**
+ * F-06.3: when the renderer removed matches/entities, the worker's pagination
+ * fields would skip exactly the removed items. Rewrite them to continue at the
+ * first item that did not fit in the rendered text.
+ */
+function syncRenderedQueryPaging(_args, value, out, candidatesByKey) {
+  const what = renderQueryWhat(_args, value)
+  if (what === 'text') {
+    const matches = candidatesByKey.get('matches')
+    if (matches && matches.current.length < matches.origLen) {
+      const kept = matches.current.length
+      out.count = kept
+      out.nextOffset = renderOffsetBase(_args, out) + kept
+      out.truncated = true
+      out.done = false
+    }
+    return
+  }
+  if (what !== 'entities') return
+  const entities = candidatesByKey.get('entities')
+  if (!entities || entities.current.length >= entities.origLen) return
+  const kept = entities.current.length
+  const firstOmitted = entities.original[kept]
+  let nextOffset = null
+  if (firstOmitted && Number.isInteger(firstOmitted.index) && firstOmitted.index >= 0) {
+    nextOffset = firstOmitted.index
+  } else {
+    const lastKept = entities.current[kept - 1]
+    if (lastKept && Number.isInteger(lastKept.index) && lastKept.index >= 0) {
+      nextOffset = lastKept.index + 1
+    } else {
+      nextOffset = renderOffsetBase(_args, out) + kept
+    }
+  }
+  out.returned = kept
+  out.nextOffset = nextOffset
+  out.truncated = true
+  out.done = false
+}
+
+function renderTruncatedArray(items) {
+  const total = items.length
+  let keep = total > 0 ? 1 : 0
+  for (let prefix = total - 1; prefix >= 1; prefix -= 1) {
+    const candidate = { items: items.slice(0, prefix), omitted: total - prefix }
+    if (JSON.stringify(candidate, null, 2).length <= MAX_TEXT) {
+      keep = prefix
+      break
+    }
+  }
+  const out = { items: items.slice(0, keep), omitted: total - keep }
+  if (JSON.stringify(out, null, 2).length > MAX_TEXT) out.budgetExceeded = true
+  return out
+}
+
+function renderTruncatedValue(_args, value) {
+  if (Array.isArray(value)) return renderTruncatedArray(value)
+  if (value === null || typeof value !== 'object') {
+    // A primitive cannot be shortened without changing its value. Keep it whole
+    // inside a JSON envelope; this only happens for a huge top-level string.
+    return { value, omitted: 0, budgetExceeded: true }
+  }
+  const out = {}
+  const keys = Object.keys(value)
+  for (const key of keys) out[key] = value[key]
+  const candidates = []
+  for (const key of keys) {
+    const member = value[key]
+    if (!Array.isArray(member) || RENDER_PROTECTED_ARRAY_KEYS.has(key)) continue
+    const candidate = {
+      key,
+      order: candidates.length,
+      original: member,
+      current: member.slice(),
+      origLen: member.length,
+      serializedLength: JSON.stringify(member, null, 2).length,
+    }
+    candidates.push(candidate)
+    out[key] = candidate.current
+  }
+  const what = renderQueryWhat(_args, value)
+  for (const candidate of candidates) {
+    candidate.minKeep = renderQueryMinKeep(candidate.key, what, candidate.origLen)
+  }
+  const ordered = candidates.slice().sort((left, right) => (
+    right.serializedLength - left.serializedLength || left.order - right.order
+  ))
+  const byKey = new Map(candidates.map(candidate => [candidate.key, candidate]))
+  const omittedCount = () => candidates.reduce(
+    (total, candidate) => total + (candidate.origLen - candidate.current.length),
+    0,
+  )
+  const serialize = () => {
+    out.omitted = omittedCount()
+    syncRenderedQueryPaging(_args, value, out, byKey)
+    return JSON.stringify(out, null, 2)
+  }
+  let text = serialize()
+  for (const candidate of ordered) {
+    if (text.length <= MAX_TEXT) break
+    const currentLength = candidate.current.length
+    if (currentLength === 0) continue
+    let kept = null
+    for (let prefix = currentLength - 1; prefix >= candidate.minKeep; prefix -= 1) {
+      candidate.current = candidate.original.slice(0, prefix)
+      out[candidate.key] = candidate.current
+      text = serialize()
+      if (text.length <= MAX_TEXT) {
+        kept = prefix
+        break
+      }
+    }
+    if (kept !== null) break
+    if (candidate.minKeep > 0) {
+      // A paginated array must keep at least one item so nextOffset can
+      // advance. Continue emptying/trimming the remaining arrays for room.
+      candidate.current = candidate.original.slice(0, candidate.minKeep)
+      out[candidate.key] = candidate.current
+      text = serialize()
+      continue
+    }
+    candidate.current = []
+    out[candidate.key] = candidate.current
+    text = serialize()
+  }
+  // F-06.2.4: at least one item survives when the value contained any array
+  // items. Prefer the largest original array, whose first item is the most
+  // representative entry. It may make the result exceed MAX_TEXT.
+  const hadItems = candidates.some(candidate => candidate.origLen > 0)
+  const keptAny = candidates.some(candidate => candidate.current.length > 0)
+  if (hadItems && !keptAny) {
+    const primary = ordered.find(candidate => candidate.origLen > 0)
+    if (primary) {
+      primary.current = primary.original.slice(0, 1)
+      out[primary.key] = primary.current
+      text = serialize()
+    }
+  }
+  if (text.length > MAX_TEXT) out.budgetExceeded = true
+  return out
+}
+
 function renderResult(_args, value) {
   let text
   try {
     text = JSON.stringify(value, null, 2)
   } catch {
-    text = String(value)
+    return renderUnserializableResult()
   }
-  if (text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}\n… 结果已截断（完整长度 ${text.length} 字符）`
+  if (typeof text !== 'string') return renderUnserializableResult()
+  if (text.length <= MAX_TEXT) return [{ type: 'text', text }]
+  let truncated
+  try {
+    truncated = renderTruncatedValue(_args, value)
+    text = JSON.stringify(truncated, null, 2)
+  } catch {
+    return renderUnserializableResult()
+  }
+  if (typeof text !== 'string') return renderUnserializableResult()
   return [{ type: 'text', text }]
 }
 
@@ -9585,7 +9796,7 @@ function computeExtents(entities) {
           continue
         }
       }
-      // review.lsp does not dump ARC angles yet: a full-circle box is an upper bound.
+      // Old review dumps lack ARC angles: a full-circle box is only an upper bound.
       approximate = true
       push(Number(entity.x1) - radius, Number(entity.y1) - radius)
       push(Number(entity.x1) + radius, Number(entity.y1) + radius)
@@ -9627,12 +9838,302 @@ function estimateSheet(extents) {
         Math.abs(extents.width - width) / width,
         Math.abs(extents.height - height) / height,
       )
-      if (score <= 0.02 && (!best || score < best.score)) {
+      // v0.51.0 C5 (review C5-L01): keep the global 1e-9 slack so a frame
+      // computed as 420*1.02 is accepted at the exact +2% boundary.
+      if (score <= REVIEW_SHEET_FIT_TOLERANCE + REVIEW_COMPARISON_SLACK && (!best || score < best.score)) {
         best = { name: sheet.name, width, height, score }
       }
     }
   }
   return best
+}
+
+// v0.51.0 C3 (F-03): the sheet is the largest axis-aligned closed rectangle
+// whose width/height matches an A0-A4 orientation within the same 2% tolerance
+// as estimateSheet(). Frame evidence wins over extents so an out-of-sheet
+// entity that inflates EXTMIN/EXTMAX cannot hide the sheet. The geometry stays
+// host-side like every other inspect rule.
+const REVIEW_AXIS_TOLERANCE_MM = 0.01
+const REVIEW_SHEET_FIT_TOLERANCE = 0.02
+const REVIEW_OUTSIDE_TOLERANCE_MM = 0.5
+const REVIEW_CIRCLE_RADIUS_RATIO = 0.2
+const REVIEW_CIRCLE_DISTANCE_TOLERANCE_MM = 0.01
+const REVIEW_LEADER_LENGTH_FACTOR = 1.5
+const REVIEW_COMPARISON_SLACK = 1e-9
+
+function roundReviewNumber(value, digits) {
+  if (!Number.isFinite(value)) return value
+  const scale = 10 ** digits
+  const rounded = Math.round(value * scale) / scale
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+/**
+ * Parse a review points cell ("x,y,x,y,...") into finite 2D coordinates.
+ * Accepts a flat numeric array as well so pure rule fixtures need not build
+ * the TSV string. Malformed/odd/non-finite input returns null (never guess).
+ * @returns {number[]|null}
+ */
+function parseReviewPointPairs(points) {
+  let values
+  if (Array.isArray(points)) {
+    values = points.flatMap(value => (Array.isArray(value) ? value : [value])).map(Number)
+  } else {
+    const text = String(points ?? '').trim()
+    if (!text) return null
+    const parts = text.split(',').map(part => part.trim())
+    if (parts.some(part => part === '')) return null
+    values = parts.map(Number)
+  }
+  if (values.length < 2 || values.length % 2 !== 0) return null
+  if (!values.every(Number.isFinite)) return null
+  return values
+}
+
+function reviewPointsBBox(points) {
+  const values = parseReviewPointPairs(points)
+  if (!values) return null
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (let i = 0; i + 1 < values.length; i += 2) {
+    const x = values[i]
+    const y = values[i + 1]
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  if (![minX, minY, maxX, maxY].every(Number.isFinite)) return null
+  return [minX, minY, maxX, maxY]
+}
+
+/** A closed, exactly four-vertex, axis-aligned LWPOLYLINE/POLYLINE rectangle. */
+function closedPolylineSheetCandidate(entity) {
+  const type = String(entity?.type ?? '')
+  if (type !== 'LWPOLYLINE' && type !== 'POLYLINE') return null
+  const closed = entity.closed === true || entity.closed === 1 || entity.closed === '1'
+    || String(entity.closed ?? '').toLowerCase() === 'true'
+  if (!closed) return null
+  const values = parseReviewPointPairs(entity.points)
+  if (!values || values.length !== 8) return null
+  const tolerance = REVIEW_AXIS_TOLERANCE_MM + REVIEW_COMPARISON_SLACK
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < 4; i += 1) {
+    const x = values[i * 2]
+    const y = values[i * 2 + 1]
+    const nextX = values[((i + 1) % 4) * 2]
+    const nextY = values[((i + 1) % 4) * 2 + 1]
+    const dx = Math.abs(nextX - x)
+    const dy = Math.abs(nextY - y)
+    // Every edge must be strictly horizontal or strictly vertical (a zero-length
+    // or diagonal edge is not a rectangle edge).
+    if (dx <= tolerance && dy <= tolerance) return null
+    if (dx > tolerance && dy > tolerance) return null
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  const width = maxX - minX
+  const height = maxY - minY
+  if (!(width > 0) || !(height > 0)) return null
+  // Reject folded/degenerate four-point walks: all corners must be distinct,
+  // and the shoelace area must equal the bounding rectangle (within the axis
+  // tolerance). Without this, e.g. (0,0)->(420,0)->(420,297)->(420,0) has four
+  // axis-aligned edges yet only three unique corners.
+  for (let i = 0; i < 4; i += 1) {
+    for (let j = i + 1; j < 4; j += 1) {
+      if (Math.abs(values[i * 2] - values[j * 2]) <= tolerance
+        && Math.abs(values[i * 2 + 1] - values[j * 2 + 1]) <= tolerance) return null
+    }
+  }
+  let twiceArea = 0
+  for (let i = 0; i < 4; i += 1) {
+    const j = (i + 1) % 4
+    twiceArea += values[i * 2] * values[j * 2 + 1] - values[j * 2] * values[i * 2 + 1]
+  }
+  if (Math.abs(Math.abs(twiceArea) - 2 * width * height) > 4 * tolerance * (width + height) + 1e-6) return null
+  return { rect: [minX, minY, maxX, maxY], width, height, area: width * height }
+}
+
+/**
+ * Axis-aligned rectangles whose four edges are LINE entities. Endpoints are
+ * clustered with a 3x3 grid lookup (0.01 mm cells), then a deterministic graph
+ * walk finds bottom-left -> bottom-right -> top-right -> top-left cycles.
+ * Parallel duplicate edges between the same corner pair collapse to the first
+ * entity, which also gives the "area tie -> first encountered" ordering.
+ */
+function lineFrameSheetCandidates(entities) {
+  const tolerance = REVIEW_AXIS_TOLERANCE_MM + REVIEW_COMPARISON_SLACK
+  const nodes = []
+  const buckets = new Map()
+  const cellOf = value => Math.floor(value / tolerance)
+  const getNode = (x, y) => {
+    const cx = cellOf(x)
+    const cy = cellOf(y)
+    let best = -1
+    let bestDistance = Infinity
+    for (let ix = cx - 1; ix <= cx + 1; ix += 1) {
+      for (let iy = cy - 1; iy <= cy + 1; iy += 1) {
+        const bucket = buckets.get(`${ix},${iy}`)
+        if (!bucket) continue
+        for (const id of bucket) {
+          const node = nodes[id]
+          if (Math.abs(node.x - x) > tolerance || Math.abs(node.y - y) > tolerance) continue
+          const distance = Math.hypot(node.x - x, node.y - y)
+          if (distance < bestDistance) {
+            best = id
+            bestDistance = distance
+          }
+        }
+      }
+    }
+    if (best >= 0) return best
+    const id = nodes.length
+    nodes.push({ x, y })
+    const key = `${cx},${cy}`
+    if (!buckets.has(key)) buckets.set(key, [])
+    buckets.get(key).push(id)
+    return id
+  }
+
+  const horizontal = new Map()
+  const vertical = new Map()
+  for (let index = 0; index < entities.length; index += 1) {
+    const entity = entities[index]
+    if (entity?.type !== 'LINE') continue
+    const x1 = Number(entity.x1)
+    const y1 = Number(entity.y1)
+    const x2 = Number(entity.x2)
+    const y2 = Number(entity.y2)
+    if (![x1, y1, x2, y2].every(Number.isFinite)) continue
+    const dx = Math.abs(x2 - x1)
+    const dy = Math.abs(y2 - y1)
+    if (dx <= tolerance && dy <= tolerance) continue
+    if (dy <= tolerance && dx > tolerance) {
+      const first = getNode(x1, y1)
+      const second = getNode(x2, y2)
+      if (first === second) continue
+      const left = nodes[first].x <= nodes[second].x ? first : second
+      const right = left === first ? second : first
+      const key = `${left}>${right}`
+      if (!horizontal.has(key)) {
+        horizontal.set(key, { from: left, to: right, entityIndex: index, y: (y1 + y2) / 2 })
+      }
+    } else if (dx <= tolerance && dy > tolerance) {
+      const first = getNode(x1, y1)
+      const second = getNode(x2, y2)
+      if (first === second) continue
+      const bottom = nodes[first].y <= nodes[second].y ? first : second
+      const top = bottom === first ? second : first
+      const key = `${bottom}>${top}`
+      if (!vertical.has(key)) {
+        vertical.set(key, { from: bottom, to: top, entityIndex: index, x: (x1 + x2) / 2 })
+      }
+    }
+  }
+
+  const leftward = new Map()
+  const upward = new Map()
+  const push = (map, from, edge) => {
+    if (!map.has(from)) map.set(from, [])
+    map.get(from).push(edge)
+  }
+  for (const edge of horizontal.values()) {
+    push(leftward, edge.to, edge)
+  }
+  for (const edge of vertical.values()) push(upward, edge.from, edge)
+
+  const candidates = []
+  for (const bottom of horizontal.values()) {
+    const leftBottom = bottom.from
+    const rightBottom = bottom.to
+    for (const rightEdge of upward.get(rightBottom) ?? []) {
+      const rightTop = rightEdge.to
+      if (rightTop === leftBottom) continue
+      for (const top of leftward.get(rightTop) ?? []) {
+        // leftward edges are stored at their right endpoint; the top-left
+        // corner is the edge's `from` node.
+        const leftTop = top.from
+        if (leftTop === leftBottom || leftTop === rightBottom || leftTop === rightTop) continue
+        const leftEdge = (upward.get(leftBottom) ?? []).find(edge => edge.to === leftTop)
+        if (!leftEdge) continue
+        const x0 = leftEdge.x
+        const x1 = rightEdge.x
+        const y0 = bottom.y
+        const y1 = top.y
+        const width = x1 - x0
+        const height = y1 - y0
+        if (!(width > 0) || !(height > 0)) continue
+        candidates.push({
+          rect: [x0, y0, x1, y1],
+          width,
+          height,
+          area: width * height,
+          order: [bottom.entityIndex, rightEdge.entityIndex, top.entityIndex, leftEdge.entityIndex].sort((a, b) => a - b),
+        })
+      }
+    }
+  }
+  return candidates
+}
+
+/** All frame candidates ordered largest area first, then first-encountered. */
+function detectFrameSheetCandidates(entities) {
+  const candidates = []
+  for (let index = 0; index < entities.length; index += 1) {
+    const polyline = closedPolylineSheetCandidate(entities[index])
+    if (polyline) candidates.push({ ...polyline, order: [index] })
+  }
+  candidates.push(...lineFrameSheetCandidates(entities))
+  const compareOrder = (left, right) => {
+    for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
+      if (left[i] !== right[i]) return left[i] - right[i]
+    }
+    return left.length - right.length
+  }
+  candidates.sort((a, b) => (b.area - a.area) || compareOrder(a.order, b.order))
+  return candidates
+}
+
+/**
+ * F-03.1: prefer the largest matched axis-aligned frame rectangle; only when
+ * no frame matches, fall back to estimateSheet(extents) anchored at extents.min.
+ * @returns {{sheet: {name:string,width:number,height:number,source:'frame'|'extents',rect:number[]}|null, extents: object|null}}
+ */
+function recognizeDrawingSheet(entities) {
+  const extents = computeExtents(entities)
+  for (const candidate of detectFrameSheetCandidates(entities)) {
+    const match = estimateSheet({ width: candidate.width, height: candidate.height })
+    if (!match) continue
+    return {
+      sheet: {
+        name: match.name,
+        width: match.width,
+        height: match.height,
+        source: 'frame',
+        rect: candidate.rect.slice(),
+      },
+      extents,
+    }
+  }
+  const match = estimateSheet(extents)
+  if (!match) return { sheet: null, extents }
+  return {
+    sheet: {
+      name: match.name,
+      width: match.width,
+      height: match.height,
+      source: 'extents',
+      rect: [extents.min[0], extents.min[1], extents.min[0] + match.width, extents.min[1] + match.height],
+    },
+    extents,
+  }
 }
 
 /** Timestamp used for default preview file names. */
@@ -9673,22 +10174,18 @@ function uniqueOutputPath(dir, base, extension) {
  * @returns `{ issues, summary }` where issues carry sample handles for cad_edit.
  */
 // ------------------------------------------------------------ review geometry
-// v0.45.1 B6: the text-vs-line check used to report every intersection, which
-// made it flag lines that are not drafting geometry you could move text away
-// from (a GB frame / title-block table grid is drawn on FRAME, dimension
-// definition points live on DEFPOINTS), lines on invisible layers, a line that
-// only grazes the estimated text box, and rotated text whose box cannot be
-// estimated from the dump. Those were the false positives users complained about.
-// The check now:
-//   - ignores lines on FRAME / DEFPOINTS and on switched-off or frozen layers
-//     (locked layers stay: they are still visible and printed);
-//   - only reports a line that runs deeper than TEXT_OVERLAP_MIN_PENETRATION_MM
-//     inside the box;
-//   - skips rotated text (|rotation| > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) and
-//     reports the count as `skippedRotated` instead of guessing a box.
+// v0.45.1 B6 removed the biggest text-vs-line false-positive sources: lines on
+// FRAME/DEFPOINTS or off/frozen layers, shallow grazes and guessed rotated boxes.
+// v0.51.0 C3 keeps the layer exclusions and the 0.3 mm penetration threshold, but
+// uses AutoCAD's measured vla-GetBoundingBox box whenever review.lsp supplied
+// one (rotation/alignment/width factor already included). The insertion-point
+// estimate is only a degraded fallback for unrotated text when no box exists;
+// rotated text without a measured box is skipped, never guessed.
 const TEXT_OVERLAP_IGNORED_LAYERS = new Set(['frame', 'defpoints'])
 const TEXT_OVERLAP_MIN_PENETRATION_MM = 0.3
 const TEXT_OVERLAP_ROTATION_TOLERANCE_DEG = 0.01
+const TEXT_OVERLAP_MAX_BOXES = 800
+const TEXT_OVERLAP_MAX_LINES = 8000
 
 /** Approximate text bounding box from the review dump (insertion point + height). */
 function textBoundingBox(entity) {
@@ -9714,6 +10211,47 @@ function textBoundingBox(entity) {
   // MTEXT/TEXT insertion is normally the lower-left corner; a small padding
   // absorbs the ascender/descender so the check stays conservative.
   return { x0: x, y0: y - 0.2 * height, x1: x + width, y1: y + 0.8 * height }
+}
+
+/** A valid measured box is exactly four finite numbers in [xMin,yMin,xMax,yMax] order. */
+function measuredTextBBox(entity) {
+  const box = entity?.bbox
+  if (!Array.isArray(box) || box.length !== 4) return null
+  if (!box.every(value => typeof value === 'number' && Number.isFinite(value))) return null
+  const [x0, y0, x1, y1] = box
+  if (x1 < x0 || y1 < y0) return null
+  return { x0, y0, x1, y1 }
+}
+
+/**
+ * Resolve one TEXT/MTEXT box under F-04.1:
+ *   measured bbox (any rotation) -> measured;
+ *   otherwise missing/unrotated rotation (|r| <= 0.01 deg) -> estimate;
+ *   otherwise -> null (skipped; never guess a rotated box).
+ */
+function resolveReviewTextBox(entity) {
+  const measured = measuredTextBBox(entity)
+  if (measured) return { box: measured, source: 'measured' }
+  const rawRotation = entity?.rotation
+  const rotationMissing = rawRotation === undefined || rawRotation === null || rawRotation === ''
+  if (!rotationMissing) {
+    const rotation = Number(rawRotation)
+    // An unreadable rotation is not proof of being horizontal: skip rather than guess.
+    if (!Number.isFinite(rotation) || Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG + REVIEW_COMPARISON_SLACK) {
+      return null
+    }
+  }
+  const estimated = textBoundingBox(entity)
+  if (estimated) return { box: estimated, source: 'estimated' }
+  return null
+}
+
+/** measured | estimated | mixed from the two counts; null when neither entered. */
+function bboxSourceLabel(measuredCount, estimatedCount) {
+  if (measuredCount > 0 && estimatedCount > 0) return 'mixed'
+  if (measuredCount > 0) return 'measured'
+  if (estimatedCount > 0) return 'estimated'
+  return null
 }
 
 /**
@@ -9757,32 +10295,136 @@ function segmentInsideRectLength(ax, ay, bx, by, rect) {
   return (clipped.t1 - clipped.t0) * Math.hypot(bx - ax, by - ay)
 }
 
-/** Pairs of circles with (almost) equal radius that partially overlap. */
+/**
+ * Standard lens area shared by two partially overlapping circles. The caller
+ * guarantees `|r1-r2| < d < r1+r2`, so no containment/tangent branch is needed;
+ * acos arguments are clamped against ulp noise.
+ */
+function circleIntersectionArea(r1, r2, distance) {
+  const d = distance
+  const cos1 = (d * d + r1 * r1 - r2 * r2) / (2 * d * r1)
+  const cos2 = (d * d + r2 * r2 - r1 * r1) / (2 * d * r2)
+  const term = Math.max(0, (-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2))
+  return r1 * r1 * Math.acos(Math.min(1, Math.max(-1, cos1)))
+    + r2 * r2 * Math.acos(Math.min(1, Math.max(-1, cos2)))
+    - 0.5 * Math.sqrt(term)
+}
+
+/**
+ * F-04.3: partial-overlap pairs whose radii differ by at most 20% of the larger
+ * radius. `overlapRatio` is intersection area / smaller-circle area (0..1).
+ * Up to `limit` pairs are returned (the analyzeDrawing cap stays 60).
+ */
 function circleOverlapPairs(circles, limit = 60) {
   const pairs = []
+  const ratioTolerance = REVIEW_CIRCLE_RADIUS_RATIO
+  const distanceTolerance = REVIEW_CIRCLE_DISTANCE_TOLERANCE_MM
+  const slack = REVIEW_COMPARISON_SLACK
   for (let i = 0; i < circles.length; i += 1) {
     const first = circles[i]
     const r1 = Number(first.radius)
     const x1 = Number(first.x1)
     const y1 = Number(first.y1)
-    if (!Number.isFinite(r1) || !Number.isFinite(x1) || !Number.isFinite(y1)) continue
+    if (!Number.isFinite(r1) || r1 <= 0 || !Number.isFinite(x1) || !Number.isFinite(y1)) continue
     for (let j = i + 1; j < circles.length; j += 1) {
       const second = circles[j]
       const r2 = Number(second.radius)
       const x2 = Number(second.x1)
       const y2 = Number(second.y1)
-      if (!Number.isFinite(r2) || !Number.isFinite(x2) || !Number.isFinite(y2)) continue
-      if (Math.abs(r1 - r2) > Math.max(0.5, 0.02 * Math.max(r1, r2))) continue
+      if (!Number.isFinite(r2) || r2 <= 0 || !Number.isFinite(x2) || !Number.isFinite(y2)) continue
+      const larger = Math.max(r1, r2)
+      if (Math.abs(r1 - r2) > ratioTolerance * larger + slack) continue
       const distance = Math.hypot(x2 - x1, y2 - y1)
-      const overlapTolerance = 0.01
-      if (distance > Math.abs(r1 - r2) + overlapTolerance
-        && distance < r1 + r2 - overlapTolerance) {
-        pairs.push({ first, second, distance, radius: (r1 + r2) / 2 })
-        if (pairs.length >= limit) return pairs
-      }
+      // Strict partial overlap: containment/tangency inside the 0.01 mm band do
+      // not count. The slack keeps an exact 0.01 mm boundary on the "no" side.
+      if (!(distance > Math.abs(r1 - r2) + distanceTolerance + slack
+        && distance < r1 + r2 - distanceTolerance - slack)) continue
+      const smaller = Math.min(r1, r2)
+      const area = circleIntersectionArea(r1, r2, distance)
+      const ratio = Math.min(1, Math.max(0, area / (Math.PI * smaller * smaller)))
+      pairs.push({
+        first,
+        second,
+        distance,
+        radius: (r1 + r2) / 2,
+        radiusA: r1,
+        radiusB: r2,
+        overlapRatio: roundReviewNumber(ratio, 4),
+      })
+      if (pairs.length >= limit) return pairs
     }
   }
   return pairs
+}
+
+/**
+ * F-03.3 bounding box of one review row for entity-outside-sheet. Returns null
+ * for unsupported types (INSERT/DIMENSION/HATCH/LEADER/...) and for geometry
+ * that cannot be determined safely (old-worker ARC without angles, rotated
+ * text without a measured box, missing/invalid points). Never substitutes an
+ * insertion point or a full-circle ARC box.
+ * @returns {{bbox:number[], source?:'measured'|'estimated'}|null}
+ */
+function entityOutsideBBox(entity, textGeometry) {
+  const type = String(entity?.type ?? '')
+  const finite = value => (value === null || value === undefined || value === ''
+    ? null
+    : (Number.isFinite(Number(value)) ? Number(value) : null))
+  if (type === 'LINE') {
+    const x1 = finite(entity.x1)
+    const y1 = finite(entity.y1)
+    const x2 = finite(entity.x2)
+    const y2 = finite(entity.y2)
+    if ([x1, y1, x2, y2].some(value => value === null)) return null
+    return { bbox: [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)] }
+  }
+  if (type === 'POINT') {
+    const x = finite(entity.x1)
+    const y = finite(entity.y1)
+    if (x === null || y === null) return null
+    return { bbox: [x, y, x, y] }
+  }
+  if (type === 'CIRCLE') {
+    const cx = finite(entity.x1)
+    const cy = finite(entity.y1)
+    const radius = finite(entity.radius)
+    if (cx === null || cy === null || radius === null || radius < 0) return null
+    return { bbox: [cx - radius, cy - radius, cx + radius, cy + radius] }
+  }
+  if (type === 'ARC') {
+    const cx = finite(entity.x1)
+    const cy = finite(entity.y1)
+    const radius = finite(entity.radius)
+    const start = finite(entity.startAngle ?? entity.angleStart ?? entity.angles?.[0])
+    const end = finite(entity.endAngle ?? entity.angleEnd ?? entity.angles?.[1])
+    if ([cx, cy, radius, start, end].some(value => value === null)) return null
+    const box = arcBoundingBox(cx, cy, radius, start, end)
+    if (!box) return null
+    return { bbox: [box.minX, box.minY, box.maxX, box.maxY] }
+  }
+  if (type.includes('POLYLINE')) {
+    const bbox = reviewPointsBBox(entity.points)
+    return bbox ? { bbox } : null
+  }
+  if (type === 'TEXT' || type === 'MTEXT') {
+    const resolved = textGeometry.get(entity) ?? resolveReviewTextBox(entity)
+    if (!resolved) return null
+    const { box } = resolved
+    return { bbox: [box.x0, box.y0, box.x1, box.y1], source: resolved.source }
+  }
+  return null
+}
+
+/** Native LEADER polyline length from its vertices; null when geometry is missing. */
+function leaderPolylineLength(entity) {
+  if (entity?.type !== 'LEADER') return null
+  const values = parseReviewPointPairs(entity.points)
+  if (!values || values.length < 4) return null
+  let length = 0
+  for (let i = 2; i + 1 < values.length; i += 2) {
+    length += Math.hypot(values[i] - values[i - 2], values[i + 1] - values[i - 1])
+  }
+  return Number.isFinite(length) ? length : null
 }
 
 function analyzeDrawing(raw, args = {}) {
@@ -9870,11 +10512,12 @@ function analyzeDrawing(raw, args = {}) {
   )
 
   // --- exact duplicates ----------------------------------------------------
-  // Two confidence buckets (P4 H6 degrade): the review dump has no Z / ARC sweep
-  // / TEXT alignment, so a match there may still be two different entities.
-  // Those are reported as "uncertain" instead of claiming they are exact copies;
-  // cad_clean runs in LISP on the complete DXF group codes, so its duplicate rule
-  // is stricter than this host-side approximation.
+  // Two confidence buckets (P4 H6 degrade): the review dump has no Z / TEXT
+  // alignment, and older workers also lack ARC sweep angles, so a match there may
+  // still be two different entities. Those stay "uncertain" instead of claiming
+  // exact copies; new-worker ARC rows now carry start/end angles (C3), so
+  // duplicateKey can compare the complete exported ARC fields without any change
+  // to the confidence contract. cad_clean runs in LISP on complete DXF codes.
   const duplicateGroups = new Map()
   for (const entity of entities) {
     const identity = duplicateKey(entity)
@@ -9905,8 +10548,8 @@ function analyzeDrawing(raw, args = {}) {
       exactDuplicates.length > 0 ? 'info' : 'warning',
       uncertainDuplicates.length,
       uncertainDuplicates,
-      `有 ${uncertainDuplicates.length} 个圆弧或文字的已导出字段完全相同，可能重复；`
-        + 'review dump 不含圆弧起止角、文字对齐（也不含 Z），无法完全判定，'
+      `有 ${uncertainDuplicates.length} 个文字（或旧 worker 的圆弧）的已导出字段完全相同，可能重复；`
+        + '旧 worker 的 review dump 不含圆弧起止角，文字对齐仍未导出（也不含 Z），无法完全判定，'
         + '与 cad_clean 的口径不同（cad_clean 在 LISP 侧比较完整 DXF 组码）。删除前先用 cad_clean {dryRun:true} 核对。',
       { confidence: 'low', note: '与 cad_clean 口径不同：cad_clean 比较完整 DXF 组码' },
     )
@@ -9964,7 +10607,23 @@ function analyzeDrawing(raw, args = {}) {
     )
   }
 
-  // --- overlap checks (approximate) ---------------------------------------
+  // --- text box provenance (F-04.1) ----------------------------------------
+  // Every TEXT/MTEXT is classified once: a valid measured box always wins; the
+  // insertion-point estimate is used only for unrotated/missing rotation; the
+  // rest is skipped. Both overlap judging and outside-sheet reuse this map.
+  const textGeometry = new Map()
+  const textBoxes = { measured: 0, estimated: 0, skipped: 0 }
+  for (const entity of texts) {
+    const resolved = resolveReviewTextBox(entity)
+    if (resolved) {
+      textGeometry.set(entity, resolved)
+      textBoxes[resolved.source] += 1
+    } else {
+      textBoxes.skipped += 1
+    }
+  }
+
+  // --- overlap checks (text/line and circle only; F-04.2/F-04.3) -----------
   if (args.overlapChecks !== false) {
     // v0.45.1 B6: only draft geometry can be "spanned by text". A frame/title
     // block (FRAME), dimension definition points (DEFPOINTS) and anything on an
@@ -9996,24 +10655,16 @@ function analyzeDrawing(raw, args = {}) {
       lines.push({ entity, ax, ay, bx, by })
       if (lines.length >= 8000) break
     }
-    // Count every rotated text first, so the 800-box cap below cannot hide a
-    // rotated text that sits after 800 horizontal ones (review L3: the count used
-    // to live inside the box loop and silently stopped at the cap).
-    let skippedRotated = 0
-    for (const entity of texts) {
-      const rotation = Number(entity.rotation)
-      if (Number.isFinite(rotation) && Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) skippedRotated += 1
-    }
     const boxedTexts = []
+    let measuredBoxes = 0
+    let estimatedBoxes = 0
     for (const entity of texts) {
-      // A rotated text box cannot be estimated from the dump (only the insertion
-      // point and height are known), so it is counted and skipped instead of
-      // guessed. A missing rotation field (older dumps) means "assume 0".
-      const rotation = Number(entity.rotation)
-      if (Number.isFinite(rotation) && Math.abs(rotation) > TEXT_OVERLAP_ROTATION_TOLERANCE_DEG) continue
-      const box = textBoundingBox(entity)
-      if (box) boxedTexts.push({ entity, box })
-      if (boxedTexts.length >= 800) break
+      const resolved = textGeometry.get(entity)
+      if (!resolved) continue
+      if (boxedTexts.length >= TEXT_OVERLAP_MAX_BOXES) break
+      boxedTexts.push({ entity, box: resolved.box, source: resolved.source })
+      if (resolved.source === 'measured') measuredBoxes += 1
+      else estimatedBoxes += 1
     }
     const textHits = []
     const hitLineHandles = []
@@ -10030,22 +10681,19 @@ function analyzeDrawing(raw, args = {}) {
         break
       }
     }
-    const skippedRotatedNote = skippedRotated > 0
-      ? `；跳过 ${skippedRotated} 个旋转文字（近似检测不支持旋转）`
-      : ''
     addIssue(
       'text-line-overlap',
       'warning',
       textHits.length,
       textHits,
-      `有 ${textHits.length} 处文字疑似压线（文字与线段相交，按文字插入点与字高估算的包围盒）。建议挪开文字或调整线条。`,
+      `有 ${textHits.length} 处文字压线（文字框与线段相交）。建议挪开文字或调整线条。`,
       {
-        confidence: 'low',
-        skippedRotated,
-        note: `近似检测：文字宽度按字高估算；只报穿透超过 ${formatMillimeters(TEXT_OVERLAP_MIN_PENETRATION_MM)} mm 的相交，`
-          + 'FRAME/DEFPOINTS 与关闭或冻结图层上的线不参与'
-          + skippedRotatedNote
-          + '；仍可能误报/漏报，可用 cad_inspect {overlapChecks:false} 关闭。',
+        bboxSource: bboxSourceLabel(measuredBoxes, estimatedBoxes),
+        measuredBoxes,
+        estimatedBoxes,
+        note: '文字框优先用 AutoCAD 实测包围盒；缺失时仅未旋转文字（rotation 缺失或 ≤0.01°）用插入点+字高的估算框，旋转文字无实测框则跳过；'
+          + `只报框内穿透超过 ${formatMillimeters(TEXT_OVERLAP_MIN_PENETRATION_MM)} mm 的线；`
+          + 'FRAME/DEFPOINTS 与关闭或冻结图层上的线不参与；可用 cad_inspect {overlapChecks:false} 关闭。',
         lines: hitLineHandles,
       },
     )
@@ -10059,17 +10707,121 @@ function analyzeDrawing(raw, args = {}) {
       'warning',
       overlapPairs.length,
       overlapPairs.map(pair => pair.first),
-      `有 ${overlapPairs.length} 对同半径圆部分重叠（序号圆或孔位可能压在一起）。建议错开位置或调整标注。`,
+      `有 ${overlapPairs.length} 对半径相近（差≤20%）的圆部分重叠（序号圆或孔位可能压在一起）。建议错开位置或调整标注。`,
       {
-        note: '只报告同半径、部分重叠的圆；同心/包含关系不算；可用 cad_inspect {overlapChecks:false} 关闭。',
+        note: '只报告半径差≤20%、部分相交的圆；同心/包含/相切不算；'
+          + 'overlapRatio 为两圆交叠面积÷较小圆面积；可用 cad_inspect {overlapChecks:false} 关闭。',
+        radiusToleranceRatio: 0.2,
+        distanceToleranceMm: 0.01,
         pairs: overlapPairs.slice(0, 30).map(pair => ({
           a: pair.first.handle,
           b: pair.second.handle,
-          distance: Math.round(pair.distance * 1000) / 1000,
-          radius: Math.round(pair.radius * 1000) / 1000,
+          distance: roundReviewNumber(pair.distance, 3),
+          radiusA: roundReviewNumber(pair.radiusA, 3),
+          radiusB: roundReviewNumber(pair.radiusB, 3),
+          radius: roundReviewNumber(pair.radius, 3),
+          overlapRatio: pair.overlapRatio,
         })),
       },
     )
+  }
+
+  // --- recognized sheet, outside-sheet and leader length (F-03/F-04.4/5) ---
+  // These checks run regardless of overlapChecks: that switch only covers
+  // text-line-overlap and circle-overlap. All three are warnings and never
+  // influence healthy (which depends on error-level issues only).
+  const recognizedSheet = recognizeDrawingSheet(entities)
+  const extents = recognizedSheet.extents
+  const sheet = recognizedSheet.sheet
+  let outsideTested = 0
+  let outsideSkipped = 0
+  let outsideMeasuredBoxes = 0
+  let outsideEstimatedBoxes = 0
+  const outsideHits = []
+  if (sheet) {
+    for (const entity of entities) {
+      const measured = entityOutsideBBox(entity, textGeometry)
+      if (!measured) {
+        outsideSkipped += 1
+        continue
+      }
+      outsideTested += 1
+      if (measured.source === 'measured') outsideMeasuredBoxes += 1
+      else if (measured.source === 'estimated') outsideEstimatedBoxes += 1
+      const bbox = measured.bbox
+      const rect = sheet.rect
+      const overflow = Math.max(rect[0] - bbox[0], bbox[2] - rect[2], rect[1] - bbox[1], bbox[3] - rect[3])
+      // Strictly greater than 0.5 mm (with 1e-9 slack): 0.5 exactly and every
+      // inside/touching/covered entity stay silent. Evidence may be rounded,
+      // the decision always uses the unrounded overflow.
+      if (overflow > REVIEW_OUTSIDE_TOLERANCE_MM + REVIEW_COMPARISON_SLACK) {
+        outsideHits.push({ handle: entity.handle, type: entity.type, bbox, overflow })
+      }
+    }
+  } else {
+    outsideSkipped = entities.length
+  }
+  if (outsideHits.length > 0) {
+    outsideHits.sort((a, b) => b.overflow - a.overflow)
+    const outsideSource = bboxSourceLabel(outsideMeasuredBoxes, outsideEstimatedBoxes)
+    const outsideWorst = outsideHits[0]
+    const outsideSourceNote = sheet.source === 'frame'
+      ? '图幅按轴对齐闭合图框边界识别（frame）'
+      : '图幅按图形范围估计（extents）'
+    addIssue(
+      'entity-outside-sheet',
+      'warning',
+      outsideHits.length,
+      outsideHits,
+      `有 ${outsideHits.length} 个图元超出 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm），最大越界 ${formatMillimeters(outsideWorst.overflow)} mm。建议移回图幅内或检查图框/比例。`,
+      {
+        note: `${outsideSourceNote}；包围盒任一边超出图幅 >${formatMillimeters(REVIEW_OUTSIDE_TOLERANCE_MM)} mm 才报告，贴边或容差内不报。`
+          + '仅 LINE/POINT/CIRCLE/ARC（需起止角）/多段线/可定框文字参与；INSERT/DIMENSION/HATCH 等不参与。',
+        sheet,
+        toleranceMm: 0.5,
+        ...(outsideSource ? { bboxSource: outsideSource } : {}),
+        entities: outsideHits.slice(0, maxSamples).map(hit => ({
+          handle: hit.handle,
+          type: hit.type,
+          bbox: hit.bbox,
+          overflowMm: roundReviewNumber(hit.overflow, 6),
+        })),
+      },
+    )
+  }
+
+  if (sheet) {
+    const shortSide = Math.min(sheet.width, sheet.height)
+    const leaderThreshold = shortSide * REVIEW_LEADER_LENGTH_FACTOR
+    const longLeaders = []
+    for (const entity of entities) {
+      const length = leaderPolylineLength(entity)
+      if (length === null) continue
+      if (length > leaderThreshold + REVIEW_COMPARISON_SLACK) {
+        longLeaders.push({ handle: entity.handle, length })
+      }
+    }
+    if (longLeaders.length > 0) {
+      longLeaders.sort((a, b) => b.length - a.length)
+      addIssue(
+        'leader-too-long',
+        'warning',
+        longLeaders.length,
+        longLeaders,
+        `有 ${longLeaders.length} 条引线超过 1.5×图幅短边阈值（${sheet.name} 短边 ${formatMillimeters(shortSide)} mm，阈值 ${formatMillimeters(leaderThreshold)} mm）。建议精简折点或调整引线位置。`,
+        {
+          thresholdMm: leaderThreshold,
+          sheetShortSideMm: shortSide,
+          sheet,
+          leaders: longLeaders.slice(0, maxSamples).map(item => ({
+            handle: item.handle,
+            lengthMm: roundReviewNumber(item.length, 6),
+          })),
+          note: '只识别原生 LEADER 的折线顶点，长度按相邻顶点 2D 欧氏距离求和；'
+            + 'MULTILEADER 与用 LINE/LWPOLYLINE 手画的引线本版不识别；只有严格超过 1.5×图幅短边才报告。',
+        },
+      )
+    }
   }
 
   // --- block attributes ----------------------------------------------------
@@ -10161,18 +10913,20 @@ function analyzeDrawing(raw, args = {}) {
   )
 
   // --- sheet size ----------------------------------------------------------
-  const extents = computeExtents(entities)
-  const sheet = estimateSheet(extents)
   let sheetMessage = ''
   if (extents) {
     const size = `${formatMillimeters(extents.width)}×${formatMillimeters(extents.height)}`
-    sheetMessage = sheet
-      ? `图形范围约 ${size} mm，接近 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm）。`
-      : `图形范围约 ${size} mm，与常见 A0-A4 标准图幅（横向或纵向）都不匹配；如果图纸有图框，建议核对图幅和绘图比例。`
+    if (sheet?.source === 'frame') {
+      sheetMessage = `检测到 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm，按轴对齐闭合图框边界识别）。`
+    } else if (sheet) {
+      sheetMessage = `图形范围约 ${size} mm，接近 ${sheet.name} 图幅（${sheet.width}×${sheet.height} mm，按图形范围估计）。`
+    } else {
+      sheetMessage = `图形范围约 ${size} mm，与常见 A0-A4 标准图幅（横向或纵向）都不匹配；如果图纸有图框，建议核对图幅和绘图比例。`
+    }
     if (extents.approximate) sheetMessage += '（包围盒按近似估算：圆弧可能按整圆、3D 多段线维度未知，结果可能偏大。）'
   }
   addIssue('sheet-size', 'info', sheet || extents ? 1 : 0, [], sheetMessage, {
-    sheet: sheet ? { name: sheet.name, width: sheet.width, height: sheet.height } : null,
+    sheet,
     extents,
   })
 
@@ -10203,7 +10957,9 @@ function analyzeDrawing(raw, args = {}) {
       byType,
       byLayer,
       extents,
-      sheet: sheet ? { name: sheet.name, width: sheet.width, height: sheet.height } : null,
+      sheet,
+      textBoxes,
+      outsideSheet: { tested: outsideTested, skipped: outsideSkipped },
       textHeightMin: textHeights.length > 0 ? Math.min(...textHeights) : null,
       blockAttributes: { total: attributeTotal, empty: attributeEmpty },
       counts,
@@ -13970,48 +14726,295 @@ function roundMm(value) {
  * real AutoCAD output (a 594x420 frame in a 1920x1080 PNG maps to 1527x1080 at
  * x=196). Returns null when the worker did not report extents or image size.
  */
-function buildPreviewMapping(preview) {
-  const extents = preview?.extents
-  const width = Number(preview?.width)
-  const height = Number(preview?.height)
+const PREVIEW_WINDOW_IN_EXTENTS_TOLERANCE_MM = 1e-6
+// v0.51.0 C5 (review C5-L01): same +1e-9 slack as the other frozen thresholds
+// so a mathematically exact 1e-6 mm boundary cannot flip on a float ulp.
+const PREVIEW_WINDOW_IN_EXTENTS_SLACK_MM = 1e-9
+const PREVIEW_CROP_MIN_SCALE = 4
+const PREVIEW_CROP_TIER_LADDER = Object.freeze(['hd', 'fhd', 'qhd', '4k', '8k'])
+// Built-in real-machine gate conclusion for DSH_AUTO_CAD_PREVIEW_WINDOW=auto.
+// Starts false at C1 implementation time; flipped to true only after the real
+// AutoCAD 2026 three-window gate in 中间/v0.51.0-c1/验收记录.md passed.
+const PREVIEW_WINDOW_AUTO_VERIFIED = true
+
+function previewWindowPreference(raw = process.env.DSH_AUTO_CAD_PREVIEW_WINDOW) {
+  const value = String(raw ?? '').trim().toLowerCase()
+  if (value === 'worker' || value === 'crop' || value === 'auto') return value
+  return 'auto'
+}
+
+/** Resolve the env switch + built-in gate to a concrete window path. */
+function previewWindowModeFor(raw = process.env.DSH_AUTO_CAD_PREVIEW_WINDOW) {
+  const preference = previewWindowPreference(raw)
+  if (preference === 'worker') return 'worker-window'
+  if (preference === 'crop') return 'pixel-crop'
+  return PREVIEW_WINDOW_AUTO_VERIFIED ? 'worker-window' : 'pixel-crop'
+}
+
+function previewNormalizeExtents(extents) {
   if (!extents || !Array.isArray(extents.min) || !Array.isArray(extents.max)) return null
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+  if (extents.min.length < 2 || extents.max.length < 2) return null
   const min = extents.min.map(Number)
   const max = extents.max.map(Number)
-  if (![...min, ...max].every(Number.isFinite)) return null
-  const modelW = Number.isFinite(Number(extents.widthMm)) ? Number(extents.widthMm) : max[0] - min[0]
-  const modelH = Number.isFinite(Number(extents.heightMm)) ? Number(extents.heightMm) : max[1] - min[1]
-  if (!(modelW > 0) || !(modelH > 0)) return null
-  const scale = Math.min(width / modelW, height / modelH)
+  const x0 = min[0]
+  const y0 = min[1]
+  const x1 = max[0]
+  const y1 = max[1]
+  if (![x0, y0, x1, y1].every(Number.isFinite)) return null
+  // AutoCAD reports an empty/uninitialised drawing as +/-1e20. That is not a
+  // usable range and must never enter a cache key or a mapping.
+  if (Math.abs(x0) > 1e15 || Math.abs(y0) > 1e15 || Math.abs(x1) > 1e15 || Math.abs(y1) > 1e15) return null
+  if (!(x1 - x0 > 0) || !(y1 - y0 > 0)) return null
+  return { min: [x0, y0], max: [x1, y1] }
+}
+
+function previewFingerprintExtents(fingerprint) {
+  if (!fingerprint || !Array.isArray(fingerprint.extmin) || !Array.isArray(fingerprint.extmax)) return null
+  return previewNormalizeExtents({ min: fingerprint.extmin, max: fingerprint.extmax })
+}
+
+/**
+ * Stable cache dimension for the extents that produced the mapping. Numeric
+ * min/max x/y, no rounded widthMm: any real change must miss the old entry.
+ * Canonicalise each coordinate at 1e-9 mm: PowerShell's JSON round-trip can
+ * turn the fingerprint's last digit into a ~5e-13 mm noise (observed on AutoCAD
+ * 2026), which is the same extents, not a fresh range. 1e-9 still detects any
+ * practically real change (even 4e-7 mm) as a miss.
+ */
+function previewExtentsKey(extents) {
+  const normalized = previewNormalizeExtents(extents)
+  if (!normalized) return ''
+  const clean = value => {
+    const rounded = Number(value.toFixed(9))
+    return Object.is(rounded, -0) ? 0 : rounded
+  }
+  return JSON.stringify([...normalized.min.map(clean), ...normalized.max.map(clean)])
+}
+
+function previewWindowWithinExtents(window, extents) {
+  const normalized = previewNormalizeExtents(extents)
+  if (!normalized || !Array.isArray(window) || window.length !== 4) return false
+  const values = window.map(Number)
+  if (!values.every(Number.isFinite)) return false
+  const tolerance = PREVIEW_WINDOW_IN_EXTENTS_TOLERANCE_MM + PREVIEW_WINDOW_IN_EXTENTS_SLACK_MM
+  return values[0] >= normalized.min[0] - tolerance
+    && values[1] >= normalized.min[1] - tolerance
+    && values[2] <= normalized.max[0] + tolerance
+    && values[3] <= normalized.max[1] + tolerance
+}
+
+/**
+ * Shared centered-fit pixel model for both extents-fit and the direct _W plot.
+ * `origin` is the drawing coordinate of the image's TOP-LEFT pixel corner, so
+ * px=(x-origin[0])*scale and py=(origin[1]-y)*scale stay valid including the
+ * letterbox padding. `modelW/modelH` are overridable for extents-fit, which
+ * keeps the historical worker-reported widthMm/heightMm values so existing
+ * extents-fit/pixel-crop scale+origin stay unchanged. Threshold decisions use
+ * previewRawMappingScale() on raw min/max instead (never the rounded display).
+ */
+function buildPreviewFitMapping({ minX, minY, maxX, maxY, modelW, modelH, width, height, basis }) {
+  if (![minX, minY, maxX, maxY, width, height].every(Number.isFinite)) return null
+  if (!(maxX > minX) || !(maxY > minY) || !(width > 0) || !(height > 0)) return null
+  const w = Number.isFinite(Number(modelW)) ? Number(modelW) : maxX - minX
+  const h = Number.isFinite(Number(modelH)) ? Number(modelH) : maxY - minY
+  if (!(w > 0) || !(h > 0)) return null
+  const scale = Math.min(width / w, height / h)
   if (!(scale > 0) || !Number.isFinite(scale)) return null
-  const offsetX = (width - modelW * scale) / 2
-  const offsetY = (height - modelH * scale) / 2
+  const offsetX = (width - w * scale) / 2
+  const offsetY = (height - h * scale) / 2
   return {
     scale,
     offsetX,
     offsetY,
-    basis: 'extents-fit',
-    // `origin` is the drawing coordinate of the image's TOP-LEFT pixel corner,
-    // so the documented conversion px=(x-origin[0])*scale / py=(origin[1]-y)*scale
-    // stays exact. The fitted drawing box is centered, so the corner sits
-    // offsetX/scale left of min[0] and offsetY/scale above max[1]; ignoring that
-    // letterboxing shifted measured coordinates by half the padding.
-    origin: [roundMm(min[0] - offsetX / scale), roundMm(max[1] + offsetY / scale)],
-    windowToPixels(window) {
-      const px0 = Math.floor(offsetX + (window[0] - min[0]) * scale)
-      const px1 = Math.ceil(offsetX + (window[2] - min[0]) * scale)
-      const py0 = Math.floor(offsetY + (max[1] - window[3]) * scale)
-      const py1 = Math.ceil(offsetY + (max[1] - window[1]) * scale)
-      const x = Math.max(0, Math.min(width - 1, px0))
-      const y = Math.max(0, Math.min(height - 1, py0))
-      return {
-        x,
-        y,
-        width: Math.max(1, Math.min(width - x, px1 - x)),
-        height: Math.max(1, Math.min(height - y, py1 - y)),
-      }
-    },
+    basis,
+    origin: [roundMm(minX - offsetX / scale), roundMm(maxY + offsetY / scale)],
+    pixelWidth: width,
+    pixelHeight: height,
   }
+}
+
+function buildPreviewMapping(preview) {
+  const extents = previewNormalizeExtents(preview?.extents)
+  const width = Number(preview?.width)
+  const height = Number(preview?.height)
+  if (!extents) return null
+  const mapping = buildPreviewFitMapping({
+    minX: extents.min[0],
+    minY: extents.min[1],
+    maxX: extents.max[0],
+    maxY: extents.max[1],
+    // F-01.2: non-window extents-fit and pixel-crop keep the existing formula
+    // and therefore the same returned scale/origin as before C1.
+    modelW: Number(preview?.extents?.widthMm),
+    modelH: Number(preview?.extents?.heightMm),
+    width,
+    height,
+    basis: 'extents-fit',
+  })
+  if (!mapping) return null
+  const { scale, offsetX, offsetY } = mapping
+  const [minX, minY] = extents.min
+  const maxY = extents.max[1]
+  const fullExtents = { min: [...extents.min], max: [...extents.max] }
+  mapping.windowToPixels = window => {
+    // C1: out-of-range input is an error, never clamped into a 1x1 crop. The
+    // caller validates the window against the same extents before rendering;
+    // this guard keeps the pixel helper itself safe for direct callers.
+    if (!previewWindowWithinExtents(window, fullExtents)) {
+      const error = new Error('preview window is outside the current extents')
+      error.code = 'PREVIEW_WINDOW_OUTSIDE_EXTENTS'
+      throw error
+    }
+    const values = window.map(Number)
+    const left = Math.floor(offsetX + (values[0] - minX) * scale)
+    const right = Math.ceil(offsetX + (values[2] - minX) * scale)
+    const top = Math.floor(offsetY + (maxY - values[3]) * scale)
+    const bottom = Math.ceil(offsetY + (maxY - values[1]) * scale)
+    // The tolerance allows a window up to 1e-6 mm past an edge. Clip only those
+    // sub-pixel rounding overshoots to the real image; no Math.max(1,...) shim.
+    const x = Math.max(0, left)
+    const y = Math.max(0, top)
+    const x2 = Math.min(width, right)
+    const y2 = Math.min(height, bottom)
+    if (!(x2 - x >= 1) || !(y2 - y >= 1)) {
+      const error = new Error('preview window produced an empty pixel crop')
+      error.code = 'PREVIEW_INVALID_CROP'
+      throw error
+    }
+    return { x, y, width: x2 - x, height: y2 - y }
+  }
+  return mapping
+}
+
+/** C1 true-window mapping: -PLOT _W fits the requested window into the PNG. */
+function buildPreviewWindowMapping(preview, window) {
+  const width = Number(preview?.width)
+  const height = Number(preview?.height)
+  if (!Array.isArray(window) || window.length !== 4) return null
+  const [x0, y0, x1, y1] = window.map(Number)
+  if (![x0, y0, x1, y1, width, height].every(Number.isFinite)) return null
+  return buildPreviewFitMapping({
+    minX: x0, minY: y0, maxX: x1, maxY: y1,
+    modelW: x1 - x0, modelH: y1 - y0,
+    width, height,
+    basis: 'window-plot',
+  })
+}
+
+/**
+ * Raw-extents fit density for C1 decision thresholds. It deliberately ignores
+ * the worker's 3-decimal widthMm/heightMm display rounding, so e.g. raw width
+ * 4.0004 mm at 16 px is 3.9996 px/mm (<4) and upgrades even if the rounded
+ * widthMm would have looked like exactly 4.0. Returned mapping fields keep the
+ * legacy formula in buildPreviewMapping(); only threshold decisions use this.
+ */
+function previewRawMappingScale(preview) {
+  const extents = previewNormalizeExtents(preview?.extents)
+  const width = Number(preview?.width)
+  const height = Number(preview?.height)
+  if (!extents || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+  const scale = Math.min(width / (extents.max[0] - extents.min[0]), height / (extents.max[1] - extents.min[1]))
+  return Number.isFinite(scale) && scale > 0 ? scale : null
+}
+
+/**
+ * Next higher crop tier used when a pixel-cropped preview is below 4 px/mm.
+ * preview/standard are legacy explicit aliases below the ladder; auto returns
+ * one of hd/fhd/4k from the worker. null means the 8k ceiling was reached.
+ */
+function nextPreviewCropSize(currentSize) {
+  const current = String(currentSize ?? '').trim().toLowerCase()
+  const index = PREVIEW_CROP_TIER_LADDER.indexOf(current)
+  if (index < 0) return PREVIEW_CROP_TIER_LADDER[0]
+  return PREVIEW_CROP_TIER_LADDER[index + 1] ?? null
+}
+
+function previewTargetDrawingName(fingerprint, args, value) {
+  const candidates = [
+    fingerprint?.routedTo,
+    fingerprint?.activeDrawing,
+    fingerprint?.name,
+    value?.routedTo,
+    value?.activeDrawing,
+    args?.drawing,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return '当前活动图纸'
+}
+
+function previewDrawingWarning(name, text) {
+  const raw = String(text ?? '')
+  const prefix = `图纸「${name}」：`
+  return raw.startsWith(prefix) ? raw : `${prefix}${raw}`
+}
+
+function previewDecoratedWarnings(name, rawWarnings = [], extras = []) {
+  const warnings = []
+  const add = text => {
+    const decorated = previewDrawingWarning(name, text)
+    if (!warnings.includes(decorated)) warnings.push(decorated)
+  }
+  for (const raw of Array.isArray(rawWarnings) ? rawWarnings : []) {
+    if (typeof raw === 'string' && raw) add(raw)
+  }
+  for (const extra of Array.isArray(extras) ? extras : []) {
+    if (typeof extra === 'string' && extra) add(extra)
+  }
+  return warnings
+}
+
+function previewLocalError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+/**
+ * Turn any cad_preview failure into a stable coded error that names the target
+ * drawing and lists upstream worker warnings (or "无"). The two contract errors
+ * additionally carry the requested window / current extents and actionable
+ * wording; neither ever tells the user to reload the plugin.
+ */
+function previewFailure(error, { target, window = null, extents = null, workerWarnings = null } = {}) {
+  const { code, body } = previewErrorText(error)
+  const upstream = Array.isArray(workerWarnings)
+    ? workerWarnings.filter(item => typeof item === 'string')
+    : (Array.isArray(error?.workerWarnings) ? error.workerWarnings.filter(item => typeof item === 'string') : [])
+  const warningText = upstream.length ? upstream.map((item, index) => `${index + 1}) ${item}`).join('；') : '无'
+  const details = error?.details && typeof error.details === 'object' ? error.details : null
+  const detailExtents = previewNormalizeExtents(details?.extents)
+  const knownExtents = detailExtents || previewNormalizeExtents(extents)
+  const knownWindow = Array.isArray(details?.window) ? details.window.map(Number) : (Array.isArray(window) ? window.map(Number) : null)
+  const drawing = target || '当前活动图纸'
+  let message
+  if (code === 'PREVIEW_WINDOW_OUTSIDE_EXTENTS') {
+    const extentText = knownExtents
+      ? `min=${JSON.stringify(knownExtents.min)}，max=${JSON.stringify(knownExtents.max)}`
+      : `未知（worker 原文：${body}）`
+    message = `[${code}] 目标图纸：${drawing}；请求 window=${JSON.stringify(knownWindow)}；当前 extents：${extentText}；`
+      + `窗口没有完全落在当前 extents 内（容差 ${PREVIEW_WINDOW_IN_EXTENTS_TOLERANCE_MM} mm，边界相等算在内）。`
+      + `上游 warnings：${warningText}。`
+  } else if (code === 'PREVIEW_NO_EXTENTS') {
+    message = `[${code}] 目标图纸：${drawing}；图纸没有可用的模型空间范围（可能是空图或没有几何）。`
+      + `建议：先在模型空间绘制或放置几何，或确认选对了图纸/布局后重试。`
+      + `上游 warnings：${warningText}。`
+  } else {
+    message = `[${code}] 目标图纸：${drawing}；${body}；上游 warnings：${warningText}。`
+  }
+  const wrapped = new Error(message)
+  wrapped.code = code
+  if (upstream.length) wrapped.workerWarnings = upstream.slice()
+  if (details) wrapped.details = details
+  return wrapped
+}
+
+function previewErrorText(error) {
+  const code = typeof error?.code === 'string' && error.code ? error.code : 'CAD_ERROR'
+  const message = String(error?.message ?? error ?? '未知错误')
+  const prefix = `[${code}] `
+  return { code, body: message.startsWith(prefix) ? message.slice(prefix.length) : message.replace(/^\[[A-Z0-9_]+\]\s*/, '') }
 }
 
 /**
@@ -23648,7 +24651,7 @@ const tools = [
   },
   {
     name: 'cad_query',
-        description: '只读读取图纸：what 见枚举；entities 支持 limit/offset、type/layer、bbox、window；text 支持 contains/分页。',
+        description: '只读读取图纸：what 见枚举；entities 支持筛选/分页/汇总，text 支持 contains/字符预算分页。',
     parameters: {
       what: {
         type: 'string',
@@ -23671,14 +24674,14 @@ const tools = [
       names: {
         type: 'array',
         items: { type: 'string' },
-        description: 'what=variables 的系统变量名（省略读常用）。',
+        description: 'what=variables 变量名（省略读常用）。',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
         minItems: 1,
         maxItems: 500,
-        description: '1–500 个实体句柄（仅 what=bbox）。',
+        description: '1–500 个句柄（仅 what=bbox）。',
       },
       bbox: {
         type: 'boolean',
@@ -23689,7 +24692,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '只返回与窗口 [x0,y0,x1,y1] 相交图元（mm），自动带 bbox。',
+        description: '窗口 [x0,y0,x1,y1]（mm）内图元，自动带 bbox。',
       },
       layout: {
         type: 'string',
@@ -23700,11 +24703,22 @@ const tools = [
         type: 'integer',
         minimum: 1,
         maximum: 1000,
-        description: '最多 1000 条；超出截断，默认 100。',
+        description: '最多 1000 条，超出截断；text 默认 50，其它默认 100。',
       },
       offset: {
         type: 'integer',
         minimum: 0,
+        description: 'text=匹配序号；entities=空间序号；续页传 nextOffset。',
+      },
+      maxChars: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 40000,
+        description: 'text 每页 text 字符预算（UTF-16，默认 16000）。',
+      },
+      summary: {
+        type: 'boolean',
+        description: 'entities 统计全量命中类型/图层，默认 false。',
       },
       refresh: {
         type: 'boolean',
@@ -23762,7 +24776,7 @@ const tools = [
         items: { type: 'object' },
         minItems: 1,
         maxItems: 1000,
-        description: '图元数组（每项 type；arc 的 angleUnit 可 rad/deg，默认弧度；≤1000）。',
+        description: '图元数组；arc angleUnit 可 rad/deg（≤1000）。',
       },
       layout: {
         type: 'string',
@@ -23840,7 +24854,7 @@ const tools = [
   },
   {
     name: 'cad_lisp',
-        description: '执行 AutoLISP（code 或 file=.lsp）并取回结果；SECURELOAD=0、vl-catch-all-apply 包裹；返回 acadMs。多步一次做完；勿调用交互命令。',
+        description: '执行 AutoLISP（code 或 file=.lsp）；SECURELOAD=0、vl-catch-all-apply；返回 acadMs 等，sourceLen 已弃用。勿调交互命令。',
     parameters: {
       code: {
         type: 'string',
@@ -23875,6 +24889,11 @@ const tools = [
         const filePath = path.isAbsolute(fileRaw) ? fileRaw : path.resolve(workspace, fileRaw)
         if (!existsSync(filePath)) throw new Error(`LSP 文件不存在：${filePath}`)
         request.file = filePath
+        // v0.51.0 C5 (review C5-L02): a non-empty inline code is still forwarded
+        // when both are supplied, so the worker's existing "both code and file
+        // were passed; the file is used" warning stays reachable from the tool
+        // (file priority and the file-only summary are unchanged).
+        if (typeof args.code === 'string' && args.code.trim()) request.code = args.code
       } else {
         const code = typeof args.code === 'string' ? args.code : ''
         if (!code.trim()) throw new Error('cad_lisp 需要 code（源码）或 file（.lsp 路径）之一。')
@@ -23910,14 +24929,14 @@ const tools = [
       },
       path: {
         type: 'string',
-        description: 'PNG 输出路径（可省）；自动补 .png；window 裁切只写 .png。',
+        description: 'PNG 输出路径；window 裁切只写 .png。',
       },
       window: {
         type: 'array',
         items: { type: 'number' },
         minItems: 4,
         maxItems: 4,
-        description: '模型空间窗口 [x0,y0,x1,y1]（mm，x1>x0、y1>y0）；仅 rotation=0。',
+        description: '窗口 [x0,y0,x1,y1]（mm，x1>x0、y1>y0）；仅 rotation=0。',
       },
       size: {
         type: 'string',
@@ -23926,7 +24945,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: 'AutoCAD 规范 media 名（高级用法；优先 size）。',
+        description: 'AutoCAD media 名；优先 size。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -23956,44 +24975,57 @@ const tools = [
       if (!/\.png$/i.test(pngTarget)) {
         throw new Error('cad_preview 的输出路径必须是 .png 文件（非 .png 会自动补后缀）。')
       }
+      const view = args.view ?? 'extents'
       const rotation = Number.isFinite(Number(args.rotation)) ? Number(args.rotation) : 0
       let window = null
       if (args.window !== undefined) {
         if (!Array.isArray(args.window) || args.window.length !== 4
-          || !args.window.every(value => Number.isFinite(Number(value)))) {
+          || !args.window.every(value => typeof value === 'number' && Number.isFinite(value))) {
           throw new Error('window 必须是 [x0,y0,x1,y1] 四个数字（图纸单位 mm）。')
         }
-        window = args.window.map(Number)
+        window = args.window.slice()
         if (window[2] <= window[0] || window[3] <= window[1]) throw new Error('window 需要 x1>x0 且 y1>y0。')
-        if (rotation !== 0) throw new Error('window 裁切只支持 rotation=0；需要旋转预览时请先不传 window。')
+        if (view !== 'extents') throw new Error('window 仅配合 view="extents"；view="display"/"limits" 不提供窗口裁切或坐标换算。')
+        if (rotation !== 0) throw new Error(`window 只支持 rotation=0 的预览（当前 rotation=${rotation}）；需要旋转预览时请先不传 window。`)
       }
       const workspace = resolved.routed
         ? { routed: true, root: resolved.root, task: resolved.task, taskDir: resolved.taskDir, folder: kind === 'test' ? '中间' : '交付' }
         : { routed: false }
       // display depends on the current zoom, which does not change DBMOD, so it
       // is deliberately not cached. extents/limits are drawing properties.
-      const cacheable = args.view !== 'display'
+      const cacheable = view !== 'display'
       const refresh = args.refresh === true
+      const windowPreference = previewWindowPreference()
+      const requestedWindowMode = window ? previewWindowModeFor() : ''
       let fingerprint = null
       if (cacheable) {
         try { fingerprint = await readDrawingFingerprint(exec, args.drawing) } catch { fingerprint = null }
       }
-      const cacheKey = fingerprint
-        ? `preview|${drawingFingerprintKey(fingerprint)}|${JSON.stringify({
-          view: args.view ?? 'extents',
-          layout: args.layout ?? 'Model',
-          size: args.size ?? 'auto',
-          media: args.media ?? '',
-          rotation,
-          window,
-          // A1: the lineweight answer changes the pixels, so a cache hit must
-          // never cross between plotWithLineweights values (the returned
-          // plotWithLineweights would then lie about the cached image too).
-          plotWithLineweights: typeof args.plotWithLineweights === 'boolean' ? args.plotWithLineweights : null,
-        })}`
+      let targetName = previewTargetDrawingName(fingerprint, args)
+      const cacheParams = {
+        view,
+        layout: args.layout ?? 'Model',
+        size: args.size ?? 'auto',
+        media: args.media ?? '',
+        rotation,
+        window,
+        // A1: the lineweight answer changes the pixels, so a cache hit must
+        // never cross between plotWithLineweights values (the returned
+        // plotWithLineweights would then lie about the cached image too).
+        plotWithLineweights: typeof args.plotWithLineweights === 'boolean' ? args.plotWithLineweights : null,
+      }
+      // The concrete window route is part of the key: switching the env switch
+      // must never replay pixels whose mappingBasis/windowMode came from another
+      // path. Non-window requests keep the established dimensions only.
+      if (window) cacheParams.windowMode = requestedWindowMode
+      const cacheBase = fingerprint
+        ? `preview|${drawingFingerprintKey(fingerprint)}|${JSON.stringify(cacheParams)}`
         : ''
-      if (!refresh && cacheKey) {
-        const cached = cacheGet(previewResultCache, cacheKey)
+      const fingerprintExtents = previewFingerprintExtents(fingerprint)
+      const fingerprintExtentKey = previewExtentsKey(fingerprintExtents)
+      const lookupKey = cacheBase && fingerprintExtentKey ? `${cacheBase}|extents=${fingerprintExtentKey}` : ''
+      if (!refresh && lookupKey) {
+        const cached = cacheGet(previewResultCache, lookupKey)
         if (cached) {
           if (cached.bytes) writeFileSync(pngTarget, cached.bytes)
           return {
@@ -24003,83 +25035,441 @@ const tools = [
             path: pngTarget,
             bytes: cached.bytes ? cached.bytes.length : cached.value.bytes,
             workspace,
-            cache: { hit: true, ageMs: Date.now() - cached.at },
+            cache: { hit: true, ageMs: Math.max(0, Date.now() - cached.at) },
           }
         }
       }
-      const finish = (result) => {
-        if (cacheKey) {
-          try {
-            const bytes = readFileSync(pngTarget)
-            if (bytes.length <= 8_000_000) {
-              cacheSet(previewResultCache, cacheKey, { bytes, value: result, at: Date.now() }, 8)
-            }
-          } catch { /* cache is best effort */ }
+      const finish = (result, workerValue, allowCache = true) => {
+        const final = { ...result, workspace, cache: { hit: false, ageMs: 0 } }
+        // C1: never store a preview without the extents that were actually used
+        // for its mapping. The lookup key above is derived from the current
+        // fingerprint extents; storing uses the worker-returned extents, so a
+        // change between the two can only cause a miss, never a stale hit.
+        if (cacheBase && allowCache) {
+          const renderedExtentKey = previewExtentsKey(workerValue?.extents)
+          if (renderedExtentKey) {
+            try {
+              const bytes = readFileSync(pngTarget)
+              if (bytes.length <= 8_000_000) {
+                // Store a top-level snapshot: the tool boundary backfills fresh
+                // routedTo/activeDrawing onto the returned object afterwards, and
+                // that must not leak into the cached payload.
+                cacheSet(previewResultCache, `${cacheBase}|extents=${renderedExtentKey}`, { bytes, value: { ...final }, at: Date.now() }, 8)
+              }
+            } catch { /* cache is best effort */ }
+          }
         }
-        return { ...result, cache: { hit: false } }
+        return final
       }
-      const value = await callCad('preview', {
-        path: pngTarget,
-        view: args.view ?? 'extents',
-        layout: args.layout,
-        size: args.size ?? 'auto',
-        media: args.media,
-        plotWithLineweights: args.plotWithLineweights,
-        rotation: args.rotation,
-        drawing: args.drawing,
-        ...(refresh ? { refresh: true } : {}),
-      }, exec)
-      // `scale`/`origin` come from the "fit extents" pixel model, which is only
-      // valid for an UNROTATED preview: rotation=90/270 swaps the image axes and
-      // 180 flips them, so exposing the mapping there misplaced every measured
-      // coordinate (audit low #20). window cropping needs the same model.
-      const mapping = rotation === 0 ? buildPreviewMapping(value) : null
+      const rawWarningsOf = value => (Array.isArray(value?.warnings) ? value.warnings.filter(item => typeof item === 'string' && item) : [])
+      const mergeRawWarnings = (target, incoming) => {
+        for (const item of Array.isArray(incoming) ? incoming : []) {
+          if (typeof item === 'string' && item && !target.includes(item)) target.push(item)
+        }
+      }
+
       if (!window) {
-        return finish({
-          ...value,
-          workspace,
-          ...(mapping
-            ? {
+        let value
+        try {
+          value = await callCad('preview', {
+            path: pngTarget,
+            view,
+            layout: args.layout,
+            size: args.size ?? 'auto',
+            media: args.media,
+            plotWithLineweights: args.plotWithLineweights,
+            rotation: args.rotation,
+            drawing: args.drawing,
+            ...(refresh ? { refresh: true } : {}),
+          }, exec)
+        } catch (error) {
+          throw previewFailure(error, { target: targetName, window, extents: fingerprintExtents })
+        }
+        targetName = previewTargetDrawingName(fingerprint, args, value)
+        const rawWarnings = rawWarningsOf(value)
+        const clean = { ...value }
+        delete clean.warnings
+        const extras = []
+        let mapping = null
+        if (view === 'extents') {
+          if (value.extents === undefined || value.extents === null) {
+            throw previewFailure(previewLocalError('PREVIEW_NO_EXTENTS', 'worker did not return preview extents'), {
+              target: targetName, extents: fingerprintExtents, workerWarnings: rawWarnings,
+            })
+          }
+          const normalizedExtents = previewNormalizeExtents(value.extents)
+          if (!normalizedExtents) {
+            throw previewFailure(previewLocalError('PREVIEW_INVALID_EXTENTS', `worker 返回的 extents 非法或宽高不为正：${JSON.stringify(value.extents)}`), {
+              target: targetName, extents: null, workerWarnings: rawWarnings,
+            })
+          }
+          if (rotation === 0) {
+            const pixelWidth = Number(value.width)
+            const pixelHeight = Number(value.height)
+            if (!Number.isFinite(pixelWidth) || !Number.isFinite(pixelHeight) || pixelWidth <= 0 || pixelHeight <= 0) {
+              throw previewFailure(previewLocalError('PREVIEW_INVALID_IMAGE', `worker 返回的预览图尺寸非法：width=${value.width}, height=${value.height}`), {
+                target: targetName, extents: normalizedExtents, workerWarnings: rawWarnings,
+              })
+            }
+            mapping = buildPreviewMapping(value)
+            if (!mapping) {
+              throw previewFailure(previewLocalError('PREVIEW_INVALID_EXTENTS', 'worker 返回的 extents 或图像尺寸无法建立坐标映射'), {
+                target: targetName, extents: normalizedExtents, workerWarnings: rawWarnings,
+              })
+            }
+          }
+        }
+        let final
+        if (view === 'extents' && rotation === 0) {
+          final = {
+            ...clean,
+            scale: mapping.scale,
+            pixelsPerMm: mapping.scale,
+            origin: mapping.origin,
+            mappingBasis: 'extents-fit',
+            sourceExtents: value.extents,
+          }
+        } else if (view === 'extents') {
+          // Audit low #20: rotation=90/270 swaps axes and 180 flips them; there
+          // is no verified mapping, so omit all mapping fields instead of lying.
+          extras.push(`PREVIEW_MAPPING_UNAVAILABLE: rotation=${rotation} 的旋转图没有已验证的坐标换算；需要坐标换算请用 rotation=0 的预览。`)
+          final = { ...clean, mappingBasis: 'none' }
+        } else {
+          extras.push(`PREVIEW_MAPPING_UNAVAILABLE: view="${view}" 不提供坐标换算，不能按 extents 映射套用；需要坐标换算请用 view="extents"。`)
+          final = { ...clean, mappingBasis: 'none' }
+        }
+        delete final.scale
+        delete final.pixelsPerMm
+        delete final.origin
+        delete final.sourceExtents
+        if (mapping) {
+          Object.assign(final, {
+            scale: mapping.scale,
+            pixelsPerMm: mapping.scale,
+            origin: mapping.origin,
+            mappingBasis: 'extents-fit',
+            sourceExtents: value.extents,
+          })
+        }
+        const warnings = previewDecoratedWarnings(targetName, rawWarnings, extras)
+        if (warnings.length) final.warnings = warnings
+        else delete final.warnings
+        return finish(final, value)
+      }
+
+      // Window requests render into a private temp folder first. The target PNG
+      // is published only after the window/extents validation and mapping
+      // succeed, so an out-of-range window or a failed fallback can never create
+      // or overwrite the caller's file.
+      const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-cad-preview-'))
+      const rawWarnings = []
+      let fallbackWarning = ''
+      const windowStartedAt = Date.now()
+      // Internal attempts render to private temp paths; keep them out of the
+      // panel timeline and record one final cad_preview outcome below instead.
+      const internalExec = { ...(exec ?? {}), suppressPanelRecord: true }
+      let windowOutcome = null
+      const finishWindow = (final, workerValue) => {
+        // An auto-fallback rendered with pixel-crop even though the key's path
+        // was worker-window; never cache it under that other path's key (forced
+        // worker or a later auto call must try the real window path again).
+        const result = finish(final, workerValue, !fallbackWarning)
+        windowOutcome = { ok: true, result }
+        return result
+      }
+      try {
+        if (requestedWindowMode === 'worker-window') {
+          let workerWindowError = null
+          try {
+            const tempPng = path.join(tempRoot, 'worker-window.png')
+            let value
+            try {
+              value = await callCad('preview', {
+                path: tempPng,
+                view: 'extents',
+                layout: args.layout,
+                size: args.size ?? 'auto',
+                media: args.media,
+                plotWithLineweights: args.plotWithLineweights,
+                rotation: args.rotation,
+                drawing: args.drawing,
+                window,
+                windowMode: 'worker-window',
+                ...(refresh ? { refresh: true } : {}),
+              }, internalExec)
+            } catch (error) {
+              mergeRawWarnings(rawWarnings, error?.workerWarnings)
+              throw error
+            }
+            targetName = previewTargetDrawingName(fingerprint, args, value)
+            mergeRawWarnings(rawWarnings, rawWarningsOf(value))
+            if (value.windowMode !== 'worker-window') {
+              throw previewLocalError('PREVIEW_WINDOW_UNSUPPORTED', `worker 返回 windowMode=${JSON.stringify(value.windowMode)}，没有走真窗口路径（需要支持 window 与 windowMode 的 worker）`)
+            }
+            // v0.51.0 C5 (review C5-L03): defence in depth. A non-compliant or
+            // faulty worker could claim success for a window outside the extents
+            // it itself reports; re-check extents/window echo before writing the
+            // target PNG (same contract as the pixel-crop branch below).
+            const normalizedWindowExtents = previewNormalizeExtents(value.extents)
+            if (!normalizedWindowExtents) {
+              throw previewLocalError('PREVIEW_INVALID_EXTENTS', `worker 返回的真窗口 extents 非法或宽高不为正：${JSON.stringify(value.extents)}`)
+            }
+            if (!Array.isArray(value.window) || value.window.length !== 4) {
+              throw previewLocalError('PREVIEW_INVALID_IMAGE', 'worker 返回的真窗口结果缺少合法的 window 回显，已拒绝采用该结果')
+            }
+            const echoedWindow = value.window.map(Number)
+            const echoTolerance = PREVIEW_WINDOW_IN_EXTENTS_TOLERANCE_MM + PREVIEW_WINDOW_IN_EXTENTS_SLACK_MM
+            if (!echoedWindow.every(Number.isFinite)
+              || !echoedWindow.every((item, index) => Math.abs(item - Number(window[index])) <= echoTolerance)) {
+              throw previewLocalError('PREVIEW_INVALID_IMAGE', `worker 回显的 window=${JSON.stringify(value.window)} 与请求窗口不一致，已拒绝采用该结果`)
+            }
+            if (!previewWindowWithinExtents(window, normalizedWindowExtents)) {
+              const outsideError = previewLocalError('PREVIEW_WINDOW_OUTSIDE_EXTENTS', 'worker 返回的 extents 不包含请求窗口')
+              outsideError.details = { kind: 'window-outside-extents', window, extents: normalizedWindowExtents }
+              throw outsideError
+            }
+            const mapping = buildPreviewWindowMapping(value, window)
+            if (!mapping) {
+              throw previewLocalError('PREVIEW_INVALID_IMAGE', `worker 返回的真窗口图尺寸非法（width=${value.width}, height=${value.height}），无法建立窗口映射`)
+            }
+            const workerPng = typeof value.path === 'string' && value.path.trim() ? value.path.trim() : tempPng
+            if (!/\.png$/i.test(workerPng)) {
+              throw previewLocalError('PREVIEW_INVALID_IMAGE', 'worker 返回的预览路径不是 .png，已拒绝回写（避免覆盖非图片文件）。')
+            }
+            const bytes = readFileSync(workerPng)
+            if (bytes.length === 0) throw previewLocalError('PREVIEW_INVALID_IMAGE', 'worker 返回的真窗口 PNG 为空')
+            writeFileSync(pngTarget, bytes)
+            const clean = { ...value }
+            delete clean.warnings
+            delete clean.crop
+            delete clean.sizeUpgraded
+            delete clean.windowMode
+            const final = {
+              ...clean,
+              path: pngTarget,
+              bytes: bytes.length,
+              window,
+              windowMode: 'worker-window',
               scale: mapping.scale,
               pixelsPerMm: mapping.scale,
               origin: mapping.origin,
-              mappingBasis: mapping.basis,
+              mappingBasis: 'window-plot',
               sourceExtents: value.extents,
+              hint: 'origin 是窗口图左上角的图纸坐标；像素↔图纸换算：px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。',
             }
-            : {}),
-        })
+            const warnings = previewDecoratedWarnings(targetName, rawWarnings, [])
+            if (warnings.length) final.warnings = warnings
+            else delete final.warnings
+            return finishWindow(final, value)
+          } catch (error) {
+            workerWindowError = error
+          }
+          const upstream = Array.isArray(workerWindowError?.workerWarnings)
+            ? workerWindowError.workerWarnings
+            : rawWarnings.slice()
+          const enriched = previewFailure(workerWindowError, {
+            target: targetName,
+            window,
+            extents: fingerprintExtents,
+            workerWarnings: upstream,
+          })
+          // Forced worker mode must report the real failure unchanged (no silent
+          // crop). In auto mode semantic errors (bad window / empty drawing) are
+          // the same on both paths, so rethrow them instead of masking them as a
+          // fallback; any other runtime failure may fall back to pixel-crop.
+          if (windowPreference !== 'auto'
+            || enriched.code === 'PREVIEW_WINDOW_OUTSIDE_EXTENTS'
+            || enriched.code === 'PREVIEW_NO_EXTENTS') {
+            throw enriched
+          }
+          mergeRawWarnings(rawWarnings, upstream)
+          fallbackWarning = `PREVIEW_WINDOW_FALLBACK_CROP: 真窗口路径（worker-window）运行失败，已自动回退 pixel-crop；原因：${previewErrorText(workerWindowError).body}`
+        }
+
+        // pixel-crop: worker renders the full extents into a temp PNG; the host
+        // validates/crops it and raises the size tier until the actual crop
+        // density is >= 4 px/mm (or 8k/media's ceiling is reached, with warning).
+        const explicitMedia = typeof args.media === 'string' && args.media.trim() !== ''
+        let sizeArg = args.size ?? 'auto'
+        let refreshNext = refresh
+        let cropValue = null
+        let cropBytes = null
+        let mapping = null
+        let firstTier = ''
+        let finalTier = ''
+        let upgraded = false
+        const attempts = []
+        for (let attempt = 1; attempt <= 10; attempt += 1) {
+          const tempPng = path.join(tempRoot, `crop-${attempt}.png`)
+          let value
+          try {
+            value = await callCad('preview', {
+              path: tempPng,
+              view: 'extents',
+              layout: args.layout,
+              size: sizeArg,
+              media: args.media,
+              plotWithLineweights: args.plotWithLineweights,
+              rotation: args.rotation,
+              drawing: args.drawing,
+              window,
+              windowMode: 'pixel-crop',
+              ...(refreshNext ? { refresh: true } : {}),
+            }, internalExec)
+          } catch (error) {
+            mergeRawWarnings(rawWarnings, error?.workerWarnings)
+            throw previewFailure(error, {
+              target: targetName, window, extents: fingerprintExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          targetName = previewTargetDrawingName(fingerprint, args, value)
+          mergeRawWarnings(rawWarnings, rawWarningsOf(value))
+          if (value.extents === undefined || value.extents === null) {
+            throw previewFailure(previewLocalError('PREVIEW_NO_EXTENTS', 'worker did not return preview extents'), {
+              target: targetName, window, extents: fingerprintExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          const normalizedExtents = previewNormalizeExtents(value.extents)
+          if (!normalizedExtents) {
+            throw previewFailure(previewLocalError('PREVIEW_INVALID_EXTENTS', `worker 返回的 extents 非法或宽高不为正：${JSON.stringify(value.extents)}`), {
+              target: targetName, window, extents: null, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          if (!previewWindowWithinExtents(window, normalizedExtents)) {
+            const outsideError = previewLocalError('PREVIEW_WINDOW_OUTSIDE_EXTENTS', 'worker 返回的 extents 不包含请求窗口')
+            outsideError.details = { kind: 'window-outside-extents', window, extents: normalizedExtents }
+            throw previewFailure(outsideError, {
+              target: targetName, window, extents: normalizedExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          const candidateMapping = buildPreviewMapping(value)
+          const rawDensityScale = previewRawMappingScale(value)
+          if (!candidateMapping || !rawDensityScale) {
+            throw previewFailure(previewLocalError('PREVIEW_INVALID_IMAGE', `worker 返回的预览图尺寸或 extents 无法建立映射（width=${value.width}, height=${value.height}）`), {
+              target: targetName, window, extents: normalizedExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          const workerPng = typeof value.path === 'string' && value.path.trim() ? value.path.trim() : tempPng
+          if (!/\.png$/i.test(workerPng)) {
+            throw previewFailure(previewLocalError('PREVIEW_INVALID_IMAGE', 'worker 返回的预览路径不是 .png，已拒绝回写（避免覆盖非图片文件）。'), {
+              target: targetName, window, extents: normalizedExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          let bytes
+          try {
+            bytes = readFileSync(workerPng)
+          } catch (error) {
+            throw previewFailure(previewLocalError('PREVIEW_INVALID_IMAGE', `读取 worker 预览 PNG 失败：${error?.message ?? error}`), {
+              target: targetName, window, extents: normalizedExtents, workerWarnings: rawWarnings.slice(),
+            })
+          }
+          const effectiveSize = value.size || (sizeArg === 'auto' ? null : sizeArg)
+          const tierForLadder = sizeArg === 'auto'
+            ? String(value.size || 'hd').trim().toLowerCase()
+            : String(sizeArg).trim().toLowerCase()
+          if (!firstTier) firstTier = effectiveSize || tierForLadder
+          finalTier = effectiveSize || tierForLadder
+          attempts.push({
+            requestedSize: sizeArg,
+            effectiveSize: effectiveSize ?? tierForLadder,
+            width: value.width,
+            height: value.height,
+            scale: candidateMapping.scale,
+            densityScale: rawDensityScale,
+          })
+          cropValue = value
+          cropBytes = bytes
+          mapping = candidateMapping
+          if (explicitMedia) break
+          // Threshold uses raw extents, never worker-rounded widthMm/heightMm.
+          if (rawDensityScale + 1e-12 >= PREVIEW_CROP_MIN_SCALE) break
+          const next = nextPreviewCropSize(tierForLadder)
+          if (!next || next.toLowerCase() === String(sizeArg).trim().toLowerCase()) break
+          upgraded = true
+          sizeArg = next
+          // The first attempt already regenerated when refresh:true. Reuse the
+          // now-fresh extents for the larger media; do not pay for Regen again.
+          refreshNext = false
+        }
+        if (!cropValue || !cropBytes || !mapping) {
+          throw previewFailure(previewLocalError('PREVIEW_INVALID_IMAGE', '未能生成 pixel-crop 预览'), {
+            target: targetName, window, extents: fingerprintExtents, workerWarnings: rawWarnings.slice(),
+          })
+        }
+        let crop
+        let cropped
+        let originX
+        let originY
+        try {
+          crop = mapping.windowToPixels(window)
+          cropped = cropPng(cropBytes, crop)
+          const cropExtents = previewNormalizeExtents(cropValue.extents)
+          originX = cropExtents.min[0] + (crop.x - mapping.offsetX) / mapping.scale
+          originY = cropExtents.max[1] - (crop.y - mapping.offsetY) / mapping.scale
+          writeFileSync(pngTarget, cropped)
+        } catch (error) {
+          throw previewFailure(error, {
+            target: targetName, window, extents: cropValue.extents, workerWarnings: rawWarnings.slice(),
+          })
+        }
+        const finalSize = finalTier || cropValue.size || String(args.size ?? 'auto')
+        const finalScale = mapping.scale
+        const finalDensityScale = previewRawMappingScale(cropValue) ?? finalScale
+        const extras = []
+        if (fallbackWarning) extras.push(fallbackWarning)
+        // Do not round the warning value: 3.99996 must never print "4 px/mm < 4 px/mm".
+        const shownScale = String(finalDensityScale)
+        if (upgraded) {
+          extras.push(`PREVIEW_WINDOW_SIZE_UPGRADED: pixel-crop 裁切密度不足 ${PREVIEW_CROP_MIN_SCALE} px/mm，已按档位表自动提升 size：${firstTier} → ${finalSize}（最终 ${shownScale} px/mm）。`)
+        }
+        if (finalDensityScale + 1e-12 < PREVIEW_CROP_MIN_SCALE) {
+          const reason = explicitMedia
+            ? '显式 media 不自动换档'
+            : (!nextPreviewCropSize(finalSize) ? `已到最大档位 ${finalSize}` : `当前档位 ${finalSize}`)
+          extras.push(`PREVIEW_WINDOW_LOW_RESOLUTION: pixel-crop 最终映射 ${shownScale} px/mm < ${PREVIEW_CROP_MIN_SCALE} px/mm（${reason}）；图像可能偏软。`)
+        }
+        const clean = { ...cropValue }
+        delete clean.warnings
+        delete clean.windowMode
+        delete clean.sizeUpgraded
+        delete clean.window
+        const final = {
+          ...clean,
+          path: pngTarget,
+          bytes: cropped.length,
+          width: crop.width,
+          height: crop.height,
+          window,
+          windowMode: 'pixel-crop',
+          size: finalSize,
+          sizeUpgraded: upgraded,
+          scale: finalScale,
+          pixelsPerMm: finalScale,
+          origin: [roundMm(originX), roundMm(originY)],
+          mappingBasis: 'window-crop',
+          crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height },
+          sourceExtents: cropValue.extents,
+          hint: 'origin 是裁切图左上角的图纸坐标；像素↔图纸换算：px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。',
+        }
+        const warnings = previewDecoratedWarnings(targetName, rawWarnings, extras)
+        if (warnings.length) final.warnings = warnings
+        else delete final.warnings
+        return finishWindow(final, cropValue)
+      } catch (error) {
+        windowOutcome = { ok: false, error }
+        throw error
+      } finally {
+        if (windowOutcome) {
+          try {
+            if (windowOutcome.ok) {
+              recordPanelOperation('preview', { ...args, path: pngTarget }, true, Date.now() - windowStartedAt, windowOutcome.result, null, exec, null)
+            } else {
+              recordPanelOperation('preview', { ...args, path: pngTarget }, false, Date.now() - windowStartedAt, null, windowOutcome.error, exec, null)
+            }
+          } catch { /* panel bookkeeping is best effort */ }
+        }
+        try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* temp only */ }
       }
-      if (!mapping && rotation !== 0) {
-        throw new Error(`window 裁切只支持 rotation=0 的预览（当前 rotation=${rotation}）；请去掉 window 或把 rotation 设为 0。`)
-      }
-      if (!mapping) {
-        throw new Error('worker 没有返回预览 extents，无法按 window 裁切；请先重载插件（新版 worker 必须返回 extents）后重试。')
-      }
-      const crop = mapping.windowToPixels(window)
-      const workerPng = typeof value.path === 'string' && value.path.trim() ? value.path.trim() : pngTarget
-      if (!/\.png$/i.test(workerPng)) {
-        throw new Error('worker 返回的预览路径不是 .png，已拒绝回写（避免覆盖非图片文件）。')
-      }
-      const cropped = cropPng(readFileSync(workerPng), crop)
-      writeFileSync(pngTarget, cropped)
-      const originX = value.extents.min[0] + (crop.x - mapping.offsetX) / mapping.scale
-      const originY = value.extents.max[1] - (crop.y - mapping.offsetY) / mapping.scale
-      return finish({
-        ...value,
-        path: pngTarget,
-        bytes: cropped.length,
-        width: crop.width,
-        height: crop.height,
-        window,
-        scale: mapping.scale,
-        pixelsPerMm: mapping.scale,
-        origin: [roundMm(originX), roundMm(originY)],
-        mappingBasis: mapping.basis,
-        crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height },
-        sourceExtents: value.extents,
-        workspace,
-        hint: 'origin 是裁切图左上角的图纸坐标；像素↔图纸换算：px = (x - origin[0]) * scale，py = (origin[1] - y) * scale。',
-      })
     },
   },
   {
@@ -24211,7 +25601,7 @@ const tools = [
       },
       createMissing: {
         type: 'boolean',
-        description: 'update 时图层不存在是否新建，默认 false（报错）。',
+        description: 'update 时缺层是否新建，默认 false。',
       },
       from: {
         type: 'string',
@@ -24475,7 +25865,7 @@ const tools = [
       },
       overlapChecks: {
         type: 'boolean',
-        description: '检查文字压线与同半径圆重叠（近似），默认 true。',
+        description: '仅关闭文字压线与圆重叠的两项检查（默认 true）。',
       },
       verbose: {
         type: 'boolean',
@@ -24626,7 +26016,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: '强制 DWG To PDF 图纸名（设备页，如 ISO_A1_(841.00_x_594.00_MM)）。',
+        description: 'DWG To PDF 设备页（如 ISO_A1_(841.00_x_594.00_MM)）。',
       },
       layout: {
         type: 'string',
@@ -24666,7 +26056,7 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}。',
+        description: '按文件名映射图名，如 {"10_减速器装配图":"减速器装配图"}。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
@@ -24674,7 +26064,7 @@ const tools = [
       },
       titleTag: {
         type: 'string',
-        description: 'titleFromTitleBlock=true 的 tag（如 TITLE）；省略自动识别。',
+        description: 'titleFromTitleBlock 的 tag（如 TITLE）；省略自动识别。',
       },
     },
     output,
@@ -25651,7 +27041,7 @@ const tools = [
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: '插入点 [x,y]，默认 [0,0]；尖点/基准三角形尖端/箭头尖/公差框格左下角。',
+        description: '插入点 [x,y]，默认 [0,0]；尖点/箭头尖/框格左下角。',
       },
       height: {
         type: 'number',
@@ -25678,7 +27068,7 @@ const tools = [
         type: 'array',
         items: { type: 'string' },
         maxItems: 3,
-        description: 'tolerance 基准字母，最多 3 个（如 ["A","B"]）；省略只画两格。',
+        description: 'tolerance 基准字母，最多 3 个。',
       },
       leader: {
         type: 'boolean',
@@ -25687,7 +27077,7 @@ const tools = [
       variant: {
         type: 'string',
         enum: ['removed', 'basic', 'none'],
-        description: 'removed 去除材料（默认）、basic 基本、none 不去除。',
+        description: 'removed（默认）/basic/none。',
       },
       annotate: {
         type: 'boolean',
@@ -26229,7 +27619,7 @@ const tools = [
     parameters: {
       find: {
         type: 'string',
-        description: '要查找的文本；regex=true 按正则。省略=匹配所有文字（如统一字高）。',
+        description: '要查找的文本；regex=true 按正则；省略=匹配所有文字。',
       },
       replace: {
         type: 'string',
@@ -26430,7 +27820,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['list', 'check', 'apply'],
-        description: 'list 列样式、check 只读检查、apply 套用（存盘见 save）。',
+        description: 'list/check/apply；存盘见 save。',
       },
       drawings: {
         type: 'array',
@@ -26451,7 +27841,7 @@ const tools = [
       },
       style: {
         type: 'string',
-        description: '样式表名（monochrome.ctb/grayscale.ctb/none）；apply 必填。',
+        description: '样式表名（如 monochrome.ctb）；apply 必填。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
@@ -26600,14 +27990,14 @@ const tools = [
       },
       csv: {
         type: 'string',
-        description: 'writeback/write-table：CSV/XLSX 路径（相对会话工作区）。',
+        description: 'writeback/write-table 的 CSV/XLSX 路径。',
       },
       insertion: {
         type: 'array',
         items: { type: 'number' },
         minItems: 2,
         maxItems: 2,
-        description: 'write-table：插入点 [x,y]（模型单位），默认 [0,0]。',
+        description: 'write-table 插入点 [x,y]，默认 [0,0]。',
       },
       rowHeight: {
         type: 'number',
@@ -26615,7 +28005,7 @@ const tools = [
       },
       colWidth: {
         type: 'number',
-        description: 'write-table 列宽（mm），默认 30；columnWidths 覆盖。',
+        description: 'write-table 列宽（mm），默认 30。',
       },
       columnWidths: {
         type: 'array',
@@ -26639,7 +28029,7 @@ const tools = [
       sheetIndex: {
         type: 'integer',
         minimum: 1,
-        description: 'writeback/write-table 工作表序号（1 起）；sheet 优先。',
+        description: 'writeback/table 工作表序号（1 起）；sheet 优先。',
       },
       headerRow: {
         type: 'integer',
@@ -26840,7 +28230,7 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名/去扩展名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先标题栏。',
+        description: '按文件名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先标题栏。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
@@ -27161,7 +28551,7 @@ const tools = [
       },
       task: {
         type: 'string',
-        description: 'begin 任务名（作文件夹名，清理非法字符）；省略用图纸名或"任务"。',
+        description: 'begin 任务名（作文件夹名）；省略用图纸名或"任务"。',
       },
       process: {
         type: 'string',
@@ -27664,6 +29054,9 @@ export function apply(ctx) {
  */
 export const __test = {
   classifyCadError,
+  // v0.51.0 C2: valid-JSON result rendering (F-06), including pagination sync.
+  renderResult,
+  renderTextLimit: () => MAX_TEXT,
   // v0.45.1 B4.2: routedTo/activeDrawing backfill (unit-level + fake-worker tests).
   applyRoutingFacts,
   rememberRoutingFacts,
@@ -27733,6 +29126,21 @@ export const __test = {
   toolExecutionActive,
   // P1 host regressions (offline tests)
   buildPreviewMapping,
+  buildPreviewWindowMapping,
+  previewWindowPreference,
+  previewWindowModeFor,
+  previewNormalizeExtents,
+  previewRawMappingScale,
+  previewFingerprintExtents,
+  previewExtentsKey,
+  previewWindowWithinExtents,
+  nextPreviewCropSize,
+  previewTargetDrawingName,
+  previewDecoratedWarnings,
+  previewFailure,
+  workerPayloadError,
+  previewWindowAutoVerified: () => PREVIEW_WINDOW_AUTO_VERIFIED,
+  previewCacheSize: () => previewResultCache.size,
   buildDiffReportHtml,
   reviewEntityCounts,
   findLayoutName,
@@ -27742,6 +29150,15 @@ export const __test = {
   diffSectionPayload,
   computeExtents,
   arcBoundingBox,
+  estimateSheet,
+  detectFrameSheetCandidates,
+  recognizeDrawingSheet,
+  measuredTextBBox,
+  resolveReviewTextBox,
+  circleOverlapPairs,
+  circleIntersectionArea,
+  entityOutsideBBox,
+  leaderPolylineLength,
   parseCsvText,
   decodeCsvBuffer,
   readCsvFileRows,

@@ -5,7 +5,7 @@
  * 覆盖：公开类型/注册表归一、两型 30 格（共 60 格）工艺矩阵与默认、五族询问负载、
  * 内齿轮 simplified/profile/reference 出图、齿条 simplified/profile/reference 出图、
  * 图层/线型/线宽、技术要求、标签/位置、原生参数表数据层、meta/告警同步、错误/义务、
- * 纯函数确定性，以及 live 工具目录与预算（33,461 ≤ 33,500）。
+ * 纯函数确定性，以及 live 工具目录与预算（33,486 ≤ 33,500，C2 后）。
  *
  * 宿主 draw/bom_table/失败清理/remember 的真实入口链（假 PowerShell worker）在
  * scripts/test-gear-h2-host.mjs；两套件都接在 npm run test:offline。
@@ -1103,17 +1103,17 @@ test('纯函数/确定性：冻结 params/control 可调用、不修改入参、
   assert.throws(() => rackTableRows({}), TypeError)
 })
 
-test('H2.6 live 工具目录/预算：cad_part 新枚举/描述，39 tools / core17 / routes16 / deliver24 / finalize13，面 33,461 ≤ 33,500', async () => {
+test('H2.6 live 工具目录/预算：cad_part 新枚举/描述，39 tools / core17 / routes16 / deliver24 / finalize13，面 33,486 ≤ 33,500', async () => {
   const { __test } = await import(pathToFileURL(path.join(ROOT, 'index.js')).href)
   const tools = __test.toolList()
   const desc = tools.reduce((sum, tool) => sum + tool.description.length, 0)
   const schema = tools.reduce((sum, tool) => sum + tool.schemaChars, 0)
   assert.equal(tools.length, 39)
-  assert.equal(desc, 3852)
-  assert.equal(schema, 29609)
-  assert.equal(desc + schema, 33461)
+  assert.equal(desc, 3828)
+  assert.equal(schema, 29658)
+  assert.equal(desc + schema, 33486)
   assert.ok(desc + schema <= 33500)
-  assert.equal(33500 - (desc + schema), 39)
+  assert.equal(33500 - (desc + schema), 14)
   assert.equal(__test.coreToolNames().length, 17)
   assert.equal(__test.panelRoutePaths().length, 16)
   assert.equal(__test.deliverContract().checkOrder.length, 24)

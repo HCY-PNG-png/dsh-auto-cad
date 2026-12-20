@@ -4159,6 +4159,19 @@ check('A1: root additionalProperties:false on all 39 schemas', schemaNames.filte
     check('A2(3): cad_query.limit maximum matches the worker clamp', limitSchema.maximum, 1000)
     check('A2(3): cad_query.limit minimum stays 1', limitSchema.minimum, 1)
     checkTrue('A2(3): cad_query.limit description documents the 1000-row cap', /1000/.test(String(limitSchema.description ?? '')) && /截断|truncated/.test(String(limitSchema.description ?? '')))
+    // v0.51.0 C2: default differs by what; offset has two meanings; maxChars/summary are added.
+    checkTrue('C2 schema: limit documents text default 50 and other default 100',
+      /text[^。；]*默认\s*50/.test(String(limitSchema.description ?? '')) && /其[它他][^。；]*默认\s*100/.test(String(limitSchema.description ?? '')))
+    const offsetSchema = querySchema?.properties?.offset ?? {}
+    checkTrue('C2 schema: offset documents match-index vs space-index and nextOffset',
+      /text\s*=\s*匹配序号/.test(String(offsetSchema.description ?? ''))
+      && /entities\s*=\s*空间序号/.test(String(offsetSchema.description ?? '')) && /nextOffset/.test(String(offsetSchema.description ?? '')))
+    const maxCharsSchema = querySchema?.properties?.maxChars ?? {}
+    check('C2 schema: maxChars is integer 1..40000', `${maxCharsSchema.type}|${maxCharsSchema.minimum}|${maxCharsSchema.maximum}`, 'integer|1|40000')
+    checkTrue('C2 schema: maxChars is text-only with default 16000', /text/.test(String(maxCharsSchema.description ?? '')) && /16000/.test(String(maxCharsSchema.description ?? '')))
+    const summarySchema = querySchema?.properties?.summary ?? {}
+    check('C2 schema: summary is boolean', summarySchema.type, 'boolean')
+    checkTrue('C2 schema: summary is entities-only full-match counts, default false', /entities/.test(String(summarySchema.description ?? '')) && /(全量|全布局|全命中|匹配)/.test(String(summarySchema.description ?? '')) && /默认\s*false/.test(String(summarySchema.description ?? '')))
   }
 
   // ------------------------------------------------------ P3 audit lows (host)
@@ -6280,15 +6293,16 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   }
 }
 
-// ============================================== v0.45.1 B6 inspect overlap
-// Four acceptance fixtures from the task list (B6FRAME/B6HIT/B6ROT/B6LAYER) plus
-// the 0.3 mm boundary case this batch added (B6GRAZE), all host-side (no AutoCAD):
-//   B6FRAME  a clean GB frame / title block must stop reporting text-line-overlap
-//            (its table lines live on FRAME, its labels are estimated boxes that
-//            merely touch those lines);
+// ============================================== v0.45.1 B6 → v0.51.0 C3 overlap
+// The original B6 fixtures are kept and their contract assertions are rewritten
+// for C3 (F-04.1/F-04.2), never deleted: estimated fallback is now visible as
+// bboxSource:"estimated" without confidence/skippedRotated; rotated text without
+// a measured box is skipped only in summary.textBoxes; FRAME/DEFPOINTS/off/frozen
+// exclusions and the 0.3 mm penetration threshold are unchanged.
+//   B6FRAME  a clean GB frame / title block must stop reporting text-line-overlap;
 //   B6HIT    a line really crossing a text (penetration > 0.3 mm) keeps reporting;
 //   B6GRAZE  a leader ending 0.2 mm inside the estimated box must not report;
-//   B6ROT    rotated text is skipped and counted instead of guessed;
+//   B6ROT    rotated text without a measured bbox is skipped, never guessed;
 //   B6LAYER  DEFPOINTS / off / frozen layers are ignored, locked layers are not.
 {
   const b6Layers = [
@@ -6304,30 +6318,38 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
     handle, type: 'TEXT', layer: 'TEXT', x1: x, y1: y, height, text, ...extra,
   })
   const b6Line = (handle, x1, y1, x2, y2, layer = 'OUTLINE') => ({ handle, type: 'LINE', layer, x1, y1, x2, y2 })
-  // Return the text-line-overlap issue of a tiny review dump (null when absent).
-  const b6Issue = (raw = {}, args = {}) => {
-    const analysis = __test.analyzeDrawing({
+  // Full analysis of a tiny review dump (summary.textBoxes and issues).
+  const b6Analysis = (raw = {}, args = {}) => {
+    return __test.analyzeDrawing({
       layout: 'Model',
       layers: raw.layers ?? b6Layers,
       entities: raw.entities ?? [],
     }, { ...args })
-    return analysis.issues.find(issue => issue.code === 'text-line-overlap') ?? null
   }
+  // Return the text-line-overlap issue of a tiny review dump (null when absent).
+  const b6Issue = (raw = {}, args = {}) =>
+    b6Analysis(raw, args).issues.find(issue => issue.code === 'text-line-overlap') ?? null
   const b6BoxText = () => b6Text('T1', 20, 20, 5, 'AB') // estimated box x 20..26, y 19..24
   const b6Crossing = (handle = 'L1', layer = 'OUTLINE') => b6Line(handle, 10, 21.5, 30, 21.5, layer)
 
-  // --- B6HIT: a real crossing keeps its warning, with the low-confidence contract.
+  // --- B6HIT: a real crossing keeps its warning; with no measured bbox the host
+  // must honestly report the estimated fallback instead of the removed low-confidence fields.
   const b6Hit = b6Issue({ entities: [b6BoxText(), b6Crossing()] })
   check('B6 HIT: a real crossing is still reported', b6Hit?.count, 1)
   check('B6 HIT: the issue keeps warning level', b6Hit?.level, 'warning')
-  check('B6 HIT: the issue is marked low confidence', b6Hit?.confidence, 'low')
-  checkTrue('B6 HIT: the message now says 疑似压线', /疑似压线/.test(String(b6Hit?.message ?? '')))
+  check('B6 HIT (C3): confidence is removed from text-line-overlap', Object.hasOwn(b6Hit ?? {}, 'confidence'), false)
+  check('B6 HIT (C3): skippedRotated is removed from the issue', Object.hasOwn(b6Hit ?? {}, 'skippedRotated'), false)
+  checkTrue('B6 HIT (C3): the message says 压线 without 疑似', /文字压线/.test(String(b6Hit?.message ?? '')) && !/疑似/.test(String(b6Hit?.message ?? '')))
   check('B6 HIT: the hit names the text and the line', `${b6Hit?.samples?.[0]}|${b6Hit?.lines?.[0]}`, 'T1|L1')
-  check('B6 HIT: skippedRotated is 0 for unrotated text', b6Hit?.skippedRotated, 0)
+  check('B6 HIT (C3): no measured box falls back to estimated', `${b6Hit?.bboxSource}|${b6Hit?.measuredBoxes}|${b6Hit?.estimatedBoxes}`, 'estimated|0|1')
+  check('B6 HIT (C3): summary.textBoxes reports the same fallback', JSON.stringify(b6Analysis({ entities: [b6BoxText(), b6Crossing()] }).summary.textBoxes), '{"measured":0,"estimated":1,"skipped":0}')
   checkTrue('B6 HIT: the note documents the 0.3 mm threshold and the layer exclusion',
     /0\.3 mm/.test(String(b6Hit?.note ?? ''))
+    && /实测包围盒/.test(String(b6Hit?.note ?? ''))
+    && /估算框/.test(String(b6Hit?.note ?? ''))
     && /FRAME\/DEFPOINTS/.test(String(b6Hit?.note ?? ''))
-    && /关闭或冻结/.test(String(b6Hit?.note ?? '')))
+    && /关闭或冻结/.test(String(b6Hit?.note ?? ''))
+    && !/近似检测/.test(String(b6Hit?.note ?? '')))
   // A segment that ENDS 2 mm inside the box runs a 2 mm chord: still a hit.
   check('B6 HIT: a line ending deep inside the box is reported',
     b6Issue({ entities: [b6BoxText(), b6Line('L1', 10, 21.5, 22, 21.5)] })?.count, 1)
@@ -6361,11 +6383,14 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   check('B6 LAYER: a layer missing from the layer table stays eligible',
     b6Issue({ entities: [b6BoxText(), b6Crossing('L1', 'NOT-IN-TABLE')] })?.count, 1)
 
-  // --- B6ROT: rotation cannot be estimated, so it is skipped and counted.
+  // --- B6ROT: without a measured box, rotated text is skipped in summary.textBoxes.
   const b6RotatedText = () => b6Text('R1', 20, 20, 5, 'AB', { rotation: 90 })
+  const b6RotOnly = b6Analysis({ entities: [b6RotatedText(), b6Crossing()] })
   check('B6 ROT: rotated text alone is skipped, never guessed',
-    b6Issue({ entities: [b6RotatedText(), b6Crossing()] }), null)
-  const b6Mixed = b6Issue({
+    b6RotOnly.issues.find(issue => issue.code === 'text-line-overlap') ?? null, null)
+  check('B6 ROT (C3): skipped rotated text is counted in summary.textBoxes',
+    JSON.stringify(b6RotOnly.summary.textBoxes), '{"measured":0,"estimated":0,"skipped":1}')
+  const b6MixedAnalysis = b6Analysis({
     entities: [
       b6RotatedText(),
       b6Crossing('L1'),
@@ -6373,20 +6398,22 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
       b6Line('L2', 50, 21.5, 70, 21.5),
     ],
   })
+  const b6Mixed = b6MixedAnalysis.issues.find(issue => issue.code === 'text-line-overlap') ?? null
   check('B6 ROT: only the horizontal text is reported', b6Mixed?.count, 1)
-  check('B6 ROT: the rotated text is counted', b6Mixed?.skippedRotated, 1)
-  checkTrue('B6 ROT: the note names the skipped rotated text (rotation not supported)',
-    /跳过 1 个旋转文字（近似检测不支持旋转）/.test(String(b6Mixed?.note ?? '')))
+  check('B6 ROT (C3): the hit is the unrotated horizontal text', b6Mixed?.samples?.[0], 'H1')
+  check('B6 ROT (C3): the issue reports estimated boxes only', `${b6Mixed?.bboxSource}|${b6Mixed?.measuredBoxes}|${b6Mixed?.estimatedBoxes}`, 'estimated|0|1')
+  check('B6 ROT (C3): skipped count lives in summary.textBoxes, not the issue',
+    `${JSON.stringify(b6MixedAnalysis.summary.textBoxes)}|${Object.hasOwn(b6Mixed ?? {}, 'skippedRotated')}`, '{"measured":0,"estimated":1,"skipped":1}|false')
+  checkTrue('B6 ROT (C3): the note no longer claims rotation is unsupported', !/不支持旋转/.test(String(b6Mixed?.note ?? '')))
   check('B6 ROT: rotation inside the 0.01° tolerance is treated as horizontal',
     b6Issue({ entities: [b6Text('T1', 20, 20, 5, 'AB', { rotation: 0.005 }), b6Crossing()] })?.count, 1)
   // A dump from an older worker carries no rotation field: assume horizontal,
   // exactly like the pre-B6 behaviour (the layer/penetration fixes still apply).
   check('B6 ROT: a dump without a rotation field is treated as horizontal',
     b6Issue({ entities: [b6Text('T1', 20, 20, 5, 'AB'), b6Crossing()] })?.count, 1)
-  // Review L3: the box scan stops after 800 estimated boxes, but the rotated-text
-  // COUNT must not stop there — 799 far texts fill the budget, then a rotated
-  // text (counted), a hitting text (box #800) and another rotated text AFTER the
-  // cap must all be reflected.
+  // C3 keeps the 800-box cap: 799 far estimated boxes, two skipped rotated texts
+  // (no measured box) and one hitting estimated text as box #800. The per-issue
+  // counts cover only boxes that entered judging; summary.textBoxes covers all.
   const b6CapEntities = []
   for (let i = 0; i < 799; i += 1) b6CapEntities.push(b6Text(`FAR${i}`, 1000 + i * 20, 1000, 5, 'AB'))
   b6CapEntities.push(b6Text('ROT-BEFORE', 20, 200, 5, 'AB', { rotation: 90 }))
@@ -6395,10 +6422,13 @@ check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
   b6CapEntities.push(b6Line('L1', 10, 21.5, 30, 21.5))
   const b6Capped = b6Issue({ entities: b6CapEntities })
   check('B6 ROT: the 800-box cap still reports the hit inside it', b6Capped?.count, 1)
-  check('B6 ROT: rotated text after the 800-box cap is still counted', b6Capped?.skippedRotated, 2)
+  check('B6 ROT (C3): measured/estimated counts stop at the 800 judging boxes',
+    `${b6Capped?.measuredBoxes}|${b6Capped?.estimatedBoxes}`, '0|800')
+  check('B6 ROT (C3): summary.textBoxes counts skipped rotated text beyond the box cap',
+    JSON.stringify(b6Analysis({ entities: b6CapEntities }).summary.textBoxes), '{"measured":0,"estimated":800,"skipped":2}')
 
-  // --- regression: the documented escape hatch still disables the check.
-  check('B6: overlapChecks:false still disables the whole overlap section',
+  // --- regression: the documented escape hatch still disables text/circle checks.
+  check('B6: overlapChecks:false still disables text-line-overlap',
     b6Issue({ entities: [b6BoxText(), b6Crossing()] }, { overlapChecks: false }), null)
 }
 

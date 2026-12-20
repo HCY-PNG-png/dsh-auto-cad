@@ -619,7 +619,7 @@ console.log('\n# aggregation, delivery readback, CLI')
   const finalizeFace = toolsLive.find(item => item.name === 'cad_finalize')
   const deliverFace = toolsLive.find(item => item.name === 'cad_deliver')
   eq('H3.7 cad_finalize still exactly 13 decisions and zero gear.* rows', [finalizeOrder.length, finalizeOrder.some(id => id.startsWith('gear.'))], [13, false])
-  eq('H3.7 cad_finalize/cad_deliver tool faces unchanged (649 / 628) and total 33,461 <= 33,500', [finalizeFace.description.length + finalizeFace.schemaChars, deliverFace.description.length + deliverFace.schemaChars, toolsLive.length, toolsLive.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0) <= 33500, toolsLive.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0)], [649, 628, 39, true, 33461])
+  eq('H3.7 cad_finalize/cad_deliver tool faces unchanged (649 / 628) and total 33,486 <= 33,500', [finalizeFace.description.length + finalizeFace.schemaChars, deliverFace.description.length + deliverFace.schemaChars, toolsLive.length, toolsLive.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0) <= 33500, toolsLive.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0)], [649, 628, 39, true, 33486])
 
   // Full runDeliver with in-process readback fixture (offline, not real AutoCAD).
   const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-h3-deliver-'))

@@ -2,6 +2,8 @@
 
 本文是 dsh-auto-cad 的详细使用说明（按功能分节）；快速开始、工具索引和环境要求见 [README](../README.md)。
 
+> **v0.51.0「可观测与查询」速查（C1–C4，不新增工具）**：`cad_preview` 的窗口默认真 1:1 渲染 / 映射诚实化 / 越界错误 / extents 缓存与 `refresh` 见「预览（`cad_preview`）」；`cad_query` 的 text `maxChars` 字符预算分页、entities `total/matched/summary`、两套 `offset` 与 12000 字符 `renderResult` 合法 JSON 截断（只裁顶层数组、`omitted`、续页游标同步）见「查询与分页（`cad_query`）」；`cad_inspect` 的实测文字框 / 压线 / 图幅识别 / `entity-outside-sheet` / `leader-too-long` / 任意半径圆重叠见「图纸体检（`cad_inspect`）」；`cad_lisp` 的 `lineCount`/`entityDelta` 元数据与 file 模式顶层摘要见「AutoLISP 执行（`cad_lisp`）」。未验证项与残余边界（含 2027 未跑 C1–C4 真机门）见 [limits.md](limits.md)。
+
 ## 实体读取缓存（LISP dump）
 
 `cad_query what=entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list` 的读取由 worker 内的整图 LISP dump 承担（`dump.lsp`，与 `cad-worker.ps1` 同目录）：一次 `vlax-for` 遍历空间写成 TSV，按「图纸指纹 + 布局」缓存，最多 4 张图、10 分钟。插件内的写操作会立即清空缓存；图纸被外部修改时靠名称/路径/DBMOD/实体数/文件时间戳判断是否重新 dump。
@@ -10,6 +12,22 @@
 - `bbox:true` / `window` 用批量 LISP `vla-getboundingbox`，不再逐实体 COM。
 - `LWPOLYLINE` 的 `vertexCount` 返回真实顶点数（旧 COM `NumberOfVertices` 在该构建返回 0）。
 - 改 `dump.lsp` 后需要重载插件或等常驻 worker 重启才生效；移动插件时 `dump.lsp`、`review.lsp` 要一起带走。
+
+## 查询与分页（`cad_query`，v0.51.0 C2）
+
+`cad_query` 是只读查询入口。`what="text"` 与 `what="entities"` 是两套不同的分页：**offset 语义不同，续页都请把上一页返回的 `nextOffset` 原样传回 `offset`**。
+
+| what | offset 含义 | limit 默认 / 范围 | 额外预算或统计 |
+| --- | --- | --- | --- |
+| `text` | **匹配序号**（0-based，只数通过 `contains` 的 TEXT/MTEXT/ATTDEF/ATTRIB 文字对象） | 默认 **50**，钳到 1–1000 | `maxChars` 默认 16000，钳到 1–40000；按本页 `matches[].text.length` 的 UTF-16 码元之和取最长前缀 |
+| `entities` | **布局空间序号**（0-based，当前布局的主图元序号；ATTRIB 行不计，也不是命中计数） | 默认 **100**，钳到 1–1000（0/负数→1） | `summary:true` 对全部过滤命中按类型/图层计数 |
+
+- **text 返回**（键序 `total/truncated/nextOffset/done` 在 `matches` 之前）：`total` 是当前布局通过 `contains` 的全部文字对象数（不受 offset/limit/maxChars 影响）；`count=matches.length`；`truncated` 表示本页后还有未返回命中，`nextOffset=offset+本页条数` 或 `null`，`done === (nextOffset === null)`；`offset/limit/maxChars` 是钳取后的生效值。`contains` 匹配可见文本（MTEXT 去格式码），`text` 返回原值（`containsMatchesVisibleText:true`、`textIsRaw:true`）。
+- **maxChars 预算**：从 `offset` 起取**最长前缀**，条数 ≤ `limit` 且加入下一条前 `已选 text.length 之和 + 下一条 text.length ≤ maxChars`；一个汉字/全角字符按 1、ASCII 1、代理对 2（JS/PowerShell 的 UTF-16 `.length`）。**页首第一条必给**：单条自身超过 `maxChars` 也整条返回、不切字；该页只放这一条（再加下一条会超预算）。`truncated:true` 时 `nextOffset > offset`，不会空转；`offset ≥ total` 返回空页、`truncated:false,nextOffset:null,done:true`；`maxChars ≤ 0` 钳到 1、`>40000` 钳到 40000 并回显生效值。
+- **entities 返回**：`total` 是当前布局全部主图元数，**不随 type/layer/window/offset/limit/summary 变化**；`matched` 是当前布局通过全量过滤（type+layer，及可选 window 几何命中）的图元数；`returned=entities.length`；`truncated/nextOffset/done` 只描述「还有没有未返回的**命中**」，`nextOffset` 是下一页起始空间序号。扫到末尾无命中 → `truncated:false,nextOffset:null,done:true`；页内无命中但后面还有候选 → `nextOffset > offset`，续页能拿到全部 `matched` 条、不重不漏；`limit:0` 会被钳到 1。`summary:true` 才返回 `summary:{byType,byLayer}`：统计**全部 matched**（跨整布局、不受分页影响），无命中时两个空对象，`sum(byType)=sum(byLayer)=matched`；`byType` 用与 `entities[].type` 一致的 object/DMX 名称，`byLayer` 保留原大小写；`summary` 省略或 false 时不出现该键。
+- **window 与 matched 边界**：`window` 用包围盒几何命中过滤，自动带 `bbox`。`entities` 的 window 候选扫描上限为 **12000/页**（`windowScan.limit`）；只有过滤后的候选总数 ≤12000 时才给出精确全量 `matched/summary`。超过时 `windowScan.candidatesTruncated:true` 并带 warning：`matched` 与 `summary` 是**已扫描部分的下界**（布局开头最多 12000 个候选的命中，并上当前页从 `offset` 起最多 12000 个候选切片内的命中，按句柄去重；不是全量，下界按每页重算、可升可降、不单调累计）；当页 `nextOffset` 继续推进。缩小 `type/layer` 可得到精确统计。`matched` 只计主图元，不含 ATTRIB。
+- **结果文本截断（renderResult，F-06）**：所有工具的结果文本超过 `MAX_TEXT=12000` 时不再切半截字符串，而是输出**合法 JSON**：非数组元数据（`truncated/nextOffset/done/total/matched/offset/count/returned/summary/...`）与 `warnings` 原样保留；只截顶层数据数组（`matches/entities/issues/...`，按序列化长度从大到小，保留最长前缀），顶层加 `omitted`=被删数组项总数。至少保留 1 条；单条本身或元数据已超预算时允许最终文本 >12000 并加 `budgetExceeded:true`。`cad_query` 的 `matches/entities` 被渲染层裁掉时，宿主同步 `count/returned`、把 `nextOffset` 改为第一条未返回项的位置、`truncated:true,done:false`，用新 `nextOffset` 续页仍不重不漏；裁的是别的大数组则原分页字段不变。其它工具没有通用续页游标，按各自参数缩小查询。
+- 查询结果缓存 key 含 `maxChars`/`summary` 等全部查询参数；`refresh:true` 跳过宿主缓存并刷新 worker 的 dump 缓存。
 
 ## 输出目录（交付 / 中间）
 
@@ -45,8 +63,10 @@
 - 不需要信任路径，也不会因为 `SECURELOAD=1` 静默失败；
 - 语法或运行时错误会作为**工具错误**返回具体信息（如 `LISP error: 输入的列表有缺陷`），不再是黑盒；
 - 中文注释与字符串正常（源文件按 GBK 写，符合 CAD 的读取方式）；
-- 最后一个表达式的值从 `result` 字段返回。
+- code 模式：最后一个表达式的值从 `result` 字段返回。
 - **默认先备份再执行**（v0.45.1 B3）：LISP 能写任意内容、无法预判是否改图，所以执行前会把当前 DWG 复制到 `中间/备份/`（文件名带 `-lisp`），返回新增 `backup` 路径；备份失败会**中止执行**（`BACKUP_FAILED`），绝不先跑代码再报备份失败。不需要恢复点（大图批量脚本）时传 `noBackup:true`；从未保存过的图纸没有磁盘文件可备份，会给 warning 后照常执行（依赖 AutoCAD 撤销栈）。
+- **返回元数据（v0.51.0 C4）**：成功结果带 `lineCount`（源码行数：`\r\n`/`\r`/`\n` 各算一个换行，末尾换行不多算一行；空串 0，仅空白单行 1）与 `entityDelta`（执行前后整图 `(sslength (ssget "_X"))` 的差，可为负；读不到计数时是 `null` + warning `LISP_ENTITY_COUNT_UNAVAILABLE`，不伪造 0）；原有 `acadMs`（AutoLISP `MILLISECS` 实测）/ `overheadMs`（worker 等待）与 `elapsedMs`。`sourceLen` 保留可读但**已弃用**——它是送进 AutoCAD 的代码字符数，file 模式只是 `(load "…")` 这一句的长度，不是文件大小；新代码请用 `fileBytes` / `lineCount`。
+- **file 模式摘要（v0.51.0 C4）**：`file=*.lsp` 成功时顶层返回 `{loaded:true, file, fileBytes, lineCount, elapsedMs, acadMs, overheadMs, entityDelta, sourceLen, backup?, warnings?}`，**不再返回 `result`**（旧版那里只是 load 的末值/最后一条 entmake 表）。`fileBytes` 是文件真实字节数，仅 file 模式有。空文件/仅空白文件在备份与执行之前报 `LISP_FILE_EMPTY`；不存在、扩展名不对、不可读、LISP 运行时报错都不返回摘要字段（失败提示仍保留恢复点路径）。code 模式仍返回 `result`；code+file 同传仍是 file 优先 + warning。
 
 注意：`load` 是**逐条读取求值**的，语法错误之前的那些表达式已经执行过——写多表达式脚本时先自查括号。
 
@@ -55,15 +75,18 @@
 把图纸渲染成 PNG 并返回文件路径，配合 `read_image` 就能“看”画得对不对。
 
 - 默认 `view="extents"`（图形范围，自动缩放）、`size="auto"`：按图形范围最长边自动选 `hd`(1280×1080)→`fhd`(1920×1080)→`4k`(3840×2160)（A2 及以上会直接用 4K，细线更清楚）；也可显式指定 `preview`/`hd`/`fhd`/`qhd`/`4k`/`8k`，或用 `media` 直接传 canonical media 名。
-- **坐标换算**：返回 `extents`、`scale`（px/mm）和 `origin`（图像左上角对应的图纸坐标，`[x, y]`）。像素与图纸坐标互换：
+- **坐标换算**：`view="extents"`、`rotation=0` 且真有映射时返回 `extents`、`scale`（px/mm）、`pixelsPerMm`、`origin`（图像左上角对应的图纸坐标，`[x, y]`）与 `sourceExtents`。像素与图纸坐标互换：
   `px = (x - origin[0]) * scale`，`py = (origin[1] - y) * scale`。`mappingBasis:"extents-fit"` 表示按“图形范围等比适配整图”计算。
-- **窗口预览**：`window=[x0,y0,x1,y1]`（图纸坐标 mm）只渲染局部；内部先出 extents 图，再按上面的映射裁切，返回裁切后的 `scale`/`origin`/`crop`。A2 图截主视图时无需先 `_.ZOOM` 改视图，也不会因此产生备份。`window` 仅支持 `rotation=0`。
-- 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 裁切结果只会写回 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
-- 预览结果按图纸指纹 + 渲染参数缓存（约 0.2 秒命中）；v0.45.0 起缓存 key 包含 `plotWithLineweights`，换这个参数一定会重新渲染，不会拿到旧图；`media`/`size`/`rotation`/`window` 同样在 key 里。
+- **映射诚实化（v0.51.0 C1）**：`view="display"`/`"limits"` 或 `rotation≠0` 时**不返回** `scale`/`pixelsPerMm`/`origin`/`sourceExtents`，而是 `mappingBasis:"none"` 并给 `PREVIEW_MAPPING_UNAVAILABLE` warning（要换算请用未旋转的 `view="extents"`）；`extents`/`extentsAt` 是图纸事实，仍可返回。
+- **窗口预览（v0.51.0 C1）**：`window=[x0,y0,x1,y1]`（**WCS** 模型空间坐标 mm，`x1>x0`、`y1>y0`）只配 `view="extents"` 且 `rotation=0`。真机门已在 AutoCAD 2026 通过，默认 `auto` 走真窗口路径：worker 用 `-PLOT` 的 `_W` 直接按窗口出 PNG，返回 `windowMode:"worker-window"`、`window` 回显、`mappingBasis:"window-plot"`，`scale/origin` 对窗口图成立（无 `crop` 字段）。`_W` 角点输入跟随 UCS，所以 worker 仅在该出图命令期间切到 World UCS、随后 `_.UCS _Previous` 恢复（不改变用户的当前 UCS；2026 真机以平移 (37,19)+Z 旋转 25° 的 UCS 复验，预览后原 UCS 未变）。回退开关 `DSH_AUTO_CAD_PREVIEW_WINDOW=auto|worker|crop`：`worker` 强制真窗口且失败原样报错；`crop` 强制旧“整幅渲染 + 像素裁切”，返回 `windowMode:"pixel-crop"`、`mappingBasis:"window-crop"`、实际裁切后的 `scale/origin`、`crop:{x,y,width,height}`；`auto` 下真窗口仅运行时失败时自动回退 `crop`，warning `PREVIEW_WINDOW_FALLBACK_CROP` 会给出原因（该回退结果不写入 worker-window 缓存键，切到强制 `worker` 会重新尝试真窗口）。`window` 裁切不改变视图，也不产生备份。
+- **pixel-crop 分辨率保障**：`pixel-crop` 按窗口/整幅得到的实际裁切密度若 `<4 px/mm`，宿主沿 `hd→fhd→qhd→4k→8k` 逐档提高 `size` 到满足 `≥4 px/mm` 的最小档位（`preview`/`standard` 旧别名从 `hd` 起提升），最终生效档位写回 `size`、`sizeUpgraded:true`，warning `PREVIEW_WINDOW_SIZE_UPGRADED` 写明前后档位。**升档/低密度阈值**使用 extents 原始 `min/max` 算出的密度，不用 worker 四舍五入到 3 位的展示字段 `widthMm/heightMm`；返回的 `scale/origin` 仍沿用既有 extents-fit/pixel-crop 公式（与旧版同值），warning 里写未舍入的判定密度。到 `8k` 仍不足则保留最大档并给 `PREVIEW_WINDOW_LOW_RESOLUTION`（含实际密度）；显式传 `media` 时尊重该设备页、不自动换档，但 `<4 px/mm` 同样给 `PREVIEW_WINDOW_LOW_RESOLUTION`。非 `window` 请求的 `size` 行为不变。
+- **越界与无 extents（v0.51.0 C1）**：窗口未完全落在当前 extents 内（含容差 `1e-6 mm` + `1e-9 mm` 浮点余量，数学上恰在边界/边界相等算在内）在写目标 PNG 之前报 `PREVIEW_WINDOW_OUTSIDE_EXTENTS`，错误含目标图纸名、请求 `window` 与当前 extents，旧目标文件保持原样；`view="extents"` 但无可用 extents 报 `PREVIEW_NO_EXTENTS`，给出“空图/无几何、先在模型空间放几何或确认图纸/布局”的可行动建议，不再让用户重载插件。worker 失败时的顶层 warnings 会逐条列在错误消息里；成功结果的每条 warning 以 `图纸「<目标图纸>」：` 开头并保留 worker 原文。
+- 输出路径：相对路径自动落到当前任务 `中间/`（`kind="deliverable"` 进 `交付/`）；不传 `path` 时自动命名 `预览-<时间>.png`。`path` 不是 `.png` 结尾时会自动补 `.png`；`window` 真窗口/裁切与缓存写回都只写 `.png` 文件（不会覆盖同名的 `.dwg` 等文件）。
+- **缓存与 extents 新鲜度（v0.51.0 C1）**：预览结果按图纸指纹 + 渲染参数 + **实际 extents（min/max x/y 四元组，按 `1e-9 mm` 规范以吸收 PowerShell JSON 末位约 `5e-13 mm` 的噪声；可分辨的 extents 变化必 miss，仅小于该规范桶的亚纳米级变化视为同值）+ 窗口路径**缓存；不再拿旧图冒充当前范围。worker 每次成功返回读取 extents 的 UTC 毫秒时刻 `extentsAt`；命中缓存保留当初的 `extentsAt`，`cache.hit:false` 时 `cache.ageMs:0`，命中时为距填缓存的毫秒数。`refresh:true` 跳过宿主缓存，worker 先执行一次真正的 `Regen` 再读 `EXTMIN/EXTMAX`，刷新后的 extents 用于窗口校验、自动档位与映射；读不到 extents 不建无 extents 的缓存键。v0.45.0 的 `plotWithLineweights` 缓存失效规则保持。
 - 走命令行 `-PLOT`，在一次命令里回答完所有提示，最后对“是否保存对页面设置的修改”回答 **N**——因此**不会写回布局设置、也不保存图纸**；但 `-PLOT` 在个别 AutoCAD 构建上会把图纸标记为已修改，结果的 `drawingModified` 会如实返回（为 true 时给 warning，属环境行为，预览没有改你的图）。
 - **线宽默认跟随布局**（v0.45.0，A1）：预览回答的「是否打印线宽」取自布局的 `PlotWithLineweights`（旧版本写死「否」——这正是 0.25mm 细线在缩略图里消失的原因）。可显式传 `plotWithLineweights:false` 关掉；结果返回实际生效值 `plotWithLineweights` 与 `plotAnswersVersion:2`。打印样式仍按兼容方式答「开、无样式表」（`cad_preview` 是"看几何"的独立截图，v0.45.0 的 A3 只把**出图预览 PNG**改成从成品 PDF 渲染，见「出图」章节的「预览与成品同源」）。`DSH_AUTO_CAD_PLOT_ANSWERS=legacy` 同样回退到旧答案。
 - 目前**只支持模型空间（Model）**：`-PLOT` 对图纸空间布局的提示序列不同，强行出图可能把图纸弄脏，所以 paper-space 布局会直接报错；需要布局出图时用 `cad_file export_pdf`。
-- 耗时约 3–6 秒（4K 档更久，光栅渲染为主）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不做 `window` 裁切/坐标换算。
+- 耗时约 3–6 秒（4K/8K 档更久，光栅渲染为主；pixel-crop 自动升档可能多渲染一次或数次）。旋转只支持 `0/90/180/270`，通过横向/纵向 + 反向打印近似实现；旋转时不提供 `window` 裁切，也不返回坐标换算。
 - 局限：媒体名必须在本机 `PublishToWeb PNG.pc3` 里存在；换机器若提示找不到，用 `size` 换一档或 `media` 指定本机名字（`cad_status` 会返回当前打印设备的可用 media 列表）。
 
 ## 编辑与撤销（`cad_edit` / `cad_undo`）
@@ -87,7 +110,7 @@
 
 只读扫描当前布局，返回按严重程度排序的问题清单，每条带 `count`、`message`、`samples`（示例句柄）和可选的 `fix` 建议。
 
-`cad_inspect` 同时返回文件状态、布局、图元/图层统计、图形范围/图幅、缓存状态和下一步建议；原来的 `cad_review` 已合并到这里，`verbose`、`overlapChecks`、`minTextHeight` 等参数保持一致。
+`cad_inspect` 同时返回文件状态、布局、图元/图层统计、图形范围/图幅、缓存状态和下一步建议；原来的 `cad_review` 已合并到这里，`verbose`、`overlapChecks`、`minTextHeight` 等参数保持一致。v0.51.0 C3 起 `summary.textBoxes` 给出 `{measured,estimated,skipped}`，`summary.outsideSheet` 给出 `{tested,skipped}`（`tested+skipped` 等于 review 返回的全部图元行数，含被跳过的行），`summary.sheet` 为 `{name,width,height,source,rect}`。
 
 覆盖的检查：
 
@@ -100,28 +123,30 @@
 | `explicit-color` / `explicit-linetype` / `explicit-lineweight` | info | 图元单独覆盖了随层属性 |
 | `text-height` | warning | 文字高度小于 `minTextHeight`（默认 2.5 mm） |
 | `text-empty` | warning | 空文字/空多行文字（已去掉 MTEXT 格式码） |
-| `text-line-overlap` | warning | 文字**疑似**压线（近似检测：只报穿透 > 0.3 mm，忽略 `FRAME`/`DEFPOINTS`/关闭冻结层，旋转文字跳过；带 `confidence:"low"` 与 `skippedRotated`，见下） |
-| `circle-overlap` | warning | 同半径圆部分重叠（近似检测，同心/包含不算） |
+| `text-line-overlap` | warning | 文字压线：优先用 AutoCAD 实测包围盒；只报框内穿透 > 0.3 mm 的线，忽略 `FRAME`/`DEFPOINTS`/关闭冻结层；带 `bboxSource`/`measuredBoxes`/`estimatedBoxes`，见下 |
+| `circle-overlap` | warning | 半径相近（差 ≤20%）的圆部分重叠；同心/包含/相切不算；`pairs` 带圆心距、两个半径与交叠比例 |
+| `entity-outside-sheet` | warning | 图元包围盒超出识别出的 A0–A4 图幅边界 > 0.5 mm（贴边/容差不报；实测框优先，旧 worker 按可确定的几何降级） |
+| `leader-too-long` | warning | 原生 `LEADER` 折线长度 > 图幅短边 × 1.5（A3 为 445.5 mm）；只认原生 `LEADER` |
 | `block-attribute-empty` | warning | 块参照里有空属性（标题栏/明细表没填全） |
 | `dimassoc-off` | warning | 有标注但 `DIMASSOC=0`，尺寸不关联几何 |
 | `units` / `measurement` | warning | 图形单位不是毫米 / 不是公制 |
 | `empty-layer` / `hidden-layer` | info / warning | 空图层；有图元但关闭/冻结的图层 |
-| `sheet-size` | info | 按图形范围估计图幅（A0–A4，2% 容差） |
+| `sheet-size` | info | 图幅识别（A0–A4，2% 容差）：优先按轴对齐闭合图框（`source:"frame"`），无图框才按图形范围估计（`source:"extents"`） |
 | `no-entities` | warning | 当前空间没有图元 |
 
 结果里的 `samples` 可直接作为 `cad_edit` 的 `handles` 修正；`summary` 还包含图元/图层计数、`byType`/`byLayer`、范围、文字最小高度、块属性统计。体检约 1–2 秒（747 个图元实测）。
 
-### 压线口径（v0.45.1 B6）
+### 实测文字框与压线口径（v0.51.0 C3）
 
-`text-line-overlap` 是**疑似**压线，不是「文字真的压在线上」的证明：
+- **实测框**：`review.lsp` 对每个 TEXT/MTEXT 调用 `vla-GetBoundingBox`，成功的结果经追加列写入 REVIEW 实体的 `bbox:[xMin,yMin,xMax,yMax]`（mm，WCS；与 `cad_query what="bbox"` 四元组同形）。旋转/缩放/宽度因子/对齐/MTEXT 宽度已由 AutoCAD 算进框里；`rotation` 列继续保留。空文字或单个取框失败该条 `bbox` 缺失/null，不打断整次 review。
+- **宿主判定顺序（F-04.1）**：① 有效实测框 → 用实测框（任意角度都参与）；② 没有实测框且 `rotation` 缺失或 `|rotation| ≤ 0.01°` → 用插入点+字高估算（仅此时叫 `estimated`）；③ 旋转了却没有实测框（旧 worker）→ 跳过不猜。`summary.textBoxes={measured,estimated,skipped}` 统计本次 review 的全部 TEXT/MTEXT；`skipped` 也包含空文字/无法定框的对象。
+- **`text-line-overlap` 字段**：`warning`，`count` 为命中的文字数（每字至多计一次），`samples` 是文字句柄，`lines` 为命中的线句柄（最多 30），不再有 `confidence`、`skippedRotated`，文案不再说「疑似/近似检测」。另带 `bboxSource:"measured"|"estimated"|"mixed"`、`measuredBoxes`、`estimatedBoxes`：后两者是**本次进入压线判定的全部文字框**（不只命中）按来源的数量；上限 800 个文字框、8000 条线仍保留，达到上限后的框只计入 `summary.textBoxes`。
+- **保留的保守判定**：仍只报线段裁到文字框内长度 **> 0.3 mm**（`≤0.3+1e-9` 不报）；忽略 `FRAME`/`DEFPOINTS`（大小写不敏感）及关闭/冻结图层上的线，锁定层与图层表缺失的层仍参与；`overlapChecks:false` 仍只关闭 `text-line-overlap` 与 `circle-overlap`。`entity-outside-sheet`/`leader-too-long` 不受该开关影响。
+- **半径相近圆重叠（F-04.3）**：输入仍是当前布局前 2000 个半径 >0 的 `CIRCLE`；配对条件 `|r1−r2| / max(r1,r2) ≤ 0.20`（含等号）且 `|r1−r2| + 0.01 < 圆心距 < r1+r2 − 0.01`（严格部分相交，同心/包含/内切/外切不算）。`count` 为配对数（上限 60），`pairs` 最多 30 对，每对 `{a,b,distance,radiusA,radiusB,radius,overlapRatio}`；`overlapRatio` = 两圆交叠面积 ÷ 较小圆面积（标准圆交公式，0–1，四舍五入 4 位），`radius` 是两者平均。issue 另带 `radiusToleranceRatio:0.2`、`distanceToleranceMm:0.01`。
+- **图幅识别与越界（F-03）**：`summary.sheet` 优先选面积最大的轴对齐闭合矩形图框（四条 LINE，或闭合恰 4 顶点的 LWPOLYLINE/POLYLINE；宽高与 A0–A4 任一朝向的最大相对误差 ≤2%+1e-9 浮点余量），`source:"frame"`、`rect` 为图框实际边界；没有图框时回退 `estimateSheet(computeExtents(entities))`，`source:"extents"` 且 `rect` 以 extents 最小值锚定标称宽高；都不匹配则 `sheet:null` 且不做越界/引线阈值判断。`entity-outside-sheet` 对每行可确定的包围盒算 `overflow=max(x0−minX, maxX−x1, y0−minY, maxY−y1)`，只报 `overflow > 0.5 mm`；`sheet/toleranceMm:0.5/bboxSource?/entities:[{handle,type,bbox,overflowMm}]` 与 `samples` 同序。LINE/POINT/CIRCLE/多段线/TEXT/MTEXT 参与；ARC 必须有起止角才按部分弧算框（旧 worker 无角度则跳过，不按整圆误报）；INSERT/DIMENSION/HATCH/LEADER 等不参与并计入 `outsideSheet.skipped`。图框自身的线贴边不算越界；越界检查不做 B6 的图层排除。
+- **过长引线（F-04.5）**：只识别原生 `LEADER` 的顶点序列（`points`，2D）；长度是相邻顶点欧氏距离之和，`length > 1.5 × min(sheet.width,sheet.height)` 才报 `leader-too-long`（A3 阈值 445.5 mm，445.5 不报、445.51 报）。issue 带 `thresholdMm/sheetShortSideMm/sheet/leaders:[{handle,lengthMm}]`（最多 `maxSamples` 条，按长度降序，`samples` 同序）。`MULTILEADER` 与用 LINE/LWPOLYLINE 手画的引线本版不识别；无顶点的 LEADER 跳过不猜。四个检查（`text-line-overlap`、`circle-overlap`、`entity-outside-sheet`、`leader-too-long`）均为 `warning`，不影响 `healthy`，不阻断交付。
 
-- **文字框是估算的**：按插入点与字高估宽（ASCII 0.6×字高、全角 1.0×字高，上下留 0.2/0.8 字高），不含对齐方式、字体、宽度因子。真框要等 v0.50 C3 换 `vla-GetBoundingBox`。
-- **只报穿透 > 0.3 mm 的相交**：把线段裁到估算框内，框内长度 ≤ 0.3 mm（线头刚戳进框、擦角）不报；0.3 mm 约是 3.5 mm 字高的 1/10。
-- **不参与判定的线**：`FRAME`/`DEFPOINTS` 图层（图框/标题栏表格线、尺寸定义点），以及**关闭**或**冻结**图层上的线——它们不可见或是结构线，不是「该挪开的图形线」。锁定层仍参与（可见、会打印）。
-- **旋转文字跳过并计数**：`rotation` 非 0（容差 0.01°，B6 起 `review.lsp` 才有 rotation 列）的文字不做近似判定，issue 里的 `skippedRotated` 给出跳过了几个；`note` 会写「跳过 N 个旋转文字（近似检测不支持旋转）」。不猜旋转框。
-- **issue 字段（只增）**：`confidence:"low"` 标明是近似结论；`skippedRotated` 是本次因旋转跳过的文字数；`lines` 仍给出命中的线段句柄（最多 30 个）。`overlapChecks:false` 可整体关闭压线/圆重叠检查。
-
-规则是启发式的：重复判定按类型+图层+主要几何字段（圆弧暂不比较起止角、文字暂不比较**对齐**——rotation 从 B6 起有导出但对齐仍缺，所以文字重复仍是低置信），不同圆弧、同位置不同对齐的文字或有意的重叠都可能被列出；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
+规则是启发式的：重复判定按类型+图层+主要几何字段（v0.51.0 C3 起新 worker 的 ARC 带起止角，可比较高置信判重；旧 worker 的 ARC 仍低置信。文字仍缺**对齐**，所以同位置不同对齐的文字重复仍只报 `duplicate-entity-uncertain`），有意的重叠也可能被列出；`empty-layer` 也会列出 `0`、`Defpoints` 这类系统图层，按需忽略即可。`review.lsp` 必须和 `cad-worker.ps1` 放在同一目录，升级或移动插件时要一起带走。
 
 ## 出图（`cad_file export_pdf`）
 
@@ -165,7 +190,7 @@
 
 - `drawings`：已打开图纸的名字或路径；`paths`：磁盘上的 DWG 路径（每张图复制到临时目录，在副本上出图，原文件与已打开文档都不会被修改）。
 - 每张图按图形范围自动识别图幅（A4–A0，2% 容差），用**大一号**的图纸按 1:1 出图：A3→A2、A2→A1、A1→A0，避开 DWG To PDF 短边约 34 mm 的打印边距，保证图框完整。
-- 再用 `EXTMIN/EXTMAX` 把每页 MediaBox 居中裁到图形范围；裁切与合并由 [pdf-tools.js](pdf-tools.js) 完成（纯 JS、无外部依赖，重写 xref，不改变内容）。
+- 再用 `EXTMIN/EXTMAX` 把每页 MediaBox 居中裁到图形范围；裁切与合并由 [pdf-tools.js](../pdf-tools.js) 完成（纯 JS、无外部依赖，重写 xref，不改变内容）。
 - 默认合并成一份带书签的 PDF（每张图一条）写入 `交付/`；原始 PDF 与单张裁切 PDF 留在 `中间/出图-<时间>/`。
 - `merge=false` 只输出单张裁切 PDF 到 `交付/`；`marginMm` 可额外留边（0–20 mm）；`media` 可强制指定图幅；`layout` 目前只支持 Model。
 - **线宽/打印样式逐张/逐页跟随各自布局**（v0.45.0，A1）：模型模式每张图按自己的 Model 布局回答 `是否打印线宽 / 是否按样式打印 / 样式表名称`；layouts 模式把 `plotWithLineweights` / `plotWithPlotStyles` / `plotStyle` 转发给每页 `export_pdf`，逐页跟随各布局的页面设置。两种模式每张图/每页的结果都新增 `plotWithLineweights / plotWithPlotStyles / styleSheet / plotAnswersVersion`，顶层也带 `plotAnswersVersion`。想恢复旧行为设 `DSH_AUTO_CAD_PLOT_ANSWERS=legacy`。

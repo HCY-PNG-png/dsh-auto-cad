@@ -1428,6 +1428,118 @@ async function main() {
   const empty = await request('query', { what: 'count' })
   assert(empty.total === 0, `clear left ${empty.total} entities`)
 
+  console.log('6b. cad_lisp metadata + file summary (v0.51.0 C4)')
+  {
+    // 216 KiB / 1495-line ASCII fixture: loading it creates 5 LINE entities.
+    const c4LoadLine = '(progn (setq *dsh-c4-i* 0) (repeat 5 (entmake (list (quote (0 . "LINE")) (quote (8 . "0")) (cons 10 (list (float *dsh-c4-i*) 0.0 0.0)) (cons 11 (list (float *dsh-c4-i*) 10.0 0.0)))) (setq *dsh-c4-i* (1+ *dsh-c4-i*))) (strcat "C4-LOADED-" (itoa *dsh-c4-i*)))'
+    const c4Lines = [';; v0.51.0 C4 cad_lisp file-mode metadata fixture (216 KiB, 1495 lines)']
+    for (let index = 1; index < 1494; index += 1) c4Lines.push(`; C4 padding ${String(index).padStart(4, '0')} ${'x'.repeat(40)}`)
+    c4Lines.push(c4LoadLine)
+    let c4Text = `${c4Lines.join('\n')}\n`
+    const c4Padding = 221184 - Buffer.byteLength(c4Text, 'utf8')
+    assert(c4Padding > 0, `C4 fixture padding must be positive, got ${c4Padding}`)
+    c4Lines[1] = `${c4Lines[1]}${' '.repeat(c4Padding)}`
+    c4Text = `${c4Lines.join('\n')}\n`
+    assert(Buffer.byteLength(c4Text, 'utf8') === 221184, 'C4 fixture is not 221184 bytes')
+    assert(c4Text.split('\n').length - 1 === 1495, 'C4 fixture is not 1495 lines')
+    const c4Fixture = path.join(tempDir, 'c4-fixture-221184-1495.lsp')
+    writeFileSync(c4Fixture, c4Text, 'ascii')
+
+    // Whole-drawing entity count with the same (sslength (ssget "_X")) scope as
+    // entityDelta. cad_query count is per-layout (Model by default) and the
+    // integration run has been in paper space earlier, so entmake may have put
+    // these entities in the current space rather than in Model.
+    const c4CountNow = async () => (await request('fingerprint', { counts: true })).counts.entities
+    const c4BaseCount = await c4CountNow()
+
+    // file mode: a top-level summary instead of the legacy load return value.
+    const c4File = await request('lisp', { file: c4Fixture }, 180000)
+    assert(c4File.loaded === true, `C4 file mode loaded !== true: ${JSON.stringify(c4File)}`)
+    assert(!Object.hasOwn(c4File, 'result'), `C4 file mode must not return result: ${JSON.stringify(c4File).slice(0, 300)}`)
+    assert(String(c4File.file).toLowerCase() === c4Fixture.toLowerCase(), `C4 file path mismatch: ${JSON.stringify(c4File.file)}`)
+    assert(c4File.fileBytes === 221184, `C4 fileBytes expected 221184, got ${c4File.fileBytes}`)
+    assert(c4File.lineCount === 1495, `C4 lineCount expected 1495, got ${c4File.lineCount}`)
+    assert(c4File.entityDelta === 5, `C4 entityDelta expected 5, got ${c4File.entityDelta}`)
+    assert(typeof c4File.elapsedMs === 'number' && typeof c4File.overheadMs === 'number', 'C4 elapsedMs/overheadMs must be numeric')
+    assert(c4File.acadMs === null || typeof c4File.acadMs === 'number', 'C4 acadMs must be numeric or null')
+    assert(typeof c4File.sourceLen === 'number', 'C4 legacy sourceLen must stay readable')
+    const c4LoadExprLength = `(load "${c4Fixture.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`.length
+    assert(c4File.sourceLen === c4LoadExprLength, `C4 file-mode sourceLen should be the load expression length ${c4LoadExprLength}, got ${c4File.sourceLen}`)
+    assert(c4File.sourceLen !== c4File.fileBytes, 'C4 sourceLen must not masquerade as fileBytes')
+    assert(c4File.backup === undefined, 'C4 raw worker request passed no backupDir so backup must be absent')
+    const c4AfterFile = await c4CountNow()
+    assert(c4AfterFile - c4BaseCount === 5, `C4 query count expected +5, got ${c4BaseCount} -> ${c4AfterFile}`)
+
+    // code mode: legacy result plus lineCount/entityDelta; a no-op is delta 0.
+    const c4Code = ['(progn', '  (entmake (list (cons 0 "LINE") (cons 8 "0") (cons 10 (list 40.0 0.0 0.0)) (cons 11 (list 50.0 0.0 0.0))))', '  "C4-CODE-OK")'].join('\n')
+    const c4CodeResult = await request('lisp', { code: c4Code }, 120000)
+    assert(String(c4CodeResult.result ?? '').includes('C4-CODE-OK'), `C4 code mode result missing: ${JSON.stringify(c4CodeResult.result)}`)
+    assert(c4CodeResult.lineCount === 3, `C4 code lineCount expected 3, got ${c4CodeResult.lineCount}`)
+    assert(c4CodeResult.entityDelta === 1, `C4 code entityDelta expected 1, got ${c4CodeResult.entityDelta}`)
+    assert(c4CodeResult.sourceLen === c4Code.length, `C4 code sourceLen expected ${c4Code.length}, got ${c4CodeResult.sourceLen}`)
+    assert(c4CodeResult.fileBytes === undefined && c4CodeResult.loaded === undefined, 'C4 code mode must not carry file-only fields')
+    const c4AfterCode = await c4CountNow()
+    assert(c4AfterCode - c4AfterFile === 1, `C4 query count expected +1 after code mode, got ${c4AfterFile} -> ${c4AfterCode}`)
+    const c4Noop = await request('lisp', { code: '(princ)' }, 60000)
+    assert(c4Noop.entityDelta === 0, `C4 no-op entityDelta expected 0, got ${c4Noop.entityDelta}`)
+    assert(c4Noop.lineCount === 1, `C4 no-op lineCount expected 1, got ${c4Noop.lineCount}`)
+    const c4Delete = await request('lisp', { code: '(progn (entdel (entlast)) "C4-DELETED")' }, 60000)
+    assert(c4Delete.entityDelta === -1, `C4 delete entityDelta expected -1, got ${c4Delete.entityDelta}`)
+    const c4AfterDelete = await c4CountNow()
+    assert(c4AfterDelete === c4AfterCode - 1, `C4 query count expected -1 after entdel, got ${c4AfterCode} -> ${c4AfterDelete}`)
+
+    // empty/whitespace-only files fail before backup or load, with no summary.
+    const c4Empty = path.join(tempDir, 'c4-empty.lsp')
+    writeFileSync(c4Empty, '', 'ascii')
+    const c4Whitespace = path.join(tempDir, 'c4-whitespace.lsp')
+    writeFileSync(c4Whitespace, '  \r\n\t\n', 'ascii')
+    const c4CountBeforeFailures = await c4CountNow()
+    for (const [label, target] of [['empty', c4Empty], ['whitespace-only', c4Whitespace]]) {
+      const backupDir = path.join(tempDir, `c4-${label}-backup`)
+      let failure = ''
+      try { await request('lisp', { file: target, backupDir }, 60000) } catch (error) { failure = String(error?.message ?? error) }
+      assert(/LISP_FILE_EMPTY/.test(failure), `C4 ${label} file error missing LISP_FILE_EMPTY: ${failure}`)
+      assert(!existsSync(backupDir), `C4 ${label} file must be rejected before backup (${backupDir} exists)`)
+    }
+    // unreadable file: another process holds it with FileShare.None.
+    const c4Locked = path.join(tempDir, 'c4-locked.lsp')
+    writeFileSync(c4Locked, '(princ)\n', 'ascii')
+    const c4LockBackup = path.join(tempDir, 'c4-locked-backup')
+    const c4Locker = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "$fs=[IO.File]::Open($env:DSH_C4_LOCK_PATH,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); Start-Sleep -Seconds 30; $fs.Close()",
+    ], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, env: { ...process.env, DSH_C4_LOCK_PATH: c4Locked } })
+    try {
+      let lockOut = ''
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('C4 unreadable-file lock helper did not start')), 20000)
+        c4Locker.stdout.setEncoding('utf8')
+        c4Locker.stdout.on('data', chunk => { lockOut += chunk; if (lockOut.includes('LOCKED')) { clearTimeout(timer); resolve() } })
+        c4Locker.on('error', error => { clearTimeout(timer); reject(error) })
+        c4Locker.on('exit', code => { if (!lockOut.includes('LOCKED')) { clearTimeout(timer); reject(new Error(`C4 lock helper exited early (${code})`)) } })
+      })
+      let c4LockFailure = ''
+      try { await request('lisp', { file: c4Locked, backupDir: c4LockBackup }, 60000) } catch (error) { c4LockFailure = String(error?.message ?? error) }
+      assert(/cannot read LISP file/i.test(c4LockFailure), `C4 unreadable file error unexpected: ${c4LockFailure}`)
+      assert(!existsSync(c4LockBackup), 'C4 unreadable file must be rejected before backup')
+    } finally {
+      try { c4Locker.kill() } catch { }
+    }
+    let c4MissingFailure = ''
+    try { await request('lisp', { file: path.join(tempDir, 'c4-does-not-exist.lsp') }, 60000) } catch (error) { c4MissingFailure = String(error?.message ?? error) }
+    assert(/LISP file not found/.test(c4MissingFailure), `C4 missing file error unexpected: ${c4MissingFailure}`)
+    const c4Txt = path.join(tempDir, 'c4-wrong-ext.txt')
+    writeFileSync(c4Txt, '(princ)\n', 'ascii')
+    let c4ExtFailure = ''
+    try { await request('lisp', { file: c4Txt }, 60000) } catch (error) { c4ExtFailure = String(error?.message ?? error) }
+    assert(/\.lsp or \.lisp/.test(c4ExtFailure), `C4 wrong-extension error unexpected: ${c4ExtFailure}`)
+    let c4RuntimeFailure = ''
+    try { await request('lisp', { code: '(progn "C4-BEFORE-ERROR" (c4-boom-undefined))' }, 60000) } catch (error) { c4RuntimeFailure = String(error?.message ?? error) }
+    assert(/LISP error/.test(c4RuntimeFailure) && /c4-boom-undefined/i.test(c4RuntimeFailure), `C4 runtime error unexpected: ${c4RuntimeFailure}`)
+    const c4AfterFailures = await c4CountNow()
+    assert(c4AfterFailures === c4CountBeforeFailures, `C4 failed calls must not change the entity count (${c4CountBeforeFailures} -> ${c4AfterFailures})`)
+    console.log('   cad_lisp metadata: file summary 221184 B / 1495 lines / entityDelta +5; code mode +1; failure semantics OK')
+  }
+
   console.log('7. close temporary drawing')
   // Close by exact path instead of ActiveDocument: this must be this test's own
   // drawing and never a user drawing that happens to be active.
@@ -1515,4 +1627,3 @@ try {
     if (lockText.includes(`"sessionTag":"${SESSION_TAG}"`)) rmSync(lockPath, { force: true })
   } catch { }
 }
-

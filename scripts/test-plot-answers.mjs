@@ -92,6 +92,7 @@ foreach ($case in $cases) {
                 orientation      = [string]$case.spec.orientation
                 upsideDown       = [string]$case.spec.upsideDown
                 area             = [string]$case.spec.area
+                areaPoints       = $(if ($null -ne $case.spec.areaPoints) { @($case.spec.areaPoints) } else { @() })
                 scale            = [string]$case.spec.scale
                 offset           = [string]$case.spec.offset
                 fileName         = [string]$case.spec.fileName
@@ -154,6 +155,11 @@ const RASTER_SPEC = {
   offset: '_C',
   fileName: 'C:/Temp/preview',
 }
+const WINDOW_RASTER_SPEC = {
+  ...RASTER_SPEC,
+  area: '_W',
+  areaPoints: ['50,50', '350,150'],
+}
 const ALL_ON = { plotWithPlotStyles: true, style: '', plotWithLineweights: true, scaleLineweights: false }
 
 const cases = [
@@ -167,6 +173,9 @@ const cases = [
   { id: 'paper-scalelineweights-on', kind: 'answers', profile: 'paper', layout: { ...ALL_ON, scaleLineweights: true }, spec: PAPER_SPEC },
   { id: 'raster-default', kind: 'answers', profile: 'raster', layout: ALL_ON, spec: RASTER_SPEC },
   { id: 'raster-lineweights-off', kind: 'answers', profile: 'raster', layout: { ...ALL_ON, plotWithLineweights: false }, spec: RASTER_SPEC },
+  // v0.51.0 C1: -PLOT _W adds exactly two window-corner answers right after the area option.
+  { id: 'raster-window', kind: 'answers', profile: 'raster', layout: ALL_ON, spec: WINDOW_RASTER_SPEC },
+  { id: 'raster-window-no-points', kind: 'answers', profile: 'raster', layout: ALL_ON, spec: { ...WINDOW_RASTER_SPEC, areaPoints: [] } },
   { id: 'legacy', kind: 'resolve', profile: 'model', layout: ALL_ON, explicit: { plotWithLineweights: true, plotWithPlotStyles: true, plotStyle: 'monochrome.ctb' }, envLegacy: true },
   { id: 'legacy-answers', kind: 'answers', profile: 'model', layout: ALL_ON, envLegacy: true, spec: MODEL_SPEC },
   { id: 'raster-legacy', kind: 'answers', profile: 'raster', layout: ALL_ON, envLegacy: true, spec: RASTER_SPEC },
@@ -353,6 +362,14 @@ try {
     ['_Y', 'Model', 'PublishToWeb PNG.pc3', 'HD_(1280.00_x_1080.00_Pixels)', '_L', '_N', '_E', '_F', '_C', '_Y', '.', '_Y', '_A', 'C:/Temp/preview', '_N', '_Y'])
   check('raster: lineweights follow the layout (P10 fix)', raster.result.answers[11], '_Y')
   check('raster: layout PlotWithLineweights=false -> _N', entry('raster-lineweights-off').result.answers[11], '_N')
+  const rasterWindow = entry('raster-window')
+  checkTrue('raster _W window resolves', rasterWindow.ok)
+  check('raster _W: 18 answers (area + two corners shift later questions)', rasterWindow.result.answerCount, 18)
+  check('raster _W: window corners follow _W and every later answer stays aligned', rasterWindow.result.answers,
+    ['_Y', 'Model', 'PublishToWeb PNG.pc3', 'HD_(1280.00_x_1080.00_Pixels)', '_L', '_N', '_W', '50,50', '350,150', '_F', '_C', '_Y', '.', '_Y', '_A', 'C:/Temp/preview', '_N', '_Y'])
+  const rasterWindowBad = entry('raster-window-no-points')
+  check('raster _W: missing window corners is rejected', rasterWindowBad.ok, false)
+  checkIncludes('raster _W: rejection is INVALID_ARGUMENT', rasterWindowBad.error, 'INVALID_ARGUMENT')
 
   // ---- legacy rollback: pre-0.45 answers win over everything, with a warning
   const legacy = entry('legacy')
