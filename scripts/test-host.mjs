@@ -4785,8 +4785,9 @@ check('A1: root additionalProperties:false on all 39 schemas', schemaNames.filte
       `${scaleWarn.scaleApplied}|${scaleWarn.effectiveScale}|${scaleWarn.requested}`, 'false|1:1|1:2')
     const scaleError = __test.batchPlotScaleUnsupportedError('1:2')
     check('A4.3: the error carries BATCH_PLOT_SCALE_UNSUPPORTED', scaleError.code, 'BATCH_PLOT_SCALE_UNSUPPORTED')
-    checkTrue('A4.3: the error gives the two ways out',
-      /去掉 scale/.test(scaleError.message) && /cad_file/.test(scaleError.message) && /export_pdf/.test(scaleError.message))
+    checkTrue('A4.3: the error gives the two ways out and no stale v0.51 promise',
+      /去掉 scale/.test(scaleError.message) && /cad_file/.test(scaleError.message) && /export_pdf/.test(scaleError.message)
+      && /尚未实现/.test(scaleError.message) && /backlog/.test(scaleError.message) && !/排在 v0\.51/.test(scaleError.message))
     let scaleRejected = null
     try { __test.validateToolArgs('cad_batch_plot', { paths: ['a.dwg'], scale: '1:2' }) } catch (error) { scaleRejected = error }
     check('A4.3: a non-1:1 model scale is rejected before the worker', scaleRejected?.code, 'BATCH_PLOT_SCALE_UNSUPPORTED')

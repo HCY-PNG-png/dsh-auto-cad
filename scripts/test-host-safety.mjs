@@ -2491,7 +2491,9 @@ try {
     check('A4: warn mode still plots 1:1', `${warnedScale.scaleApplied}|${warnedScale.effectiveScale}`, 'false|1:1')
     check('A4: warn mode reports the requested scale', warnedScale.scaleRequested, '1:2')
     check('A4: the item carries the same scale verdict', `${warnedScale.items[0].scaleApplied}|${warnedScale.items[0].effectiveScale}`, 'false|1:1')
-    checkTrue('A4: warn mode explains itself', (warnedScale.warnings ?? []).some(text => /BATCH_PLOT_SCALE_IGNORED/.test(text)))
+    checkTrue('A4: warn mode explains itself without the stale v0.51 promise',
+      (warnedScale.warnings ?? []).some(text => /BATCH_PLOT_SCALE_IGNORED/.test(text)
+        && /尚未实现/.test(text) && /backlog/.test(text) && !/排在 v0\.51/.test(text)))
   } finally {
     if (scaleEnvBefore === undefined) delete process.env.DSH_AUTO_CAD_BATCH_SCALE
     else process.env.DSH_AUTO_CAD_BATCH_SCALE = scaleEnvBefore

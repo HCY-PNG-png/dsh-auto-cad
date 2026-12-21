@@ -12850,7 +12850,7 @@ function batchPlotScaleUnsupportedError(requestedScale) {
     `cad_batch_plot 的模型模式只按 1:1 出图，不能按 scale="${requestedScale}" 出。`
     + '两条出路：1) 去掉 scale（模型模式恒为 1:1）；'
     + '2) 改用 cad_file {action:"export_pdf", scale:"1:2", path:...} 单张按比例出图。'
-    + '批量 1:N 出图排在 v0.51。确实需要旧行为可设 DSH_AUTO_CAD_BATCH_SCALE=warn：仍出 1:1，但返回 scaleApplied:false / effectiveScale:"1:1"。',
+    + '批量 1:N 出图尚未实现，已列入后续 backlog（v0.51.0 未交付）。确实需要旧行为可设 DSH_AUTO_CAD_BATCH_SCALE=warn：仍出 1:1，但返回 scaleApplied:false / effectiveScale:"1:1"。',
   )
   error.code = 'BATCH_PLOT_SCALE_UNSUPPORTED'
   return error
@@ -26214,7 +26214,7 @@ const tools = [
       const resultWarnings = [
         ...(cancelled ? [`已取消：完成 ${Number(raw.done ?? items.length)}/${Number(raw.total ?? job.total)} 张，已出图的 PDF 仍会合并。`] : []),
         ...(scaleDecision.mode === 'warned'
-          ? [`BATCH_PLOT_SCALE_IGNORED: 模型模式只按 1:1 出图，scale="${scaleDecision.requested}" 没有生效（scaleApplied:false / effectiveScale:"1:1"）；要按比例出图请用 cad_file export_pdf 单张出，批量 1:N 排在 v0.51。`]
+          ? [`BATCH_PLOT_SCALE_IGNORED: 模型模式只按 1:1 出图，scale="${scaleDecision.requested}" 没有生效（scaleApplied:false / effectiveScale:"1:1"）；要按比例出图请用 cad_file export_pdf 单张出；批量 1:N 尚未实现，已列入后续 backlog（v0.51.0 未交付）。`]
           : []),
         ...previewWarnings,
       ]

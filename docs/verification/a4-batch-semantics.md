@@ -101,7 +101,7 @@ items[0].layouts[0].deviceSwitched: true
 - **`switchDevice` 不是「换纸」**：它只换打印设备，不换请求的 media；若目标设备也不支持该 media，`mediaRejected` 保持 `true` 并说明「切了也不支持」。
 - **只对真实 apply 生效**：`check` / `dryRun` 的 `paperApplied` 为 `null`（没有尝试写入），`mediaRejected:false`。
 - **设备页 0.1 mm 级误差**：`devicePageSizeMm` 来自 PDF MediaBox，A3 实测 420.16×297.04 mm（600 dpi 设备页取整），与 media 名的标称 420×297 相差 0.16/0.04 mm，属正常；`pageSizeMm` 是裁切后的内容页，不受此误差影响。
-- **不支持的场景**：模型模式批量 1:N 未实现（v0.51）；layouts 模式仍不做裁切，`pageSizeMm` 是布局导出页；批量模式没有 A2 的 `contentBBoxMm`/`contentCoverage` 回读。
+- **不支持的场景**：模型模式批量 1:N 当时未实现（原排 v0.51；**后续更正：v0.51.0 未交付，仍为 backlog**）；layouts 模式仍不做裁切，`pageSizeMm` 是布局导出页；批量模式没有 A2 的 `contentBBoxMm`/`contentCoverage` 回读。
 - **工具面**：新增 3 个参数（`drawing`、`switchDevice`、`strict`）后实测 33,490 字符，仍 ≤ 33,500；工具数 37 / worker op 40 / 面板路由 16 不变。
 
 ## 6. 如何重跑
