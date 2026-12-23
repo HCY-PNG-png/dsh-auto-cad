@@ -1,7 +1,7 @@
 {
   "name": "@hcykksk/dsh-auto-cad",
-  "version": "0.51.1",
-  "description": "让 DeepSeek Harness 通过 COM 驱动 AutoCAD 2026/2027：39 个 cad_* 工具覆盖读图体检、批量绘图、出图交付、BOM 与 GB 国标图框；仅 Windows，已适配 DSH 0.3.0-rc.4（RC1–RC4）。",
+  "version": "0.52.0",
+  "description": "让 DeepSeek Harness 通过 COM 驱动 AutoCAD 2026/2027：40 个 cad_* 工具覆盖读图体检、批量绘图、出图交付、BOM 与 GB 国标图框；仅 Windows，已适配 DSH 0.3.0-rc.4（RC1–RC4）。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/HCY-PNG-png/dsh-auto-cad.git"
@@ -32,9 +32,14 @@
     "pdf-tools.js",
     "png-tools.js",
     "parts",
+    "lisp",
     "lib/standards.json",
     "lib/gear-read-typed.js",
     "lib/workspace-state.js",
+    "lib/drawing",
+    "lib/geometry",
+    "lib/view",
+    "lib/adapters",
     "templates",
     "cad-worker.ps1",
     "dump.lsp",
@@ -80,7 +85,7 @@
   },
   "scripts": {
     "release": "node scripts/release.mjs",
-"test:offline": "node scripts/test-dsh-version.mjs && node scripts/test-gb-templates.mjs && node scripts/test-bom-tools.mjs && node scripts/test-pdf-ops.mjs && node scripts/test-png-tools.mjs && node scripts/test-gear-process.mjs && node scripts/test-gear-involute.mjs && node scripts/test-gear-internal-rack.mjs && node scripts/test-gear-h2.mjs && node scripts/test-gear-h2-host.mjs && node scripts/test-gear-h3.mjs && node scripts/test-gear-h3-deliver.mjs && node scripts/test-gear-h3-host.mjs && node scripts/test-gear-h4.mjs && node scripts/test-gear-h5.mjs && node scripts/test-workspace-state.mjs && node scripts/test-gear-g1-host.mjs && node scripts/test-gear-g1-control.mjs && node scripts/test-parts-drive.mjs && node scripts/test-parts-standard.mjs && node scripts/test-plot-answers.mjs && node scripts/test-plot-overflow.mjs && node scripts/test-catalog.mjs && node scripts/test-host.mjs && node scripts/test-transport.mjs && node scripts/test-host-safety.mjs && node scripts/test-gear-output.mjs && node scripts/test-deliver-readback.mjs && node scripts/test-gear-g3-host.mjs && node scripts/test-gear-g4-deliver.mjs && node scripts/test-gear-g4-host.mjs && node scripts/test-gear-g5.mjs && node scripts/test-lisp-meta.mjs && node scripts/test-preview-c1.mjs && node scripts/test-query-c2.mjs && node scripts/test-inspect-c3.mjs && node scripts/test-c5-closure.mjs && node scripts/test-release.mjs",
+    "test:offline": "node scripts/test-dsh-version.mjs && node scripts/test-gb-templates.mjs && node scripts/test-bom-tools.mjs && node scripts/test-pdf-ops.mjs && node scripts/test-png-tools.mjs && node scripts/test-gear-process.mjs && node scripts/test-gear-involute.mjs && node scripts/test-gear-internal-rack.mjs && node scripts/test-gear-h2.mjs && node scripts/test-gear-h2-host.mjs && node scripts/test-gear-h3.mjs && node scripts/test-gear-h3-deliver.mjs && node scripts/test-gear-h3-host.mjs && node scripts/test-gear-h4.mjs && node scripts/test-gear-h5.mjs && node scripts/test-workspace-state.mjs && node scripts/test-gear-g1-host.mjs && node scripts/test-gear-g1-control.mjs && node scripts/test-parts-drive.mjs && node scripts/test-parts-standard.mjs && node scripts/test-plot-answers.mjs && node scripts/test-plot-overflow.mjs && node scripts/test-catalog.mjs && node scripts/test-host.mjs && node scripts/test-transport.mjs && node scripts/test-host-safety.mjs && node scripts/test-gear-output.mjs && node scripts/test-deliver-readback.mjs && node scripts/test-gear-g3-host.mjs && node scripts/test-gear-g4-deliver.mjs && node scripts/test-gear-g4-host.mjs && node scripts/test-gear-g5.mjs && node scripts/test-lisp-meta.mjs && node scripts/test-preview-c1.mjs && node scripts/test-query-c2.mjs && node scripts/test-inspect-c3.mjs && node scripts/test-c5-closure.mjs && node scripts/test-release.mjs && node scripts/test-v0520-primitives.mjs && node scripts/test-drawing-schema.mjs && node scripts/test-drawing-validation.mjs && node scripts/test-drawing-ir.mjs && node scripts/test-drawing-project-tool.mjs && node scripts/test-v0520-interface.mjs && node scripts/test-geometry-kernel.mjs && node scripts/test-view-section.mjs && node scripts/test-adapter-protocol.mjs && node scripts/test-v0520-regression.mjs",
     "test:integration": "node scripts/test-worker.mjs",
     "test": "npm run test:offline",
     "test:all": "node scripts/test-all.mjs"

@@ -1,0 +1,1614 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dsh-auto-cad:drawing-project:1.0",
+  "title": "DrawingProject v1.0（ADR-0520-04 冻结结构合同）",
+  "description": "结构/类型/枚举/闭合对象/条件必填的机器可读表示。跨字段数值比较、稳定规范化/哈希、引用完整性、占位值、ID 唯一性、约束冲突与错误码/路径以 ADR-0520-04 正文与附件为准；本 schema 不表达这些语义规则。v1.0 未知字段一律拒绝（除已注册 x-* 外部适配器的 parameters 负载）。",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "drawing-project/1"
+    },
+    "specVersion": {
+      "const": "1.0"
+    },
+    "projectId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+      "maxLength": 64
+    },
+    "units": {
+      "const": "mm"
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source"
+      },
+      "minItems": 1
+    },
+    "sheet": {
+      "$ref": "#/$defs/sheet"
+    },
+    "partDefinitions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/partDefinition"
+      },
+      "minItems": 1
+    },
+    "instances": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/instance"
+      },
+      "minItems": 1
+    },
+    "mates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/mate"
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/constraint"
+      }
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/view"
+      },
+      "minItems": 1
+    },
+    "annotations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/annotation"
+      }
+    },
+    "bom": {
+      "$ref": "#/$defs/bom"
+    },
+    "technicalRequirements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/technicalRequirement"
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "specVersion",
+    "projectId",
+    "units",
+    "sources",
+    "sheet",
+    "partDefinitions",
+    "instances",
+    "mates",
+    "constraints",
+    "views",
+    "annotations",
+    "bom",
+    "technicalRequirements"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "point": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "ratio": {
+      "type": "object",
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "required": [
+        "numerator",
+        "denominator"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^src:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "human-confirmed",
+            "upstream-confirmed-structured"
+          ]
+        },
+        "confirmed": {
+          "const": true
+        },
+        "reference": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "confirmed",
+        "reference"
+      ],
+      "additionalProperties": false
+    },
+    "titleBlock": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/text"
+        },
+        "drawingNo": {
+          "$ref": "#/$defs/text"
+        },
+        "designer": {
+          "$ref": "#/$defs/text"
+        },
+        "reviewer": {
+          "$ref": "#/$defs/text"
+        },
+        "date": {
+          "$ref": "#/$defs/text"
+        },
+        "sheetCount": {
+          "$ref": "#/$defs/text"
+        },
+        "material": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "title",
+        "drawingNo"
+      ],
+      "additionalProperties": false
+    },
+    "sheet": {
+      "type": "object",
+      "properties": {
+        "paper": {
+          "type": "string",
+          "enum": [
+            "A0",
+            "A1",
+            "A2",
+            "A3",
+            "A4"
+          ]
+        },
+        "orientation": {
+          "type": "string",
+          "enum": [
+            "landscape",
+            "portrait"
+          ]
+        },
+        "scale": {
+          "$ref": "#/$defs/ratio"
+        },
+        "titleBlock": {
+          "$ref": "#/$defs/titleBlock"
+        }
+      },
+      "required": [
+        "paper",
+        "orientation",
+        "scale",
+        "titleBlock"
+      ],
+      "additionalProperties": false
+    },
+    "material": {
+      "type": "object",
+      "properties": {
+        "grade": {
+          "$ref": "#/$defs/text"
+        },
+        "standard": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "grade",
+        "standard"
+      ],
+      "additionalProperties": false
+    },
+    "standardDecl": {
+      "type": "object",
+      "properties": {
+        "standardId": {
+          "$ref": "#/$defs/text"
+        },
+        "version": {
+          "$ref": "#/$defs/text"
+        },
+        "specKey": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "standardId",
+        "version",
+        "specKey"
+      ],
+      "additionalProperties": false
+    },
+    "heatTreatment": {
+      "type": "object",
+      "properties": {
+        "requirement": {
+          "$ref": "#/$defs/text"
+        },
+        "hardness": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "requirement"
+      ],
+      "additionalProperties": false
+    },
+    "shaftParams": {
+      "type": "object",
+      "properties": {
+        "segments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "diameterMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "lengthMm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "diameterMm",
+              "lengthMm"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "segments"
+      ],
+      "additionalProperties": false
+    },
+    "gearBlankParams": {
+      "type": "object",
+      "properties": {
+        "moduleMm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "teeth": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "faceWidthMm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "moduleMm",
+        "teeth",
+        "faceWidthMm"
+      ],
+      "additionalProperties": false
+    },
+    "standardParams": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "contour": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "number"
+        },
+        "minItems": 2,
+        "maxItems": 2
+      },
+      "minItems": 3
+    },
+    "customProfileParams": {
+      "type": "object",
+      "properties": {
+        "outer": {
+          "$ref": "#/$defs/contour"
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/contour"
+          }
+        }
+      },
+      "required": [
+        "outer",
+        "holes"
+      ],
+      "additionalProperties": false
+    },
+    "partDefinition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^part:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "type": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "shaft",
+                "gearBlank",
+                "standardPart",
+                "customProfile"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^x-[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+            }
+          ]
+        },
+        "parameterVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "parameters": {
+          "type": "object"
+        },
+        "material": {
+          "$ref": "#/$defs/material"
+        },
+        "standard": {
+          "$ref": "#/$defs/standardDecl"
+        },
+        "heatTreatment": {
+          "$ref": "#/$defs/heatTreatment"
+        },
+        "sourceRef": {
+          "type": "string",
+          "pattern": "^src:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "name": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "parameterVersion",
+        "parameters",
+        "material",
+        "sourceRef"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "shaft"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameterVersion": {
+                "const": "1.0"
+              },
+              "parameters": {
+                "$ref": "#/$defs/shaftParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "gearBlank"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameterVersion": {
+                "const": "1.0"
+              },
+              "parameters": {
+                "$ref": "#/$defs/gearBlankParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "standardPart"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "required": [
+              "standard"
+            ],
+            "properties": {
+              "parameterVersion": {
+                "const": "1.0"
+              },
+              "parameters": {
+                "$ref": "#/$defs/standardParams"
+              },
+              "standard": {
+                "$ref": "#/$defs/standardDecl"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "customProfile"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameterVersion": {
+                "const": "1.0"
+              },
+              "parameters": {
+                "$ref": "#/$defs/customProfileParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "enum": [
+                  "shaft",
+                  "gearBlank",
+                  "customProfile"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "standard"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "type": "string",
+                "pattern": "^x-[a-z][a-z0-9-]*\\.[a-z][a-z0-9-]*$"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "standard"
+              ]
+            },
+            "properties": {
+              "parameters": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "instance": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^inst:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "partRef": {
+          "type": "string",
+          "pattern": "^part:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "position": {
+          "$ref": "#/$defs/point"
+        },
+        "rotationDeg": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "id",
+        "partRef",
+        "position",
+        "rotationDeg",
+        "quantity"
+      ],
+      "additionalProperties": false
+    },
+    "emptyParams": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "axialOffsetParams": {
+      "type": "object",
+      "properties": {
+        "offsetMm": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "offsetMm"
+      ],
+      "additionalProperties": false
+    },
+    "gearMeshParams": {
+      "type": "object",
+      "properties": {
+        "centerDistanceMm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "centerDistanceMm"
+      ],
+      "additionalProperties": false
+    },
+    "mate": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^mate:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "coaxial",
+            "parallel",
+            "axialOffset",
+            "gearMesh"
+          ]
+        },
+        "fromInstanceRef": {
+          "type": "string",
+          "pattern": "^inst:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "toInstanceRef": {
+          "type": "string",
+          "pattern": "^inst:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "parameters": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "fromInstanceRef",
+        "toInstanceRef",
+        "parameters"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "coaxial",
+                  "parallel"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "$ref": "#/$defs/emptyParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "axialOffset"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "$ref": "#/$defs/axialOffsetParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "gearMesh"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "$ref": "#/$defs/gearMeshParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "constraintTarget": {
+      "type": "object",
+      "properties": {
+        "partRef": {
+          "type": "string",
+          "pattern": "^part:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "parameter": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "partRef",
+        "parameter"
+      ],
+      "additionalProperties": false
+    },
+    "parameterEqualsParams": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "parameterRangeParams": {
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": "number"
+        },
+        "max": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ],
+      "additionalProperties": false
+    },
+    "constraint": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^constraint:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "parameterEquals",
+            "parameterRange"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/constraintTarget"
+        },
+        "parameters": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "target",
+        "parameters"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "parameterEquals"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "$ref": "#/$defs/parameterEqualsParams"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "parameterRange"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parameters": {
+                "$ref": "#/$defs/parameterRangeParams"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "alignment": {
+      "type": "object",
+      "properties": {
+        "viewRef": {
+          "type": "string",
+          "pattern": "^view:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "sameX",
+            "sameY"
+          ]
+        }
+      },
+      "required": [
+        "viewRef",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "cutLine": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/point"
+        },
+        "to": {
+          "$ref": "#/$defs/point"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "additionalProperties": false
+    },
+    "extent": {
+      "type": "object",
+      "properties": {
+        "fromMm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "toMm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "fromMm",
+        "toMm"
+      ],
+      "additionalProperties": false
+    },
+    "localBoundary": {
+      "type": "object",
+      "properties": {
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/point"
+          },
+          "minItems": 3
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "additionalProperties": false
+    },
+    "section": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "full",
+            "half",
+            "local",
+            "oblique",
+            "removed"
+          ]
+        },
+        "cutLine": {
+          "$ref": "#/$defs/cutLine"
+        },
+        "viewDirection": {
+          "$ref": "#/$defs/point"
+        },
+        "extent": {
+          "$ref": "#/$defs/extent"
+        },
+        "halfSide": {
+          "type": "string",
+          "enum": [
+            "left",
+            "right"
+          ]
+        },
+        "localBoundary": {
+          "$ref": "#/$defs/localBoundary"
+        }
+      },
+      "required": [
+        "kind",
+        "cutLine",
+        "viewDirection"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "half"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "halfSide"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "halfSide"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "local"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "localBoundary"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "localBoundary"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "detail": {
+      "type": "object",
+      "properties": {
+        "sourceViewRef": {
+          "type": "string",
+          "pattern": "^view:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "center": {
+          "$ref": "#/$defs/point"
+        },
+        "radiusMm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "sourceViewRef",
+        "center",
+        "radiusMm"
+      ],
+      "additionalProperties": false
+    },
+    "view": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^view:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "front",
+            "top",
+            "end",
+            "section",
+            "detail"
+          ]
+        },
+        "instanceRefs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^inst:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+            "maxLength": 64
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "origin": {
+          "$ref": "#/$defs/point"
+        },
+        "rotationDeg": {
+          "type": "number"
+        },
+        "scale": {
+          "$ref": "#/$defs/ratio"
+        },
+        "label": {
+          "$ref": "#/$defs/text"
+        },
+        "alignment": {
+          "$ref": "#/$defs/alignment"
+        },
+        "section": {
+          "$ref": "#/$defs/section"
+        },
+        "detail": {
+          "$ref": "#/$defs/detail"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "instanceRefs",
+        "origin",
+        "rotationDeg",
+        "scale"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "section"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "section"
+            ],
+            "not": {
+              "required": [
+                "detail"
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "section"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "detail"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "detail"
+            ],
+            "not": {
+              "required": [
+                "section"
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "required": [
+                "detail"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "dimTolerance": {
+      "type": "object",
+      "properties": {
+        "upper": {
+          "type": "number"
+        },
+        "lower": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "upper",
+        "lower"
+      ],
+      "additionalProperties": false
+    },
+    "payloadDimension": {
+      "type": "object",
+      "properties": {
+        "dimensionType": {
+          "type": "string",
+          "enum": [
+            "linear",
+            "aligned",
+            "angular",
+            "radial",
+            "diameter",
+            "arcLength"
+          ]
+        },
+        "value": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "tolerance": {
+          "$ref": "#/$defs/dimTolerance"
+        }
+      },
+      "required": [
+        "dimensionType",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "payloadRoughness": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "payloadDatum": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "pattern": "^[A-Z]{1,2}$"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "additionalProperties": false
+    },
+    "payloadTolerance": {
+      "type": "object",
+      "properties": {
+        "characteristic": {
+          "type": "string",
+          "enum": [
+            "straightness",
+            "flatness",
+            "circularity",
+            "cylindricity",
+            "parallelism",
+            "perpendicularity",
+            "angularity",
+            "position",
+            "concentricity",
+            "symmetry",
+            "circularRunout",
+            "totalRunout"
+          ]
+        },
+        "value": {
+          "$ref": "#/$defs/text"
+        },
+        "datums": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z]{1,2}$"
+          },
+          "maxItems": 3,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "characteristic",
+        "value",
+        "datums"
+      ],
+      "additionalProperties": false
+    },
+    "payloadBalloon": {
+      "type": "object",
+      "properties": {
+        "itemNumber": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "itemNumber"
+      ],
+      "additionalProperties": false
+    },
+    "payloadNote": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "payloadTable": {
+      "type": "object",
+      "properties": {
+        "tableKind": {
+          "type": "string",
+          "enum": [
+            "parameter",
+            "bom",
+            "custom"
+          ]
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          },
+          "minItems": 1
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "tableKind",
+        "columns",
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "annotation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^ann:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "dimension",
+            "roughness",
+            "datum",
+            "tolerance",
+            "balloon",
+            "note",
+            "table"
+          ]
+        },
+        "viewRef": {
+          "type": "string",
+          "pattern": "^view:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "targetRefs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:part|inst|view):[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+            "maxLength": 64
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "dimension"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "viewRef",
+              "targetRefs"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadDimension"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "roughness"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "viewRef",
+              "targetRefs"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadRoughness"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "datum"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "viewRef",
+              "targetRefs"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadDatum"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tolerance"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "viewRef",
+              "targetRefs"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadTolerance"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "balloon"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "viewRef",
+              "targetRefs"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadBalloon"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "note"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadNote"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "table"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "#/$defs/payloadTable"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "bomRow": {
+      "type": "object",
+      "properties": {
+        "itemNumber": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "instanceRef": {
+          "type": "string",
+          "pattern": "^inst:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "name": {
+          "$ref": "#/$defs/text"
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "material": {
+          "$ref": "#/$defs/text"
+        },
+        "standard": {
+          "$ref": "#/$defs/text"
+        },
+        "remark": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "itemNumber",
+        "instanceRef",
+        "name",
+        "quantity"
+      ],
+      "additionalProperties": false
+    },
+    "bom": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bomRow"
+          }
+        }
+      },
+      "required": [
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "technicalRequirement": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^req:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "text": {
+          "$ref": "#/$defs/text"
+        },
+        "sourceRef": {
+          "type": "string",
+          "pattern": "^src:[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*$",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "sourceRef"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

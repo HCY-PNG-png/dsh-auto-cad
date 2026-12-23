@@ -37,7 +37,7 @@ function checkTrue(label, value) {
 // ---------------------------------------------------------------- catalog
 const tools = __test.toolList()
 const toolNames = tools.map(tool => tool.name)
-check('registered tool count', tools.length, 39)
+check('registered tool count', tools.length, 40)
 check('tool names are unique', new Set(toolNames).size, toolNames.length)
 check('every tool is a cad_* name', toolNames.every(name => /^cad_[a-z_]+$/.test(name)), true)
 check('every tool declares a positive timeout', tools.every(tool => Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0), true)
@@ -114,7 +114,7 @@ check('C2: the verdict covers all 13 checklist rows',
 // must stay above 32,000 — a silent shrink would mean a tool lost its description.
 const finalizeFace = String(finalizeEntry?.description ?? '').length + Number(finalizeEntry?.schemaChars ?? 0)
 check('C2: the cad_finalize face fits the 900-char reserve', finalizeFace <= 900, true)
-check('C2: the 39-tool face stays above 32,000 chars', totalDescription + totalSchema >= 32000, true)
+check('C2: the 40-tool face stays above 32,000 chars', totalDescription + totalSchema >= 32000, true)
 
 // ------------------------------------------- v0.48.0 D1: cad_deliver interface
 // D1 registers the 39th tool and its frozen argument/result/check contract.
@@ -156,12 +156,13 @@ check('D1: per-kind plans are dwg 18, dxf 18, pdf 2, xlsx 1',
   'dwg:18,dxf:18,pdf:2,xlsx:1')
 const deliverFace = String(deliverEntry?.description ?? '').length + Number(deliverEntry?.schemaChars ?? 0)
 check('D1: cad_deliver face matches the D0-frozen draft (628)', deliverFace, 628)
-// v0.51.0 C2 adds cad_query.maxChars/summary and the two offset semantics, then
-// trims older wording to stay inside the unchanged 33,500 ceiling: 33,486
-// (headroom 14), descriptions 3,828 + schemas 29,658.
-check('C2: 39-tool face stays inside 33,500 at 33,486', totalDescription + totalSchema, 33486)
-check('C2: trimmed descriptions sum to 3,828 chars', totalDescription, 3828)
-check('C2: schemas sum to 29,658 chars', totalSchema, 29658)
+// v0.52.0 W0 wiring adds cad_project: all 81 frozen trims are applied, W1 (-06) added
+// its net +257 primitives/hatch surface, and cad_project adds +519 (123 + 396).
+// 33,398 = 33,141 + 257 ≤ 33,441 worst-case reserve ≤ untouched 33,500 ceiling;
+// headroom 102 against 33,500 (43 against 33,441).
+check('P5: 40-tool face stays inside 33,500 at 33,398', totalDescription + totalSchema, 33398)
+check('P5: current descriptions sum to 3,605 chars', totalDescription, 3605)
+check('P5: current schemas sum to 29,793 chars', totalSchema, 29793)
 checkTrue('D1: trimmed safety/negative descriptions remain present',
   deliverTool.description.includes('unknown')
   && finalizeEntry.description.includes('[DELIVERY_BLOCKED]')
@@ -626,7 +627,7 @@ checkTrue('D6.1: aggregation counts only explicit boolean ok rows; checked + unk
   && source.includes('if (input.process && typeof input.process === \'object\' && !Array.isArray(input.process)'))
 checkTrue('D6: no new tool/route/worker-op surface — cad_deliver.execute still calls runDeliver directly',
   source.includes('execute: async (args, exec) => runDeliver(args, exec),')
-  && __test.toolList().length === 39 && __test.panelRoutePaths().length === 16)
+  && __test.toolList().length === 40 && __test.panelRoutePaths().length === 16)
 // ------------------------------------------------------------- docs layout
 const readmeLines = readme.split('\n').length
 // 180 was the monolingual limit; the language switcher added a couple of lines.
@@ -3552,13 +3553,13 @@ const lispTemplates = hereStringBlocks.filter(block => block.text.trimStart().st
 // it (and a template that stops looking like LISP must not slip out silently).
 // The total here-string count catches a template written with a leading comment
 // (it would no longer start with "(" and would escape every check below).
-check('worker here-string block total is unchanged', hereStringBlocks.length, 26)
+check('worker here-string block total is unchanged', hereStringBlocks.length, 31)
 check('worker single-quoted LISP templates were found',
-  lispTemplates.filter(block => block.flavor === "''").length, 19)
+  lispTemplates.filter(block => block.flavor === "''").length, 24)
 check('worker double-quoted LISP templates were found',
   lispTemplates.filter(block => block.flavor === '"').length, 5)
-// 23 + A2's drawing-counter pass (fingerprint counts:true).
-check('worker LISP template total is unchanged', lispTemplates.length, 24)
+// 23 + A2's drawing-counter pass + five v0.52.0-06 draw/hatch primitive templates.
+check('worker LISP template total is unchanged', lispTemplates.length, 29)
 
 function lispParenBalance(text) {
   let depth = 0
@@ -3831,7 +3832,7 @@ function scanLispSource(text) {
   // No new tool/parameter/op for B6: the check is a rule change only. The count
   // is 38 since v0.47.0 C2 registered cad_finalize; this gate only pins the
   // number so a later B6-style change cannot sneak another tool in.
-check('B6: tool count is unchanged', tools.length, 39)
+check('B6: tool count is unchanged at 40 (W0 adds cad_project)', tools.length, 40)
   check('B6: cad_inspect still advertises overlapChecks', /overlapChecks: \{\s*type: 'boolean'/.test(source), true)
 }
 

@@ -318,7 +318,7 @@ try {
           || parsed.truncated !== false || parsed.nextOffset !== null || parsed.done !== true) allOk = false
       } catch { allOk = false }
     }
-    check('F-06.2: all 39 tool-shaped oversized outputs parse as valid JSON with metadata intact', `${checked}|${allOk}`, '39|true')
+    check('F-06.2: all 40 tool-shaped oversized outputs parse as valid JSON with metadata intact', `${checked}|${allOk}`, '40|true')
   }
 
   // ------------------------------------------- F-06.3 continuation (text)
@@ -468,8 +468,8 @@ try {
     const tools = __test.toolList()
     const desc = tools.reduce((sum, tool) => sum + tool.description.length, 0)
     const schemaChars = tools.reduce((sum, tool) => sum + tool.schemaChars, 0)
-    check('C2 schema: tools/core/routes remain 39/17/16', `${tools.length}/${__test.coreToolNames().length}/${__test.panelRoutePaths().length}`, '39/17/16')
-    check('C2 face: total stays within 33,500', `${schemaChars + desc <= 33500}|${schemaChars + desc}|${desc}|${schemaChars}`, 'true|33486|3828|29658')
+    check('C2 schema: tools/core/routes now 40/18/16', `${tools.length}/${__test.coreToolNames().length}/${__test.panelRoutePaths().length}`, '40/18/16')
+    check('C2 face: total stays within 33,500', `${schemaChars + desc <= 33500}|${schemaChars + desc}|${desc}|${schemaChars}`, 'true|33398|3605|29793')
     check('C2 schema: cad_query.what enum still has 9 kinds', props.what.enum.length, 9)
     check('C2 schema: limit keeps 1..1000', `${props.limit.type}|${props.limit.minimum}|${props.limit.maximum}`, 'integer|1|1000')
     checkTrue('C2 schema: limit says text default 50, others default 100, 1000, truncated',

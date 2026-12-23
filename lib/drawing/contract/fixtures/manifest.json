@@ -1,0 +1,901 @@
+{
+  "schema": "v0520-04-examples/1",
+  "contractId": "ADR-0520-04",
+  "specVersion": "1.0",
+  "note": "expected.errors 是错误对象的 {code,path,objectId?} 投影（用于精确断言码/定位），不是完整错误对象：message/hint 的必现、[code] 前缀与非空由合同 §8.1 与 check 的五字段形状检查约束。expected 中的 path 为规范化后项目（身份集合按 id、bom.rows 按合法 itemNumber 排序）上的 RFC 6901 JSON Pointer；objectId 仅在适用时出现；projectHash 是对应用例输入的规范化 SHA-256（失败时同样计算）；失败对象的 projectId 在其值合法时出现（含版本闸门失败）。positives[].registeredAdapters 非空时表示该正例需先按 -08 协议注册这些外部适配器；默认注册表为空。",
+  "positives": [
+    {
+      "file": "minimal-valid.json",
+      "title": "最小合法对象：1 来源、1 自定义轮廓零件、1 实例、1 主视图、0 标注",
+      "expected": {
+        "ok": true,
+        "projectId": "sample-plate",
+        "projectHash": "e47a16ef7d53a74edd239a1c97da141983018338232e20e223e1143004d466c2",
+        "counts": {
+          "parts": 1,
+          "instances": 1,
+          "views": 1,
+          "annotations": 0
+        }
+      }
+    },
+    {
+      "file": "full-valid.json",
+      "title": "完整合法对象：4 类零件、2 来源、配合/约束、全部视图/剖切/局部放大、7 类标注、BOM、技术要求",
+      "expected": {
+        "ok": true,
+        "projectId": "parallel-gear-demo",
+        "projectHash": "9afc6936c9405d42976c01af49bae6a4dded450eac7543e591204b9c8849457e",
+        "counts": {
+          "parts": 6,
+          "instances": 6,
+          "views": 9,
+          "annotations": 8
+        }
+      }
+    },
+    {
+      "file": "external-adapter-valid.json",
+      "title": "已注册外部适配器正例：x-demo.widget 的 parameters 为适配器开放负载（需显式注册）",
+      "registeredAdapters": [
+        "x-demo.widget"
+      ],
+      "expected": {
+        "ok": true,
+        "projectId": "external-adapter-demo",
+        "projectHash": "bbddf61404a8884e4b12794cef4f5327364e8d03bd37103cc854e3bf2a52615a",
+        "counts": {
+          "parts": 1,
+          "instances": 1,
+          "views": 1,
+          "annotations": 0
+        }
+      }
+    }
+  ],
+  "negatives": [
+    {
+      "file": "missing-sheet.json",
+      "title": "缺根必填项 sheet",
+      "exercise": "缺必填项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "f5f3d6c6bd29bcce21cd84b3f7a9846394332f70a5b84315913df0ab7dbc15f8",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/sheet"
+          }
+        ]
+      }
+    },
+    {
+      "file": "missing-shaft-segment-length.json",
+      "title": "缺轴段长度（缺必填几何）",
+      "exercise": "缺必填几何",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "ef29cbff9b343c81dfe286cf0f9fc38e3a5f17d46be0e3c6d90f9cb8d99c732d",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/0/parameters/segments/1/lengthMm",
+            "objectId": "part:shaft-input"
+          }
+        ]
+      }
+    },
+    {
+      "file": "standard-missing-spec.json",
+      "title": "标准件缺规格键 specKey",
+      "exercise": "缺标准件规格",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "f49689ce61cd4d06d418bc3bbe8ed88046bb25d487932c494752fac48d67cc3c",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/0/standard/specKey",
+            "objectId": "part:bearing-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "placeholder-spec-key.json",
+      "title": "标准件规格键是占位值 TBD",
+      "exercise": "占位值不算已确认数据",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "422633c92936987c4ad3e8598d3fff4fcbc839e3c103a403216da03b8c8c33cd",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/0/standard/specKey",
+            "objectId": "part:bearing-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "annotation-missing-value.json",
+      "title": "尺寸标注请求缺 value（缺必需标注数据）",
+      "exercise": "缺必需标注字段",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "3242285e4dc8ffe81ab7d2f5cda14dbda57b775e7fd7f2af16a48311b846bbae",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/annotations/0/payload/value",
+            "objectId": "ann:plate-length"
+          }
+        ]
+      }
+    },
+    {
+      "file": "view-no-instances.json",
+      "title": "视图未声明任何可见实例",
+      "exercise": "缺可见件声明",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "1e4e838ab927a5f2c195e2516114baacf6f350047ab7533e71c826aa335d3047",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/views/0/instanceRefs",
+            "objectId": "view:front"
+          }
+        ]
+      }
+    },
+    {
+      "file": "section-missing-half-side.json",
+      "title": "半剖缺 halfSide 范围声明",
+      "exercise": "缺剖切配置字段",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "8ec1d1fef616cedf596a19b6e2192718b25c6a0b39fca767667b1e69f23ed95a",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/views/0/section/halfSide",
+            "objectId": "view:section-a"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unknown-parameter-field.json",
+      "title": "轴段里出现未冻结的未知字段 chamfer（不能悄悄补倒角）",
+      "exercise": "未知字段拒绝",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "UNKNOWN_FIELD",
+        "errorCount": 1,
+        "projectHash": "6c7ef54235700200f7fd0ac32205a11d81b729dc2d18a2a051fe2976aa1f457e",
+        "errors": [
+          {
+            "code": "UNKNOWN_FIELD",
+            "path": "/partDefinitions/0/parameters/segments/1/chamfer",
+            "objectId": "part:shaft-input"
+          }
+        ]
+      }
+    },
+    {
+      "file": "missing-source-ref.json",
+      "title": "完整对象里删除 part.sourceRef",
+      "exercise": "缺来源关联",
+      "expected": {
+        "ok": false,
+        "projectId": "missing-source-ref",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "6d1e2be47ed02702d79d3afebfe0734cbe89e178e9888ba21d7bd0f33f08cd07",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/3/sourceRef",
+            "objectId": "part:gear-02"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unknown-field.json",
+      "title": "partDefinition 带未知字段 customField",
+      "exercise": "未知字段拒绝",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNKNOWN_FIELD",
+        "errorCount": 1,
+        "projectHash": "f6c0cd3b07c74ad2f62ae0645eec6766ffb2e2fc3857f547cccc4746e6f49efe",
+        "errors": [
+          {
+            "code": "UNKNOWN_FIELD",
+            "path": "/partDefinitions/0/customField",
+            "objectId": "part:base-plate"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unsupported-schema.json",
+      "title": "schema 主版本不受支持 drawing-project/2",
+      "exercise": "未知 schema 主版本",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNSUPPORTED_SCHEMA_VERSION",
+        "errorCount": 1,
+        "projectHash": "1bee18eb08d7074117dc32c5faf155098f12157528b2fc912051e867f11709fe",
+        "errors": [
+          {
+            "code": "UNSUPPORTED_SCHEMA_VERSION",
+            "path": "/schema"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unsupported-spec-version.json",
+      "title": "specVersion 1.1 尚未冻结/支持",
+      "exercise": "未知规范次版本",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNSUPPORTED_SPEC_VERSION",
+        "errorCount": 1,
+        "projectHash": "89b51dac3a25f749d01b926d85e0ef2510b381899285e5bec180c0c76d8aee70",
+        "errors": [
+          {
+            "code": "UNSUPPORTED_SPEC_VERSION",
+            "path": "/specVersion"
+          }
+        ]
+      }
+    },
+    {
+      "file": "wrong-unit.json",
+      "title": "根 units 使用 inch",
+      "exercise": "单位错误",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_UNIT",
+        "errorCount": 1,
+        "projectHash": "2313f46f4902ac5a78b3dfbfdedb22b5dc399c1dbc0499f79893e15b306d5b63",
+        "errors": [
+          {
+            "code": "INVALID_UNIT",
+            "path": "/units"
+          }
+        ]
+      }
+    },
+    {
+      "file": "invalid-view-id.json",
+      "title": "视图 ID 含大写字母，不符合稳定 ID 语法",
+      "exercise": "非法稳定 ID",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_ID",
+        "errorCount": 1,
+        "projectHash": "612c1059bb022a2a2f37516ab39c97308a35ba3fb41d2b08dc2d03289e1e6ddf",
+        "errors": [
+          {
+            "code": "INVALID_ID",
+            "path": "/views/0/id"
+          }
+        ]
+      }
+    },
+    {
+      "file": "duplicate-instance-id.json",
+      "title": "两个实例使用同一稳定 ID",
+      "exercise": "重复 ID",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DUPLICATE_ID",
+        "errorCount": 1,
+        "projectHash": "f9a1badb4a8fe0a62916396e6725a3c1d9b940e948067d0e30b77b97f732949e",
+        "errors": [
+          {
+            "code": "DUPLICATE_ID",
+            "path": "/instances/1/id",
+            "objectId": "inst:base-plate-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "standard-on-shaft.json",
+      "title": "非标准件 shaft 带了 standard 字段",
+      "exercise": "条件字段不允许",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "FIELD_NOT_ALLOWED",
+        "errorCount": 1,
+        "projectHash": "bde1fe5294e9f4492040b9eae09ee916d88ebbe7f353739a01cca6322b359717",
+        "errors": [
+          {
+            "code": "FIELD_NOT_ALLOWED",
+            "path": "/partDefinitions/0/standard",
+            "objectId": "part:shaft-input"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unknown-part-type.json",
+      "title": "零件类型 pulley 未注册/未在 v1.0 支持",
+      "exercise": "未知零件类型",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNKNOWN_PART_TYPE",
+        "errorCount": 1,
+        "projectHash": "097cc06d24fb66eb8b1c7d968571724039f735390a4de6cec51ab9f986f39397",
+        "errors": [
+          {
+            "code": "UNKNOWN_PART_TYPE",
+            "path": "/partDefinitions/0/type",
+            "objectId": "part:base-plate"
+          }
+        ]
+      }
+    },
+    {
+      "file": "source-unconfirmed.json",
+      "title": "来源声明 confirmed=false",
+      "exercise": "未确认来源不得进入工程输入",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "20ab7ed00704e0992ae24cc19357534742d580a69a1aa57216fd23612e14f2ce",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/sources/0/confirmed",
+            "objectId": "src:confirmed-design"
+          }
+        ]
+      }
+    },
+    {
+      "file": "missing-gear-teeth.json",
+      "title": "齿轮毛坯缺显式齿数（不可用旧默认 20）",
+      "exercise": "缺必填设计参数",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "fbc99b296d9bef664b33e73fc401477c1b222e5a7503b18eb8db39e15bf2e68c",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/0/parameters/teeth",
+            "objectId": "part:gear-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "wrong-type-teeth.json",
+      "title": "齿数用字符串 \"24\" 代替数值",
+      "exercise": "类型错误",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "INVALID_FIELD_TYPE",
+        "errorCount": 1,
+        "projectHash": "5b3a283909e98202e52a3cbc2e4292ba4b92242c3f04246f90643ba1a99aaa55",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_TYPE",
+            "path": "/partDefinitions/0/parameters/teeth",
+            "objectId": "part:gear-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "negative-diameter.json",
+      "title": "轴段直径为负数",
+      "exercise": "值域错误",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "00bf88e2f10023fb0d9c9d2091b0ad9006c50500548b035f1a7e38ece6554fe6",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/partDefinitions/0/parameters/segments/0/diameterMm",
+            "objectId": "part:shaft-input"
+          }
+        ]
+      }
+    },
+    {
+      "file": "detail-not-enlarged.json",
+      "title": "局部放大视图 scale=1:1（不是放大）",
+      "exercise": "局部放大比例错误",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "e818394523ab042101f5ebabafbc259105f67d9f8cccd619051eaca475295918",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/views/0/scale",
+            "objectId": "view:detail-a"
+          }
+        ]
+      }
+    },
+    {
+      "file": "instance-dangling-part.json",
+      "title": "实例引用不存在的零件定义",
+      "exercise": "缺关联/悬空引用",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DANGLING_REFERENCE",
+        "errorCount": 1,
+        "projectHash": "b2098c9fc056bd1d397b899c9ec3ea4efa8feb6a0911715d3109406a0b397a7e",
+        "errors": [
+          {
+            "code": "DANGLING_REFERENCE",
+            "path": "/instances/0/partRef",
+            "objectId": "inst:base-plate-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "part-dangling-source.json",
+      "title": "零件 sourceRef 指向未声明来源",
+      "exercise": "悬空来源引用",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DANGLING_REFERENCE",
+        "errorCount": 1,
+        "projectHash": "e04cf7d8719b57764551203f522ea9a77daae9e10a3695180cf3ce1eb024003e",
+        "errors": [
+          {
+            "code": "DANGLING_REFERENCE",
+            "path": "/partDefinitions/0/sourceRef",
+            "objectId": "part:base-plate"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unknown-mate-kind.json",
+      "title": "mate.kind 为未冻结的 welded",
+      "exercise": "未知配合约束类型",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNKNOWN_CONSTRAINT_KIND",
+        "errorCount": 1,
+        "projectHash": "0d2d9b139400a939ad5a146ee89980f89baf0e5cb5fd2a201c646fb72d3527b5",
+        "errors": [
+          {
+            "code": "UNKNOWN_CONSTRAINT_KIND",
+            "path": "/mates/0/kind",
+            "objectId": "mate:unknown-kind"
+          }
+        ]
+      }
+    },
+    {
+      "file": "constraint-conflict.json",
+      "title": "parameterEquals 要求 moduleMm=2.5，实际显式数据为 2",
+      "exercise": "静态约束冲突",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "CONSTRAINT_CONFLICT",
+        "errorCount": 1,
+        "projectHash": "32bf72d23fb039d663d8f354338009f9efbcfcca4ae3a1bd1bf1446d0d895cfd",
+        "errors": [
+          {
+            "code": "CONSTRAINT_CONFLICT",
+            "path": "/constraints/0/parameters/value",
+            "objectId": "constraint:module-equals"
+          }
+        ]
+      }
+    },
+    {
+      "file": "annotation-dangling-view.json",
+      "title": "标注 viewRef 指向不存在视图",
+      "exercise": "悬空标注引用",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DANGLING_REFERENCE",
+        "errorCount": 1,
+        "projectHash": "a4a5551e03c7ffdcb279553050c2c3b853f94638887d771185a1538e90659449",
+        "errors": [
+          {
+            "code": "DANGLING_REFERENCE",
+            "path": "/annotations/0/viewRef",
+            "objectId": "ann:general-note"
+          }
+        ]
+      }
+    },
+    {
+      "file": "multi-error.json",
+      "title": "同项目 units(cm)+未知字段+悬空 partRef+标注缺 value 四错并存",
+      "exercise": "多错误排序/摘要/定位",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 4,
+        "projectHash": "e486ab975cb18c25f05ae112d3e9fdb5224ae34bb76fad28e3a538f01eabb7ed",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/annotations/0/payload/value",
+            "objectId": "ann:plate-length"
+          },
+          {
+            "code": "DANGLING_REFERENCE",
+            "path": "/instances/0/partRef",
+            "objectId": "inst:base-plate-01"
+          },
+          {
+            "code": "UNKNOWN_FIELD",
+            "path": "/partDefinitions/0/extra",
+            "objectId": "part:base-plate"
+          },
+          {
+            "code": "INVALID_UNIT",
+            "path": "/units"
+          }
+        ]
+      }
+    },
+    {
+      "file": "empty-view-ref.json",
+      "title": "必填 viewRef 为空串（不能静默放行）",
+      "exercise": "必填引用空串 → 缺项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "ab490c65bdd37247e0c10721f46a64c775ad704346be87c7266e57e1965359e8",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/annotations/0/viewRef",
+            "objectId": "ann:plate-length"
+          }
+        ]
+      }
+    },
+    {
+      "file": "placeholder-target-ref.json",
+      "title": "targetRefs 元素是占位词 TBD",
+      "exercise": "引用数组占位元素 → 缺项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "e7dc73f45605307fbe10f23a494b671e080d0c443e4348c17f2c60d146676239",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/annotations/0/targetRefs/0",
+            "objectId": "ann:plate-length"
+          }
+        ]
+      }
+    },
+    {
+      "file": "blank-instance-ref.json",
+      "title": "instanceRefs 元素是纯空白字符串",
+      "exercise": "可见件引用空串 → 缺项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "dcf85aba9e09d6b1340a2df5fe66999af3da39d24775392922399f50302e97ac",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/views/0/instanceRefs/0",
+            "objectId": "view:front"
+          }
+        ]
+      }
+    },
+    {
+      "file": "overlong-reference.json",
+      "title": "partRef 总长 65 字符，超过稳定 ID 的 64 字符上限",
+      "exercise": "超长引用 → INVALID_REFERENCE（非悬空）",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_REFERENCE",
+        "errorCount": 1,
+        "projectHash": "c20ecf995059cc53129c2401190dceba0d9bc114082d0b9d3288960b9cf2a59d",
+        "errors": [
+          {
+            "code": "INVALID_REFERENCE",
+            "path": "/instances/0/partRef",
+            "objectId": "inst:base-plate-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "standard-null.json",
+      "title": "标准件的条件必填 standard 为 null",
+      "exercise": "条件必填 null → 缺项，不是类型错",
+      "expected": {
+        "ok": false,
+        "projectId": "single-part-check",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "5ed6eda98323e6eb3ab30e2834bec2fe0327c9ba2cdea99063648b7154e2219a",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/partDefinitions/0/standard",
+            "objectId": "part:bearing-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "front-null-section.json",
+      "title": "front 视图带 section:null（条件禁用字段，含 null 只报 FIELD_NOT_ALLOWED）",
+      "exercise": "禁用字段不追加类型错",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "FIELD_NOT_ALLOWED",
+        "errorCount": 1,
+        "projectHash": "0963124b476be9f271e355e04bb923287072afe63213aec2497a7e614771392d",
+        "errors": [
+          {
+            "code": "FIELD_NOT_ALLOWED",
+            "path": "/views/0/section",
+            "objectId": "view:front"
+          }
+        ]
+      }
+    },
+    {
+      "file": "half-null-half-side.json",
+      "title": "半剖的 halfSide 为 null",
+      "exercise": "条件必填 null → 缺项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "712dc8b7502c82d8ecbb4f026033ae5442eb78b26003057d41e61d6e6814f754",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/views/0/section/halfSide",
+            "objectId": "view:section-a"
+          }
+        ]
+      }
+    },
+    {
+      "file": "local-empty-boundary.json",
+      "title": "局部剖 localBoundary.points 为空数组",
+      "exercise": "必填非空数组为空 → 缺项",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "DRAWING_DATA_INCOMPLETE",
+        "errorCount": 1,
+        "projectHash": "57c8f9ba7cc0dc876ff28d55bfdc0e7e0ac6a454382c457b1c61186f08cccf47",
+        "errors": [
+          {
+            "code": "DRAWING_DATA_INCOMPLETE",
+            "path": "/views/0/section/localBoundary/points",
+            "objectId": "view:section-a"
+          }
+        ]
+      }
+    },
+    {
+      "file": "bom-invalid-itemnumber.json",
+      "title": "bom.rows 有 itemNumber=-1（非法）和 2（合法），原始顺序非法在前",
+      "exercise": "合法 itemNumber 排前，非法排后",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "cd718243640a906399e9fb098fa48ea391ea9e6418dfbd9e09e42defb65bdb51",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/bom/rows/1/itemNumber"
+          }
+        ]
+      }
+    },
+    {
+      "file": "duplicate-datum.json",
+      "title": "形位公差 datums 重复 [\"A\",\"A\"]",
+      "exercise": "datums 重复元素",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "d71ed271212f8d20e0f2938db7f66c69876a39c23835e41b2d1d173aef0bbfb8",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/annotations/0/payload/datums/1",
+            "objectId": "ann:datum-tolerance"
+          }
+        ]
+      }
+    },
+    {
+      "file": "unregistered-external-type.json",
+      "title": "x-demo.widget 未注册却被当作合法外部类型",
+      "exercise": "未注册外部适配器 → UNKNOWN_PART_TYPE",
+      "expected": {
+        "ok": false,
+        "projectId": "external-unregistered-demo",
+        "errorCode": "UNKNOWN_PART_TYPE",
+        "errorCount": 1,
+        "projectHash": "c70ef217f6145b0b89333e4314bac6171aa8a6fdc7df939f136e042f502739ae",
+        "errors": [
+          {
+            "code": "UNKNOWN_PART_TYPE",
+            "path": "/partDefinitions/0/type",
+            "objectId": "part:demo-widget"
+          }
+        ]
+      }
+    },
+    {
+      "file": "non-finite-number.json",
+      "title": "rotationDeg 写成 JSON 数字 1e999（解析为非有限数 Infinity）",
+      "exercise": "非有限数 → INVALID_FIELD_VALUE，不得被当作 null 参与哈希",
+      "expected": {
+        "ok": false,
+        "projectId": "non-finite-demo",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "ce6dea081d20d0ac3300756212db2e73e37f44bd0263ad4f6adb5da5951fe7d4",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/instances/0/rotationDeg",
+            "objectId": "inst:base-plate-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "proto-key-unknown.json",
+      "title": "根对象带自有未知键 \"__proto__\"（不能因原型 setter 丢键）",
+      "exercise": "自有键 __proto__ 必须保留并报 UNKNOWN_FIELD",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "UNKNOWN_FIELD",
+        "errorCount": 1,
+        "projectHash": "a7aaad731ac7a79da57764769f62600c1abbca1c57012a872fb6982f432c677b",
+        "errors": [
+          {
+            "code": "UNKNOWN_FIELD",
+            "path": "/__proto__"
+          }
+        ]
+      }
+    },
+    {
+      "file": "normalized-order-path.json",
+      "title": "完整对象各身份数组全逆序 + gear-01 带未知字段 zzz_unknown",
+      "exercise": "错误 path 下标按规范化排序后数组",
+      "expected": {
+        "ok": false,
+        "projectId": "parallel-gear-demo",
+        "errorCode": "UNKNOWN_FIELD",
+        "errorCount": 1,
+        "projectHash": "225872fd5dd79d4c24e70a2900ff076b9ab60888b2fab259efec2747e46fbb13",
+        "errors": [
+          {
+            "code": "UNKNOWN_FIELD",
+            "path": "/partDefinitions/2/zzz_unknown",
+            "objectId": "part:gear-01"
+          }
+        ]
+      }
+    },
+    {
+      "file": "mate-self.json",
+      "title": "mate 的 fromInstanceRef 与 toInstanceRef 为同一实例",
+      "exercise": "mate 自配 → INVALID_REFERENCE @ /toInstanceRef",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_REFERENCE",
+        "errorCount": 1,
+        "projectHash": "71b6c0a405fab64a66b56eb29c6ef7e96620ac335468e3323eb519d461b4742c",
+        "errors": [
+          {
+            "code": "INVALID_REFERENCE",
+            "path": "/mates/0/toInstanceRef",
+            "objectId": "mate:self"
+          }
+        ]
+      }
+    },
+    {
+      "file": "duplicate-instance-ref.json",
+      "title": "同一视图 instanceRefs 重复实例引用",
+      "exercise": "instanceRefs 重复 → 第 2 次出现下标报 INVALID_FIELD_VALUE",
+      "expected": {
+        "ok": false,
+        "projectId": "sample-plate",
+        "errorCode": "INVALID_FIELD_VALUE",
+        "errorCount": 1,
+        "projectHash": "80683cfe38c282b16f6fad987da52e831c2347412dc360e0fd49a983253c3083",
+        "errors": [
+          {
+            "code": "INVALID_FIELD_VALUE",
+            "path": "/views/0/instanceRefs/1",
+            "objectId": "view:front"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -2741,11 +2741,323 @@ function Apply-Common {
     }
 }
 
+# --------------------------------------------------- v0.52.0-06 draw primitives
+# solid / donut / leader are validated in full before Op-Draw takes its backup
+# or creates its undo mark. The same validator runs again when an entity is
+# built, so a direct New-Entity caller can never construct a malformed one.
+function Format-LispDouble([double]$Value) {
+    $text = $Value.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($text.IndexOf('.') -lt 0 -and $text.IndexOf('E') -lt 0 -and $text.IndexOf('e') -lt 0) { $text += '.0' }
+    return $text
+}
+
+function Read-NewPrimitivePointPair {
+    param([object]$Value, [string]$Label)
+    if ($null -eq $Value) { throw ($Label + ' is required: an array [x, y]') }
+    if (($Value -is [string]) -or ($Value -is [char]) -or ($Value -is [bool]) -or ($Value -is [System.Collections.IDictionary])) {
+        throw ($Label + ' must be [x, y] (got ' + (Get-JsonTypeLabel $Value) + ')')
+    }
+    if (-not (($Value -is [System.Collections.IList]) -or ($Value -is [System.Array]))) {
+        throw ($Label + ' must be [x, y] (got ' + (Get-JsonTypeLabel $Value) + ')')
+    }
+    $items = @($Value)
+    if ($items.Count -ne 2) { throw ($Label + ' needs exactly 2 finite numbers (got ' + $items.Count + ')') }
+    $x = ConvertTo-NumberStrict -Value $items[0] -Label ($Label + '[0]')
+    $y = ConvertTo-NumberStrict -Value $items[1] -Label ($Label + '[1]')
+    return ,([double[]]@($x, $y))
+}
+
+function Get-NewPrimitiveGeometry {
+    param([object]$Spec)
+    if ($null -eq $Spec) { return $null }
+    $typeValue = $null
+    try { $typeValue = $Spec.type } catch { return $null }
+    if ($null -eq $typeValue) { return $null }
+    $type = ([string]$typeValue).ToLowerInvariant()
+    if (@('solid', 'donut', 'leader') -notcontains $type) { return $null }
+
+    $allowed = @('type', 'layer', 'layerColor', 'color', 'linetype', 'lineweight')
+    if ($type -eq 'solid' -or $type -eq 'leader') { $allowed += 'points' }
+    if ($type -eq 'donut') { $allowed += @('center', 'innerDiameter', 'outerDiameter') }
+    if ($type -eq 'leader') { $allowed += 'text' }
+    foreach ($property in $Spec.PSObject.Properties) {
+        if ($allowed -notcontains $property.Name) {
+            throw ($type + " does not accept field '" + $property.Name + "' (allowed: " + ($allowed -join ', ') + ')')
+        }
+    }
+    if ($null -ne $Spec.layer) {
+        if (-not ($Spec.layer -is [string]) -or -not ([string]$Spec.layer).Trim()) { throw ($type + ' layer must be a non-empty string') }
+    }
+    if ($null -ne $Spec.layerColor) { $null = ConvertTo-IntStrict -Value $Spec.layerColor -Label ($type + ' layerColor') -Min 1 -Max 255 }
+    if ($null -ne $Spec.color) { $null = ConvertTo-IntStrict -Value $Spec.color -Label ($type + ' color') -Min 0 -Max 256 }
+    if ($null -ne $Spec.linetype) {
+        if (-not ($Spec.linetype -is [string]) -or -not ([string]$Spec.linetype).Trim()) { throw ($type + ' linetype must be a non-empty string') }
+    }
+    if ($null -ne $Spec.lineweight) { $null = ConvertTo-LineweightStrict -Value $Spec.lineweight -Label ($type + ' lineweight') }
+
+    if ($type -eq 'solid' -or $type -eq 'leader') {
+        $rawPoints = $Spec.points
+        if ($null -eq $rawPoints) { throw ($type + ' needs points (an array of [x, y] coordinates)') }
+        if (($rawPoints -is [string]) -or ($rawPoints -is [char]) -or ($rawPoints -is [bool]) -or ($rawPoints -is [System.Collections.IDictionary])) { throw ($type + ' points must be an array of [x, y] coordinates') }
+        if (-not (($rawPoints -is [System.Collections.IList]) -or ($rawPoints -is [System.Array]))) { throw ($type + ' points must be an array of [x, y] coordinates') }
+        $items = @($rawPoints)
+        if ($type -eq 'solid' -and $items.Count -ne 4) { throw ('solid points needs exactly 4 vertices (got ' + $items.Count + ')') }
+        if ($type -eq 'leader' -and $items.Count -lt 2) { throw ('leader points needs at least 2 vertices (got ' + $items.Count + ')') }
+        $points = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $items.Count; $i += 1) {
+            $points.Add((Read-NewPrimitivePointPair -Value $items[$i] -Label ($type + ' points[' + $i + ']')))
+        }
+        if ($type -eq 'solid') {
+            $twiceArea = 0.0
+            for ($i = 0; $i -lt 4; $i += 1) {
+                $pa = $points[$i]; $pb = $points[($i + 1) % 4]
+                $twiceArea += ([double]$pa[0] * [double]$pb[1]) - ([double]$pb[0] * [double]$pa[1])
+            }
+            if (-not ([math]::Abs($twiceArea) -gt 1e-9)) { throw 'solid points form a zero-area quadrilateral (collinear or coincident vertices)' }
+            return [pscustomobject]@{ Type = 'solid'; Points = $points.ToArray(); Center = $null; InnerDiameter = $null; OuterDiameter = $null; Text = $null }
+        }
+        $distinct = $false
+        for ($i = 1; $i -lt $points.Count; $i += 1) {
+            if (([double]$points[$i][0] -ne [double]$points[0][0]) -or ([double]$points[$i][1] -ne [double]$points[0][1])) { $distinct = $true; break }
+        }
+        if (-not $distinct) { throw 'leader points are all coincident; at least two distinct points are required' }
+        $textValue = $null
+        if ($null -ne $Spec.text) {
+            if (-not ($Spec.text -is [string]) -or -not ([string]$Spec.text).Trim()) { throw 'leader text must be a non-empty string when provided' }
+            $textValue = [string]$Spec.text
+        }
+        return [pscustomobject]@{ Type = 'leader'; Points = $points.ToArray(); Center = $null; InnerDiameter = $null; OuterDiameter = $null; Text = $textValue }
+    }
+
+    $center = Read-NewPrimitivePointPair -Value $Spec.center -Label 'donut center'
+    if ($null -eq $Spec.innerDiameter) { throw 'donut needs innerDiameter' }
+    if ($null -eq $Spec.outerDiameter) { throw 'donut needs outerDiameter' }
+    $inner = ConvertTo-NumberStrict -Value $Spec.innerDiameter -Label 'donut innerDiameter'
+    $outer = ConvertTo-NumberStrict -Value $Spec.outerDiameter -Label 'donut outerDiameter'
+    if (-not ($inner -gt 0.0)) { throw 'donut innerDiameter must be greater than 0' }
+    if (-not ($outer -gt 0.0)) { throw 'donut outerDiameter must be greater than 0' }
+    if (-not ($outer -gt $inner)) { throw 'donut outerDiameter must be greater than innerDiameter' }
+    return [pscustomobject]@{ Type = 'donut'; Points = $null; Center = $center; InnerDiameter = $inner; OuterDiameter = $outer; Text = $null }
+}
+
+function Get-SpaceLispExpression {
+    param([string]$LayoutName, [string]$DocSymbol = '*dsh-p-doc*')
+    if (-not $LayoutName -or $LayoutName -ieq 'Model') { return '(vla-get-modelspace ' + $DocSymbol + ')' }
+    return '(vla-get-block (vla-item (vla-get-layouts ' + $DocSymbol + ') ' + (Format-LispString $LayoutName) + '))'
+}
+
+function Get-NewPrimitiveLispCode {
+    param([object]$Geometry, [string]$SpaceExpr)
+    $type = [string]$Geometry.Type
+    if ($type -eq 'solid') {
+        # AddSolid: Point3 is the corner diagonally opposite Point2, so the
+        # semantic boundary order p0,p1,p2,p3 is passed as p0,p1,p3,p2. The DXF
+        # stores (10,11,12,13) = p0,p1,p3,p2; AutoCAD draws the SOLID boundary
+        # in the order 10,11,13,12 = p0,p1,p2,p3.
+        $pts = @()
+        foreach ($index in @(0, 1, 3, 2)) {
+            $pts += '(vlax-3d-point ' + (Format-LispDouble ([double]$Geometry.Points[$index][0])) + ' ' + (Format-LispDouble ([double]$Geometry.Points[$index][1])) + ' 0.0)'
+        }
+        $code = @'
+(progn
+  (setq *dsh-p-doc* (vla-get-activedocument (vlax-get-acad-object)))
+  (setq *dsh-p-r* (vl-catch-all-apply 'vla-AddSolid (list __SPACE__ __P1__ __P2__ __P3__ __P4__)))
+  (if (vl-catch-all-error-p *dsh-p-r*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*))
+    (strcat "OK " (vla-get-Handle *dsh-p-r*)))
+)
+'@
+        $code = $code.Replace('__SPACE__', $SpaceExpr)
+        $code = $code.Replace('__P1__', $pts[0]).Replace('__P2__', $pts[1]).Replace('__P3__', $pts[2]).Replace('__P4__', $pts[3])
+        return $code
+    }
+    if ($type -eq 'donut') {
+        $cx = [double]$Geometry.Center[0]
+        $cy = [double]$Geometry.Center[1]
+        $outerRadius = [double]$Geometry.OuterDiameter / 2.0
+        $innerRadius = [double]$Geometry.InnerDiameter / 2.0
+        $midRadius = ($outerRadius + $innerRadius) / 2.0
+        $ringWidth = $outerRadius - $innerRadius
+        $code = @'
+(progn
+  (setq *dsh-p-doc* (vla-get-activedocument (vlax-get-acad-object)))
+  (setq *dsh-p-sa* (vlax-make-safearray vlax-vbDouble '(0 . 3)))
+  (vlax-safearray-fill *dsh-p-sa* (list __X1__ __Y__ __X2__ __Y__))
+  (setq *dsh-p-r* (vl-catch-all-apply 'vla-AddLightWeightPolyline (list __SPACE__ (vlax-make-variant *dsh-p-sa*))))
+  (if (vl-catch-all-error-p *dsh-p-r*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*))
+    (progn
+      (setq *dsh-p-e* *dsh-p-r* *dsh-p-ok* T)
+      (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-put-Closed (list *dsh-p-e* :vlax-true))) (setq *dsh-p-ok* nil))
+      (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-SetBulge (list *dsh-p-e* 0 1.0))) (setq *dsh-p-ok* nil))
+      (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-SetBulge (list *dsh-p-e* 1 1.0))) (setq *dsh-p-ok* nil))
+      (if (vl-catch-all-error-p (vl-catch-all-apply 'vla-put-ConstantWidth (list *dsh-p-e* __WIDTH__))) (setq *dsh-p-ok* nil))
+      (if *dsh-p-ok*
+        (strcat "OK " (vla-get-Handle *dsh-p-e*))
+        (progn
+          (vl-catch-all-apply 'vla-delete (list *dsh-p-e*))
+          "ERR donut polyline could not be configured; it was removed"))))
+)
+'@
+        $code = $code.Replace('__SPACE__', $SpaceExpr)
+        $code = $code.Replace('__X1__', (Format-LispDouble ($cx - $midRadius)))
+        $code = $code.Replace('__X2__', (Format-LispDouble ($cx + $midRadius)))
+        $code = $code.Replace('__Y__', (Format-LispDouble $cy))
+        $code = $code.Replace('__WIDTH__', (Format-LispDouble $ringWidth))
+        return $code
+    }
+    # leader: AddLeader(annotation) moves the last vertex to make room for the
+    # annotation. The input vertices are restored with entmod right after the
+    # native LEADER exists, keeping the MTEXT annotation association intact.
+    # Without text a temporary MTEXT is used only to reach the target space via
+    # AddLeader, then deleted and the leader's 340 pointer/73 flag are cleared
+    # so the result is a normal annotation-less native LEADER.
+    $points = @($Geometry.Points)
+    $flat = @()
+    $plistItems = @()
+    foreach ($p in $points) {
+        $xs = Format-LispDouble ([double]$p[0])
+        $ys = Format-LispDouble ([double]$p[1])
+        $flat += @($xs, $ys, '0.0')
+        $plistItems += '(' + $xs + ' ' + $ys + ' 0.0)'
+    }
+    $flatList = '(list ' + ($flat -join ' ') + ')'
+    $pointList = "(list " + (($plistItems | ForEach-Object { "'" + $_ }) -join ' ') + ")"
+    $lastPoint = $points[$points.Count - 1]
+    $lastX = Format-LispDouble ([double]$lastPoint[0])
+    $lastY = Format-LispDouble ([double]$lastPoint[1])
+    $maxIndex = ($points.Count * 3) - 1
+    $hasText = $null -ne $Geometry.Text
+    $textLiteral = if ($hasText) { Format-LispString ([string]$Geometry.Text) } else { '"dsh-leader-no-annotation"' }
+    if ($hasText) {
+        $code = @'
+(progn
+  (setq *dsh-p-doc* (vla-get-activedocument (vlax-get-acad-object)))
+  (setq *dsh-p-mt* (vl-catch-all-apply 'vla-AddMText (list __SPACE__ (vlax-3d-point __LASTX__ __LASTY__ 0.0) 40.0 __TEXT__)))
+  (if (vl-catch-all-error-p *dsh-p-mt*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-p-mt*))
+    (progn
+      (setq *dsh-p-sa* (vlax-make-safearray vlax-vbDouble '(0 . __MAXINDEX__)))
+      (vlax-safearray-fill *dsh-p-sa* __FLAT__)
+      (setq *dsh-p-r* (vl-catch-all-apply 'vla-AddLeader (list __SPACE__ (vlax-make-variant *dsh-p-sa*) *dsh-p-mt* 3)))
+      (if (vl-catch-all-error-p *dsh-p-r*)
+        (progn
+          (vl-catch-all-apply 'vla-delete (list *dsh-p-mt*))
+          (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*)))
+        (progn
+          ;; Capture the handles before entmod/entupd: on a cold AutoCAD start the
+          ;; post-entmod VLA handle read was observed intermittently empty even
+          ;; though the LEADER existed. The handles assigned at creation are stable.
+          (setq *dsh-p-rh* (vla-get-Handle *dsh-p-r*) *dsh-p-mh* (vla-get-Handle *dsh-p-mt*))
+          (setq *dsh-p-new* __PLIST__ *dsh-p-i* 0 *dsh-p-out* nil)
+          (setq *dsh-p-ed* (entget (handent *dsh-p-rh*)))
+          (foreach *dsh-p-it* *dsh-p-ed*
+            (if (= (car *dsh-p-it*) 10)
+              (progn
+                (setq *dsh-p-out* (cons (cons 10 (nth *dsh-p-i* *dsh-p-new*)) *dsh-p-out*))
+                (setq *dsh-p-i* (1+ *dsh-p-i*)))
+              (setq *dsh-p-out* (cons *dsh-p-it* *dsh-p-out*))))
+          (setq *dsh-p-r2* (vl-catch-all-apply 'entmod (list (reverse *dsh-p-out*))))
+          (if (or (vl-catch-all-error-p *dsh-p-r2*) (null *dsh-p-r2*))
+            (progn
+              (vl-catch-all-apply 'vla-delete (list *dsh-p-r*))
+              (vl-catch-all-apply 'vla-delete (list *dsh-p-mt*))
+              (strcat "ERR " (if (vl-catch-all-error-p *dsh-p-r2*) (vl-catch-all-error-message *dsh-p-r2*) "could not restore the leader vertices; the leader was removed")))
+            (progn
+              (vl-catch-all-apply 'entupd (list (handent *dsh-p-rh*)))
+              (strcat "OK " *dsh-p-rh* "|" *dsh-p-mh*))))))))
+'@
+    } else {
+        $code = @'
+(progn
+  (setq *dsh-p-doc* (vla-get-activedocument (vlax-get-acad-object)))
+  (setq *dsh-p-mt* (vl-catch-all-apply 'vla-AddMText (list __SPACE__ (vlax-3d-point __LASTX__ __LASTY__ 0.0) 40.0 __TEXT__)))
+  (if (vl-catch-all-error-p *dsh-p-mt*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-p-mt*))
+    (progn
+      (setq *dsh-p-sa* (vlax-make-safearray vlax-vbDouble '(0 . __MAXINDEX__)))
+      (vlax-safearray-fill *dsh-p-sa* __FLAT__)
+      (setq *dsh-p-r* (vl-catch-all-apply 'vla-AddLeader (list __SPACE__ (vlax-make-variant *dsh-p-sa*) *dsh-p-mt* 3)))
+      (if (vl-catch-all-error-p *dsh-p-r*)
+        (progn
+          (vl-catch-all-apply 'vla-delete (list *dsh-p-mt*))
+          (strcat "ERR " (vl-catch-all-error-message *dsh-p-r*)))
+        (progn
+          (setq *dsh-p-rh* (vla-get-Handle *dsh-p-r*))
+          (vl-catch-all-apply 'vla-delete (list *dsh-p-mt*))
+          (setq *dsh-p-new* __PLIST__ *dsh-p-i* 0 *dsh-p-out* nil)
+          (setq *dsh-p-ed* (entget (handent *dsh-p-rh*)))
+          (foreach *dsh-p-it* *dsh-p-ed*
+            (cond
+              ((= (car *dsh-p-it*) 10)
+                (setq *dsh-p-out* (cons (cons 10 (nth *dsh-p-i* *dsh-p-new*)) *dsh-p-out*))
+                (setq *dsh-p-i* (1+ *dsh-p-i*)))
+              ((= (car *dsh-p-it*) 340) nil)
+              ((= (car *dsh-p-it*) 73) (setq *dsh-p-out* (cons (cons 73 3) *dsh-p-out*)))
+              ((= (car *dsh-p-it*) 40) (setq *dsh-p-out* (cons (cons 40 0.0) *dsh-p-out*)))
+              ((= (car *dsh-p-it*) 41) (setq *dsh-p-out* (cons (cons 41 0.0) *dsh-p-out*)))
+              (T (setq *dsh-p-out* (cons *dsh-p-it* *dsh-p-out*)))))
+          (setq *dsh-p-r2* (vl-catch-all-apply 'entmod (list (reverse *dsh-p-out*))))
+          (if (or (vl-catch-all-error-p *dsh-p-r2*) (null *dsh-p-r2*))
+            (progn
+              (vl-catch-all-apply 'vla-delete (list *dsh-p-r*))
+              (strcat "ERR " (if (vl-catch-all-error-p *dsh-p-r2*) (vl-catch-all-error-message *dsh-p-r2*) "could not restore the leader vertices; the leader was removed")))
+            (progn
+              (vl-catch-all-apply 'entupd (list (handent *dsh-p-rh*)))
+              (strcat "OK " *dsh-p-rh*))))))))
+'@
+    }
+    $code = $code.Replace('__SPACE__', $SpaceExpr)
+    $code = $code.Replace('__LASTX__', $lastX).Replace('__LASTY__', $lastY)
+    $code = $code.Replace('__TEXT__', $textLiteral).Replace('__FLAT__', $flatList).Replace('__PLIST__', $pointList)
+    $code = $code.Replace('__MAXINDEX__', [string]$maxIndex)
+    return $code
+}
+
+function New-PrimitiveEntity {
+    param($Document, [string]$LayoutName, [object]$Geometry)
+    $spaceExpr = Get-SpaceLispExpression -LayoutName $LayoutName -DocSymbol '*dsh-p-doc*'
+    $code = Get-NewPrimitiveLispCode -Geometry $Geometry -SpaceExpr $spaceExpr
+    $invoke = Invoke-LispCode -Document $Document -Code $code -TimeoutMs 30000
+    $resultText = ([string]$invoke.result).Trim()
+    if ($resultText -like 'ERR*') {
+        throw ('[' + [string]$Geometry.Type + '] ' + $resultText.Substring(3).Trim())
+    }
+    if (-not ($resultText -like 'OK *')) {
+        throw ('[' + [string]$Geometry.Type + '] AutoCAD did not return the new entity handle: ' + $resultText)
+    }
+    $parts = @($resultText.Substring(3).Trim().Split('|'))
+    $newHandle = ''
+    if ($parts.Count -gt 0) { $newHandle = ([string]$parts[0]).Trim() }
+    if (-not $newHandle) { throw ('[' + [string]$Geometry.Type + '] AutoCAD returned an empty new entity handle: ' + $resultText) }
+    $entity = (Com { $Document.HandleToObject($newHandle) }).Value
+    if ($null -eq $entity) { throw ('[' + [string]$Geometry.Type + '] the new entity handle was not found in the drawing') }
+    $liveHandle = ''
+    try { $liveHandle = ([string](Com -TimeoutMs 5000 -Block { $entity.Handle }).Value).Trim() } catch { $liveHandle = '' }
+    if (-not $liveHandle) {
+        # A cold AutoCAD start was observed to expose an empty COM Handle briefly
+        # after LEADER entmod; reacquire the object by the creation handle before
+        # reporting success. Never return an empty handle to cad_draw.
+        Start-Sleep -Milliseconds 50
+        $entity = (Com { $Document.HandleToObject($newHandle) }).Value
+        if ($null -eq $entity) { throw ('[' + [string]$Geometry.Type + '] the new entity handle was not found after reacquire') }
+        try { $liveHandle = ([string](Com -TimeoutMs 5000 -Block { $entity.Handle }).Value).Trim() } catch { $liveHandle = '' }
+        if (-not $liveHandle) { throw ('[' + [string]$Geometry.Type + '] the new entity exists (handle ' + $newHandle + ') but AutoCAD did not expose its Handle') }
+    }
+    $annotation = $null
+    if ($parts.Count -gt 1 -and $parts[1]) {
+        $annotation = (Com { $Document.HandleToObject([string]$parts[1]) }).Value
+    }
+    return [pscustomobject]@{ Entity = $entity; Annotation = $annotation; Handle = $liveHandle }
+}
+
 function New-Entity {
-    param($Document, $Space, [object]$Spec)
+    param($Document, $Space, [object]$Spec, [string]$LayoutName = '')
+    $script:LastNewPrimitiveHandle = ''
     if ($null -eq $Spec) { throw 'each entity specification must be an object' }
     $type = [string]$Spec.type
     if (-not $type) { throw 'each entity needs a "type"' }
+    $extraEntity = $null
     switch ($type.ToLowerInvariant()) {
         'line' {
             $p1 = [double[]](Pt $Spec.start 'line start'); $p2 = [double[]](Pt $Spec.end 'line end')
@@ -2907,10 +3219,30 @@ function New-Entity {
             }
             if ($null -ne $Spec.dimStyle -and ([string]$Spec.dimStyle).Trim()) { try { $ent.StyleName = [string]$Spec.dimStyle } catch { Warn ('dimStyle: ' + $_.Exception.Message) } }
         }
-        default { throw "unknown entity type: $type (line|circle|arc|polyline|text|mtext|point|block|dim)" }
+        'solid' {
+            $geometry = Get-NewPrimitiveGeometry -Spec $Spec
+            $created = New-PrimitiveEntity -Document $Document -LayoutName $LayoutName -Geometry $geometry
+            $ent = $created.Entity
+            $script:LastNewPrimitiveHandle = [string]$created.Handle
+        }
+        'donut' {
+            $geometry = Get-NewPrimitiveGeometry -Spec $Spec
+            $created = New-PrimitiveEntity -Document $Document -LayoutName $LayoutName -Geometry $geometry
+            $ent = $created.Entity
+            $script:LastNewPrimitiveHandle = [string]$created.Handle
+        }
+        'leader' {
+            $geometry = Get-NewPrimitiveGeometry -Spec $Spec
+            $created = New-PrimitiveEntity -Document $Document -LayoutName $LayoutName -Geometry $geometry
+            $ent = $created.Entity
+            $script:LastNewPrimitiveHandle = [string]$created.Handle
+            if ($null -ne $created.Annotation) { $extraEntity = $created.Annotation }
+        }
+        default { throw "unknown entity type: $type (line|circle|arc|polyline|text|mtext|point|block|dim|solid|donut|leader)" }
     }
     if ($null -eq $ent) { throw "AutoCAD returned no object for entity type $type" }
     Apply-Common -Entity $ent -Spec $Spec -Document $Document
+    if ($null -ne $extraEntity) { Apply-Common -Entity $extraEntity -Spec $Spec -Document $Document }
     return $ent
 }
 
@@ -4481,6 +4813,13 @@ function Op-Draw($app, $a) {
         if ($specs.Count -gt 1000) {
             throw ('entities accepts at most 1000 items in one call (got ' + $specs.Count + '); split the drawing into batches')
         }
+        # v0.52.0-06: every solid/donut/leader spec is validated in full before
+        # the backup, the undo mark or the first entity. One illegal new
+        # primitive rejects the whole batch without a single write; batches of
+        # old types keep their per-item failure semantics below.
+        foreach ($spec in $specs) {
+            $null = Get-NewPrimitiveGeometry -Spec $spec
+        }
         # Snapshot the saved DWG before adding anything; the sidecar dedupe keeps a
         # long draw sequence at one snapshot per saved state.
         $backup = $null
@@ -4498,10 +4837,13 @@ function Op-Draw($app, $a) {
         try {
             foreach ($spec in $specs) {
                 try {
-                    $ent = New-Entity -Document $doc -Space $space -Spec $spec
+                    $ent = New-Entity -Document $doc -Space $space -Spec $spec -LayoutName $spaceState.LayoutName
+                    $createdHandle = [string]$script:LastNewPrimitiveHandle
+                    if (-not $createdHandle) { $createdHandle = [string](Com { $ent.Handle }).Value }
+                    if (-not $createdHandle) { throw ('AutoCAD returned an entity without a handle for ' + [string]$spec.type) }
                     $created += [ordered]@{
                         type   = [string]$spec.type
-                        handle = [string](Com { $ent.Handle }).Value
+                        handle = $createdHandle
                     }
                 } catch {
                     $failed += [ordered]@{
@@ -12676,11 +13018,300 @@ function Op-BatchAttr {
 }
 
 # --------------------------------------------------------------------- hatch
-# Adds a hatch to model space. Point mode uses the command-line -HATCH, which
-# lets AutoCAD detect a closed boundary (including islands) from an internal
-# point; boundary mode uses the ActiveX hatch API with one closed entity. Both
-# only add entities: existing geometry, layers and blocks are untouched. The
-# HP* system variables are saved and restored around the command.
+# v0.52.0-06: boundary mode accepts one or many closed boundary entities and a
+# target layout. Every boundary handle, entity type, closure, duplicate use,
+# target-space membership and loop topology is validated before the backup,
+# the undo mark, Ensure-Layer or any AutoCAD write. Validated loops are
+# classified by containment depth (even = outer, odd = inner) and appended
+# with AppendOuterLoop / AppendInnerLoop; paper-space hatches are created in
+# the layout's own Block. Point mode is unchanged and stays model-space only.
+
+function Get-HatchLoopArcPoints {
+    param($Ring, [double[]]$P1, [double[]]$P2, [double]$Bulge)
+    $dx = [double]$P2[0] - [double]$P1[0]
+    $dy = [double]$P2[1] - [double]$P1[1]
+    $chord = [math]::Sqrt($dx * $dx + $dy * $dy)
+    if ($chord -le 1e-12) { return }
+    $theta = 4.0 * [math]::Atan($Bulge)
+    if ([math]::Abs($theta) -le 1e-9) { $Ring.Add([double[]]@([double]$P2[0], [double]$P2[1])); return }
+    $mx = ([double]$P1[0] + [double]$P2[0]) / 2.0
+    $my = ([double]$P1[1] + [double]$P2[1]) / 2.0
+    $nx = -$dy / $chord
+    $ny = $dx / $chord
+    $h = ($chord / 2.0) / [math]::Tan($theta / 2.0)
+    $cx = $mx + $nx * $h
+    $cy = $my + $ny * $h
+    $radius = [math]::Sqrt(([double]$P1[0] - $cx) * ([double]$P1[0] - $cx) + ([double]$P1[1] - $cy) * ([double]$P1[1] - $cy))
+    $a1 = [math]::Atan2(([double]$P1[1] - $cy), ([double]$P1[0] - $cx))
+    $steps = [int][math]::Max(2, [math]::Ceiling([math]::Abs($theta) / ([math]::PI / 36.0)))
+    for ($k = 1; $k -lt $steps; $k += 1) {
+        $a = $a1 + $theta * $k / $steps
+        $Ring.Add([double[]]@(($cx + $radius * [math]::Cos($a)), ($cy + $radius * [math]::Sin($a))))
+    }
+    $Ring.Add([double[]]@([double]$P2[0], [double]$P2[1]))
+}
+
+function Get-HatchBoundaryRing {
+    param($Entity, [string]$ObjectType, [string]$Handle)
+    $ring = New-Object System.Collections.Generic.List[object]
+    if ($ObjectType -eq 'AcDbPolyline' -or $ObjectType -eq 'AcDb2dPolyline' -or $ObjectType -eq 'AcDb3dPolyline') {
+        $raw = @($Entity.Coordinates)
+        $stride = 2
+        if ($ObjectType -ne 'AcDbPolyline') { $stride = 3 }
+        $count = [int][math]::Floor($raw.Count / $stride)
+        if ($count -lt 2) { throw ("boundary entity '" + $Handle + "' has too few vertices") }
+        $bulges = @()
+        for ($i = 0; $i -lt $count; $i += 1) {
+            $bulge = 0.0
+            if ($ObjectType -ne 'AcDb3dPolyline') {
+                try { $bulge = [double]$Entity.GetBulge($i) } catch { $bulge = 0.0 }
+            }
+            $bulges += $bulge
+        }
+        $ring.Add([double[]]@([double]$raw[0], [double]$raw[1]))
+        for ($i = 0; $i -lt $count; $i += 1) {
+            $j = ($i + 1) % $count
+            $p1 = [double[]]@([double]$raw[$i * $stride], [double]$raw[$i * $stride + 1])
+            $p2 = [double[]]@([double]$raw[$j * $stride], [double]$raw[$j * $stride + 1])
+            Get-HatchLoopArcPoints -Ring $ring -P1 $p1 -P2 $p2 -Bulge ([double]$bulges[$i])
+        }
+        if ($ring.Count -gt 1) {
+            $last = $ring[$ring.Count - 1]; $first = $ring[0]
+            if ([math]::Abs([double]$last[0] - [double]$first[0]) -le 1e-9 -and [math]::Abs([double]$last[1] - [double]$first[1]) -le 1e-9) { $ring.RemoveAt($ring.Count - 1) }
+        }
+        return ,$ring
+    }
+    if ($ObjectType -eq 'AcDbCircle') {
+        $c = @($Entity.Center)
+        $r = [double]$Entity.Radius
+        $steps = 128
+        for ($i = 0; $i -lt $steps; $i += 1) {
+            $a = 2.0 * [math]::PI * $i / $steps
+            $ring.Add([double[]]@(([double]$c[0] + $r * [math]::Cos($a)), ([double]$c[1] + $r * [math]::Sin($a))))
+        }
+        return ,$ring
+    }
+    if ($ObjectType -eq 'AcDbEllipse') {
+        $c = @($Entity.Center)
+        $major = [double]$Entity.MajorRadius
+        $minor = [double]$Entity.MinorRadius
+        $rot = [double]$Entity.Rotation
+        $steps = 128
+        for ($i = 0; $i -lt $steps; $i += 1) {
+            $t = 2.0 * [math]::PI * $i / $steps
+            $lx = $major * [math]::Cos($t); $ly = $minor * [math]::Sin($t)
+            $ring.Add([double[]]@(([double]$c[0] + $lx * [math]::Cos($rot) - $ly * [math]::Sin($rot)), ([double]$c[1] + $lx * [math]::Sin($rot) + $ly * [math]::Cos($rot))))
+        }
+        return ,$ring
+    }
+    return $null
+}
+
+function Get-HatchSplineRing {
+    param($Document, [string]$Handle)
+    $handleLiteral = Format-LispString $Handle
+    $code = @'
+(progn
+  (setq *dsh-hs-e* (handent __HANDLE__))
+  (if (null *dsh-hs-e*)
+    "ERR handle not found"
+    (progn
+      (setq *dsh-hs-o* (vlax-ename->vla-object *dsh-hs-e*)
+            *dsh-hs-p0* (vlax-curve-getStartParam *dsh-hs-o*)
+            *dsh-hs-p1* (vlax-curve-getEndParam *dsh-hs-o*)
+            *dsh-hs-n* 128
+            *dsh-hs-k* 0
+            *dsh-hs-out* "")
+      (while (< *dsh-hs-k* *dsh-hs-n*)
+        (setq *dsh-hs-p* (vlax-curve-getPointAtParam *dsh-hs-o* (+ *dsh-hs-p0* (* (/ (float *dsh-hs-k*) *dsh-hs-n*) (- *dsh-hs-p1* *dsh-hs-p0*)))))
+        (setq *dsh-hs-out* (strcat *dsh-hs-out* (rtos (car *dsh-hs-p*) 2 12) "," (rtos (cadr *dsh-hs-p*) 2 12) ";"))
+        (setq *dsh-hs-k* (1+ *dsh-hs-k*)))
+      *dsh-hs-out*)))
+'@
+    $code = $code.Replace('__HANDLE__', $handleLiteral)
+    $invoke = Invoke-LispCode -Document $Document -Code $code -TimeoutMs 15000
+    $text = ([string]$invoke.result).Trim()
+    if ($text -like 'ERR*' -or -not $text) { throw ("could not sample the closed spline boundary '" + $Handle + "': " + $text) }
+    $ring = New-Object System.Collections.Generic.List[object]
+    foreach ($pair in $text.Split(';')) {
+        $part = $pair.Trim()
+        if (-not $part) { continue }
+        $xy = $part.Split(',')
+        if ($xy.Count -ne 2) { throw ("could not parse the sampled spline boundary '" + $Handle + "'") }
+        $x = 0.0; $y = 0.0
+        if (-not [double]::TryParse($xy[0], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { throw ("could not parse sampled spline coordinates for '" + $Handle + "'") }
+        if (-not [double]::TryParse($xy[1], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$y)) { throw ("could not parse sampled spline coordinates for '" + $Handle + "'") }
+        $ring.Add([double[]]@($x, $y))
+    }
+    if ($ring.Count -lt 8) { throw ("the closed spline boundary '" + $Handle + "' produced too few sample points") }
+    return ,$ring
+}
+
+function Get-HatchRingMetrics {
+    param($Ring)
+    $minX = [double]::PositiveInfinity; $minY = [double]::PositiveInfinity
+    $maxX = [double]::NegativeInfinity; $maxY = [double]::NegativeInfinity
+    foreach ($p in $Ring) {
+        if ([double]$p[0] -lt $minX) { $minX = [double]$p[0] }
+        if ([double]$p[0] -gt $maxX) { $maxX = [double]$p[0] }
+        if ([double]$p[1] -lt $minY) { $minY = [double]$p[1] }
+        if ([double]$p[1] -gt $maxY) { $maxY = [double]$p[1] }
+    }
+    return [pscustomobject]@{ MinX = $minX; MinY = $minY; MaxX = $maxX; MaxY = $maxY }
+}
+
+function Get-HatchOrientation {
+    param([double[]]$A, [double[]]$B, [double[]]$C)
+    return (([double]$B[0] - [double]$A[0]) * ([double]$C[1] - [double]$A[1])) - (([double]$B[1] - [double]$A[1]) * ([double]$C[0] - [double]$A[0]))
+}
+
+function Test-HatchPointOnSegment {
+    param([double[]]$A, [double[]]$B, [double[]]$P, [double]$Epsilon)
+    $o = Get-HatchOrientation -A $A -B $B -C $P
+    if ([math]::Abs($o) -gt $Epsilon) { return $false }
+    $minX = [math]::Min([double]$A[0], [double]$B[0]) - $Epsilon
+    $maxX = [math]::Max([double]$A[0], [double]$B[0]) + $Epsilon
+    $minY = [math]::Min([double]$A[1], [double]$B[1]) - $Epsilon
+    $maxY = [math]::Max([double]$A[1], [double]$B[1]) + $Epsilon
+    return ([double]$P[0] -ge $minX -and [double]$P[0] -le $maxX -and [double]$P[1] -ge $minY -and [double]$P[1] -le $maxY)
+}
+
+function Test-HatchSegmentsIntersect {
+    param([double[]]$A, [double[]]$B, [double[]]$C, [double[]]$D)
+    $eps = 1e-9
+    $o1 = Get-HatchOrientation -A $A -B $B -C $C
+    $o2 = Get-HatchOrientation -A $A -B $B -C $D
+    $o3 = Get-HatchOrientation -A $C -B $D -C $A
+    $o4 = Get-HatchOrientation -A $C -B $D -C $B
+    if ((($o1 -gt $eps -and $o2 -lt -$eps) -or ($o1 -lt -$eps -and $o2 -gt $eps)) -and (($o3 -gt $eps -and $o4 -lt -$eps) -or ($o3 -lt -$eps -and $o4 -gt $eps))) { return $true }
+    if ([math]::Abs($o1) -le $eps -and (Test-HatchPointOnSegment -A $A -B $B -P $C -Epsilon $eps)) { return $true }
+    if ([math]::Abs($o2) -le $eps -and (Test-HatchPointOnSegment -A $A -B $B -P $D -Epsilon $eps)) { return $true }
+    if ([math]::Abs($o3) -le $eps -and (Test-HatchPointOnSegment -A $C -B $D -P $A -Epsilon $eps)) { return $true }
+    if ([math]::Abs($o4) -le $eps -and (Test-HatchPointOnSegment -A $C -B $D -P $B -Epsilon $eps)) { return $true }
+    return $false
+}
+
+function Test-HatchPointInRing {
+    param([double[]]$Point, $Ring)
+    $inside = $false
+    $n = $Ring.Count
+    $x = [double]$Point[0]; $y = [double]$Point[1]
+    for ($i = 0; $i -lt $n; $i += 1) {
+        $a = $Ring[$i]; $b = $Ring[($i + 1) % $n]
+        $xi = [double]$a[0]; $yi = [double]$a[1]; $xj = [double]$b[0]; $yj = [double]$b[1]
+        if ((($yi -gt $y) -ne ($yj -gt $y)) -and ($x -lt (($xj - $xi) * ($y - $yi) / ($yj - $yi) + $xi))) { $inside = -not $inside }
+    }
+    return $inside
+}
+
+function Get-HatchBoundaryPlan {
+    param($Document, $Boundary, $SpaceState)
+    $handles = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    if ($null -eq $Boundary) { throw 'boundary is missing' }
+    if (($Boundary -is [string]) -or ($Boundary -is [char]) -or ($Boundary -is [bool]) -or ($Boundary -is [System.Collections.IDictionary])) { throw 'boundary must be an array of closed entity handles' }
+    if (-not (($Boundary -is [System.Collections.IList]) -or ($Boundary -is [System.Array]))) { throw 'boundary must be an array of closed entity handles' }
+    $raw = @($Boundary)
+    if ($raw.Count -eq 0) { throw 'boundary was empty; pass at least one closed entity handle' }
+    if ($raw.Count -gt 500) { throw ('boundary accepts at most 500 handles in one call (got ' + $raw.Count + ')') }
+    foreach ($item in $raw) {
+        if (-not ($item -is [string])) { throw ('boundary entries must be handle strings (got ' + (Get-JsonTypeLabel $item) + ')') }
+        $handle = ([string]$item).Trim()
+        if (-not $handle) { throw 'boundary entries must be non-empty handle strings' }
+        if ($handle -notmatch '^[0-9A-Fa-f]+$') { throw ("boundary handle '" + $handle + "' is not a valid AutoCAD handle") }
+        $key = $handle.ToUpperInvariant()
+        if ($seen.ContainsKey($key)) { throw ("boundary handle '" + $handle + "' is repeated (handles are compared case-insensitively)") }
+        $seen[$key] = $true
+        $handles.Add($handle)
+    }
+    $targetSpace = $SpaceState.Space
+    $targetId = 0
+    try { $targetId = [int](Com { $targetSpace.ObjectID }).Value } catch { $targetId = 0 }
+    $loops = New-Object System.Collections.Generic.List[object]
+    $polylineTypes = @('AcDbPolyline', 'AcDb2dPolyline', 'AcDb3dPolyline')
+    foreach ($handle in $handles) {
+        $entity = $null
+        try { $entity = (Com { $Document.HandleToObject($handle) }).Value } catch { $entity = $null }
+        if ($null -eq $entity) { throw ("boundary entity '" + $handle + "' was not found in the current drawing") }
+        $objectType = ''
+        try { $objectType = [string](Com { $entity.ObjectName }).Value } catch { $objectType = '' }
+        $ownerId = 0
+        try { $ownerId = [int](Com { $entity.OwnerID }).Value } catch { $ownerId = -1 }
+        if ($targetId -gt 0 -and $ownerId -ne $targetId) {
+            throw ("boundary entity '" + $handle + "' (" + $objectType + ") is not in the target space '" + $SpaceState.LayoutName + "'; create the boundary entities in that layout first")
+        }
+        if ($polylineTypes -contains $objectType) {
+            $closed = $false
+            try { $closed = [bool](Com { $entity.Closed }).Value } catch { $closed = $false }
+            if (-not $closed) { throw ("the boundary entity '" + $handle + "' is not closed; close the polyline first, or pass an internal point instead") }
+        } elseif ($objectType -eq 'AcDbSpline') {
+            $closed = $false
+            try { $closed = [bool](Com { $entity.Closed }).Value } catch { $closed = $false }
+            if (-not $closed) { throw ("the boundary spline '" + $handle + "' is not closed; close it first, or pass an internal point instead") }
+        } elseif (-not (@('AcDbCircle', 'AcDbEllipse', 'AcDbRegion') -contains $objectType)) {
+            throw ("boundary must be a closed polyline, circle, ellipse, spline or region (got '" + $objectType + "' for handle '" + $handle + "')")
+        }
+        $ring = $null
+        if ($objectType -eq 'AcDbSpline') { $ring = Get-HatchSplineRing -Document $Document -Handle $handle }
+        elseif ($objectType -eq 'AcDbRegion') { $ring = $null }
+        else { $ring = Get-HatchBoundaryRing -Entity $entity -ObjectType $objectType -Handle $handle }
+        if ($handles.Count -gt 1 -and $null -eq $ring) {
+            throw ("boundary entity '" + $handle + "' is a region; a region can only be used as the single boundary (its loops cannot be classified outer/inner before writing)")
+        }
+        $metrics = $null
+        if ($null -ne $ring) { $metrics = Get-HatchRingMetrics -Ring $ring }
+        $loops.Add([pscustomobject]@{ Handle = $handle; ObjectType = $objectType; Ring = $ring; Metrics = $metrics })
+    }
+    $outer = New-Object System.Collections.Generic.List[string]
+    $inner = New-Object System.Collections.Generic.List[string]
+    if ($loops.Count -eq 1) {
+        $outer.Add($loops[0].Handle)
+        return [pscustomobject]@{ Outer = $outer; Inner = $inner; Classified = $false }
+    }
+    $count = $loops.Count
+    $depth = New-Object 'int[]' $count
+    for ($i = 0; $i -lt $count; $i += 1) {
+        for ($j = $i + 1; $j -lt $count; $j += 1) {
+            $a = $loops[$i]; $b = $loops[$j]
+            $am = $a.Metrics; $bm = $b.Metrics
+            $ap = $a.Ring; $bp = $b.Ring
+            $bboxOverlap = -not ($am.MaxX -lt $bm.MinX - 1e-9 -or $bm.MaxX -lt $am.MinX - 1e-9 -or $am.MaxY -lt $bm.MinY - 1e-9 -or $bm.MaxY -lt $am.MinY - 1e-9)
+            if ($bboxOverlap) {
+                $touched = $false
+                for ($ia = 0; $ia -lt $ap.Count -and -not $touched; $ia += 1) {
+                    $a1 = $ap[$ia]; $a2 = $ap[($ia + 1) % $ap.Count]
+                    for ($ib = 0; $ib -lt $bp.Count; $ib += 1) {
+                        $b1 = $bp[$ib]; $b2 = $bp[($ib + 1) % $bp.Count]
+                        if (Test-HatchSegmentsIntersect -A $a1 -B $a2 -C $b1 -D $b2) { $touched = $true; break }
+                    }
+                }
+                if ($touched) { throw ("hatch boundary loops '" + $a.Handle + "' and '" + $b.Handle + "' overlap or touch; nested loops must lie strictly inside or strictly outside each other") }
+            }
+            # no boundary intersection: either disjoint or one contains the other
+            if (Test-HatchPointInRing -Point $bp[0] -Ring $ap) { $depth[$j] += 1 }
+            elseif (Test-HatchPointInRing -Point $ap[0] -Ring $bp) { $depth[$i] += 1 }
+        }
+    }
+    for ($i = 0; $i -lt $count; $i += 1) {
+        if (($depth[$i] % 2) -eq 0) { $outer.Add($loops[$i].Handle) } else { $inner.Add($loops[$i].Handle) }
+    }
+    return [pscustomobject]@{ Outer = $outer; Inner = $inner; Classified = $true }
+}
+
+function New-HatchLoopCallCode {
+    param([string]$Handle, [string]$AppendFunction)
+    $literal = Format-LispString $Handle
+    $lines = @(
+        '      (if *dsh-h-ok*',
+        '        (progn',
+        '          (setq *dsh-h-e* (handent ' + $literal + '))',
+        '          (setq *dsh-h-arr* (vlax-make-safearray vlax-vbObject ''(0 . 0)))',
+        '          (vlax-safearray-put-element *dsh-h-arr* 0 (vlax-ename->vla-object *dsh-h-e*))',
+        '          (setq *dsh-h-r* (vl-catch-all-apply (quote ' + $AppendFunction + ') (list *dsh-h-h* (vlax-make-variant *dsh-h-arr*))))',
+        '          (if (vl-catch-all-error-p *dsh-h-r*) (setq *dsh-h-ok* nil))))'
+    )
+    return (($lines -join "`n") + "`n")
+}
 
 function Op-Hatch {
     param($App, $a)
@@ -12690,7 +13321,10 @@ function Op-Hatch {
     $solid = $false
     if ($null -ne $a.solid) { $solid = ConvertTo-BoolStrict -Value $a.solid -Label 'solid' }
     $pattern = 'ANSI31'
-    if ($null -ne $a.pattern -and ([string]$a.pattern).Trim()) { $pattern = ([string]$a.pattern).Trim() }
+    if ($null -ne $a.pattern) {
+        if (-not ($a.pattern -is [string])) { throw 'pattern must be a string' }
+        if (([string]$a.pattern).Trim()) { $pattern = ([string]$a.pattern).Trim() }
+    }
     if ($solid) { $pattern = 'SOLID' }
     $scale = 1.0
     if ($null -ne $a.scale) { $scale = ConvertTo-NumberStrict -Value $a.scale -Label 'scale' }
@@ -12698,26 +13332,48 @@ function Op-Hatch {
     $angle = 0.0
     if ($null -ne $a.angle) { $angle = ConvertTo-NumberStrict -Value $a.angle -Label 'angle' }
     $layer = 'HATCH'
-    if ($null -ne $a.layer -and ([string]$a.layer).Trim()) { $layer = ([string]$a.layer).Trim() }
+    if ($null -ne $a.layer) {
+        if (-not ($a.layer -is [string])) { throw 'layer must be a string' }
+        if (([string]$a.layer).Trim()) { $layer = ([string]$a.layer).Trim() }
+    }
     $color = $null
     if ($null -ne $a.color) { $color = ConvertTo-IntStrict -Value $a.color -Label 'color' }
     if ($null -ne $color -and ($color -lt 0 -or $color -gt 256)) {
         throw 'color must be an ACI value between 0 and 256 (256 = ByLayer)'
     }
-    $point = Read-Point $a.point
-    $boundary = @()
+    $point = $null
+    if ($null -ne $a.point) {
+        $point = Read-Point $a.point
+        if ($point.Count -ne 2) { throw 'point needs exactly [x, y]' }
+    }
+    $requestedLayout = ''
+    if ($null -ne $a.layout) {
+        if (-not ($a.layout -is [string]) -or -not ([string]$a.layout).Trim()) { throw 'layout must be a non-empty layout name' }
+        $requestedLayout = ([string]$a.layout).Trim()
+    }
+    $hasBoundary = $false
     if ($null -ne $a.boundary) {
-        foreach ($value in @($a.boundary)) {
-            $handle = ([string]$value).Trim()
-            if ($handle) { $boundary += $handle }
-        }
+        if (($a.boundary -is [string]) -or ($a.boundary -is [char]) -or ($a.boundary -is [bool]) -or ($a.boundary -is [System.Collections.IDictionary])) { throw 'boundary must be an array of closed entity handles' }
+        if (-not (($a.boundary -is [System.Collections.IList]) -or ($a.boundary -is [System.Array]))) { throw 'boundary must be an array of closed entity handles' }
+        $hasBoundary = $true
     }
-    if (($null -ne $point) -and ($boundary.Count -gt 0)) { throw 'pass either point or boundary, not both' }
-    if (($null -eq $point) -and ($boundary.Count -eq 0)) { throw 'pass point (an internal point) or boundary (the handle of one closed entity)' }
-    if ($boundary.Count -gt 1) {
-        throw 'boundary accepts one closed entity handle; for a boundary made of several objects pass an internal point instead (AutoCAD detects the boundary)'
+    if (($null -ne $point) -and $hasBoundary) { throw 'pass either point or boundary, not both' }
+    if (($null -eq $point) -and -not $hasBoundary) { throw 'pass point (an internal point) or boundary (one or more closed entity handles)' }
+    if ($null -ne $point -and $requestedLayout -and $requestedLayout -ine 'Model') {
+        throw ("point mode only supports model space; layout '" + $requestedLayout + "' requires boundary handles")
     }
-    if ($null -ne $point -and $point.Count -lt 2) { throw 'point needs [x, y]' }
+
+    # Resolve the target layout BEFORE the backup: a missing layout is an
+    # invalid argument, never a reason to write a restore point.
+    $spaceState = Get-DrawSpace -Document $doc -LayoutName $requestedLayout
+    if ($null -ne $point -and $spaceState.LayoutName -ine 'Model') { throw 'point mode only supports model space' }
+    $boundaryPlan = $null
+    if ($hasBoundary) {
+        $boundaryPlan = Get-HatchBoundaryPlan -Document $doc -Boundary $a.boundary -SpaceState $spaceState
+    }
+
+    $layerExisted = $true
+    try { $null = $doc.Layers.Item($layer) } catch { $layerExisted = $false }
 
     # Snapshot the saved DWG before the hatch is created (deduplicated).
     $backup = $null
@@ -12726,7 +13382,10 @@ function Op-Hatch {
         catch { throw ('backup failed, write aborted: backup before hatch: ' + $_.Exception.Message) }
     }
 
-    Ensure-Layer -Document $doc -Name $layer -Color $null
+    $undoMarked = $false
+    try { $null = (Com -TimeoutMs 5000 -Block { $doc.StartUndoMark() }).Value; $undoMarked = $true }
+    catch { Warn ('undo mark could not be created: ' + $_.Exception.Message) }
+
     $scaleText = $scale.ToString('0.######', $invariant)
     $angleText = $angle.ToString('0.######', $invariant)
     $angleRadText = (($angle * [math]::PI) / 180.0).ToString('0.######', $invariant)
@@ -12740,7 +13399,9 @@ function Op-Hatch {
     $handles = @()
     $created = 0
 
-    if ($null -ne $point) {
+    try {
+        Ensure-Layer -Document $doc -Name $layer -Color $null
+        if ($null -ne $point) {
         $px = ([double]$point[0]).ToString('0.######', $invariant)
         $py = ([double]$point[1]).ToString('0.######', $invariant)
         $code = @'
@@ -12845,103 +13506,89 @@ function Op-Hatch {
         if ($handles.Count -eq 0) {
             throw ('no hatch was created: the internal point is not inside any closed boundary, or the current pattern/scale produced nothing. Move the point inside a closed area and retry.')
         }
-    } else {
-        $mode = 'boundary'
-        $handle = $boundary[0]
-        $entity = $null
-        try { $entity = (Com { $doc.HandleToObject($handle) }).Value } catch { $entity = $null }
-        if ($null -eq $entity) { throw ("boundary entity '" + $handle + "' was not found in the current drawing") }
-        $objectType = ''
-        try { $objectType = [string](Com { $entity.ObjectName }).Value } catch { }
-        $polylineTypes = @('AcDbPolyline', 'AcDb2dPolyline', 'AcDb3dPolyline')
-        if ($polylineTypes -contains $objectType) {
-            $closed = $false
-            try { $closed = [bool](Com { $entity.Closed }).Value } catch { }
-            if (-not $closed) {
-                throw 'the boundary entity is not closed; close the polyline first, or pass an internal point instead'
+        } else {
+            $mode = 'boundary'
+            $spaceExpr = Get-SpaceLispExpression -LayoutName $spaceState.LayoutName -DocSymbol '*dsh-h-doc*'
+            $loopCalls = ''
+            foreach ($loopHandle in @($boundaryPlan.Outer)) {
+                $loopCalls += (New-HatchLoopCallCode -Handle ([string]$loopHandle) -AppendFunction 'vla-appendouterloop')
             }
-        } elseif ($objectType -eq 'AcDbSpline') {
-            # A spline is only usable as a hatch boundary when it is closed too.
-            $closed = $false
-            try { $closed = [bool](Com { $entity.Closed }).Value } catch { $closed = $false }
-            if (-not $closed) {
-                throw 'the boundary spline is not closed; close it first, or pass an internal point instead'
+            foreach ($loopHandle in @($boundaryPlan.Inner)) {
+                $loopCalls += (New-HatchLoopCallCode -Handle ([string]$loopHandle) -AppendFunction 'vla-appendinnerloop')
             }
-        } elseif (-not (@('AcDbCircle', 'AcDbEllipse', 'AcDbRegion') -contains $objectType)) {
-            throw ('boundary must be a closed polyline, circle, ellipse, spline or region (got ' + $objectType + '); for a boundary made of several objects pass an internal point')
-        }
-        $colorCall = ''
-        if ($null -ne $color) {
-            # Guarded so a rejected colour deletes the half-built hatch instead of
-            # leaving an empty HATCH in the drawing.
-            $colorCall = '(if (vl-catch-all-error-p (vl-catch-all-apply (quote (lambda () (vla-put-color *dsh-h-h* ' + $color + ')))) nil) (setq *dsh-h-ok* nil))'
-        }
-        $code = @'
+            $loopCount = @($boundaryPlan.Outer).Count + @($boundaryPlan.Inner).Count
+            $colorCall = ''
+            if ($null -ne $color) {
+                $colorCall = '(if (vl-catch-all-error-p (vl-catch-all-apply (quote (lambda () (vla-put-color *dsh-h-h* ' + $color + ')))) nil) (setq *dsh-h-ok* nil))'
+            }
+            $code = @'
 (progn
   (setq *dsh-h-doc* (vla-get-activedocument (vlax-get-acad-object)))
-  (setq *dsh-h-e* (handent __HANDLE__))
-  (if (null *dsh-h-e*)
-    "ERR boundary handle not found"
+  (setq *dsh-h-h* (vl-catch-all-apply (quote vla-addhatch) (list __SPACE__ 1 __PATTERN__ :vlax-true)))
+  (if (vl-catch-all-error-p *dsh-h-h*)
+    (strcat "ERR " (vl-catch-all-error-message *dsh-h-h*))
     (progn
-      (setq *dsh-h-o* (vlax-ename->vla-object *dsh-h-e*))
-      (setq *dsh-h-h* (vl-catch-all-apply (quote vla-addhatch) (list (vla-get-modelspace *dsh-h-doc*) 1 __PATTERN__ :vlax-true)))
-      (if (vl-catch-all-error-p *dsh-h-h*)
-        (strcat "ERR " (vl-catch-all-error-message *dsh-h-h*))
+      (setq *dsh-h-ok* T *dsh-h-r* nil)
+      (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-layer) (list *dsh-h-h* __LAYER__))) (setq *dsh-h-ok* nil))
+      (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternscale) (list *dsh-h-h* __SCALE__))) (setq *dsh-h-ok* nil))
+      (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternangle) (list *dsh-h-h* __ANGLERAD__))) (setq *dsh-h-ok* nil))
+      __COLORCALL__
+__LOOPCALLS__      (if *dsh-h-ok*
         (progn
-          (setq *dsh-h-ok* T)
-          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-layer) (list *dsh-h-h* __LAYER__))) (setq *dsh-h-ok* nil))
-          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternscale) (list *dsh-h-h* __SCALE__))) (setq *dsh-h-ok* nil))
-          (if (vl-catch-all-error-p (vl-catch-all-apply (quote vla-put-patternangle) (list *dsh-h-h* __ANGLERAD__))) (setq *dsh-h-ok* nil))
-          __COLORCALL__
-          (if *dsh-h-ok*
-            (progn
-              (setq *dsh-h-arr* (vlax-make-safearray vlax-vbObject (cons 0 0)))
-              (vlax-safearray-put-element *dsh-h-arr* 0 *dsh-h-o*)
-              (setq *dsh-h-r* (vl-catch-all-apply (quote vla-appendouterloop) (list *dsh-h-h* (vlax-make-variant *dsh-h-arr*))))
-              (if (vl-catch-all-error-p *dsh-h-r*)
-                (setq *dsh-h-ok* nil)
-                (progn
-                  (setq *dsh-h-r* (vl-catch-all-apply (quote vla-evaluate) (list *dsh-h-h*)))
-                  (if (vl-catch-all-error-p *dsh-h-r*) (setq *dsh-h-ok* nil)))))
-            nil)
-          (if *dsh-h-ok*
-            (strcat "OK " (vla-get-handle *dsh-h-h*))
-            (progn
-              (vl-catch-all-apply (quote vla-delete) (list *dsh-h-h*))
-              (strcat "ERR " (if (vl-catch-all-error-p *dsh-h-r*)
-                                 (vl-catch-all-error-message *dsh-h-r*)
-                                 "could not configure the new hatch; it was removed"))))
-        )
-      )
-    )
-  )
-)
+          (setq *dsh-h-r* (vl-catch-all-apply (quote vla-evaluate) (list *dsh-h-h*)))
+          (if (vl-catch-all-error-p *dsh-h-r*) (setq *dsh-h-ok* nil))))
+      (if *dsh-h-ok*
+        (if (or (/= (vla-get-NumberOfLoops *dsh-h-h*) __LOOPCOUNT__) (<= (vla-get-Area *dsh-h-h*) 0.0))
+          (setq *dsh-h-ok* nil)))
+      (if *dsh-h-ok*
+        (strcat "OK " (vla-get-handle *dsh-h-h*))
+        (progn
+          (vl-catch-all-apply (quote vla-delete) (list *dsh-h-h*))
+          (strcat "ERR " (if (vl-catch-all-error-p *dsh-h-r*)
+                             (vl-catch-all-error-message *dsh-h-r*)
+                             "the hatch could not be created from the given boundaries; it was removed")))))))
 '@
-        $code = $code.Replace('__HANDLE__', (Format-LispString $handle))
-        $code = $code.Replace('__PATTERN__', $patternLiteral)
-        $code = $code.Replace('__SCALE__', $scaleText)
-        $code = $code.Replace('__ANGLERAD__', $angleRadText)
-        $code = $code.Replace('__LAYER__', $layerLiteral)
-        $code = $code.Replace('__COLORCALL__', $colorCall)
-        $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
-        $resultText = [string]$invoke.result
-        if ($resultText -like 'ERR*') {
-            throw ('hatch failed: ' + $resultText.Substring(3).Trim())
+            $code = $code.Replace('__SPACE__', $spaceExpr)
+            $code = $code.Replace('__PATTERN__', $patternLiteral)
+            $code = $code.Replace('__SCALE__', $scaleText)
+            $code = $code.Replace('__ANGLERAD__', $angleRadText)
+            $code = $code.Replace('__LAYER__', $layerLiteral)
+            $code = $code.Replace('__COLORCALL__', $colorCall)
+            $code = $code.Replace('__LOOPCALLS__', $loopCalls)
+            $code = $code.Replace('__LOOPCOUNT__', [string]$loopCount)
+            $invoke = Invoke-LispCode -Document $doc -Code $code -TimeoutMs 30000
+            $resultText = [string]$invoke.result
+            if ($resultText -like 'ERR*') {
+                throw ('hatch failed: ' + $resultText.Substring(3).Trim())
+            }
+            $createdHandle = ''
+            if ($resultText -like 'OK *') { $createdHandle = $resultText.Substring(3).Trim() }
+            if (-not $createdHandle) { throw 'no hatch was created from the boundary entities' }
+            $handles += $createdHandle
         }
-        $createdHandle = ''
-        if ($resultText -like 'OK *') { $createdHandle = $resultText.Substring(3).Trim() }
-        if (-not $createdHandle) { throw 'no hatch was created from the boundary entity' }
-        $handles += $createdHandle
+    } catch {
+        # A failed creation must not leave the layer it may have just added.
+        if (-not $layerExisted) {
+            try { $createdLayer = $doc.Layers.Item($layer); $null = $createdLayer.Delete() } catch { }
+        }
+        throw
+    } finally {
+        if ($undoMarked) {
+            try { $null = (Com -TimeoutMs 5000 -Block { $doc.EndUndoMark() }).Value }
+            catch { Warn ('undo mark could not be closed: ' + $_.Exception.Message) }
+        }
     }
 
     $created = $handles.Count
     $modelCount = 0
     try { $modelCount = [int](Com { $doc.ModelSpace.Count }).Value } catch { }
+    $spaceName = 'Model'
+    if ($mode -eq 'boundary') { $spaceName = [string]$spaceState.LayoutName }
     return [ordered]@{
         mode            = $mode
-        # Both hatch modes create model-space hatches only; point mode switches
-        # to the Model tab for its single -HATCH command and restores it.
-        space           = 'Model'
+        # point mode is always Model; boundary mode reports the resolved layout
+        # (Model or the real layout name) that received the HATCH.
+        space           = $spaceName
         pattern         = $pattern
         solid           = $solid
         scale           = $scale
@@ -12952,6 +13599,7 @@ function Op-Hatch {
         created         = $created
         modelSpaceCount = $modelCount
         backup          = $backup
+        undoMarked      = $undoMarked
         elapsedMs       = [int]$clock.ElapsedMilliseconds
     }
 }

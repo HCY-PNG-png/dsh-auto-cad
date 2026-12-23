@@ -4,6 +4,8 @@
 
 > **v0.51.0「可观测与查询」速查（C1–C4，不新增工具）**：`cad_preview` 的窗口默认真 1:1 渲染 / 映射诚实化 / 越界错误 / extents 缓存与 `refresh` 见「预览（`cad_preview`）」；`cad_query` 的 text `maxChars` 字符预算分页、entities `total/matched/summary`、两套 `offset` 与 12000 字符 `renderResult` 合法 JSON 截断（只裁顶层数组、`omitted`、续页游标同步）见「查询与分页（`cad_query`）」；`cad_inspect` 的实测文字框 / 压线 / 图幅识别 / `entity-outside-sheet` / `leader-too-long` / 任意半径圆重叠见「图纸体检（`cad_inspect`）」；`cad_lisp` 的 `lineCount`/`entityDelta` 元数据与 file 模式顶层摘要见「AutoLISP 执行（`cad_lisp`）」。未验证项与残余边界（含 2027 未跑 C1–C4 真机门）见 [limits.md](limits.md)。
 
+> **v0.52.0「通用图纸底座与前移原语」速查（2026-12-23 已发布；-01～-13 全部完成并分别收口，整版独立复审通过；只交付底座与原语）**：新增第 40 个工具 `cad_project`（validate/compile）与随包纯 ESM 库 `lib/drawing`（DrawingProject/IR/宿主）、`lib/geometry`（二维几何）、`lib/view`（视图描述）、`lib/adapters`（适配器协议）；`cad_draw` 新增 `solid`/`donut`/`leader`，`cad_hatch` 支持多边界与纸空间 `layout`，并新增 `lisp/lib/dsh-primitives.lsp`（`dsh:solid/donut/leader/hatch`）。**只交付底座与原语，不交付完整零件工作图/装配图**；详见下文「v0.52.0 通用图纸底座与前移原语」与 [limits.md](limits.md) 同名节。
+
 ## 实体读取缓存（LISP dump）
 
 `cad_query what=entities/text/count`、`cad_edit filter`、`cad_layer move`、`cad_dim list` 的读取由 worker 内的整图 LISP dump 承担（`dump.lsp`，与 `cad-worker.ps1` 同目录）：一次 `vlax-for` 遍历空间写成 TSV，按「图纸指纹 + 布局」缓存，最多 4 张图、10 分钟。插件内的写操作会立即清空缓存；图纸被外部修改时靠名称/路径/DBMOD/实体数/文件时间戳判断是否重新 dump。
@@ -1719,3 +1721,60 @@ cad_snapshot {action:"prune", keep:20, includeManual:true}                      
 - 本版**无行为变化**：只修正 v0.38.4 文档中 `save=false` 与 `hint` 的口径（`hint` 只在「请求保存但没落盘」时出现；`save=false` 的提示来自 worker 的英文 memory-only warning），并收紧 LISP/safearray 静态护栏的匹配方式、加固集成夹具。
 
 > 完整行为限制见 [docs/limits.md](limits.md) 的 v0.38.5 段落。
+
+## v0.52.0 通用图纸底座与前移原语
+
+> 状态（2026-12-23）：**v0.52.0 已发布**；编号任务 -01～-13 全部完成并分别正式收口，整版独立只读复审通过（见 [整版验收记录](verification/v0520-generic-drawing-foundation.md)）。本节说明发布版已落地能力与入门用法；**只交付底座与原语，不交付完整工作图**；边界/未验证项以 [limits.md](limits.md) 的 v0.52.0 节和各随包 README 为准；AutoCAD 2027 未验证。
+
+### 1. `cad_project`（第 40 个工具，core 18；不启 AutoCAD/worker）
+
+只在宿主把人工/上游确认过的结构化 `DrawingProject v1` JSON 校验并确定性编译为 `drawing-ir/1` 与 draw-plan；**不写图纸、不调用 `cad_draw`、不做投影/剖面线/自动标注生成**。
+
+| 参数 | 说明 |
+|---|---|
+| `action` | `validate`（只校验并写报告）或 `compile`（校验→投影→IR 校验/计划/序列化并写三件产物）；不提供 `build/check/redraw` |
+| `project` | 项目 JSON 文件路径（工作区相对/绝对文件，≤4 MiB，严格 UTF-8）或内联对象（紧凑 JSON ≤8,000 字符） |
+| `overrides` | 可选对象（≤4,000 字符）；按顶层键整值覆盖 `project`，不深合并、不改源文件 |
+
+最小示例（字段齐全才合法，不补默认值）：
+
+```json
+{
+  "schema": "drawing-project/1", "specVersion": "1.0", "projectId": "sample-plate", "units": "mm",
+  "sources": [{"id": "src:design", "kind": "human-confirmed", "confirmed": true, "reference": "设计确认单 rev.A"}],
+  "sheet": {"paper": "A4", "orientation": "landscape", "scale": {"numerator": 1, "denominator": 1}, "titleBlock": {"title": "底板零件图", "drawingNo": "DEMO-001"}},
+  "partDefinitions": [{"id": "part:plate", "type": "customProfile", "parameterVersion": "1.0", "parameters": {"outer": [[0,0],[100,0],[100,60],[0,60]], "holes": []}, "material": {"grade": "Q235A", "standard": "GB/T 700-2006"}, "sourceRef": "src:design"}],
+  "instances": [{"id": "inst:plate-01", "partRef": "part:plate", "position": [0,0], "rotationDeg": 0, "quantity": 1}],
+  "mates": [], "constraints": [],
+  "views": [{"id": "view:front", "kind": "front", "instanceRefs": ["inst:plate-01"], "origin": [80,80], "rotationDeg": 0, "scale": {"numerator": 1, "denominator": 1}}],
+  "annotations": [], "bom": {"rows": []}, "technicalRequirements": []
+}
+```
+
+```json
+{ "action": "compile", "project": "<上面的项目对象或文件路径>" }
+```
+
+- 成功返回（`validate` 仅无 IR/计划路径和 IR 计数）：`ok`、`action`、`projectId`、`projectHash`、`counts`（`parts/instances/views/annotations`，compile 另加 `irElements/drawBatches`）、`reportPath`（及 compile 的 `irPath`/`drawPlanPath`）。路径为工作区相对 POSIX，位于 `<outputRoot>/<taskSlug>/中间/项目/<hash12>/{report.json,ir.json,draw-plan.json}`；`DSH_AUTO_CAD_OUTPUT_DIR` 可改输出根，任务名默认“项目”。成功信封典型 ≤900、硬 ≤2,000 字符。
+- 失败返回（结构错误、非法参数、不可读文件、写入失败等）：`ok:false`，顶层 `errorCode`、`errorCount`、`errors`（最多 N=5 条摘要，单条紧凑 ≤400，`errorsOmitted=errorCount-errors.length`），适用时 `projectId/projectHash/reportPath`；全部错误只在 `report.json`。失败清理旧 IR/计划，不产生部分成果，不返回 `irPath/drawPlanPath/counts`。错误对象固定五字段 `{code,path,objectId?,message,hint}`，`path` 为规范化项目上的 RFC 6901 指针，`message` 以 `[code] ` 开头。
+- 数据合同：[lib/drawing/README.md](../lib/drawing/README.md)；IR 与输出计划：[lib/drawing/ir/README.md](../lib/drawing/ir/README.md)；宿主 API：[lib/drawing/project/README.md](../lib/drawing/project/README.md)（`projectToIR`/`compileProject`/`executeProjectTool`/`renderProjectEnvelope`）。`projectToIR` 只做 v0.52 基线结构投影：`customProfile` 外轮廓/孔、`shaft` 各段矩形、`gearBlank` 分度圆（`m·z/2`）、`standardPart` 不造图元、外部 `x-*` 显式 `outer`/合法 `holes` 桥接；`annotations` 深拷贝透传不物化。`compile` 输出 IR 后仍要由执行层把计划中的 `cad_draw`/`cad_hatch` 等步骤真正写入 AutoCAD（`$ref:<entityIndex>` 句柄替换由执行层完成），**不是原生出图**。
+- 数据层/视图/适配器错误示例：缺必填 `DRAWING_DATA_INCOMPLETE`、未知字段 `UNKNOWN_FIELD`、悬空引用 `DANGLING_REFERENCE`、错误单位 `INVALID_UNIT`、未知类型 `UNKNOWN_PART_TYPE`、版本不兼容 `ADAPTER_VERSION_INCOMPATIBLE`、能力不足 `PART_CAPABILITY_UNSUPPORTED`、视图组合不支持 `UNSUPPORTED_VIEW_COMBINATION`。完整 31 码见 `lib/drawing/contract/ADR-0520-04.md`。
+
+### 2. 随包纯函数库（非新工具）
+
+- **`lib/drawing`**：`normalizeProject`/`serializeProject`/`parseProject`/`projectHash`/`validateProject`/`sortErrors`，IR 的 `createIR`/`createIRElement`/`validateIR`/`convertToDrawPlan`/`serializeIR`/`serializeDrawPlan`，以及宿主 `projectToIR`/`compileProject`/`executeProjectTool`/`renderProjectEnvelope`。纯 ESM、零第三方依赖、同步 API。IR 支持 10 类元素与 7 类 annotations 兼容面；`symbol` 恒 2 实体、`dimension` 只出 raw 原生步骤、`hatch` 真正走边界+`cad_hatch`、模型 `table` 走 `bom_table`；纸空间 TABLE 等不可等价形态报 `UNSUPPORTED_OUTPUT_FORM`，不造假。配额 5,000 元素/5,000 实体/每批 1–1,000/≤5 批/IR 与计划各 16 MiB。
+- **`lib/geometry`**：`normalizeContour`/`normalizeRegion`/`classifyLoops`、`unionPolygons`/`intersectPolygons`/`differencePolygons`/`clipPolygons`、`offsetPolygon`、`intersectCurves`、`extractContours`、`transformContour`/`gearContour`。单位 mm/角度十进制度，输入是简单闭合多边形环；失败抛 `GeometryError`（`GEOMETRY_INVALID_CONTOUR/GEOMETRY_DEGENERATE/GEOMETRY_SELF_INTERSECTION/GEOMETRY_NUMERICAL_FAILURE/GEOMETRY_EMPTY_RESULT`，>20,000 边统一 `INVALID_FIELD_VALUE @ /operands`），不返回部分结果。**不注入 `cad_project`**；用法/算法/边界见 [lib/geometry/README.md](../lib/geometry/README.md)。
+- **`lib/view`**：`modelToView`/`viewToModel`/`localToModel`/`modelToLocal`/`localToView`/`viewToLocal`/`toIRPlacement`、`validateViewCombinations`、`validateVisibleDeclarations`、`buildViewDescription`/`serializeViewDescription`、`compositionCapabilitiesFor`/`checkCompositionCapabilities`/`requireCompositionCapabilities`。`view-description/1` 描述五类视图/五类剖切/局部放大、对齐、比例与可见件声明；只描述/校验/协商，**不合成投影/遮挡/剖面线**。
+- **`lib/adapters`**：`createAdapterRegistry`/`registerAdapter`/`getAdapter`/`hasAdapter`/`listAdapters`、`declaredCapabilitiesOf`/`requiredAdapterCapabilities`/`checkAdapterCapabilities`、`validateProjectAdapters`/`invokeAdapter`/`buildAdapterIR`。默认 `cad_project` 不启用协议模式；库调用方显式传 `options.adapterRegistry` 时才按注册表校验参数合同/能力/版本并调用贡献函数。示例 `x-demo.widget` 在 `lib/adapters/examples/demo-widget.js`（未内置，只支持 `front`）。协议不提供真实工作图合成或标准件库。
+
+### 3. -06 原语与 LISP 封装
+
+- `cad_draw` 新增类型：`solid {points:[[x,y]×4]}`（非零面积，原生 SOLID）、`donut {center:[x,y],innerDiameter,outerDiameter}`（`outer>inner>0`，闭合带宽度 LWPOLYLINE）、`leader {points:[[x,y]...],text?}`（至少 2 个不重合点，可选非空文字，原生 LEADER+关联 MTEXT 或纯 LEADER）。公共样式字段照旧可传，字段封闭；整批任一非法在写入前拒绝。
+- `cad_hatch`：`boundary` 接受一个或多个闭合实体句柄（数组、去重、同空间、闭合、类型合适、互不相交/相切/重叠），按包含深度自动分内外环；可传 `layout` 指定纸空间（仅 `boundary` 模式；`point` 仍只模型空间）。内部点/单边界/SOLID/ANSI31 等旧用法保持；返回新增 `undoMarked`。多边界不做 Region/全精确弧拓扑，详见 [limits.md](limits.md)。
+- LISP：加载 `lisp/lib/dsh-primitives.lsp` 后用 `(dsh:solid 点表)`、`(dsh:donut 中心 内径 外径)`、`(dsh:leader 点表 [文字])`、`(dsh:hatch 边界句柄表 图案 比例 角度 图层 solid color layout)`（位置参数须全给，不用传 `nil`）；薄封装，不提供 worker 的完整校验/公共样式透传。
+
+### 4. 验证与边界
+
+- 离线新增套件：`scripts/test-v0520-primitives.mjs`、`scripts/test-drawing-schema.mjs`、`scripts/test-drawing-validation.mjs`、`scripts/test-drawing-ir.mjs`、`scripts/test-drawing-project-tool.mjs`、`scripts/test-v0520-interface.mjs`、`scripts/test-geometry-kernel.mjs`、`scripts/test-view-section.mjs`、`scripts/test-adapter-protocol.mjs` 与总验收 `scripts/test-v0520-regression.mjs`，全部接入 `npm run test:offline`，不启动 AutoCAD/worker/COM。
+- 真机门（opt-in）：`$env:DSH_AUTO_CAD_PRIMITIVES_REAL='1'; node scripts/test-v0520-primitives-real.mjs`（官方 AutoCAD 2026，±0.01 mm）与 `$env:DSH_AUTO_CAD_IT='1'; node scripts/test-worker.mjs`。**只验证了 AutoCAD 2026；2027 未运行**。
+- 未做/未验证边界集中见 [docs/limits.md](limits.md) 的 v0.52.0 节与 `中间/v0.52.0/13/验收记录.md`；不要将 IR/计划可生成表述为完整工作图或装配图已可交付。

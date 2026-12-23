@@ -2,6 +2,31 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.52.0 通用图纸底座与前移原语
+
+> 发布状态（2026-12-23）：**已发布 v0.52.0**（用户授权整版收口并发布）。编号任务 -01～-13 全部完成并分别正式收口；整版验收、工具面/兼容预算、打包解包、AutoCAD 2026 真机门禁与整版独立只读复审均已完成。整版验收记录与证据索引见 [docs/verification/v0520-generic-drawing-foundation.md](docs/verification/v0520-generic-drawing-foundation.md)；发布提交、tag、GitHub/CNB Release 附件 SHA-256 与 npm 回读在完成后回填本段与验收记录 §9。
+
+### 新增公开工具与数据底座
+
+- **`cad_project`（第 40 个工具，core 18；纯宿主路径，0 次 worker 调用）**：`action` 仅 `validate`/`compile`，输入项目文件或 ≤8,000 字符内联对象、可选 ≤4,000 字符顶层浅覆盖 `overrides`。严格校验 `DrawingProject v1`（14 根字段、对象封闭、31 稳定错误码中的 17 个数据层码；版本/未知字段/缺项/占位/单位/引用/重复 ID/约束冲突等显式拒绝，不补默认工程值），再确定性投影为 `drawing-ir/1` 并生成 `draw-plan`；不写 DWG、不调用 `cad_draw`，不是完整工作图交付。成功信封典型 ≤900/硬 ≤2,000，失败 N=5、单条紧凑 ≤400、典型 ≤1,800/硬 ≤4,000；产物只落在 `<outputRoot>/<taskSlug>/中间/项目/<hash12>/{report.json,ir.json,draw-plan.json}`，失败只留失败报告并清理旧 IR/计划。
+- **`lib/drawing/**`（随包纯 ESM）**：数据层（`normalizeProject`/`serializeProject`/`parseProject`/`projectHash`/`validateProject`/`sortErrors` + 随包 schema/ADR/47 夹具）；IR 层（10 类元素、7 类 annotations 兼容面、`symbol` 恒 2 实体、raw 原生 DIMENSION/真实 HATCH 边界引用/模型空间 `bom_table`、纸空间 TABLE 等 `UNSUPPORTED_OUTPUT_FORM` 不降级、5,000 元素/5,000 实体/≤5 批/16 MiB 配额、失败无半成品）；宿主层（`projectToIR`/`compileProject`/`executeProjectTool`/`renderProjectEnvelope`，视图组合与可选适配器协议经 `host.js`/`compile.js` 接入；默认路径与协议路径单次归一化）。`standardPart` 不造图元、`x-*` 仅显式轮廓桥接、`annotations` 深拷贝透传不物化、不注入几何合法性——均不是完整投影/工作图。
+- **`lib/geometry/**`**：简单闭合多边形环规范化/区域岛/并交差裁剪/基础偏移/六类线圆圆弧求交/已拆分直线段有界面提取/`parts` 桥接；冻结容差与 20,000 边操作上限；`GeometryError` 稳定码、无部分结果、`requireNonEmpty` 缺省 false；不承诺圆接、样条/椭圆/三维或任意病态高亏格。
+- **`lib/view/**`**：`view-description/1` 五类视图/五类剖切/局部放大/对齐与比例/可见件声明及 14 词能力协商；`validateViewCombinations` 已接入 `cad_project`（对齐环、detail 规则、剖切断言、局部剖自交等）。只描述/校验/协商，**不做投影/遮挡/剖面线合成**。
+- **`lib/adapters/**` + `parts/index.js` 仅加法**：显式注册表（内建 `shaft`/`gearBlank`/`standardPart`/`customProfile` + 外部 `x-*`）、参数合同/版本精确兼容/能力协商/二维贡献→IR；示例 `x-demo.widget` 未内置、只支持 `front`；`validateProjectAdapters`/`buildAdapterIR` 经 `options.adapterRegistry` 加法接入宿主；未知/缺能力/版本不兼容/非法注册/异常参数校验器均结构化拒绝、失败关闭；旧 11 型 `buildPart` 金样与齿轮 records 零回归。
+
+### 前移原语（-06）与兼容预算
+
+- `cad_draw` 新增 `solid`（原生 SOLID、4 点非零面积）、`donut`（闭合带宽度 LWPOLYLINE、内外径约束）、`leader`（原生 LEADER，带/不带关联 MTEXT；恢复输入末点）；整批先拒绝再写入，非法不留备份/图层/实体/undo 步。
+- `cad_hatch` 的 `boundary` 支持多闭合句柄数组并按包含深度分内外环；新增纸空间 `layout`（仅 boundary；point 仍 Model）；返回新增 `undoMarked`。多边界采用多边形近似（弧 5°/段等），Region 仅单边界，eval 后环数/面积兜底；LISP `lisp/lib/dsh-primitives.lsp` 提供 `dsh:solid/donut/leader/hatch` 薄封装并随包。
+- 最终工具 **40 / core 18 / 面板路由 16 / worker op 42**；`cad_part` 11 型、`cad_deliver` 24（15 error+9 warn）、`cad_finalize` 13、`gear.*` 6 不变；工具面 **3,605 + 29,793 = 33,398 ≤ 33,441 ≤ 33,500**（余 102），未上调预算。旧 39 工具名称/顺序/行为保持，仅按冻结方案压缩文案。
+- 真机只在 **AutoCAD 2026 `25.1s (LMS Tech)`（简体中文）** 验证；AutoCAD 2027 **未运行/未验证**。-06 原语真机门 348/348（±0.01 mm、8 个样张、拒绝/撤销/备份/LISP 解包含路径）与含出图的 `DSH_AUTO_CAD_IT=1` 既有 worker 集成门均已在与最终运行时一致的树上复跑通过；整版收口时在版本 0.52.0 的发布候选树上复跑：原语 348/348（exit 0 / 49.078 s），worker 集成含出图 exit 0 / 72.998 s / ALL PASSED（首轮 COM 调用被拒瞬态失败轮留痕后清理复跑）；最终包核对见 [整版验收记录](docs/verification/v0520-generic-drawing-foundation.md) §6；不宣称 COM 瞬态已根治或 2027 已验证。
+- 已知边界（详见 limits）：个别小数角归一化非幂等/+360° 仅整数角保证同字节；偏移中间圆角简化局部累计误差（实测最大 0.0576 mm/面积差 ≤0.086%，在容差内）；draw-plan 字节超限失败路径 ~4.8–5.2 s；report 16 MiB 分支未实测触发；`cad_project` 不注入几何合法性；LISP 薄封装/多边界近似等。
+
+### 验证与总验收
+
+- 新增总验收纯离线套件 `scripts/test-v0520-regression.mjs`（跨模块/确定性/几何独立 oracle 与错误路径/-06 离线契约/旧能力金样，不启动 AutoCAD/worker），已接入 `npm run test:offline`（47→**48** 入口）；此前各模块自包含套件（原语、数据 schema/validation、IR、宿主、接口、几何、视图、适配器）全部保留。整版最终全量离线（48 入口）、工具面、静态扫描、快照、打包/解包自跑与整版独立只读复审结果见 [整版验收记录](docs/verification/v0520-generic-drawing-foundation.md)。
+- 未做/未宣称：v0.53+ 零件/装配工作图、真实投影/遮挡/剖面线合成、自动标注/BOM/标准件库/UI 等；`cad_project` 只生成确定性 2D IR 与 draw-plan，不启动 AutoCAD、不写 DWG；不把底座与原语称为完整工作图交付。
+
 ## v0.51.1 批量 1:N 过期提示修正
 
 > 发布状态（2026-12-21）：**已发布**。用户明确授权后执行 `node scripts/release.mjs patch --yes --no-npm --verify-download`（exit 0）：发布提交 **`587138f2182560cdbe96429c4a8ee47b50097a4b`**（`chore: v0.51.1`）；annotated tag **`v0.51.1`**（tag 对象 `cfb0dda76dd581cc3ea2063a60f31ef557d36c25` → `587138f`）。GitHub Release：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.51.1 （附件 `hcykksk-dsh-auto-cad-0.51.1.tgz` **2,489,266 字节**，SHA-256 **`3BFEDA55CD404DAF8172BC71F50CDF274301F49416C108515A84227B0819530D`**）；CNB Release id `2134849712259420160`；双端上传后下载回读哈希一致。GitHub Actions `publish` run **50719632675 success**（OIDC；npm `@hcykksk/dsh-auto-cad@0.51.1` 为 `latest`，registry 可见 `2026-12-21T03:17:57.679Z`，shasum `662ed9e524bd488b06dbcf5a98fbda79b2564ced`，127 文件 / 8,547,445 B unpacked；npm tarball 独立回读 2,481,599 B / SHA-256 `a9ad4d8137372e9f49f63e30e666bfb2c5d66a57e384bfaeca2cd78bb27cd9e5`，解包 version=0.51.1、README 含 v0.51.1、新文案存在且旧承诺不在）。发布提交 master CI run **50719625408** 首轮 Node 22 在既有 C4 `unreadable DXF` 文件锁时序断言失败（同提交 Node 20 通过），重跑失败分片后 attempt 2 全成功。完整发布日志在 `中间/v0.51.1/release.log`（本地证据，不入 npm 包）。

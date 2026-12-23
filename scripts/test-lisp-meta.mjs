@@ -42,10 +42,10 @@ checkTrue('C4: the integration worker suite carries the C4 fixture step', read('
 // ------------------------------------------------ count / face unchanged
 const tools = __test.toolList()
 const face = tools.reduce((sum, tool) => sum + String(tool.description ?? '').length + Number(tool.schemaChars ?? 0), 0)
-check('C4: tool count is still 39', tools.length, 39)
-check('C4: core tool count is still 17', __test.coreToolNames().length, 17)
+check('C4: tool count is now 40 (old 39 + cad_project)', tools.length, 40)
+check('C4: core tool count is now 18', __test.coreToolNames().length, 18)
 check('C4: panel routes are still 16', __test.panelRoutePaths().length, 16)
-check('C4/C2: tool face stays inside 33,500 at 33,486 (C2 schema + trims)', face, 33486)
+check('C4/P5: tool face stays inside 33,500 at 33,398 (W0 cad_project added)', face, 33398)
 
 // ------------------------------------------------------- worker contract
 checkTrue('C4: worker defines the pure line-count helper', workerText.includes('function Get-LispLineCount {'))

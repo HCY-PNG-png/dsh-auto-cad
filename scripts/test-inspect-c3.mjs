@@ -683,11 +683,11 @@ try {
   {
     const tool = __test.findTool('cad_inspect')
     check('C3.4 cad_inspect overlapChecks wording no longer claims all checks are approximate/same-radius',
-      tool.parameters.overlapChecks.description, '仅关闭文字压线与圆重叠的两项检查（默认 true）。')
+      tool.parameters.overlapChecks.description, '仅关闭文字压线与圆重叠检查（默认 true）。')
     const face = __test.toolList()
-    check('C3.4 39 tools unchanged', face.length, 39)
-    check('C3.4 tool face stays at 33,486 <= 33,500 (description 3,828 + schema 29,658)',
-      face.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0), 33486)
+    check('C3.4 40 tools (old 39 + cad_project)', face.length, 40)
+    check('C3.4 tool face stays at 33,398 <= 33,500 (description 3,605 + schema 29,793)',
+      face.reduce((sum, item) => sum + item.description.length + item.schemaChars, 0), 33398)
 
     const fingerprint = {
       name: 'C3目标.dwg', path: 'C:\\fake\\c3-target.dwg', saved: true, readOnly: false,

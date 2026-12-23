@@ -2759,9 +2759,9 @@ try {
   // ------------------------------------------------- schema tightening (A1-1)
   const toolSchemas = __test.toolSchemas()
   const schemaNames = Object.keys(toolSchemas)
-  // v0.47.0 C2 adds the 38th tool (cad_finalize).
-check('A1: every tool exposes a schema', schemaNames.length, 39)
-check('A1: root additionalProperties:false on all 39 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 39)
+  // v0.47.0 C2 added the 38th tool; v0.48 D1 added cad_deliver; W0 adds cad_project (40).
+check('A1: every tool exposes a schema', schemaNames.length, 40)
+check('A1: root additionalProperties:false on all 40 schemas', schemaNames.filter(name => toolSchemas[name].additionalProperties === false).length, 40)
   check('A1: cad_status keeps an empty properties map', JSON.stringify(toolSchemas.cad_status.properties), '{}')
   check('A1: schema properties stay under a root object', schemaNames.every(name => toolSchemas[name].type === 'object' && toolSchemas[name].properties), true)
   // required: semantic must-haves are declared, not just enforced in execute.
@@ -6076,10 +6076,12 @@ check('A1: root additionalProperties:false on all 39 schemas', schemaNames.filte
     check('A3: cad_pdf advertises page', pdfTool.parameters.page?.type, 'integer')
     check('A3: cad_pdf advertises width bounds', `${pdfTool.parameters.width.minimum}-${pdfTool.parameters.width.maximum}`, '200-4000')
     check('A3: cad_pdf advertises kind', JSON.stringify(pdfTool.parameters.kind.enum), JSON.stringify(['deliverable', 'test']))
-    checkTrue('A3: the cad_pdf description names render and info facts',
-      pdfTool.description.includes('render') && pdfTool.description.includes('info'))
-    // C2 (v0.47.0) raised the catalog to 38 tools (cad_finalize); A3 adds none.
-check('A3: the tool count is unchanged', __test.selectedTools().length, 39)
+    checkTrue('A3: the cad_pdf description keeps the render hint; every action stays in the enum',
+      /render/.test(pdfTool.description)
+      && ['info', 'merge', 'extract', 'split', 'rotate', 'reorder', 'stamp', 'cover', 'render']
+        .every(name => pdfTool.parameters.action.enum.includes(name)))
+    // C2 (v0.47.0) raised the catalog to 38 tools; D1 added cad_deliver (39); W0 added cad_project (40).
+check('A3: the tool count is now 40', __test.selectedTools().length, 40)
 
     const renderExec = { workspaceDir: a3Dir }
     __test.ensureTask(a3Dir, 'A3任务')

@@ -12,7 +12,7 @@
  *    (extents contain the requested window, window echo matches, echo present)
  *    before the target PNG may be overwritten.
  *  - C5: cad_lisp tool description marks sourceLen deprecated at the same
- *    length, keeping the tool face at 33,486 <= 33,500.
+ *    length, keeping the tool face inside 33,500 (33,398 after W0 adds cad_project).
  *
  * Offline only: a fake PowerShell worker on the real host tool path. No AutoCAD.
  */
@@ -154,8 +154,8 @@ try {
   const tools = __test.toolList()
   const face = tools.reduce((sum, tool) => sum + String(tool.description ?? '').length + Number(tool.schemaChars ?? 0), 0)
   const lispTool = tools.find(tool => tool.name === 'cad_lisp')
-  check('C5: tool count is still 39', tools.length, 39)
-  check('C5: tool face stays 33,486 <= 33,500', face, 33486)
+  check('C5: tool count is now 40 (old 39 + cad_project)', tools.length, 40)
+  check('C5: tool face stays 33,398 <= 33,500', face, 33398)
   check('C5: cad_lisp description stays 95 chars (equal-length deprecation rewrite)', String(lispTool.description).length, 95)
   checkTrue('C5: cad_lisp description marks sourceLen deprecated and keeps the acadMs return hint',
     lispTool.description.includes('sourceLen 已弃用') && lispTool.description.includes('acadMs'))

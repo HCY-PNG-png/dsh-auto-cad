@@ -1,0 +1,779 @@
+{
+  "schema": "drawing-project/1",
+  "specVersion": "1.0",
+  "projectId": "parallel-gear-demo",
+  "units": "mm",
+  "sources": [
+    {
+      "id": "src:design-confirmation",
+      "kind": "upstream-confirmed-structured",
+      "confirmed": true,
+      "reference": "设计计算书与确认记录 rev.B"
+    },
+    {
+      "id": "src:material-heat",
+      "kind": "human-confirmed",
+      "confirmed": true,
+      "reference": "材料与热处理确认单 rev.A"
+    }
+  ],
+  "sheet": {
+    "paper": "A3",
+    "orientation": "landscape",
+    "scale": {
+      "numerator": 1,
+      "denominator": 2
+    },
+    "titleBlock": {
+      "title": "平行轴齿轮副示例图",
+      "drawingNo": "DEMO-ASSY-001",
+      "designer": "示例作者",
+      "reviewer": "示例审核",
+      "date": "2026-12-21",
+      "sheetCount": "第1张/共1张",
+      "material": "见明细表"
+    }
+  },
+  "partDefinitions": [
+    {
+      "id": "part:bearing-01",
+      "name": "深沟球轴承 6208",
+      "type": "standardPart",
+      "parameterVersion": "1.0",
+      "parameters": {},
+      "material": {
+        "grade": "GCr15",
+        "standard": "GB/T 18254-2016"
+      },
+      "standard": {
+        "standardId": "GB/T 276-2013",
+        "version": "2013",
+        "specKey": "6208"
+      },
+      "heatTreatment": {
+        "requirement": "马氏体淬火并回火",
+        "hardness": "58-62 HRC"
+      },
+      "sourceRef": "src:design-confirmation"
+    },
+    {
+      "id": "part:cover-plate",
+      "name": "端盖板",
+      "type": "customProfile",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "outer": [
+          [
+            0,
+            0
+          ],
+          [
+            120,
+            0
+          ],
+          [
+            120,
+            80
+          ],
+          [
+            0,
+            80
+          ]
+        ],
+        "holes": [
+          [
+            [
+              40,
+              30
+            ],
+            [
+              80,
+              30
+            ],
+            [
+              80,
+              50
+            ],
+            [
+              40,
+              50
+            ]
+          ]
+        ]
+      },
+      "material": {
+        "grade": "Q235A",
+        "standard": "GB/T 700-2006"
+      },
+      "heatTreatment": {
+        "requirement": "不做热处理"
+      },
+      "sourceRef": "src:material-heat"
+    },
+    {
+      "id": "part:gear-01",
+      "name": "小齿轮",
+      "type": "gearBlank",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "moduleMm": 2,
+        "teeth": 24,
+        "faceWidthMm": 20
+      },
+      "material": {
+        "grade": "45",
+        "standard": "GB/T 699-2015"
+      },
+      "heatTreatment": {
+        "requirement": "调质",
+        "hardness": "220-250 HBW"
+      },
+      "sourceRef": "src:material-heat"
+    },
+    {
+      "id": "part:gear-02",
+      "name": "大齿轮",
+      "type": "gearBlank",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "moduleMm": 2,
+        "teeth": 48,
+        "faceWidthMm": 18
+      },
+      "material": {
+        "grade": "40Cr",
+        "standard": "GB/T 3077-2015"
+      },
+      "heatTreatment": {
+        "requirement": "调质",
+        "hardness": "240-280 HBW"
+      },
+      "sourceRef": "src:material-heat"
+    },
+    {
+      "id": "part:shaft-01",
+      "name": "输入轴",
+      "type": "shaft",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "segments": [
+          {
+            "diameterMm": 25,
+            "lengthMm": 30
+          },
+          {
+            "diameterMm": 30,
+            "lengthMm": 50
+          },
+          {
+            "diameterMm": 25,
+            "lengthMm": 30
+          }
+        ]
+      },
+      "material": {
+        "grade": "45",
+        "standard": "GB/T 699-2015"
+      },
+      "heatTreatment": {
+        "requirement": "调质",
+        "hardness": "220-250 HBW"
+      },
+      "sourceRef": "src:design-confirmation"
+    },
+    {
+      "id": "part:shaft-02",
+      "name": "输出轴",
+      "type": "shaft",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "segments": [
+          {
+            "diameterMm": 30,
+            "lengthMm": 40
+          },
+          {
+            "diameterMm": 35,
+            "lengthMm": 60
+          },
+          {
+            "diameterMm": 30,
+            "lengthMm": 40
+          }
+        ]
+      },
+      "material": {
+        "grade": "45",
+        "standard": "GB/T 699-2015"
+      },
+      "heatTreatment": {
+        "requirement": "调质",
+        "hardness": "220-250 HBW"
+      },
+      "sourceRef": "src:design-confirmation"
+    }
+  ],
+  "instances": [
+    {
+      "id": "inst:bearing-01",
+      "partRef": "part:bearing-01",
+      "position": [
+        10,
+        20
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    },
+    {
+      "id": "inst:cover-plate-01",
+      "partRef": "part:cover-plate",
+      "position": [
+        160,
+        40
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    },
+    {
+      "id": "inst:gear-01",
+      "partRef": "part:gear-01",
+      "position": [
+        50,
+        20
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    },
+    {
+      "id": "inst:gear-02",
+      "partRef": "part:gear-02",
+      "position": [
+        122,
+        20
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    },
+    {
+      "id": "inst:shaft-01",
+      "partRef": "part:shaft-01",
+      "position": [
+        0,
+        0
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    },
+    {
+      "id": "inst:shaft-02",
+      "partRef": "part:shaft-02",
+      "position": [
+        122,
+        20
+      ],
+      "rotationDeg": 270,
+      "quantity": 1
+    }
+  ],
+  "mates": [
+    {
+      "id": "mate:bearing-shaft",
+      "kind": "coaxial",
+      "fromInstanceRef": "inst:bearing-01",
+      "toInstanceRef": "inst:shaft-01",
+      "parameters": {}
+    },
+    {
+      "id": "mate:gear-mesh",
+      "kind": "gearMesh",
+      "fromInstanceRef": "inst:gear-01",
+      "toInstanceRef": "inst:gear-02",
+      "parameters": {
+        "centerDistanceMm": 72
+      }
+    },
+    {
+      "id": "mate:gear1-shaft1",
+      "kind": "coaxial",
+      "fromInstanceRef": "inst:gear-01",
+      "toInstanceRef": "inst:shaft-01",
+      "parameters": {}
+    },
+    {
+      "id": "mate:gear2-shaft2",
+      "kind": "coaxial",
+      "fromInstanceRef": "inst:gear-02",
+      "toInstanceRef": "inst:shaft-02",
+      "parameters": {}
+    }
+  ],
+  "constraints": [
+    {
+      "id": "constraint:gear1-module",
+      "kind": "parameterEquals",
+      "target": {
+        "partRef": "part:gear-01",
+        "parameter": "moduleMm"
+      },
+      "parameters": {
+        "value": 2
+      }
+    },
+    {
+      "id": "constraint:gear1-teeth",
+      "kind": "parameterRange",
+      "target": {
+        "partRef": "part:gear-01",
+        "parameter": "teeth"
+      },
+      "parameters": {
+        "min": 10,
+        "max": 100
+      }
+    }
+  ],
+  "views": [
+    {
+      "id": "view:front",
+      "kind": "front",
+      "instanceRefs": [
+        "inst:cover-plate-01",
+        "inst:gear-01",
+        "inst:gear-02",
+        "inst:shaft-01",
+        "inst:shaft-02"
+      ],
+      "origin": [
+        60,
+        180
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "label": "主视图"
+    },
+    {
+      "id": "view:top",
+      "kind": "top",
+      "instanceRefs": [
+        "inst:cover-plate-01",
+        "inst:gear-01",
+        "inst:gear-02"
+      ],
+      "origin": [
+        60,
+        70
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "label": "俯视图",
+      "alignment": {
+        "viewRef": "view:front",
+        "mode": "sameX"
+      }
+    },
+    {
+      "id": "view:end",
+      "kind": "end",
+      "instanceRefs": [
+        "inst:gear-01",
+        "inst:gear-02",
+        "inst:shaft-01"
+      ],
+      "origin": [
+        200,
+        180
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "label": "端视图"
+    },
+    {
+      "id": "view:section-full-a",
+      "kind": "section",
+      "instanceRefs": [
+        "inst:gear-01",
+        "inst:shaft-01"
+      ],
+      "origin": [
+        310,
+        180
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "section": {
+        "kind": "full",
+        "cutLine": {
+          "from": [
+            0,
+            10
+          ],
+          "to": [
+            120,
+            10
+          ]
+        },
+        "viewDirection": [
+          0,
+          -1
+        ]
+      }
+    },
+    {
+      "id": "view:section-half-b",
+      "kind": "section",
+      "instanceRefs": [
+        "inst:gear-01"
+      ],
+      "origin": [
+        200,
+        70
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "section": {
+        "kind": "half",
+        "cutLine": {
+          "from": [
+            0,
+            0
+          ],
+          "to": [
+            100,
+            0
+          ]
+        },
+        "viewDirection": [
+          0,
+          1
+        ],
+        "halfSide": "left",
+        "extent": {
+          "fromMm": 0,
+          "toMm": 100
+        }
+      }
+    },
+    {
+      "id": "view:section-local-c",
+      "kind": "section",
+      "instanceRefs": [
+        "inst:shaft-01"
+      ],
+      "origin": [
+        330,
+        90
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "section": {
+        "kind": "local",
+        "cutLine": {
+          "from": [
+            20,
+            0
+          ],
+          "to": [
+            80,
+            0
+          ]
+        },
+        "viewDirection": [
+          0,
+          1
+        ],
+        "localBoundary": {
+          "points": [
+            [
+              20,
+              0
+            ],
+            [
+              80,
+              0
+            ],
+            [
+              80,
+              30
+            ],
+            [
+              20,
+              30
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "view:section-oblique-d",
+      "kind": "section",
+      "instanceRefs": [
+        "inst:gear-01"
+      ],
+      "origin": [
+        350,
+        250
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      },
+      "section": {
+        "kind": "oblique",
+        "cutLine": {
+          "from": [
+            0,
+            0
+          ],
+          "to": [
+            80,
+            80
+          ]
+        },
+        "viewDirection": [
+          1,
+          -1
+        ]
+      }
+    },
+    {
+      "id": "view:section-removed-e",
+      "kind": "section",
+      "instanceRefs": [
+        "inst:shaft-02"
+      ],
+      "origin": [
+        250,
+        30
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 2,
+        "denominator": 1
+      },
+      "section": {
+        "kind": "removed",
+        "cutLine": {
+          "from": [
+            10,
+            0
+          ],
+          "to": [
+            10,
+            20
+          ]
+        },
+        "viewDirection": [
+          -1,
+          0
+        ]
+      }
+    },
+    {
+      "id": "view:detail-f",
+      "kind": "detail",
+      "instanceRefs": [
+        "inst:gear-01"
+      ],
+      "origin": [
+        380,
+        255
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 2,
+        "denominator": 1
+      },
+      "detail": {
+        "sourceViewRef": "view:front",
+        "center": [
+          50,
+          20
+        ],
+        "radiusMm": 12
+      },
+      "label": "I"
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann:balloon-cover",
+      "kind": "balloon",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:cover-plate-01"
+      ],
+      "payload": {
+        "itemNumber": 2
+      }
+    },
+    {
+      "id": "ann:balloon-gear-01",
+      "kind": "balloon",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:gear-01"
+      ],
+      "payload": {
+        "itemNumber": 1
+      }
+    },
+    {
+      "id": "ann:datum-axis",
+      "kind": "datum",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:shaft-01"
+      ],
+      "payload": {
+        "label": "A"
+      }
+    },
+    {
+      "id": "ann:diameter-shaft",
+      "kind": "dimension",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:shaft-01"
+      ],
+      "payload": {
+        "dimensionType": "diameter",
+        "value": 30,
+        "tolerance": {
+          "upper": 0.018,
+          "lower": 0.002
+        }
+      }
+    },
+    {
+      "id": "ann:note-general",
+      "kind": "note",
+      "payload": {
+        "text": "去除全部毛刺与锐边；未注倒角按 C1 执行。"
+      }
+    },
+    {
+      "id": "ann:roughness-shaft",
+      "kind": "roughness",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:shaft-01"
+      ],
+      "payload": {
+        "value": "Ra 1.6"
+      }
+    },
+    {
+      "id": "ann:table-gear-params",
+      "kind": "table",
+      "viewRef": "view:front",
+      "payload": {
+        "tableKind": "parameter",
+        "columns": [
+          "参数",
+          "符号",
+          "数值"
+        ],
+        "rows": [
+          [
+            "模数",
+            "m",
+            "2"
+          ],
+          [
+            "齿数",
+            "z",
+            "24"
+          ],
+          [
+            "齿宽",
+            "b",
+            "20"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "ann:tolerance-gear",
+      "kind": "tolerance",
+      "viewRef": "view:front",
+      "targetRefs": [
+        "inst:gear-01"
+      ],
+      "payload": {
+        "characteristic": "perpendicularity",
+        "value": "0.02",
+        "datums": [
+          "A"
+        ]
+      }
+    }
+  ],
+  "bom": {
+    "rows": [
+      {
+        "itemNumber": 1,
+        "instanceRef": "inst:gear-01",
+        "name": "小齿轮",
+        "quantity": 1,
+        "material": "45钢",
+        "standard": "GB/T 699-2015"
+      },
+      {
+        "itemNumber": 2,
+        "instanceRef": "inst:gear-02",
+        "name": "大齿轮",
+        "quantity": 1,
+        "material": "40Cr",
+        "standard": "GB/T 3077-2015"
+      },
+      {
+        "itemNumber": 3,
+        "instanceRef": "inst:shaft-01",
+        "name": "输入轴",
+        "quantity": 1,
+        "material": "45钢",
+        "standard": "GB/T 699-2015"
+      },
+      {
+        "itemNumber": 4,
+        "instanceRef": "inst:shaft-02",
+        "name": "输出轴",
+        "quantity": 1,
+        "material": "45钢",
+        "standard": "GB/T 699-2015",
+        "remark": "轴端倒角按输入"
+      }
+    ]
+  },
+  "technicalRequirements": [
+    {
+      "id": "req:deburr",
+      "text": "去除全部毛刺与锐边。",
+      "sourceRef": "src:design-confirmation"
+    },
+    {
+      "id": "req:heat",
+      "text": "调质件硬度按对应零件声明执行。",
+      "sourceRef": "src:material-heat"
+    }
+  ]
+}

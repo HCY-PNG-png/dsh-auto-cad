@@ -1,0 +1,92 @@
+{
+  "schema": "drawing-project/1",
+  "specVersion": "1.0",
+  "projectId": "single-part-check",
+  "units": "mm",
+  "sources": [
+    {
+      "id": "src:confirmed-design",
+      "kind": "human-confirmed",
+      "confirmed": true,
+      "reference": "设计输入确认单 rev.A"
+    }
+  ],
+  "sheet": {
+    "paper": "A4",
+    "orientation": "landscape",
+    "scale": {
+      "numerator": 1,
+      "denominator": 1
+    },
+    "titleBlock": {
+      "title": "底板零件图",
+      "drawingNo": "DEMO-001"
+    }
+  },
+  "partDefinitions": [
+    {
+      "id": "part:gear-01",
+      "type": "gearBlank",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "moduleMm": 2,
+        "teeth": 24,
+        "faceWidthMm": 20
+      },
+      "material": {
+        "grade": "45",
+        "standard": "GB/T 699-2015"
+      },
+      "sourceRef": "src:confirmed-design"
+    }
+  ],
+  "instances": [
+    {
+      "id": "inst:part-01",
+      "partRef": "part:gear-01",
+      "position": [
+        0,
+        0
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    }
+  ],
+  "mates": [],
+  "constraints": [
+    {
+      "id": "constraint:module-equals",
+      "kind": "parameterEquals",
+      "target": {
+        "partRef": "part:gear-01",
+        "parameter": "moduleMm"
+      },
+      "parameters": {
+        "value": 2.5
+      }
+    }
+  ],
+  "views": [
+    {
+      "id": "view:front",
+      "kind": "front",
+      "instanceRefs": [
+        "inst:part-01"
+      ],
+      "origin": [
+        80,
+        80
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    }
+  ],
+  "annotations": [],
+  "bom": {
+    "rows": []
+  },
+  "technicalRequirements": []
+}

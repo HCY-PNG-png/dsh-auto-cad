@@ -1,0 +1,109 @@
+{
+  "schema": "drawing-project/1",
+  "specVersion": "1.0",
+  "projectId": "sample-plate",
+  "units": "mm",
+  "sources": [
+    {
+      "id": "src:confirmed-design",
+      "kind": "human-confirmed",
+      "confirmed": true,
+      "reference": "设计输入确认单 rev.A"
+    }
+  ],
+  "sheet": {
+    "paper": "A4",
+    "orientation": "landscape",
+    "scale": {
+      "numerator": 1,
+      "denominator": 1
+    },
+    "titleBlock": {
+      "title": "底板零件图",
+      "drawingNo": "DEMO-001"
+    }
+  },
+  "partDefinitions": [
+    {
+      "id": "part:base-plate",
+      "type": "customProfile",
+      "parameterVersion": "1.0",
+      "parameters": {
+        "outer": [
+          [
+            0,
+            0
+          ],
+          [
+            100,
+            0
+          ],
+          [
+            100,
+            60
+          ],
+          [
+            0,
+            60
+          ]
+        ],
+        "holes": []
+      },
+      "material": {
+        "grade": "Q235A",
+        "standard": "GB/T 700-2006"
+      },
+      "sourceRef": "src:confirmed-design"
+    }
+  ],
+  "instances": [
+    {
+      "id": "inst:base-plate-01",
+      "partRef": "part:base-plate",
+      "position": [
+        0,
+        0
+      ],
+      "rotationDeg": 0,
+      "quantity": 1
+    }
+  ],
+  "mates": [],
+  "constraints": [],
+  "views": [
+    {
+      "id": "view:front",
+      "kind": "front",
+      "instanceRefs": [
+        "inst:base-plate-01"
+      ],
+      "origin": [
+        80,
+        80
+      ],
+      "rotationDeg": 0,
+      "scale": {
+        "numerator": 1,
+        "denominator": 1
+      }
+    }
+  ],
+  "annotations": [
+    {
+      "id": "ann:plate-length",
+      "kind": "dimension",
+      "viewRef": "",
+      "targetRefs": [
+        "inst:base-plate-01"
+      ],
+      "payload": {
+        "dimensionType": "linear",
+        "value": 100
+      }
+    }
+  ],
+  "bom": {
+    "rows": []
+  },
+  "technicalRequirements": []
+}

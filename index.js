@@ -46,6 +46,7 @@ import { PART_TYPES, buildPart } from './parts/index.js'
 import { bounds, placeEntities } from './parts/helpers.js'
 import { gearFamilyParamsHash, gearParamsHash } from './parts/gear-record.js'
 import { assertTypedGearParamKeys, buildTypedGearPart } from './parts/typed-gear.js'
+import { executeProjectTool, renderProjectEnvelope } from './lib/drawing/project/index.js'
 import {
   analyzeInternalGearPolyline,
   analyzeRackPolyline,
@@ -706,6 +707,8 @@ const BACKUP_POLICY = new Map([
   ['cad_pdf', false],
   ['cad_package', false],
   ['cad_workspace', false],
+  // v0.52.0 W0：宿主纯函数只读写项目报告/IR/计划，不碰图纸与 AutoCAD。
+  ['cad_project', false],
   // 撤销本身就是恢复动作；snapshot 自己就是快照。
   ['cad_undo', false],
   ['cad_snapshot', false],
@@ -2229,7 +2232,8 @@ async function withTransactionGuard(tool, args, exec) {
       const dryRunDefault = applyDryRunDefault(tool, args, exec)
       const effectiveArgs = dryRunDefault.applied ? dryRunDefault.args : args
       try {
-        validateToolArgs(tool.name, effectiveArgs)
+        // W0：cad_project 的非法参数也须由 executeProjectTool 返回冻结失败信封（不抛错）。
+        if (tool.name !== 'cad_project') validateToolArgs(tool.name, effectiveArgs)
         const value = await tool.execute(effectiveArgs, exec)
         const annotated = dryRunDefault.applied ? annotateDryRunDefaultResult(tool, value) : value
         return applyRoutingFacts(annotated, toolCallContext.getStore())
@@ -9339,6 +9343,123 @@ function validateCadWorkspaceArgs(args) {
   return { action, process: processValue, processNote }
 }
 
+// ------------------------------------------------------ v0.52.0-06 primitives
+// cad_draw solid/donut/leader + cad_hatch multi-boundary / paper-space rules.
+// They run on the Host before any worker process or backup is touched (the
+// tool execution window validates before execute()). The worker repeats the
+// same rules before its own backup/undo mark, so a hand-written worker request
+// cannot skip the "reject before writing" contract either.
+const DRAW_PRIMITIVE_TYPES = ['solid', 'donut', 'leader']
+const DRAW_PRIMITIVE_COMMON_FIELDS = ['type', 'layer', 'layerColor', 'color', 'linetype', 'lineweight']
+const DRAW_PRIMITIVE_FIELDS = {
+  solid: new Set([...DRAW_PRIMITIVE_COMMON_FIELDS, 'points']),
+  donut: new Set([...DRAW_PRIMITIVE_COMMON_FIELDS, 'center', 'innerDiameter', 'outerDiameter']),
+  leader: new Set([...DRAW_PRIMITIVE_COMMON_FIELDS, 'points', 'text']),
+}
+
+function drawPrimitiveType(spec) {
+  if (spec === null || typeof spec !== 'object' || Array.isArray(spec)) return ''
+  const raw = typeof spec.type === 'string' ? spec.type.toLowerCase() : ''
+  return DRAW_PRIMITIVE_TYPES.includes(raw) ? raw : ''
+}
+
+function validateDrawPrimitiveStyles(spec, label) {
+  if (spec.layer !== undefined && spec.layer !== null) {
+    if (typeof spec.layer !== 'string' || !spec.layer.trim()) throw invalidArgument(`${label} layer 必须是非空图层名（收到 ${describeValue(spec.layer)}）。`)
+  }
+  if (spec.layerColor !== undefined && spec.layerColor !== null) {
+    assertInteger(spec.layerColor, `${label} layerColor`)
+    if (spec.layerColor < 1 || spec.layerColor > 255) throw invalidArgument(`${label} layerColor 必须在 1–255 之间（收到 ${spec.layerColor}）。`)
+  }
+  if (spec.color !== undefined && spec.color !== null) {
+    assertInteger(spec.color, `${label} color`)
+    if (spec.color < 0 || spec.color > 256) throw invalidArgument(`${label} color 必须在 0–256 之间（收到 ${spec.color}）。`)
+  }
+  if (spec.linetype !== undefined && spec.linetype !== null) {
+    if (typeof spec.linetype !== 'string' || !spec.linetype.trim()) throw invalidArgument(`${label} linetype 必须是非空线型名（收到 ${describeValue(spec.linetype)}）。`)
+  }
+  if (spec.lineweight !== undefined && spec.lineweight !== null) {
+    assertInteger(spec.lineweight, `${label} lineweight`)
+    if (!LINE_WEIGHT_VALUES.has(spec.lineweight)) throw invalidArgument(`${label} lineweight 必须是合法线宽枚举值（收到 ${spec.lineweight}）。`)
+  }
+}
+
+function validateDrawPrimitiveSpec(spec, index) {
+  const type = drawPrimitiveType(spec)
+  if (!type) return
+  const label = `cad_draw entities[${index}] ${type}`
+  const allowed = DRAW_PRIMITIVE_FIELDS[type]
+  for (const key of Object.keys(spec)) {
+    if (!allowed.has(key)) throw invalidArgument(`${label} 不接受字段 ${key}（可用字段：${[...allowed].join('/')}）。`)
+  }
+  validateDrawPrimitiveStyles(spec, label)
+  if (type === 'solid' || type === 'leader') {
+    const points = spec.points
+    if (points === undefined || points === null) throw invalidArgument(`${label} 缺少 points（${type === 'solid' ? '4 个 [x,y] 顶点' : '至少 2 个 [x,y] 点'}）。`)
+    if (!Array.isArray(points)) throw invalidArgument(`${label} points 必须是 [x,y] 坐标数组（收到 ${describeValue(points)}）。`)
+    if (type === 'solid' && points.length !== 4) throw invalidArgument(`${label} points 必须恰好 4 个顶点（收到 ${points.length} 个）。`)
+    if (type === 'leader' && points.length < 2) throw invalidArgument(`${label} points 至少需要 2 个点（收到 ${points.length} 个）。`)
+    const parsed = points.map((point, pointIndex) => assertExactPoint(point, `${label} points[${pointIndex}]`, 2))
+    if (type === 'solid') {
+      let twiceArea = 0
+      for (let i = 0; i < 4; i += 1) {
+        const [x1, y1] = parsed[i]
+        const [x2, y2] = parsed[(i + 1) % 4]
+        twiceArea += x1 * y2 - x2 * y1
+      }
+      if (!(Math.abs(twiceArea) > 1e-9)) throw invalidArgument(`${label} points 组成的四边形面积为 0（顶点共线或重合）。`)
+    } else {
+      if (parsed.every(([x, y]) => x === parsed[0][0] && y === parsed[0][1])) {
+        throw invalidArgument(`${label} points 不能全部重合（至少需要 2 个不同的点）。`)
+      }
+      if (spec.text !== undefined && spec.text !== null) {
+        if (typeof spec.text !== 'string' || !spec.text.trim()) throw invalidArgument(`${label} text 必须是非空字符串（收到 ${describeValue(spec.text)}）。`)
+      }
+    }
+    return
+  }
+  if (spec.center === undefined || spec.center === null) throw invalidArgument(`${label} 缺少 center [x,y]。`)
+  assertExactPoint(spec.center, `${label} center`, 2)
+  if (spec.innerDiameter === undefined || spec.innerDiameter === null) throw invalidArgument(`${label} 缺少 innerDiameter。`)
+  if (spec.outerDiameter === undefined || spec.outerDiameter === null) throw invalidArgument(`${label} 缺少 outerDiameter。`)
+  const inner = assertFiniteNumber(spec.innerDiameter, `${label} innerDiameter`)
+  const outer = assertFiniteNumber(spec.outerDiameter, `${label} outerDiameter`)
+  if (!(inner > 0)) throw invalidArgument(`${label} innerDiameter 必须大于 0（收到 ${inner}）。`)
+  if (!(outer > 0)) throw invalidArgument(`${label} outerDiameter 必须大于 0（收到 ${outer}）。`)
+  if (!(outer > inner)) throw invalidArgument(`${label} outerDiameter 必须大于 innerDiameter（收到内径 ${inner}、外径 ${outer}）。`)
+}
+
+function validateCadHatchArgs(args) {
+  if (args.point !== undefined) assertExactPoint(args.point, 'cad_hatch point', 2)
+  let boundary = null
+  if (args.boundary !== undefined) {
+    if (!Array.isArray(args.boundary)) throw invalidArgument(`cad_hatch boundary 必须是闭合实体句柄数组（收到 ${describeValue(args.boundary)}）。`)
+    if (args.boundary.length === 0) throw invalidArgument('cad_hatch boundary 不能为空数组；请传至少一个闭合实体句柄，或改用 point（内部点）。')
+    if (args.boundary.length > 500) throw invalidArgument(`cad_hatch boundary 一次最多 500 个句柄（收到 ${args.boundary.length} 个）。`)
+    const seen = new Set()
+    for (let index = 0; index < args.boundary.length; index += 1) {
+      const raw = args.boundary[index]
+      if (typeof raw !== 'string' || !raw.trim()) throw invalidArgument(`cad_hatch boundary[${index}] 必须是非空句柄字符串（收到 ${describeValue(raw)}）。`)
+      if (/[\u0000-\u001f"]/.test(raw)) throw invalidArgument(`cad_hatch boundary[${index}] 含有非法控制字符或引号。`)
+      const key = raw.trim().toLowerCase()
+      if (seen.has(key)) throw invalidArgument(`cad_hatch boundary 句柄重复：${raw.trim()}（忽略大小写与首尾空白后重复）。`)
+      seen.add(key)
+    }
+    boundary = args.boundary
+  }
+  let layout = null
+  if (args.layout !== undefined) {
+    if (typeof args.layout !== 'string' || !args.layout.trim()) throw invalidArgument(`cad_hatch layout 必须是非空布局名字符串（省略或 "Model" 为模型空间；收到 ${describeValue(args.layout)}）。`)
+    layout = args.layout.trim()
+  }
+  const isModelLayout = layout === null || layout.toLowerCase() === 'model'
+  if (args.point !== undefined && boundary !== null) throw invalidArgument('cad_hatch 的 point 与 boundary 只能传一个。')
+  if (args.point === undefined && boundary === null) throw invalidArgument('cad_hatch 需要 point（内部点）或 boundary（闭合实体句柄数组）之一。')
+  if (args.point !== undefined && !isModelLayout) {
+    throw invalidArgument(`cad_hatch point 模式只支持模型空间（layout 省略或 "Model"）；纸空间（layout="${layout}"）只支持 boundary 句柄模式。`)
+  }
+}
+
 function validateToolArgs(name, args) {
   if (args === undefined || args === null) args = {}
   if (typeof args !== 'object' || Array.isArray(args)) {
@@ -9378,6 +9499,7 @@ function validateToolArgs(name, args) {
       if (args.entities.length > 1000) {
         throw invalidArgument(`cad_draw 一次最多 1000 个图元（收到 ${args.entities.length} 个）；请分批调用，避免超时后留下半批图元。`)
       }
+      for (let index = 0; index < args.entities.length; index += 1) validateDrawPrimitiveSpec(args.entities[index], index)
       break
     case 'cad_command':
       assertNonEmptyArray(args.commands, 'cad_command commands')
@@ -9433,7 +9555,7 @@ function validateToolArgs(name, args) {
       validateCadFrameArgs(args)
       break
     case 'cad_hatch':
-      if (args.point !== undefined) assertExactPoint(args.point, 'cad_hatch point', 2)
+      validateCadHatchArgs(args)
       break
     case 'cad_preview':
       if (args.window !== undefined) assertExactPoint(args.window, 'cad_preview window', 4)
@@ -9593,6 +9715,13 @@ function assertAcadExecutablePath(rawValue) {
 const output = {
   schema: { type: 'object' },
   render: renderResult,
+}
+
+// cad_project 的信封已由 lib/drawing/project 按冻结预算自行截断；这里仅用
+// 同一口径的 2 空格 JSON 文本输出，不再交给通用 renderResult 的全局裁剪。
+const projectOutput = {
+  schema: { type: 'object' },
+  render: (_args, value) => [{ type: 'text', text: renderProjectEnvelope(value) }],
 }
 
 /**
@@ -24547,7 +24676,7 @@ const tools = [
       },
       visible: {
         type: 'boolean',
-        description: '启动实例是否显示窗口，默认 true。',
+        description: '启动时显示窗口，默认 true。',
       },
       timeoutSeconds: {
         type: 'integer',
@@ -24657,7 +24786,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['layers', 'entities', 'count', 'text', 'bbox', 'blocks', 'styles', 'variables', 'extents'],
-        description: '读取的数据种类。',
+        description: '',
       },
       layer: {
         type: 'string',
@@ -24768,7 +24897,7 @@ const tools = [
   },
   {
     name: 'cad_draw',
-        description: '批量创建图元并返回句柄；单项失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim；可带 layer/color/linetype/lineweight/layout；arc 的 angleUnit 支持 rad/deg。',
+        description: '批量创建图元并返回句柄；单项失败不影响同批。type=line/circle/arc/polyline/text/mtext/point/block/dim/solid/donut/leader；可带 layer/color/linetype/lineweight/layout；arc angleUnit 可 rad/deg。',
     parameters: {
       entities: {
         type: 'array',
@@ -24776,7 +24905,7 @@ const tools = [
         items: { type: 'object' },
         minItems: 1,
         maxItems: 1000,
-        description: '图元数组；arc angleUnit 可 rad/deg（≤1000）。',
+        description: '图元数组；arc angleUnit 可 rad/deg（≤1000）。solid: points[4]；donut: center/innerDiameter/outerDiameter；leader: points(≥2)/text?。',
       },
       layout: {
         type: 'string',
@@ -24799,17 +24928,17 @@ const tools = [
   },
   {
     name: 'cad_command',
-        description: '向 AutoCAD 发送命令并等 CMDACTIVE 归零；自动预检交互命令并给替代。只读免备份，variables 临时变量。多步用 cad_lisp/cad_draw。',
+        description: '向 AutoCAD 发送命令并等 CMDACTIVE 归零；自动预检交互命令并给替代。只读免备份；多步用 cad_lisp/cad_draw。',
     parameters: {
       commands: {
         type: 'array',
         required: true,
         items: { type: 'string' },
-        description: '按顺序发送的命令行文本，无需换行。',
+        description: '按顺序发送的命令文本，无需换行。',
       },
       variables: {
         type: 'object',
-        description: '执行期间临时设置的系统变量，结束后恢复。',
+        description: '临时系统变量，结束后恢复。',
       },
       noBackup: {
         type: 'boolean',
@@ -24868,13 +24997,13 @@ const tools = [
         type: 'integer',
         minimum: 5,
         maximum: 120,
-        description: '等待执行完成的上限，默认 30 秒。',
+        description: '等待上限，默认 30 秒。',
       },      drawing: {
         type: 'string',
       },
       noBackup: {
         type: 'boolean',
-        description: 'true 不建 DWG 备份（默认 false：先备份上一版）。',
+        description: 'true 不建 DWG 备份（默认 false）。',
       },
     },
     output,
@@ -24915,7 +25044,7 @@ const tools = [
   },
   {
     name: 'cad_preview',
-        description: '模型空间渲染 PNG 预览并返回路径；view=extents/display/limits，window 裁切，size 档位见参数；返回 extents/scale/origin 便于换算。只读。',
+        description: '模型空间渲染 PNG 预览并返回路径；window 裁切，size 见参数；返回 extents/scale/origin。只读。',
     parameters: {
       view: {
         type: 'string',
@@ -24949,7 +25078,7 @@ const tools = [
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: '打印线宽；省略跟随布局（细线不会在缩略图消失）。',
+        description: '打印线宽；省略跟随布局。',
       },
       rotation: {
         type: 'integer',
@@ -24961,7 +25090,7 @@ const tools = [
       },
       refresh: {
         type: 'boolean',
-        description: 'true 跳过缓存重新渲染（默认 false）。',
+        description: 'true 跳过缓存重渲染（默认 false）。',
       },
     },
     output,
@@ -25474,23 +25603,23 @@ const tools = [
   },
   {
     name: 'cad_edit',
-        description: '编辑/删除图元：action=set/delete/move/copy/rotate/scale/mirror；handles 或 filter={layer,type,limit}。一次调用一步撤销并自动备份；属性见参数。',
+        description: '编辑/删除图元：action 见 enum；handles 或 filter；一次调用一步撤销并自动备份；属性见参数。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['set', 'delete', 'move', 'copy', 'rotate', 'scale', 'mirror'],
-        description: '要执行的编辑动作。',
+        description: '',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
         maxItems: 500,
-        description: '编辑句柄（cad_query/cad_inspect），最多 500；与 filter 二选一。',
+        description: '编辑句柄（cad_query/cad_inspect），≤500；与 filter 二选一。',
       },
       filter: {
         type: 'object',
-        description: '筛选 {layer?, type?, limit?}；与 handles 互斥。',
+        description: '筛选 {layer?,type?,limit?}；与 handles 互斥。',
         properties: {
           layer: { type: 'string' },
           type: { type: 'string' },
@@ -25605,16 +25734,16 @@ const tools = [
       },
       from: {
         type: 'string',
-        description: 'move：源图层，默认 "0"。',
+        description: '源图层，默认 "0"。',
       },
       to: {
         type: 'string',
-        description: 'move：目标图层（必须已存在）。',
+        description: '目标图层（须已存在）。',
       },
       handles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'move：只迁这些句柄；省略迁源层全部对象。',
+        description: '只迁这些句柄；省略迁源层全部对象。',
       },
       layout: {
         type: 'string',
@@ -25657,7 +25786,7 @@ const tools = [
   },
   {
     name: 'cad_dim',
-        description: '编辑已有 DIMENSION：list/text/style/scale/arrow/update/associate（细节见参数）。翻转箭头（DIMFLIPARROW）需在 AutoCAD 里操作。',
+        description: '编辑已有 DIMENSION：action 见 enum（细节见参数）；翻转箭头需在 AutoCAD 里操作。',
     parameters: {
       action: {
         type: 'string',
@@ -25727,7 +25856,7 @@ const tools = [
   },
   {
     name: 'cad_title',
-        description: '识别标题栏图名：块属性优先，其次按标签/关键词/字高/位置给文字打分；返回 title/titleSource/titleCandidates；titleFromTitleBlock 复用。',
+        description: '识别标题栏图名：块属性优先，其次按标签/关键词/字高/位置给文字打分；返回 title/titleSource/titleCandidates。',
     parameters: {
       drawing: {
         type: 'string',
@@ -25757,13 +25886,13 @@ const tools = [
   },
   {
     name: 'cad_undo',
-        description: '撤销最近的 AutoCAD 操作（steps 默认 1）；每次 cad_edit 合并为一步。只作用于当前图纸撤销栈，不保存或关闭文件。',
+        description: '撤销最近的 AutoCAD 操作；每次 cad_edit 合并为一步。只作用于当前图纸撤销栈，不保存或关闭文件。',
     parameters: {
       steps: {
         type: 'integer',
         minimum: 1,
         maximum: 20,
-        description: '撤销步数，默认 1，范围 1-20。',
+        description: '撤销步数，默认 1。',
       },      drawing: {
         type: 'string',
       },
@@ -25775,7 +25904,7 @@ const tools = [
   },
   {
     name: 'cad_transaction',
-        description: '事务式编辑：begin 建撤销标记与备份点，之后修改同属一个事务；commit 保留，rollback 一次撤销。事务内报错自动回滚。同一时间一个事务，不自动保存。',
+        description: '事务式编辑：begin 建撤销标记与备份点；commit 保留，rollback 一次撤销；事务内报错自动回滚。同一时间一个事务，不自动保存。',
     parameters: {
       action: {
         type: 'string',
@@ -25865,7 +25994,7 @@ const tools = [
       },
       overlapChecks: {
         type: 'boolean',
-        description: '仅关闭文字压线与圆重叠的两项检查（默认 true）。',
+        description: '仅关闭文字压线与圆重叠检查（默认 true）。',
       },
       verbose: {
         type: 'boolean',
@@ -25873,7 +26002,7 @@ const tools = [
       },
       refresh: {
         type: 'boolean',
-        description: 'true 跳过缓存重新扫描（默认 false）。',
+        description: 'true 跳过缓存重扫（默认 false）。',
       },
     },
     output,
@@ -25984,7 +26113,7 @@ const tools = [
   },
   {
     name: 'cad_batch_plot',
-        description: '批量出图：已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大图幅并裁白边，合并为带书签 PDF（返回 finalPdf）。在临时副本操作。',
+        description: '批量出图：已打开图纸或 DWG 路径按 1:1 出 PDF，自动选大图幅裁白边，合并为带书签 PDF（返回 finalPdf）。在临时副本操作。',
     parameters: {
       drawing: {
         type: 'string',
@@ -26016,7 +26145,7 @@ const tools = [
       },
       media: {
         type: 'string',
-        description: 'DWG To PDF 设备页（如 ISO_A1_(841.00_x_594.00_MM)）。',
+        description: 'DWG To PDF 设备页。',
       },
       layout: {
         type: 'string',
@@ -26032,11 +26161,11 @@ const tools = [
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: '模型模式是否打印线宽；省略逐张跟随布局。',
+        description: '模型模式打印线宽；省略随布局。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: '模型模式是否按打印样式表打印；省略逐张跟随布局。',
+        description: '模型模式按样式表打印；省略随布局。',
       },
       plotStyle: {
         type: 'string',
@@ -26052,15 +26181,15 @@ const tools = [
       titles: {
         type: 'array',
         items: { type: 'string' },
-        description: '按图纸顺序指定书签标题；缺项回退标题栏/文件名。',
+        description: '按顺序指定书签标题；缺项回退标题栏/文件名。',
       },
       titleMap: {
         type: 'object',
-        description: '按文件名映射图名，如 {"10_减速器装配图":"减速器装配图"}。',
+        description: '按文件名映射图名。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
-        description: '是否从临时副本识别图名（默认 false；块属性→文字→文件名）。',
+        description: '从临时副本识别图名（默认 false；块属性→文字→文件名）。',
       },
       titleTag: {
         type: 'string',
@@ -26311,15 +26440,15 @@ const tools = [
   },
   {
     name: 'cad_selftest',
-        description: '临时图纸自检（新建/绘图/查询/编辑/撤销/LISP/预览/可选另存），返回逐步 ok/detail；不碰你的图纸，用完删除。新建图约 30 秒，整轮 30–40 秒。',
+        description: '临时图纸自检（新建/绘图/查询/编辑/撤销/LISP/预览/可选另存），返回逐步 ok/detail；不碰你的图纸，用完删除。整轮约 30–40 秒。',
     parameters: {
       includePreview: {
         type: 'boolean',
-        description: '是否测 PNG 预览（约 +4 秒），默认 true。',
+        description: '测 PNG 预览（约 +4 秒），默认 true。',
       },
       includeSave: {
         type: 'boolean',
-        description: '是否测试另存 DWG，默认 false。',
+        description: '测试另存 DWG，默认 false。',
       },
     },
     output,
@@ -26361,11 +26490,11 @@ const tools = [
   },
   {
     name: 'cad_frame',
-        description: '生成 GB 图框+标题栏（A0–A4、横/纵），按 scale 换算模型尺寸；标题栏可填图名/图号/设计/日期/比例/审核/材料等；已有标题栏默认跳过，force=true 再画。',
+        description: '生成 GB 图框+标题栏（A0–A4、横/纵），按 scale 换算模型尺寸；标题栏可填图名/图号等（fields）；已有标题栏默认跳过，force=true 再画。',
     parameters: {
       force: {
         type: 'boolean',
-        description: '已有标题栏也强制再画（默认 false）。',
+        description: '已有标题栏也重画（默认 false）。',
       },
       paper: {
         type: 'string',
@@ -26384,11 +26513,11 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: '是否横向；默认 A0–A3 横、A4 纵。',
+        description: '横向；默认 A0–A3 横、A4 纵。',
       },
       titleBlock: {
         type: 'boolean',
-        description: '是否绘制右下角标题栏，默认 true。',
+        description: '绘制右下角标题栏，默认 true。',
       },
       fields: {
         type: 'object',
@@ -26461,7 +26590,7 @@ const tools = [
       before: {
         type: 'string',
         required: true,
-        description: '旧版 DWG 路径或文件夹；相对路径按当前工作区解析。',
+        description: '旧版 DWG 路径或文件夹（相对当前工作区）。',
       },
       after: {
         type: 'string',
@@ -26730,7 +26859,7 @@ const tools = [
       action: {
         type: 'string',
         enum: ['list', 'create', 'viewport', 'export'],
-        description: 'list/create/viewport/export。',
+        description: '',
         required: true,
       },
       layout: {
@@ -26746,7 +26875,7 @@ const tools = [
       },
       landscape: {
         type: 'boolean',
-        description: 'create 是否横向；默认 A0–A3 横、A4 纵。',
+        description: 'create 横向；默认 A0–A3 横、A4 纵。',
       },
       scale: {
         type: 'string',
@@ -26774,14 +26903,14 @@ const tools = [
       },
       clear: {
         type: 'boolean',
-        description: 'viewport 前是否删除已有视口，默认 true。',
+        description: 'viewport 前删已有视口，默认 true。',
       },
       path: {
         type: 'string',
       },
       paperSize: {
         type: 'string',
-        description: 'export 图纸名，默认用布局设置（如 ISO_A3_(420.00_x_297.00_MM)）。',
+        description: 'export 图纸名，默认用布局设置。',
       },
       plotScale: {
         type: 'string',
@@ -26941,7 +27070,7 @@ const tools = [
         type: 'array',
         items: { type: 'string', enum: ['duplicates', 'zero', 'text', 'purge', 'audit'] },
         minItems: 1,
-        description: '清理步骤，默认全部；可传子集，如 ["purge","audit"]。',
+        description: '清理步骤，默认全部；可传子集。',
       },
       dryRun: {
         type: 'boolean',
@@ -26964,7 +27093,7 @@ const tools = [
   },
   {
     name: 'cad_hatch',
-        description: '创建填充：point=[x,y] 或 boundary=[句柄] 自动识别闭合边界；pattern 默认 ANSI31，solid=true 实心；可设 scale/angle/layer/color。',
+        description: '创建填充：point=[x,y] 自动识别闭合边界，或 boundary=[闭合实体句柄，可多个]（自动分内外环）；pattern 默认 ANSI31，solid=true 实心；可设 scale/angle/layer/color；layout 指定目标布局（仅 boundary；省略或 Model 为模型空间，纸空间填布局名；point 仅模型空间）。',
     parameters: {
       point: {
         type: 'array',
@@ -26976,7 +27105,11 @@ const tools = [
       boundary: {
         type: 'array',
         items: { type: 'string' },
-        description: '闭合实体句柄；与 point 二选一。',
+        description: '闭合实体句柄，可多个（纸空间可配 layout）；与 point 二选一。',
+      },
+      layout: {
+        type: 'string',
+        description: '目标布局；省略/Model=模型空间，纸空间仅 boundary。',
       },
       pattern: {
         type: 'string',
@@ -27011,10 +27144,12 @@ const tools = [
         throw new Error('请传 point（内部点）或 boundary（闭合实体句柄）之一。')
       }
       if (point && boundary) throw new Error('point 与 boundary 只能传一个。')
+      const layout = typeof args.layout === 'string' && args.layout.trim() ? args.layout.trim() : undefined
       const backupDir = await resolveBackupDirFor('cad_hatch', args, exec)
       return callCad('hatch', {
         point,
         boundary,
+        layout,
         pattern: args.pattern,
         solid: args.solid === true,
         scale: args.scale,
@@ -27028,13 +27163,13 @@ const tools = [
   },
   {
     name: 'cad_symbol',
-        description: '插入 GB 简化符号：roughness、datum、viewArrow、sectionArrow、centerMark、tolerance、centerHole（中文含义见参数）。',
+        description: '插入 GB 简化符号（type 见 enum；中文含义见参数）。',
     parameters: {
       type: {
         type: 'string',
         required: true,
         enum: SYMBOL_TYPES,
-        description: '符号类型；取值见 enum。',
+        description: '符号类型。',
       },
       position: {
         type: 'array',
@@ -27054,7 +27189,7 @@ const tools = [
       },
       label: {
         type: 'string',
-        description: '基准/箭头/剖切符号的字母，默认 "A"。',
+        description: '基准/箭头/剖切字母，默认 "A"。',
       },
       value: {
         type: 'string',
@@ -27062,7 +27197,7 @@ const tools = [
       },
       symbol: {
         type: 'string',
-        description: '公差项目：见 enum，也接受中文名。',
+        description: '公差项目：enum 或中文名。',
       },
       datums: {
         type: 'array',
@@ -27085,7 +27220,7 @@ const tools = [
       },
       filled: {
         type: 'boolean',
-        description: '基准三角形实心填充，默认 false（空白）。',
+        description: '基准三角实心填充，默认 false（空白）。',
       },
       drawing: { type: 'string' },
     },
@@ -27627,7 +27762,7 @@ const tools = [
       },
       regex: {
         type: 'boolean',
-        description: 'find 按正则处理，默认 false（字面）。',
+        description: 'find 按正则，默认 false（字面）。',
       },
       matchCase: {
         type: 'boolean',
@@ -27705,13 +27840,13 @@ const tools = [
   },
   {
     name: 'cad_pdf',
-        description: '纯 JS PDF：info/merge/extract/split/rotate/reorder/stamp/cover/render（页→PNG）；输入 path/paths，输出 name（交付/）。',
+        description: '纯 JS PDF：action 见 enum（render 页→PNG）；输入 path/paths，输出 name（交付/）。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['info', 'merge', 'extract', 'split', 'stamp', 'cover', 'rotate', 'reorder', 'render'],
-        description: '要执行的操作。',
+        description: '',
       },
       paths: {
         type: 'array',
@@ -27751,7 +27886,7 @@ const tools = [
       titles: {
         type: 'array',
         items: { type: 'string' },
-        description: 'merge 的书签标题，与 paths 顺序对应；省略用文件名。',
+        description: 'merge 书签标题，与 paths 顺序对应；省略用文件名。',
       },
       watermark: {
         type: 'string',
@@ -27765,13 +27900,13 @@ const tools = [
         type: 'number',
         minimum: 4,
         maximum: 500,
-        description: 'stamp 水印字号，默认 56（4–500）。',
+        description: 'stamp 水印字号，默认 56。',
       },
       numberSize: {
         type: 'number',
         minimum: 4,
         maximum: 500,
-        description: 'stamp 页码字号，默认 10（4–500）。',
+        description: 'stamp 页码字号，默认 10。',
       },
       title: {
         type: 'string',
@@ -27820,7 +27955,7 @@ const tools = [
         type: 'string',
         required: true,
         enum: ['list', 'check', 'apply'],
-        description: 'list/check/apply；存盘见 save。',
+        description: '存盘见 save。',
       },
       drawings: {
         type: 'array',
@@ -27845,7 +27980,7 @@ const tools = [
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: '启用打印样式（PlotWithPlotStyles），出图建议 true。',
+        description: '启用打印样式（PlotWithPlotStyles）；建议 true。',
       },
       plotWithLineweights: {
         type: 'boolean',
@@ -27951,12 +28086,12 @@ const tools = [
   },
   {
     name: 'cad_bom',
-        description: '明细表：extract 导出属性块/TABLE 为 CSV/XLSX（block/tags、template=gb）；writeback 回写块属性（句柄/key、表头/合并单元格）；write-table 写 AutoCAD TABLE。写操作默认 dryRun=true。',
+        description: '明细表：extract 导出属性块/TABLE 为 CSV/XLSX；writeback 回写块属性；write-table 写 AutoCAD TABLE。写操作默认 dryRun=true。',
     parameters: {
       action: {
         type: 'string',
         enum: ['extract', 'writeback', 'write-table'],
-        description: 'extract/writeback/write-table（默认 extract）。',
+        description: '默认 extract。',
       },
       block: {
         type: 'string',
@@ -27983,7 +28118,7 @@ const tools = [
       },
       drawingNo: {
         type: 'string',
-        description: 'extract 的 xlsx 图号（标题下方）。',
+        description: 'extract 的 xlsx 图号。',
       },
       name: {
         type: 'string',
@@ -28001,7 +28136,7 @@ const tools = [
       },
       rowHeight: {
         type: 'number',
-        description: 'write-table：行高（mm），默认 8。',
+        description: 'write-table 行高（mm），默认 8。',
       },
       colWidth: {
         type: 'number',
@@ -28040,7 +28175,7 @@ const tools = [
       },
       key: {
         type: 'string',
-        description: '按属性值匹配块（如 "DWGNO"）；省略用句柄列。',
+        description: '按属性值匹配块；省略用句柄列。',
       },
       dryRun: {
         type: 'boolean',
@@ -28161,7 +28296,7 @@ const tools = [
       },
       scale: {
         type: 'string',
-        description: '出图比例，用于标注样式，默认 1:1；支持 1:2、2:1、1:5 等。',
+        description: '出图比例，用于标注样式，默认 1:1。',
       },
       dimStyleName: {
         type: 'string',
@@ -28194,14 +28329,14 @@ const tools = [
   },
   {
     name: 'cad_package',
-        description: '一键交付包：DWG 合并出 PDF（封面/目录）、低版本 DWG（2013）、可选 DXF/字体检查/清单/zip、水印/页码；临时副本操作，源 DWG 不变。',
+        description: '一键交付包：DWG 合并出 PDF（封面/目录）、低版本 DWG、可选 DXF/字体检查/清单/zip、水印/页码；临时副本操作，源 DWG 不变。',
     parameters: {
       paths: {
         type: 'array',
         required: true,
         items: { type: 'string' },
         maxItems: 500,
-        description: 'DWG 路径（≤500，须存在；目录拒绝），重名自动加序号。',
+        description: 'DWG 路径（≤500，须存在，目录拒绝）；重名自动加序号。',
       },
       name: {
         type: 'string',
@@ -28230,7 +28365,7 @@ const tools = [
       },
       titleMap: {
         type: 'object',
-        description: '按文件名映射图名，如 {"10_减速器装配图":"减速器装配图"}；优先标题栏。',
+        description: '按文件名映射图名；优先标题栏。',
       },
       titleFromTitleBlock: {
         type: 'boolean',
@@ -28250,7 +28385,7 @@ const tools = [
       },
       coverTitle: {
         type: 'string',
-        description: '封面标题，默认用包名。',
+        description: '封面标题，默认包名。',
       },
       coverSubtitle: {
         type: 'string',
@@ -28294,7 +28429,7 @@ const tools = [
   },
   {
     name: 'cad_finalize',
-        description: '交付硬闸门：按 profile=delivery 只读取证并判定能否交付；通过只有 ok:true + verdict:"pass" + checks + evidence（sha256 指纹）+ media，不通过一律抛 [DELIVERY_BLOCKED]（没有 ok:false）。save 默认 false（不改图），true 先保存再取证；require 只支持 drawing/pdf。',
+        description: '交付硬闸门：profile=delivery 只读取证；通过仅 ok:true+verdict:"pass"+checks+evidence(sha256)+media，否则抛 [DELIVERY_BLOCKED]（无 ok:false）。save 默认 false，true 先保存再取证；require 见参数。',
     parameters: {
       drawing: {
         type: 'string',
@@ -28353,13 +28488,13 @@ const tools = [
   },
   {
     name: 'cad_file',
-        description: '图纸文件：new/open/save/save_as/export_pdf/export_dxf/clear/close/list。export_pdf 越界报 PLOT_CONTENT_CLIPPED（autoFitPaper 裁回）；支持预览、DWG 版本与 close 范围。',
+        description: '图纸文件操作（action 见 enum）；export_pdf 越界报 PLOT_CONTENT_CLIPPED（autoFitPaper 裁回）；支持预览、DWG 版本与 close 范围。',
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: ['new', 'open', 'save', 'save_as', 'export_pdf', 'export_dxf', 'clear', 'close', 'list'],
-        description: '文件操作。',
+        description: '',
       },
       path: {
         type: 'string',
@@ -28400,7 +28535,7 @@ const tools = [
       },
       center: {
         type: 'boolean',
-        description: 'export_pdf 居中打印，默认 true。',
+        description: 'export_pdf 居中，默认 true。',
       },
       plotConfig: {
         type: 'string',
@@ -28408,19 +28543,19 @@ const tools = [
       },
       plotWithLineweights: {
         type: 'boolean',
-        description: 'export_pdf 打印线宽；省略跟随布局。',
+        description: 'export_pdf 线宽；省略随布局。',
       },
       plotWithPlotStyles: {
         type: 'boolean',
-        description: 'export_pdf 打印样式表；省略跟随布局。',
+        description: 'export_pdf 打印样式；省略随布局。',
       },
       plotStyle: {
         type: 'string',
-        description: 'export_pdf 样式表（如 monochrome.ctb）；省略跟随布局；"."=无。',
+        description: 'export_pdf 样式表（如 monochrome.ctb）；省略随布局；"."=无。',
       },
       autoFitPaper: {
         type: 'boolean',
-        description: 'export_pdf 越界：true=换大图幅裁回；否则硬报 PLOT_CONTENT_CLIPPED。',
+        description: 'export_pdf 越界：true=换大纸裁回；否则报 PLOT_CONTENT_CLIPPED。',
       },
       marginMm: {
         type: 'number',
@@ -28434,7 +28569,7 @@ const tools = [
       },
       all: {
         type: 'boolean',
-        description: 'close 关闭其它所有图纸；配合 discard 清理测试图。',
+        description: 'close 关闭其它图纸；配合 discard 清理测试图。',
       },
       kind: {
         type: 'string',
@@ -28442,7 +28577,7 @@ const tools = [
       },
       template: {
         type: 'string',
-        description: 'new 国标模板："GB-A3"/"A3"/.dwt；省略普通新建。',
+        description: 'new 模板："GB-A3"/"A3"/.dwt；省略普通新建。',
       },
       drawing: {
         type: 'string',
@@ -28867,16 +29002,47 @@ const tools = [
       }
     },
   },
+  {
+    // v0.52.0 W0（-03 D-03-02）：description 与 parameters 逐字取自冻结接口附件
+    // toolFaceBudget.cadProjectTool；真实逻辑在 lib/drawing/project/**，
+    // 本项只做宿主薄接线（不启动 worker）。
+    name: 'cad_project',
+    description: '项目入口：validate 校验 DrawingProject v1；compile 编译 2D IR 与 cad_draw 批次（不写图）。输入项目 JSON 路径或小对象；字段见 docs/guide.md，完整明细见 reportPath。',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['validate', 'compile'],
+        required: true,
+        description: 'validate 只校验；compile 校验并编译（不写 AutoCAD）。',
+      },
+      project: {
+        anyOf: [{ type: 'string' }, { type: 'object' }],
+        required: true,
+        description: 'DrawingProject v1 JSON 路径，或 ≤8000 字符的小对象。',
+      },
+      overrides: {
+        type: 'object',
+        description: '可选：按顶层键浅覆盖项目的小对象（≤4000 字符）。',
+      },
+    },
+    output: projectOutput,
+    timeoutMs: 120000,
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => executeProjectTool(args, {
+      workspaceDir: resolveWorkspaceDir(exec),
+      outputRoot: outputRootName(),
+    }),
+  },
 ]
 
 // Optional smaller tool set for token-sensitive sessions. `DSH_AUTO_CAD_TOOLSET=core`
-// registers only the daily read/draw/file/plot tools (~17); the default (`full`)
-// keeps all 37. Internal callers (panel rerun, cad_package) still see the full
-// list, so chained tools keep working in core mode.
+// registers only the daily read/draw/file/plot tools plus the host-only project
+// entry (18); the default (`full`) keeps all 40. Internal callers (panel rerun,
+// cad_package) still see the full list, so chained tools keep working in core mode.
 const CORE_TOOL_NAMES = new Set([
   'cad_connect', 'cad_status', 'cad_query', 'cad_inspect', 'cad_draw', 'cad_edit',
   'cad_undo', 'cad_file', 'cad_preview', 'cad_batch_plot', 'cad_package', 'cad_workspace',
-  'cad_lisp', 'cad_command', 'cad_text', 'cad_layer', 'cad_standard',
+  'cad_lisp', 'cad_command', 'cad_text', 'cad_layer', 'cad_standard', 'cad_project',
 ])
 
 function selectedTools() {

@@ -655,6 +655,8 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 - **`renderResult` 的截断边界（所有 39 个工具共享）**：`MAX_TEXT=12000`。文本长度（JSON 缩进后的实际字符数，按 UTF-16 `.length`）`≤12000` 时逐字节不变。超限时**只裁顶层数据数组**（按各数组原始序列化长度从大到小，依次保留最长前缀），非数组元数据与 `warnings` 数组原样保留、不改写；新增顶层 `omitted`=各数组删去的项数之和。至少保留 1 条：单个条目的序列化本身就放不下、或元数据自身超 12000 时，结果仍是合法 JSON，但最终文本允许 `>12000` 并加 `budgetExceeded:true`，不会为了压上限去切字符串/元数据/单条内容。没有删任何数组项但元数据已超限时 `omitted:0`。数组内不重排、不筛选、不切单条；嵌套数组不在截断范围。顶层数组超限时包装成 `{items:[…], omitted:n}`；原值无法 JSON 序列化（循环/BigInt 等）时返回合法的 `{ok:false,error:"RESULT_NOT_SERIALIZABLE",truncated:true}` 错误对象。
 - **渲染层截断后的分页**：仅当被裁的是 `cad_query` 的 `matches`（`what="text"`）或 `entities`（`what="entities"`）时，宿主才同步分页字段：保留 `n` 条后 `count/returned=n`、`truncated:true,done:false`；`text` 的 `nextOffset=offset+n`（即使 worker 原本 `truncated:false`）；`entities` 的 `nextOffset` 取第一条被裁实体的 `index`，该条缺 `index` 时用最后保留项的 `index+1`，都没有 `index` 时退回 `offset+n`（本版补全覆盖，不影响真实 worker 总带 `index` 的情形）。`total/matched/offset/limit/maxChars/summary` 不变；`omitted` 只表示本次渲染删了几项，与工具层 `truncated` 共存。裁的是别的数组或其它 38 个工具时，不改写它们原有的 `truncated/nextOffset/done`，也没有通用续页游标，调用方按各自参数缩小查询。工具面为容纳 `maxChars`/`summary` 文案，同步压缩了既有描述/schema 文案，仍为 39 工具、工具面 33,486 ≤ 33,500（余 14）。
 
+<a id="v0510-c3-cad_inspect-实测框与越界已落地的边界"></a>
+
 ## v0.51.0 C3 `cad_inspect` 实测框与越界（已落地的边界）
 
 - **追加列与旧组件兼容**：`review.lsp` 的列 0–19 顺序不变，列 20 `bbox`（TEXT/MTEXT 实测框，`xMin,yMin,xMax,yMax`）、列 21/22 ARC 起止角（度）为追加列；LEADER 顶点复用列 14 `points`（2D x,y 对）。旧 worker 会忽略列 20–22；新 worker 对缺列/空值返回 null，`bbox` 必须是 4 个有限数且按 min/max 有序，否则为 null。角列用 `Convert-ToDoubleOrNull`；异常文本若被解析成非有限数，宿主用 `Number.isFinite` 跳过（真实 `review.lsp` 只写有限数或空列）。宿主不把估算框写成 `measured`；旧 worker 无 `bbox` 时 `summary.textBoxes.measured=0`，未旋转文字仍可估算，旋转文字计入 `skipped`。`review.lsp` 单独取框失败只让该条缺 `bbox`，不中断整次 review。ARC 起止角同时让 `computeExtents` 能按真实部分弧计算（旧 worker 仍按整圆近似并在 `extents.approximate` 标注）。
@@ -675,3 +677,49 @@ v0.45.1 是「安全与状态」批次；本节记录 B5（面板错误边界与
 - **工具面与计数**：整版仍 **39 工具 / core 17 / 面板路由 16 / worker op 42 / `cad_deliver` 24 项 / `cad_finalize` 13 项**；工具面 **33,486 ≤ 33,500**（描述 3,828 + schema 29,658，余 14）。C5 只把 `cad_lisp` 工具描述等长改写为 95 字符以标注 `sourceLen 已弃用`，未新增参数/工具/op，也未改 `cad_finalize`/`cad_deliver`/齿轮判决口径。
 - **缓存与成本的已知边界**：预览缓存 key 的 extents 以 `toFixed(9)`（1e-9 mm）归一等价桶，亚纳米级变化可能同桶命中旧 `extentsAt`（已披露 Low）；`cad_query` 的 text `total` 需要扫到布局末尾，深翻页并非免费；`cad_inspect` 的 review 因追加 `bbox`/ARC 角度原始 TSV 变大，极端大图可能更易超过 review 缓存体积上限而只是少缓存（正确性不变）；`renderResult` 在单条/元数据本身超过 12000 字符时允许输出超过 `MAX_TEXT` 并标 `budgetExceeded:true`（合法 JSON 优先，不切元数据/单条）。
 - **范围外**：v0.51.0 不新增画图能力、不修改出图/预览/查询/体检既有架构；不做 v0.52.0 通用图纸底座；Orca 试点仍后置到 v0.51.0 发版后、v0.52.0 合同冻结后。
+
+---
+
+## v0.52.0 通用图纸底座与前移原语（-13 总验收边界，2026-12-23）
+
+> 状态（2026-12-23）：**v0.52.0 已发布**；编号任务 -01～-13 全部完成并分别正式收口，整版独立只读复审通过（见 [整版验收记录](verification/v0520-generic-drawing-foundation.md)）。本节把发布版分散在各模块 README/验收记录中的限制集中列明；完整证据索引见整版验收记录 §10、各模块 README 与 `中间/v0.52.0/v0.52.0-06/验收记录.md`（-06）与 `中间/v0.52.0/{07,08,09,10,11,12,13}/验收记录.md`（-07～-13）。
+
+### 范围与不是成品声明
+
+- **只交付底座与原语，不交付完整零件工作图/装配图**。`cad_project` 只把经严格校验的 `DrawingProject v1` 投影/编译为 `drawing-ir/1` 与 `draw-plan`（`cad_draw`/`cad_hatch` 等步骤的确定性执行计划），不启动 AutoCAD、不写图纸、不出图；计划中的 `$ref:<entityIndex>` 句柄替换属执行层契约，**不是已完成的原生出图**。真实投影/遮挡/剖面线合成归 v0.54，自动标注/序号/BOM/技术要求生成归 v0.55，标准件库归 v0.54；编辑动词 `array/ellipse/spline/offset/fillet/chamfer` 仍不提供。
+- **公开面只新增 `cad_project`，并在既有 `cad_draw`/`cad_hatch` 上做加法**（-06 的 `solid`/`donut`/`leader`、`boundary` 多句柄与纸空间 `layout`、LISP `dsh:*` 封装，`cad_hatch` 返回新增 `undoMarked`）。`lib/drawing`、`lib/geometry`、`lib/view`、`lib/adapters` 是随包纯 ESM 库，不是新的 `cad_*` 工具。最终工具 **40 / core 18 / 面板路由 16 / worker op 42**；`cad_part` 旧 11 型、`cad_deliver` 24（15 error + 9 warn）、`cad_finalize` 13、`gear.*` 6 不变；工具面 **3,605 + 29,793 = 33,398 ≤ 33,441 ≤ 33,500**（余 102），未上调 33,500。
+
+### DrawingProject、IR 与 `cad_project`
+
+- **严格失败关闭、不补工程默认值**。根 14 字段必填且对象封闭；未知字段、非法版本、缺项/占位、错单位、重复/悬空引用、未知零件类型、旧适配器版本、静态约束冲突等按 ADR-0520-04 的 31 个稳定错误码定位；数据层 `validateProject` 只产出其中 17 个码，其余由视图/适配器/几何/IR/宿主产生。规范化含比例约分、角度归一、身份数组按 `id` 稳定排序与 UTF-16 对象键排序；`projectHash` 是规范串 SHA-256。含非有限数的失败对象以 `@nonfinite:*` 标记参与失败哈希，**不是可 `JSON.parse` 的合法 JSON**；正常工程字段的非有限值会被 `INVALID_FIELD_VALUE` 拒绝。
+- **`cad_project` 输入/返回预算**：`action ∈ {validate, compile}`；内联 `project` ≤ 8,000 字符（超出 `INVALID_ARGUMENT @ /project`），项目文件 ≤ 4 MiB 且严格 UTF-8；`overrides` ≤ 4,000 字符并按顶层键整值浅覆盖、不修改源文件。成功返回典型 ≤ 900、硬 ≤ 2,000 字符；失败摘要 `errors` 最多 5 条、单条紧凑 ≤ 400、整体典型 ≤ 1,800、硬 ≤ 4,000；完整错误只写报告。所有失败不返回部分 IR/计划；compile 失败只留失败 `report.json` 并清理旧 `ir.json`/`draw-plan.json`。产物只写 `<outputRoot>/<taskSlug>/中间/项目/<hash12>/` 下的 `report.json`、`ir.json`、`draw-plan.json`，路径为工作区相对 POSIX，无时间戳/绝对路径；写入失败统一 `ARTIFACT_WRITE_FAILED`（不删除目录、不返回 `*Path`）。`cad_project` 走宿主纯函数路径、不调用 worker（假 worker 0 次），任何非法参数形状返回冻结失败信封而非未捕获异常。
+- **IR 输出只保证语义等价，不冒充原生对象**：`symbol` 展开为固定 2 个线/文字实体；`dimension` 只产出 raw `dim` 原生 DIMENSION 步骤；`hatch` 先输出每环闭合边界再发 `cad_hatch`（`boundary=["$ref:<entityIndex>"]`），由真实 HATCH 执行器按引用替换；模型空间 `table` 只走 `bom_table` 原生步骤；纸空间 TABLE、不可等价样式/变换显式 `UNSUPPORTED_OUTPUT_FORM`，不降级。冻结配额：IR 5,000 元素 / 5,000 展开实体 / 每批 1–1,000 / ≤5 批 / IR 与 draw-plan 各 16 MiB；失败无部分计划；`serializeDrawPlan` 遇非有限数单条 `INVALID_FIELD_VALUE @ ""`。可选字段自有 `undefined` 在 `validateIR` 可能通过，但 `convertToDrawPlan`/`serializeIR` 单条 `INVALID_FIELD_TYPE @ ""`。
+- **`cad_project` 只校验结构/组合，不注入几何合法性**（D-10-04）：数据层/视图组合/适配器协议之外的轮廓自交/退化等由调用 `lib/geometry` 校验，`cad_project` 不额外替调用方做几何合法性判断；`standardPart` 在 v0.52 基线投影中输出 0 图元，不造占位；`x-*` 默认路径只做 `outer`/合法 `holes` 显式轮廓桥接，不提供适配器专属几何；不做齿形/齿宽等完整工作图合成。`annotations` 仅深拷贝透传，不物化为原生标注。
+- **已披露数值边界（不阻断、未回改 W2）**：`normalizeRotationDegrees` 对个别已在 `[0,360)` 的负小数角二次归一可能改变末位（如 `-9.998 → 350.002 → 350.00199999999995`；`-9.998` 与 `350.002` 不保证同哈希）；`+360°` 仅整数角/精确同值保证同规范字节。view 与 instance 同时取非幂等小数角时，`buildViewDescription` 的 transform 锚定规范化项目，与 `projectToIR(原始 project)` 可差 1 ULP；公开/host/协议路径在 R1-01 修订后均只归一一次。
+- **已披露性能/覆盖边界**：`report > 16 MiB` 分支按代码走查为不可达，未实测触发；draw-plan 字节超限失败路径约 4.8–5.2 s（接近/略高于 5,000 ms 失败参考预算，只影响失败路径）；`executeProjectTool` 的 `options.env` 回落沿用宿主约定；UTF-8 BOM 被接受。约束只做静态一致性（`parameterEquals`/`parameterRange`），不求解方程、不移动零件、不生成新尺寸。
+
+### 几何内核（`lib/geometry`，-10）
+
+- 范围是**简单闭合多边形环**（外环 + 严格内部孔 + 多层嵌套岛）的规范化、区域/岛识别、并/交/差/裁剪、基础偏移、六类直线/圆/圆弧求交、已拆分直线段平面图的有界面提取与既有 `parts` 桥接。**不是**任意复杂造型/样条/椭圆/三维引擎，不支持顺时针弧/弧度制（圆弧仅度制、CCW，整圆用 `circle`），不声明任意高亏格或超大规模非凸偏移性能。纯 API 不自动注入 `cad_project`。
+- 冻结容差：`τ_len=1e-9·S`、`τ_area=1e-9·S²`、构造残差 `1e-7·S`、面积不变量 `1e-6·max(1,|A|,|B|,|C|,|D|)`。先按 `τ` 合并相邻点；对称蝴蝶结虽带符号面积为 0 仍先报 `GEOMETRY_SELF_INTERSECTION`；共线塌缩/零面积为 `GEOMETRY_DEGENERATE`，非有限/溢出为 `GEOMETRY_NUMERICAL_FAILURE`。所有失败抛 `GeometryError`（`code/path[/objectId]/message/hint`，非空 `message`/`hint`，不返回部分结果）；`requireNonEmpty` 缺省 `false`，显式 `true` 时空结果报 `GEOMETRY_EMPTY_RESULT`。
+- 单次操作总输入边数 > 20,000 在几何计算前统一 `INVALID_FIELD_VALUE @ /operands` 且不带 `objectId`（操作级冻结例外）；恰好 20,000 允许。参数形状误用为 `INVALID_ARGUMENT`。
+- `offsetPolygon` 默认 **miter**，锐角超过 `4·|d|` 退 **bevel**，不承诺圆接；无孔非凸大距离采用分步复合，中间步可简化细微折角，输出顶点数可能少于单步 miter；负向可分裂为多块或空结果；>64 步或不可信面积关系报 `GEOMETRY_NUMERICAL_FAILURE`。**已披露 Info（R3-I01）**：中间简化判据 `0.0035·step` 为局部删除，偏差可随步累积，但实测边界最大偏差 0.0576 mm、面积差 ≤0.086%，仍在合同容差/不变量内，保留披露未改算法。`extractContours` 只接收已按交点拆分的直线段；桥连双环返回外环+内环两个 CCW 轮廓，不直接产出带孔 `Region`。
+
+### 视图描述与适配器（`lib/view` -11、`lib/adapters` -08）
+
+- `view-description/1` 只冻结主/俯/端/全剖/半剖/局部剖/斜剖/断面/局部放大、对齐与比例、可见件外轮廓/材料面/隐藏区声明的**描述、校验与能力协商**；**不做投影、遮挡、剖面线或真实工作图合成**，不构造 IR 元素。`validateViewCombinations` 已接入 `cad_project` 的 validate/compile；错误路径如对齐环每环 1 条 `UNSUPPORTED_VIEW_COMBINATION @ /views/<i>/alignment/viewRef`、detail-of-detail、来源非子集、extent 超切剖线、局部剖自交等按合同定位；极端有限数的派生溢出在描述构造期 `GEOMETRY_NUMERICAL_FAILURE` 定位到 `/views/<i>/...`。详见 [lib/view/README.md](../lib/view/README.md)。
+- 适配器协议是**显式注册表**；默认 `cad_project` 路径不启用协议模式，不自动注册外部类型或示例 `x-demo.widget`。传入 `options.adapterRegistry` 才启用协议校验/贡献；给出非法/缺失 registry 时按空注册表失败关闭，不回退默认。四个内建适配器声明全 5 视图/全 5 剖切/全 3 材料面只是 **v0.52 基线结构投影能力面**（与 `projectToIR` 相同、内建-only 正例逐字节一致），不代表真实合成能力；不调用旧 `cad_part` 构建器，不带旧默认/倒角/夹取，不是标准件库。示例 `x-demo.widget` 只支持 `front`，其 `mountingHoles`/`finish` 只校验、不生成几何。
+- 能力不足 → 每视图至多 1 条 `PART_CAPABILITY_UNSUPPORTED`（完整定位规则见 [lib/adapters/README.md](../lib/adapters/README.md)）；旧参数版本 → `ADAPTER_VERSION_INCOMPATIBLE`；非法/重复/保留名/畸形注册 → 单条 `INVALID_ADAPTER_REGISTRATION @ ""`、表不变、不抛普通异常；参数校验器异常/畸形返回/路径注入 → 单条 `INVALID_FIELD_VALUE @ …/parameters` fail-closed；贡献非法/抛错 → 单条 `INVALID_FIELD_VALUE`、无部分 IR、首个失败 fail-fast。不对恶意 Proxy/非 JSON 形状作安全隔离保证；不评估千级实例长时性能；`invokeAdapter` 对非普通对象输入原样传递（非 JSON 形不在合同）。
+
+### -06 新原语与 LISP 封装（真机范围与边界）
+
+- `cad_draw` 新类型 `solid`（`points` 恰 4 点、面积非 0）/`donut`（`center`、`innerDiameter`>0、`outerDiameter`>inner）/`leader`（`points`≥2 不重合、可选非空 `text`），字段封闭；样式沿用公共字段。宿主先整批预校验，worker 在 backup/undo mark/首个实体前再次预校验，任一非法整次不启动/零写入；全为旧 type 时旧逐项失败语义不变。`solid` 用原生 `AcDbSolid`（DXF 顶点按 ActiveX 反序边界重建）；`donut` 为闭合带恒定宽度 `LWPOLYLINE`，AutoCAD `GetBoundingBox` 只反映中心线，外包围盒按中心线半径+半宽推导；`leader` 为原生 `LEADER`（有/无 MTEXT 均将末点恢复到输入坐标，关联保留）；均为原生实体而非文字/线段冒充。
+- `cad_hatch.boundary` 为闭合句柄数组（≥1、≤500），按包含深度分内外环，须全部存在、闭合、类型合适、同目标空间、互不相交/相切/重叠；支持 `layout` 纸空间（仅 `boundary` 模式；`point` 固定 Model，`point`+非 Model `layout` 在宿主即 `INVALID_ARGUMENT`）；不存在的 Layout 等由 worker 拒绝。多边界拓扑为多边形近似：含 bulge 多段线按 5°/段离散、圆/椭圆/SPLINE 按 128 点采样，极微小 <1e-9 量级相交可能漏检，`Evaluate` 后 `NumberOfLoops==边界数 && Area>0` 兜底并清半成品；`AcDbRegion` **仅支持单边界**，多边界时明确拒绝。返回新增 `undoMarked`；备份对同一保存状态仍按既有语义去重。非法输入在 backup/undo mark 前拒绝、无备份/图层/实体/undo 步残留；写入阶段运行时错误清理半成品（该故障注入未真机强制验证）。
+- LISP `lisp/lib/dsh-primitives.lsp` 提供 `dsh:solid/dsh:donut/dsh:leader/dsh:hatch`，ASCII-only、随 `package.json.files` 的 `lisp/` 打包，为**薄封装**：只支持坐标/几何默认样式或显式 layer/color/solid 等参数；`dsh:hatch` 以包围盒嵌套分环（非 worker 全拓扑），重叠句柄由 `Evaluate` 兜底清理；`dsh:hatch` 8 个位置参数须全给（不用传 `nil`），解释器无真正 optional 参数。LISP 不接收 `cad_draw` 公共样式。
+- **真机只验证了 AutoCAD 2026（`25.1s (LMS Tech)`，简体中文）**；AutoCAD 2027 **未运行、未验证**。-06 原始真机证据（348/348、±0.01 mm、8 个样张、拒绝/撤销/备份、LISP 解包路径）保留在 `中间/v0.52.0/06/`；-13 在与最终树产品运行时文件逐字节一致的集成前包（257 条目 / 3,076,515 B / SHA-256 `bcc39dc2…230ae`；差异仅为 docs/README/CHANGELOG/package.json/interface 等非运行时文件）上复跑真机门并另存证据于 `中间/v0.52.0/13/real-primitives/`（冷启动时曾出现一次 `cad_file new` COM 空值瞬态，失败轮与清理结果完整保留为 `attempt1-failed`，清理后复跑通过；不宣称 COM 瞬态已根治）。最终 tgz 由解包自跑与独立审计核对，不声称对最终 tgz 逐文件重跑过真机。
+
+### -13 总验收未验证 / 残余边界
+
+- 纯函数总回归不启动 AutoCAD/worker/COM，不证明真实出图/读回；真机证据只来自 -06 W1 原语门与既有 worker 集成门（`DSH_AUTO_CAD_IT=1`，含出图）。`cad_project` 的 IR `dimension`/`hatch`/`table` 原生输出语义未在真机逐类执行/读回，`$ref` 句柄替换由执行层契约负责；不把离线 IR 计划称为真实成图。
+- AutoCAD 2027 未验证；非简体中文 UI / 其它打印设备 / 其它 UCS 的真机边界仍沿用 v0.51 披露。W2/W3 的已披露数值/精度/性能边界（含小数角非幂等、偏移中间简化、draw-plan 超限失败路径耗时、report 16 MiB 分支未触发等）保留为已知边界，不计为 -13 新增缺陷；独立只读复核的发现、处置与最终结论见 `中间/v0.52.0/13/验收记录.md` §5 与 `13/audit/`：Round1 `needs-revision` 0/0/2/2/1 → 修订 → Round2 `pass` 0/0/0/1/1（R1-01..04 ADDRESSED；R2-01 非阻断 Low 已修正；R1-05 回填），未留未关闭 Blocker/High/Medium。
+- 已发布 v0.52.0（2026-12-23），但发布不改变能力边界：仍只交付底座与原语，不交付完整零件/装配工作图；AutoCAD 2027 未验证，已披露数值/精度/性能边界保留。整版验收与发布回读见 [整版验收记录](verification/v0520-generic-drawing-foundation.md)。
