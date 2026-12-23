@@ -1,3 +1,8 @@
 # v0.49.0 G5.2: these frozen D5.5 fixture copies are SHA-256-locked byte-for-byte
 # by scripts/test-gear-g5.mjs; never apply CRLF conversion on checkout.
 scripts/fixtures/g5-d55/*.json -text
+
+# v0.52.0: frozen DrawingProject schema/ADR/fixture copies are byte/SHA-256-locked
+# by scripts/test-drawing-schema.mjs; never apply CRLF conversion on checkout.
+lib/drawing/schema/*.json -text
+lib/drawing/contract/** -text
