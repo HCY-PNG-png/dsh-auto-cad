@@ -1,7 +1,7 @@
 # v0.52.0 通用图纸底座与前移原语 · 整版验收记录（-01～-13）
 
 > 日期：**2026-12-23**（Asia/Shanghai）　｜　范围：**v0.52.0「通用图纸底座与前移原语」**（开工冻结 -01～-05、前移原语 -06、`DrawingProject` 数据合同 -07、适配器协议 -08、二维 Drawing IR -09、二维几何内核 -10、视图与剖切描述 -11、结构校核与拒绝策略 -12、总验收回归 -13，以及 W0 接口接线与整版版本收口）
-> 状态：**整版收口完成，v0.52.0 发布版（2026-12-23）**。用户明确授权「做版本收口并发布吧」；编号任务 -01～-13 全部完成并分别正式收口，整版独立只读复审通过；发布提交、tag、GitHub/CNB Release 与 npm 的独立回读在完成后回填 §9（发布后回填提交只更新仓库文档，不改 tag 与已发制品）。
+> 状态：**已发布 v0.52.0（2026-12-23）**。用户明确授权「做版本收口并发布吧」；编号任务 -01～-13 全部完成并分别正式收口，整版独立只读复审通过（Round 1 pass → Round 2 needs-revision 已修 → Round 3 pass；发布后归档确认见 §7）。发布提交 **`6d5fd56…`**、annotated tag **`v0.52.0`**（对象 `654e805c…`）；GitHub/CNB Release 附件与 npm `latest=0.52.0` 均已回读，详见 §9。发布后回填提交只更新仓库文档；另有仅 `.gitattributes` 的 CI 检出修复提交，不改运行代码/测试/已发制品。
 > 依据：本地任务清单 `v0.52.0-通用图纸底座与原语-任务清单.md`（gitignore，不随公开仓库发布）、`升级方案.md` §21（r54/r55 排期口径，r57/r58/r67/r68 工具面与上下文预算，r73～r76 版本状态，r83 为 -13 收口）、各阶段验收记录与独立审计报告。
 > 基线：开工时 `HEAD 23a7e900c195d17cfdf5702b56b83bbe544dbb9a`（`master`）/ `package.json 0.51.1`；工具 **39** / core **17** / 面板路由 **16** / worker op **42**；工具面 **33,486 / 33,500**（描述 3,828 + schema 29,658，余 14）；离线 38 入口 9,976 `ok -` / 2,795 `PASS` / 0 FAIL；`cad_deliver` 24 / `cad_finalize` 13 / `gear.*` 6 / `cad_part` 11 型不变。基线原件保存在 `中间/v0.52.0/v0.52.0-01/`（76 项 SHA-256 快照，仅本地证据）。
 
@@ -111,7 +111,7 @@
 | `npm pack --ignore-scripts` | `hcykksk-dsh-auto-cad-0.52.0.tgz`：**259 条目 / 3,150,677 B / unpackedSize 11,204,229 B**；`shasum 97874dcbb5256b12f4276b10ada9390a8a972e2d`；`integrity sha512-WOLsUzORQ0G6fTJ0hih7mG6CS15b4xXB3p/xKU6/AbGc4wN60ZvuXfh+pKKLbrrf+F22fK8Aw03/k84yqvvqIw==`；SHA-256 **`cf01e39c43240374692d08ade25c23e32acdfaee07b79c237d4be59f6fdf8126`**；含 `scripts/test-v0520-regression.mjs`、`lisp/lib/dsh-primitives.lsp`、`docs/limits.md`、`docs/verification/v0520-generic-drawing-foundation.md`，无 `中间/`、任务清单、升级方案 | `logs/rc-npm-pack.json`、`logs/rc-pack.stdout.log`、`release/pack/hcykksk-dsh-auto-cad-0.52.0.tgz` |
 | 解包自跑 | 解包 259 文件后：回归 **14/14 组、1,291/0 断言**；接口 **178/178**；schema **196/196**；validation **786/786**；`measure-cost` **40 / 33,398 / ok**；`import` `{tools:40,hasProject:true,exports:459}`；**6 项全部 exit 0**（不宣称解包全量 48 入口） | `logs/unpacked-summary.json`、`logs/unpacked-{regression,interface,schema,validation,measure,import}.log`、`release/unpacked-package/` |
 
-> 当前回填树与上述预打包树仅本记录 §6.2 段文本差异（§7 已含于预打包树；§9 两边均为发布前占位）；最终 tag 树与预打包树仅本记录文档差异；产品运行时、测试、README/guide/limits/architecture 等逐字节一致；最终 tag 制品以 §9 回读为准。
+> 上述预打包（H1）树与最终 tag 树（`6d5fd56…`）仅本记录 `docs/verification/v0520-generic-drawing-foundation.md` 一个文档不同（H1 打包于 §6.2 回填前，之后本记录补入 §6.2/§6.3、Round 2 段落与发布回读）；产品运行时、测试、README/guide/limits/architecture 等逐字节一致。最终 tag 制品由 `release.mjs` 重新打包，实测 **259 条目 / 3,152,569 B / SHA-256 `AB02E67D6CCCC2DDF3F8AD235B87401B748AC4D2D451853BB55BFC90FBA944D5`**，见 §9。
 
 ### 6.3 真实 AutoCAD（仅 2026）
 
@@ -125,7 +125,7 @@
 
 - 真机证据只证明 -06 原语与既有 39 工具/worker 集成行为（含出图），不证明 `cad_project` 的 IR 计划已原生执行，也不证明完整工作图可交付。复跑时 `package.json` 版本为 0.52.0，产品运行时源码与最终发布 tag 提交一致；发布 tag 的 npm 制品由 GitHub Actions 重新打包，不宣称对 npm 制品逐文件重跑真机。
 - 首次失败后曾出现一个由 explorer 启动的新 AutoCAD 实例（`Drawing1.dwg`），已通过 COM `Quit` 优雅退出；清理记录与失败日志保留。最终清理状态 `logs/rc-attempt1-final-cleanup-state.json` 记录复跑前与回读时 acad 进程均为空。
-- 真机运行时包载体核对：`test-v0520-primitives-real.mjs` 在测试内自行 `npm pack` 的 0.52.0 tgz（259 文件，SHA-256 `55d9f0637f7f5b5a89522335098174867f0f293551620f51b369f9b01baf781c`）与 Round 1 树（`cbbf500…`）逐文件比对，仅 `CHANGELOG.md` 与 `docs/verification/v0520-generic-drawing-foundation.md` 两个文档不同（真机运行后更新了 CHANGELOG 与验收记录）；Round 2 回填另改了 `docs/limits.md` 与 `docs/verification/v0510-observability-query.md`（仅文档，无产品运行时改动），当前树与真机包共 4 个文档不同，产品运行时、README/guide/architecture 与测试逐字节一致（独立审计 `audit-real-package-vs-tree.json`、`round2-audit-pack-vs-tree.json`）。
+- 真机运行时包载体核对：`test-v0520-primitives-real.mjs` 在测试内自行 `npm pack` 的 0.52.0 tgz（259 文件，SHA-256 `55d9f0637f7f5b5a89522335098174867f0f293551620f51b369f9b01baf781c`）与 Round 1 树（`cbbf500…`）逐文件比对，仅 `CHANGELOG.md` 与 `docs/verification/v0520-generic-drawing-foundation.md` 两个文档不同（真机运行后更新了 CHANGELOG 与验收记录）；Round 2 回填另改了 `docs/limits.md` 与 `docs/verification/v0510-observability-query.md`（仅文档，无产品运行时改动），Round 2 复核时当前树与真机包共 4 个文档不同，产品运行时、README/guide/architecture 与测试逐字节一致（独立审计 `audit-real-package-vs-tree.json`、`round2-audit-real-package-vs-current.json`）。
 
 ## 7. 整版独立复审（新上下文 non-fork，只读）
 
@@ -139,13 +139,13 @@
 
 | 编号 | 级别 | 发现 | 处置（回填提交） |
 |---|---|---|---|
-| AUD-RL-R1-01 | Low | 候选树文档提前采用“已发布/复审通过”措辞（时序性：审计时 tag/Release/npm 尚未执行） | **待发布成功后消解（当前未关闭）**：本复审通过后按 §9 流程发布；只有成功回读后 tag/npm/Release 才真实存在；若发布中止/部分失败不得保留发布态措辞。发布后回填提交再改为已消解并附证据。 |
+| AUD-RL-R1-01 | Low | 候选树文档提前采用“已发布/复审通过”措辞（时序性：审计时 tag/Release/npm 尚未执行） | **已消解（发布成功回读后关闭）**：2026-12-23 发布成功——tag `v0.52.0`、GitHub/CNB Release 附件双端独立回读哈希一致、npm `latest=0.52.0`（§9），发布态措辞已成事实。 |
 | AUD-RL-R1-02 | Low | 验收记录两处 `lib/drawing/project/**` 规模沿用 -12 旧值 101,923 B | **已修**：两处改为最终实测 **10 文件 / 110,071 B**（`lib/drawing/**` 总计 81 / 625,370 B 不变）；§5 与 §3 表一致 |
 | AUD-RL-R1-03 | Low | `中间/v0.52.0/06/验收记录.md` 不存在（本记录 §10 与 limits 两处）；`06/` 无 `audit/` | **已修**：改为实际 `中间/v0.52.0/v0.52.0-06/验收记录.md`；独立审计目录限定为 `07..13/audit` 与 `W0/audit`；`06/` 仅原始证据 |
 | AUD-RL-R1-04 | Low | 首轮 worker 集成失败的最终清理缺持久化工件（自动清理记录为 `exited:false`） | **已补证**：新增 `logs/rc-attempt1-final-cleanup-state.json` 并写入 §6.3：自动清理记录 → 终止 PID 28820 → COM 优雅退出 PID 6472 → 删除临时目录 → 复跑前 acad 为空 → 复跑清理 PID 44148 `exited:true`、`remainingAcadPids:[]`；不宣称 COM 瞬态已根治 |
 | AUD-RL-R1-05 | Low（预存） | 3 处 tracked 文档链接/锚点失效（v0.51.1 已存在） | **已修**：`docs/limits.md` 在 C3 标题前补显式 HTML 锚点（审计 slug 简化会删下划线，GitHub 实际保留下划线）；`docs/verification/v0510-observability-query.md` 两处缺失的 `real-c1/README.md` 链接改指实际存在的 `中间/v0.51.0-c5/real-c1/验收记录.md`；仅链接修复，不改历史结论 |
-| AUD-RL-R1-06 | Info | §6.2/§7/§9 与本地任务清单/账本/升级方案按流程待回填 | **部分回填（当前未全部关闭）**：§6.2/§7 已回填；§9 待发布执行与回读后回填；本地任务清单/当前状态/升级方案已回填至发布准备（r84），发布后再补实际数据。 |
-| AUD-RL-R1-07 | Info | 发布预检无阻断；残余风险为 Actions/OIDC 异步失败与历史 CI 偶发 flake | **待发布后核验（计划内）**：发布后核验 Actions `publish` 与 `ci` 结论（见 §9）；任何异步失败按实际结果记录/重试 |
+| AUD-RL-R1-06 | Info | §6.2/§7/§9 与本地任务清单/账本/升级方案按流程待回填 | **已回填（已完成）**：§6.2/§7/§9、本地任务清单/当前状态/升级方案 r84 均已回填实际发布/回读数据（发布后回填提交只更新仓库文档，不改 tag 制品）。 |
+| AUD-RL-R1-07 | Info | 发布预检无阻断；残余风险为 Actions/OIDC 异步失败与历史 CI 偶发 flake | **已核验**：Actions `publish` run 51302533829 success（OIDC，npm latest=0.52.0 已回读）；tag 提交 CI run 51302439758 因 Windows CRLF 冻结副本失败，`.gitattributes` 修复提交 `65945a4` 的 CI run 51304221798 success；失败/重试与修复均如实记录于 §9。 |
 
 ### Round 2（2026-12-23，发布前最终确认首轮；`HEAD 05b3e4ac9fa2978230025aa033e5e0efe985a71c`）
 
@@ -156,6 +156,13 @@
 - **独立复跑（`audit/round2-*`）**：`git diff cbbf500 05b3e4a` 仅 3 个 docs 文件（36+/10-），产品/测试/package 未动，267 tracked 文件与基线一致、无 acad；全量离线 **exit 0 / 159.4 s / 21,348 行 / `ok -` 18,159 / `^PASS` 2,856 / FAIL 0 / not ok 0**；回归 **14/1,291/0**；接口 **178/178**；catalog **exit 0 / ALL TESTS PASSED（1,146 ok）**；measure **40/3,605/29,793/33,398/余 102/ok**；快照 **76/76**；静态扫描 **100/4,000,158 B/0 命中/tree `20ae2cc5…c1dd`**；发布干跑 exit 0（与 Round 1 输出逐字节同，唯一提醒为 tag 版本差预期）；§6.2 实测一致：tgz 3,150,677 B / 259 条目 / unpacked 11,204,229 B / SHA-256 `cf01e39c…f8126` / SHA-1 `97874dcb…e2d`，与 `pack-prebackfill` 相同，解包 6 项自跑 exit 0；无 `v0.52.0` tag、npm 0.52.0 E404、CNB master 仍 `23a7e90`。
 - **残余风险（非阻断，信息）**：本轮 `git ls-remote origin` 两次出现 `schannel` TLS 握手失败（CNB 正常、同轮 GitHub API 令牌检查通过）；发布时若 GitHub 网络仍抖动，`release.mjs` 可能需按实际结果重试 push/Release。
 
+### Round 3（2026-12-23，发布前最终只读确认；`HEAD 6d5fd56d4e38dde0970335b930ee13e45bca25d2`）
+
+- **结论**：**`pass` — 允许执行发布**；计数 **B/H/M/L/I = 0/0/0/3/1**（无未关闭 Blocker/High/Medium）。报告 `中间/v0.52.0/release/audit/round3-v0520-release-auditor.md`（13,016 B / SHA-256 `14e7caa18ea317d9a00c4a48e72e45f470621198d06603279b36df40bd2f299c`）；JSON `round3-v0520-release-auditor.json`（19,255 B / SHA-256 `9cbe9d0402444209d29f9ef1b0d1e9e9ebf866574fce4609a50c8aabbb8b96c5`）。
+- **核对与处置**：`git diff 05b3e4a 6d5fd56` 仅 `docs/verification/v0520-generic-drawing-foundation.md`（14+/5-），产品/测试/package 未动，267 tracked 文件与基线一致，工作树干净、无 acad；**AUD-RL-R2-01 Medium → ADDRESSED**（R1-01 改为“待发布成功后消解（当前未关闭）”，R1-06 改为“部分回填”，R1-07 保持发布后核验，§9 保持发布前占位，与 `release-info.json`/`当前状态.json`/无 tag/npm 一致）；**AUD-RL-R2-02 → ADDRESSED**（真机包差异限定 cbbf500 时点并补记 Round 2 两文档）；**AUD-RL-R2-03 → ADDRESSED**（在 05b3e4a 上）；**AUD-RL-R2-04 → 保留披露**（最终清理状态为事后汇总工件，同时保留原始清理记录与重跑清理 JSON）。新增 Low：**AUD-RL-R3-01**（§6.3 末尾误引 `round2-audit-pack-vs-tree.json`，应为 `round2-audit-real-package-vs-current.json`）、**AUD-RL-R3-02**（§6.2 注在 6d5fd56 下“仅 §6.2 段”措辞过期）→ 均已在发布后回填提交修正（见 §6.2/§6.3）。
+- **独立复跑（`audit/round3-*`）**：接口 **178/178**；catalog **exit 0 / ALL TESTS PASSED（1,146 ok）**；回归 **14 组/1,291/0**；measure **40/3,605/29,793/33,398/余 102/ok**；快照 **76/76**；链接检查 **29 md + 1 HTML / 475 链接 / 0 问题**；**全量离线 exit 0 / 168.02 s / 21,348 行 / `ok -` 18,159 / `^PASS` 2,856 / FAIL 0 / not ok 0**（stdout 1,832,094 B / stderr 1,546 B）；发布干跑前两次 exit 0 但含 `git ls-remote ORIGIN` 的 `schannel TLS handshake failed` warning，第三次恢复干净（704 B / 18 行 / SHA-256 `fa2980e5…`，与 Round 1/2 逐字节相同）。
+- **发布后状态**：Round 3 允许的发布已执行并成功回读（§9）；AUD-RL-R1-01 已随发布成功消解、R1-06/R1-07 已回填/核验（见上表与 §9）。归档只读确认见 Round 4。
+
 ## 8. 已知残余与未验证项（发布不改变这些边界）
 
 - **AutoCAD 2027 未运行、未验证**：所有真机结果仅来自 AutoCAD 2026 `25.1s (LMS Tech)`（简体中文，R25.1.164.0.0）。不把 2026 的结果写成 2027 已验证；非简体中文 UI、其它打印设备、其它 UCS 的既有边界沿用 v0.51 披露。
@@ -163,11 +170,25 @@
 - **已披露数值/精度/性能边界**（详见 [docs/limits.md](../limits.md) v0.52.0 节与各模块 README）：W2 `normalizeProject` 小数角二次归一非幂等/+360° 仅整数角保证同字节；几何偏移中间圆角简化局部累计误差实测最大 0.0576 mm / 面积差 ≤0.086%（在容差内）；draw-plan 字节超限失败路径约 4.8–5.2 s；report >16 MiB 分支代码走查不可达、未实测触发；LISP 为薄封装、多边界 hatch 为多边形近似（弧 5°/段等），Region 仅单边界；适配器内建声明不代表真实工作图合成、示例 `x-demo.widget` 未内置；`options.env` 回落、UTF-8 BOM 接受。
 - **COM 瞬态**：-13 真机首轮曾出现 `cad_file action:"new"` 的既有 COM 空值瞬态失败（留痕、清理后同门复跑通过）；本次发布候选树真机复跑情况见 §6.3；不宣称该瞬态已根治。
 - **未验证/未宣称**：`cad_project` 不注入几何合法性（几何内核不自动接入宿主投影）；不把 `cad_project` 的成功信封或 `draw-plan` 称为已出图/已交付；不把本验收记录当作 v0.53+ 成图能力的验证。
-- **制品快照**：tag/LFS 仓库内的 README/CHANGELOG/验收记录为 tag 时点快照；npm 由 GitHub Actions 从同一 tag 源码重新打包，与 GitHub/CNB 附件（`release.mjs` 本地打包）哈希不同属正常，两者都回读版本与关键文件；发布后回填提交只更新仓库文档，不改 tag 与已发制品。
+- **制品快照**：tag 仓库内的 README/CHANGELOG/验收记录为 tag 时点快照；npm 由 GitHub Actions 从同一 tag 源码重新打包，与 GitHub/CNB 附件（`release.mjs` 本地打包）哈希不同属正常，两者都回读版本与关键文件；发布后回填提交只更新仓库文档，不改 tag 与已发制品（仅 `.gitattributes` 的 CI 检出修复提交同样不改运行代码/测试/已发制品）。
 
 ## 9. 发版记录
 
-**状态：整版收口完成，已获授权发布 v0.52.0；发布执行与回读完成后回填本节。** 发布流程：版本 0.52.0 的收口提交（含 package/README/architecture/接口版本断言与本记录）→ 整版独立复审通过 → `node scripts/release.mjs --current --yes --no-npm --verify-download`（annotated tag `v0.52.0`、推送 GitHub/CNB 并创建 Releases，上传附件并下载回读；npm 由 tag 触发 GitHub Actions `publish` 通过 OIDC 发布）→ `docs: 回填 v0.52.0 发布记录` 提交回读证据。
+**状态：已发布 v0.52.0（2026-12-23）。** 用户明确授权「做版本收口并发布吧」。流程与回读：
+
+| 项 | 结果 | 证据（本地 `中间/v0.52.0/release/`） |
+|---|---|---|
+| 提交链 | 发布候选/发布提交 **`6d5fd56d4e38dde0970335b930ee13e45bca25d2`**（`feat: v0.52.0 通用图纸底座与前移原语（-01～-13 收口）`；此前 RC 草稿 `cbbf500`/`05b3e4a` 已 amend，不在历史中）；annotated tag **`v0.52.0`**（tag 对象 **`654e805c4bc58e95a3f7a9d883034ed4347de638`** → `6d5fd56`）；发布后修复 CI 检出的 `.gitattributes` 提交 `65945a408101b7aa8c7a244aa7040e115b55b122`（见下）；发布记录回填提交 `docs: 回填 v0.52.0 发布记录`（哈希见 `git log`） | `git log`、`release-verify/ls-remote-*.txt` |
+| 双端 tag | GitHub 与 CNB 的 `git ls-remote` 回读 tag 对象 `654e805c…` 与 peeled commit `6d5fd56…` 均一致 | `release-verify/ls-remote-{origin,cnb}.txt` |
+| 发版命令（首轮） | `node scripts/release.mjs --current --yes --no-npm --verify-download`：测试段在最终提交 `6d5fd56` 上 `npm test`（48 入口）全绿（`ok -` 18,159 / `^PASS` 2,856 / `FAIL -` 0 / `not ok` 0）；建 tag 后推送：CNB master+tag 成功、创建 CNB Release 并下载回读通过；推送/查询 GitHub 时遇到 `schannel: failed to receive handshake, SSL/TLS connection failed`，GitHub tag 未推、Release 未建，脚本按设计 exit 1（**223.26 s**；本地提交/tag 保留）。日志 1,859,401 B / 21,422 行 / SHA-256 `f23b629b7775c2df2709d8735b9a2cf28268d481e80d3c69936d65a7fe353e20` | `logs/release.log`、`logs/release.meta.txt` |
+| 恢复执行 | 直接重试 `git push origin refs/tags/v0.52.0` 成功（tag 对象与 CNB 一致）；随后 `node scripts/release.mjs --resume --yes --no-npm --verify-download --skip-tests` **exit 0 / 23.915 s**：复用本地 tag，两远端 master 已最新；以同一 SHA-256 `AB02E67D…` 重新打包，复用 CNB Release，创建 GitHub Release，双端附件上传并下载回读校验通过 | `logs/release-resume.log`、`logs/release-resume.meta.txt` |
+| 双端 Release 附件 | `hcykksk-dsh-auto-cad-0.52.0.tgz` **3,152,569 B**，SHA-256 **`AB02E67D6CCCC2DDF3F8AD235B87401B748AC4D2D451853BB55BFC90FBA944D5`**；独立下载 GitHub 与 CNB 附件均 3,152,569 B、哈希一致且与发版日志一致 | `release-verify/hcykksk-dsh-auto-cad-0.52.0.tgz`、`release-verify/cnb-hcykksk-dsh-auto-cad-0.52.0.tgz`、`release-verify/readback-summary.json` |
+| GitHub Release | id `494349622`，名称 `v0.52.0 — 通用图纸底座与前移原语`，非 draft/prerelease，`publishedAt 2026-12-23T09:52:23Z`；附件 digest `sha256:ab02e67d6cccc2ddf3f8ad235b87401b748ac4d2d451853bb55bfc90fba944d5`；https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.52.0 | `release-verify/github-release-v0.52.0.json` |
+| CNB Release | id `2135674684112461824`，名称 `v0.52.0 — 通用图纸底座与前移原语`，createdAt `2026-12-23T09:51:38Z`；附件 `hash_value ab02e67d…fba944d5`；附件下载回读通过 | `release-verify/cnb-release-v0.52.0.json`、`logs/release.log` |
+| GitHub Actions publish | run **51302533829 success**（tag `v0.52.0`，head `6d5fd56`，2026-12-23T09:52:04Z→09:52:28Z；Trusted Publishing/OIDC + provenance）；npm `@hcykksk/dsh-auto-cad@0.52.0` 为 **`latest`**，registry publish `2026-12-23T09:58:33.877Z`，`dist.shasum 93dcadac4939bb706c64ad8855c9e242c7471e76`，`dist.integrity sha512-TEP0n1GmBSk6yrKOfZIC0rsRBNP+sybWeAliVr4Si2JRPDXfrmSywpweKTAnCkdTRHEyu6JQH2+OGjbCV/Yzng==`，`dist.fileCount 259`，`dist.unpackedSize 11,096,507`；npm tarball 独立下载 **3,144,480 B / SHA-256 `c6e402630a4eebc96b8a76d63c1cdfe25de78e5cacce9d977524306c225805c6`**；解包校验 version=0.52.0、README 含 v0.52.0 与验收记录链接、CHANGELOG 标题、新库/lisp/验收记录/回归套件均在、无 `中间/` 与升级方案；解包自跑回归 **14 组/1,291/0**、接口 **178/178**、measure **40/33,398/余102/ok** 全 exit 0 | `release-verify/run-publish-51302533829.json/.log`、`npm-registry-0.52.0.json`、`npm-dist-tags-0.52.0.json`、`npm-extract-*.log`、`publish-run-51302533829.log` |
+| master CI（tag 提交） | run **51302439758 failure**（Node 20/22；`offline-tests` 失败，`powershell-syntax` 通过）：Windows 检出把 `lib/drawing/contract/**` 与 `lib/drawing/schema/*.json` 的冻结副本转为 CRLF，`test-drawing-schema` 的字节/SHA-256 断言失败（每 job 47 条 FAIL）；tag 与已发制品不受影响（tarball 内为 LF，npm 解包回归通过） | `logs/ci-failed-51302439758.log`、`release-verify/ci-tag-run-51302439758.json` |
+| CI 修复提交 | `65945a408101b7aa8c7a244aa7040e115b55b122`（`fix(ci): 冻结 DrawingProject 合同与夹具副本按字节原样检出`）：仅 `.gitattributes` 增加 `lib/drawing/schema/*.json -text` 与 `lib/drawing/contract/** -text`，运行代码/测试/package 未改；本地 `git clone -c core.autocrlf=true --no-local` 验证冻结副本为 LF（1685/34340/81150/29093 B），schema 196/196、回归 14/1,291/0、接口 178/178；推送两远端后 CI run **51304221798 success**（Node 20/22 + PowerShell syntax；2026-12-23T10:00:57Z→10:04:49Z） | `release-verify/ci-fix-run-51304221798.json`、`logs/ci-simulate-*.log` |
+| 说明快照 | GitHub/CNB Release 说明为 tag 时点 CHANGELOG 快照（发布态准备文本，未含事后回读）；npm 包内 README/CHANGELOG/验收记录同为 tag 快照；发布后回填提交只更新仓库文档，不改 tag 或已发制品 | `logs/release.log`、`release-verify/npm-extract/package/CHANGELOG.md` |
 
 ## 10. 证据索引（本地 `中间/` 为 gitignore 的审计证据，不随公开仓库/npm 发布）
 
@@ -177,4 +198,6 @@
 - -13 总验收：`中间/v0.52.0/13/验收记录.md`、`13/audit/round1..4-v0520-13-auditor.{md,json}`、`13/logs/lead-*`、`13/pack/`、`13/unpacked-package/`。
 - 本次整版收口（2026-12-23，本地）：`中间/v0.52.0/release/`（`logs/` 原始离线/measure/static/snapshot/回归日志；`tools/` 可复跑脚本；`pack/` 与解包自跑摘要；`real/` 真机证据；`audit/` 整版独立复审报告；发布日志与回读 JSON/解包产物）。
 - 发版原始证据：`中间/v0.52.0/release/logs/release.log`、`release.meta.*`、`release-verify/`（GitHub/CNB 附件下载回读、npm registry JSON 与 npm tarball 解包）、GitHub Actions run JSON/日志（见 §9）。
+- 发布回读与 CI 原始证据：`中间/v0.52.0/release/release-verify/readback-summary.json`、`ls-remote-{origin,cnb}.txt`、`github-release-v0.52.0.json`、`cnb-release-v0.52.0.json`、`npm-registry-0.52.0.json`、`npm-dist-tags-0.52.0.json`、`npm-extract-*.log`、`run-publish-51302533829.json/.log`、`publish-run-51302533829.log`、`ci-tag-run-51302439758.json`、`ci-fix-run-51304221798.json`、`logs/release*.log/.meta.txt`、`logs/ci-failed-51302439758.log`、`logs/ci-simulate-*.log`。
+
 - 随包公开文档：`docs/guide.md`、`docs/limits.md`、`CHANGELOG.md`、`README.md`、`README.en.md`；以及本记录。
