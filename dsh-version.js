@@ -10,9 +10,9 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
-export const VERIFIED_DSH_VERSION = '0.3.0-rc.4'
+export const VERIFIED_DSH_VERSION = '0.3.0-rc.5'
 // The compatibility unit is the core version (0.3.0): any release candidate of
-// it is accepted (0.3.0-rc.4 is the verified release; RC1-RC4 are supported);
+// it is accepted (0.3.0-rc.5 is the verified release; RC1-RC5 are supported);
 // 0.2.x/0.3.1 are not. `engines.dsh` expresses this same rule as a semver
 // range so the plugin manager can enforce it. DSH ships breaking changes
 // inside one release line (0.2.2 -> 0.2.3 did), so a newer 0.3.x patch stays

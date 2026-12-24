@@ -257,7 +257,7 @@ try {
   check('cad_project 不申请图纸备份（只写报告/IR/计划）', __test.shouldBackup('cad_project', {}, false), false)
   check('cad_project 不改图、不触发事务回滚', __test.toolModifiesDrawing('cad_project'), false)
   check('cad_project 不进入面板自动重跑策略', __test.isRerunAllowed('cad_project', {}), false)
-  check('package version 已 bump 为发布版（0.52.0）', packageJson.version, '0.52.0')
+  check('package version 已 bump 为发布版（0.52.1）', packageJson.version, '0.52.1')
   const offlineEntries = String(packageJson.scripts?.['test:offline'] ?? '').split(' && ').map(item => item.trim()).filter(Boolean)
   check('test:offline 共 48 个 Node 入口', offlineEntries.length, 48)
   checkTrue('test:offline 保留 W0 接口套件并依次接入 -10 几何内核/-11 视图剖切/-08 适配器协议/-13 总验收回归套件', offlineEntries.includes('node scripts/test-v0520-interface.mjs') && offlineEntries.includes('node scripts/test-geometry-kernel.mjs') && offlineEntries.includes('node scripts/test-view-section.mjs') && offlineEntries.at(-2) === 'node scripts/test-adapter-protocol.mjs' && offlineEntries.at(-1) === 'node scripts/test-v0520-regression.mjs')

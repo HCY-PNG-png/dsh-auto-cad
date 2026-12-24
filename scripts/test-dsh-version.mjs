@@ -17,7 +17,7 @@ function check(label, actual, expected) {
   console.log(`${ok ? 'ok' : 'FAIL'} - ${label}${ok ? '' : ` (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`}`)
 }
 
-check('verified version is the release used for testing', VERIFIED_DSH_VERSION, '0.3.0-rc.4')
+check('verified version is the release used for testing', VERIFIED_DSH_VERSION, '0.3.0-rc.5')
 check('compatible core version', COMPATIBLE_DSH_VERSION, '0.3.0')
 check('compatible range matches engines.dsh', COMPATIBLE_DSH_RANGE, '>=0.3.0-0 <0.3.1-0')
 
@@ -28,22 +28,22 @@ check('release sorts after its prerelease', compareVersions('0.3.0', '0.3.0-rc.1
 check('prerelease numeric ordering', compareVersions('0.3.0-rc.10', '0.3.0-rc.1'), 1)
 check('prerelease alphabet ordering', compareVersions('0.3.0-alpha.1', '0.3.0-rc.1'), -1)
 check('numeric before alphanumeric', compareVersions('0.3.0-1', '0.3.0-rc.1'), -1)
-check('build metadata is ignored', compareVersions('0.3.0-rc.4+build.7', '0.3.0-rc.4'), 0)
+check('build metadata is ignored', compareVersions('0.3.0-rc.5+build.7', '0.3.0-rc.5'), 0)
 check('invalid version returns null', compareVersions('not-a-version', '0.3.0-rc.1'), null)
 
-const same = checkDshVersion('0.3.0-rc.4')
+const same = checkDshVersion('0.3.0-rc.5')
 check('verified runtime is ok', same.status, 'ok')
 check('verified runtime relation', same.relation, 'same')
-check('verified runtime expected version', same.expectedVersion, '0.3.0-rc.4')
+check('verified runtime expected version', same.expectedVersion, '0.3.0-rc.5')
 check('verified runtime core version', same.compatibleVersion, '0.3.0')
 
-for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3']) {
+for (const version of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']) {
   const priorRc = checkDshVersion(version)
   check(`${version} remains ok`, priorRc.status, 'ok')
   check(`${version} relation`, priorRc.relation, 'same-base')
 }
 
-const laterRc = checkDshVersion('0.3.0-rc.5')
+const laterRc = checkDshVersion('0.3.0-rc.6')
 check('a later rc of the same release is ok', laterRc.status, 'ok')
 check('later rc relation', laterRc.relation, 'same-base')
 check('later rc message mentions the core version', laterRc.message.includes('0.3.0'), true)
@@ -89,9 +89,9 @@ try {
   const { mkdirSync } = await import('node:fs')
   mkdirSync(good)
   mkdirSync(wrongName)
-  writeFileSync(path.join(good, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.4' }))
+  writeFileSync(path.join(good, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.5' }))
   writeFileSync(path.join(wrongName, 'package.json'), JSON.stringify({ name: 'some-other-package', version: '1.0.0' }))
-  check('detects DSH manifest', detectDshVersion({ installDir: good }), '0.3.0-rc.4')
+  check('detects DSH manifest', detectDshVersion({ installDir: good }), '0.3.0-rc.5')
   check('rejects another package', detectDshVersion({ installDir: wrongName }), null)
   check('missing directory returns null', detectDshVersion({ installDir: missing }), null)
 } finally {
