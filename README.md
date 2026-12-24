@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>在 DeepSeek Harness 里说一句话，让 AI 帮你读图、改图、出图</b><br/>
-Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 · 40 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.52.0</b>
+Windows 专用 · DeepSeek Harness 插件 · 让 AI 操作 AutoCAD 2026 / 2027 · 40 项 <code>cad_*</code> 能力 · GB 国标图框 · <b>v0.52.1</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.52.0-blue.svg" alt="version"></a> <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HCY-PNG-png/dsh-auto-cad/ci.yml?label=CI" alt="CI"></a> <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
+  <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/releases"><img src="https://img.shields.io/badge/version-v0.52.1-blue.svg" alt="version"></a> <a href="https://github.com/HCY-PNG-png/dsh-auto-cad/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/HCY-PNG-png/dsh-auto-cad/ci.yml?label=CI" alt="CI"></a> <a href="https://www.npmjs.com/package/@hcykksk/dsh-auto-cad"><img src="https://img.shields.io/npm/v/@hcykksk/dsh-auto-cad" alt="npm"></a>
   <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4.svg" alt="platform">
   <img src="https://img.shields.io/badge/AutoCAD-2026%2F2027-red.svg" alt="AutoCAD 2026/2027">
@@ -183,7 +183,7 @@ DSH 插件页带一个面板，把高频操作变成了按钮：
 
 ## 版本与许可
 
-- 当前版本：**v0.52.0**（2026-12）· [更新日志](CHANGELOG.md) · [历史版本](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
+- 当前版本：**v0.52.1**（2026-12）· [更新日志](CHANGELOG.md) · [历史版本](https://github.com/HCY-PNG-png/dsh-auto-cad/releases)
 - 许可证：**MIT**，可自由使用、修改、分发与商用（保留版权与许可声明即可），详见 [LICENSE](LICENSE)。
 - **与官方无关（重要）**：本项目是独立维护的第三方开源项目，**与 DeepSeek（深度求索）官方没有任何隶属、合作、授权或背书关系**，也**与 Autodesk（AutoCAD 官方）没有任何隶属、合作、授权或背书关系**；未获得两家公司的赞助、认可或技术支持。**商标归属**：AutoCAD、Autodesk 是 Autodesk, Inc. 的商标；DeepSeek、DeepSeek Harness 等名称归深度求索所有，文中出现仅用于说明兼容 / 运行环境，不代表关联、授权或背书。
 - **安全与风险**：插件直接操作**真实图纸与 AutoCAD 进程**，请在受控环境使用、保持版本备份（`cad_snapshot`），重要交付前人工复核；按 MIT 许可「按现状」提供，不提供任何担保，使用风险自负。
