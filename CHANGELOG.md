@@ -2,6 +2,19 @@
 
 本文记录 dsh-auto-cad 的版本变更（新功能/修复/性能）；使用文档见 [README](README.md) 与 [docs/guide.md](docs/guide.md)，限制见 [docs/limits.md](docs/limits.md)。
 
+## v0.53.0 DSH 0.4.0-rc.1 适配
+
+> 状态（2026-12-27）：**待发布**。本次为兼容性适配版本：切换到 DSH 0.4.0 系列，按官方升级指南核对后未发现需要改动工具或面板接口的迁移项。真机、离线回归与发布候选包验证已通过，详见 [适配验收记录](docs/verification/v0530-dsh-0.4.0-rc.1.md)。
+
+- **兼容声明**：已适配 **DeepSeek Harness 0.4.0-rc.1**，接受 `>=0.4.0-rc.1 <0.4.1-0`（同一 0.4.0 核心的 rc.1 及之后预发布/正式版本）；0.4.0 早期 alpha、0.3.x 与 0.4.1 及以上会被拒绝。`package.json` 描述、README / README.en、中英文 locale、架构页与验收记录统一更新。
+- **版本门禁**：`package.json.engines.dsh` 与 `dsh-version.js` 的 `COMPATIBLE_DSH_RANGE` 改为 `>=0.4.0-rc.1 <0.4.1-0`；`VERIFIED_DSH_VERSION` 更新为 `0.4.0-rc.1`，`COMPATIBLE_DSH_VERSION` 更新为 `0.4.0`。`checkDshVersion` 现在同时校验同核心下限，提前拒绝 `0.4.0-alpha.*` 与 `0.4.0-0`，行为与 `engines.dsh` 一致。
+- **官方升级指南核对**：读取已安装 `@deepseek-ai/dsh@0.4.0-rc.1` 的 `docs/upgrade-guide/README.md` 及 `v0.4.0-alpha.1`、`v0.4.0-alpha.2`、`v0.4.0-alpha.3` 条目。插件运行时无 `@deepseek-ai/*` 包导入，只使用 `ctx.tools.register`、`ctx.webServer` 路由、`ctx.slots.inject/register` 与 `window.__ModuleLoader__.load`；这些面未被上述指南要求迁移，未发现其他条目命中插件代码。
+- **范围不变**：40 个 `cad_*` 工具、core 18、16 条面板路由、42 个 worker op、schema 与工具面均不变；不改 AutoCAD / worker 行为。
+- **测试**：`test-dsh-version` 更新验证版本、范围与 `engines.dsh` 一致性断言，覆盖 rc.1 精确匹配、后续 rc / 正式版接受、早期 alpha / pre-floor rc / 0.3.x / 0.4.1+ 拒绝以及 manifest 探测；`test-host` 健康与不匹配 fixture 同步，`test-v0520-interface` 的发布版本断言更新为 0.53.0。
+- **真机验证**：在真实 DSH 0.4.0-rc.1 上重新启用后，bundle 为 `enabled:true` / `0.53.0` 且无兼容错误；`cad_status` 返回 `status:"ok"`、`relation:"same"`、`runtimeVersion/expectedVersion:"0.4.0-rc.1"`；`main`（key `dsh-auto-cad`）与 `sidebar.panellist`（id `dsh-auto-cad`，order 30）注册均为 `active`；16 条面板路由全部 attach。AutoCAD 本轮未启动，`connected:false` 仅来自 `autocad-not-running`。
+- **回归与打包**：全量离线 `npm test` exit 0，**48 入口 / 18,157 ok / 2,856 PASS / 0 FAIL**；发布候选包 259 条目、3,161,259 字节，解包后版本门禁与 `test-dsh-version` 通过，不含本地证据或未跟踪文件。
+- **发布与插件市场**：待发布回读后回填。
+
 ## v0.52.1 DSH 0.3.0-rc.5 适配
 
 > 发布状态（2026-12-24）：**已发布**。用户授权「发吧，顺便给插件市场提交一个PR…」后执行 `node scripts/release.mjs patch --yes --no-npm --verify-download`（exit 0，201.79 s）：发布准备 `9b47dab`，发布提交 **`df067ef5e224c4ab99d5c8032514a37bb61ae173`**（`chore: v0.52.1`）；annotated tag **`v0.52.1`**（tag 对象 `a56db4e1beb0b7c80ec8706d0b0f94e6be319cb7` → `df067ef`）。GitHub/CNB Release 附件 `hcykksk-dsh-auto-cad-0.52.1.tgz` **3,159,405 字节**，SHA-256 **`CC95FE3536821CD28A1B128DEE2F9DBCC8D27451E7FAE817DC292EEECA363313`**，双端下载回读一致。GitHub Release：https://github.com/HCY-PNG-png/dsh-auto-cad/releases/tag/v0.52.1 ；CNB Release id `2135941262162882560`。GitHub Actions `publish` run **51501032341 success**（OIDC + provenance，npm `@hcykksk/dsh-auto-cad@0.52.1` 为 **`latest`**，registry 可见 `2026-12-24T03:36:24.059Z`，`dist.shasum cd12a56aa4321ab333a5d39eb135788f38ec49ca`，259 文件 / 11,112,080 B unpacked；npm tarball 独立回读 3,150,033 B / SHA-256 `5444282b989466c50c7589e79c6b7a5c7e8c84e321de4555d9e28234167316d8`，解包 `version=0.52.1`、README 含 `0.3.0-rc.5`、`dsh-version.js` 验证值为 rc.5）；tag 提交 `ci` run **51501023283 success**。发版脚本内 `npm test` 48 入口全绿（`ok -` 18,161 / `^PASS` 2,856 / `FAIL -` 0）；工具 40、schema 与 worker op 未变。插件市场描述已通过 PR [#26021](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/26021) 更新；该 PR 已于 2026-12-24T16:32:10Z（北京时间 2026-12-25 00:32:10）由 fkysly 合并，merge commit `db8937ef9db6b8052e84e6a68328dc4391112c2e`，上游 main 的中英文条目已回读为 rc.5 / 40 工具新描述。
