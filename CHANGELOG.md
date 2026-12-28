@@ -13,7 +13,7 @@
 - **测试**：`test-dsh-version` 更新验证版本、范围与 `engines.dsh` 一致性断言，覆盖 rc.1 精确匹配、后续 rc / 正式版接受、早期 alpha / pre-floor rc / 0.3.x / 0.4.1+ 拒绝以及 manifest 探测；`test-host` 健康与不匹配 fixture 同步，`test-v0520-interface` 的发布版本断言更新为 0.53.0。
 - **真机验证**：在真实 DSH 0.4.0-rc.1 上重新启用后，bundle 为 `enabled:true` / `0.53.0` 且无兼容错误；`cad_status` 返回 `status:"ok"`、`relation:"same"`、`runtimeVersion/expectedVersion:"0.4.0-rc.1"`；`main`（key `dsh-auto-cad`）与 `sidebar.panellist`（id `dsh-auto-cad`，order 30）注册均为 `active`；16 条面板路由全部 attach。AutoCAD 本轮未启动，`connected:false` 仅来自 `autocad-not-running`。
 - **回归与打包**：全量离线 `npm test` exit 0，**48 入口 / 18,157 ok / 2,856 PASS / 0 FAIL**；发布候选包 `npm pack` 的 `entryCount` 为 259、tar 实际 260 文件、3,161,259 字节，解包后版本门禁与 `test-dsh-version` 通过，不含本地证据或未跟踪文件。
-- **插件市场**：更新 `data/plugins/HCY-PNG-png__dsh-auto-cad.yml` 中英文描述为 0.4.0-rc.1，仅改本插件 1 个文件；PR [#27089](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/27089) 已提交，`check` 通过（2m38s），状态 `OPEN` / `MERGEABLE`，等待维护者审核合并。
+- **插件市场**：更新 `data/plugins/HCY-PNG-png__dsh-auto-cad.yml` 中英文描述为 0.4.0-rc.1，仅改本插件 1 个文件；PR [#27089](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/27089) 的 `check` 与 `Submission gate` 通过，已于 **2026-12-27T19:50:21Z**（北京时间 2026-12-28 03:50:21）由 **fkysly** 合并，merge commit **`f59ec62f45f92cd3a6c7857f38b9b47b2b4a22ef`**。上游 main（`8a842438330a8a63e702320d83b17446a14dffa8`，README 已重新生成）的条目已回读为中英文 0.4.0-rc.1 描述。
 
 ## v0.52.1 DSH 0.3.0-rc.5 适配
 
