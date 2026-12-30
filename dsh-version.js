@@ -2,22 +2,23 @@
  * DSH runtime version compatibility for dsh-auto-cad.
  *
  * The plugin is verified against one exact DSH release. `engines.dsh` in
- * package.json blocks install/activation on any other version; these helpers
- * add a runtime check for linked-directory installs, version exemptions and
- * diagnostics in the panel/`cad_status`.
+ * package.json accepts that verified core from its compatibility floor; these
+ * helpers mirror the same rule for linked-directory installs, version
+ * exemptions and diagnostics in the panel/`cad_status`.
  */
 
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
-export const VERIFIED_DSH_VERSION = '0.4.0-rc.1'
-// The compatibility unit is the core version (0.4.0): the verified release and
-// later prereleases/final releases of that same core are accepted; earlier
-// alphas, 0.3.x and 0.4.1+ are not. `engines.dsh` expresses this same rule as a semver
-// range so the plugin manager can enforce it. DSH ships breaking changes
-// inside one release line (0.2.2 -> 0.2.3 did), so a newer 0.4.x patch stays
-// out of the range until it is tested.
+export const VERIFIED_DSH_VERSION = '0.4.0-rc.2'
+// The compatibility unit is the core version (0.4.0): rc.1 is the lowest
+// prerelease accepted (matching engines.dsh), and later prereleases/final
+// releases of that same core remain accepted. Earlier alphas, 0.4.0-0, 0.3.x
+// and 0.4.1+ are not. DSH ships breaking changes inside one release line
+// (0.2.2 -> 0.2.3 did), so a newer 0.4.x patch stays out of the range until it
+// is tested.
 export const COMPATIBLE_DSH_VERSION = '0.4.0'
+export const MIN_COMPATIBLE_DSH_VERSION = '0.4.0-rc.1'
 export const COMPATIBLE_DSH_RANGE = '>=0.4.0-rc.1 <0.4.1-0'
 
 function parseVersion(value) {
@@ -89,7 +90,7 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
       expectedVersion: expected,
       compatibleVersion,
       compatibleRange,
-      message: `无法检测当前 DSH 版本；本插件兼容 DSH ${compatibleVersion}（${expected} 及之后的同核心版本）。`,
+      message: `无法检测当前 DSH 版本；本插件兼容 DSH ${compatibleVersion}（${MIN_COMPATIBLE_DSH_VERSION} 及之后的同核心版本）。`,
     }
   }
   const runtimeParsed = parseVersion(runtime)
@@ -101,12 +102,13 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
       expectedVersion: expected,
       compatibleVersion,
       compatibleRange,
-      message: `无法解析当前 DSH 版本「${runtime}」；本插件兼容 DSH ${compatibleVersion}（${expected} 及之后的同核心版本）。`,
+      message: `无法解析当前 DSH 版本「${runtime}」；本插件兼容 DSH ${compatibleVersion}（${MIN_COMPATIBLE_DSH_VERSION} 及之后的同核心版本）。`,
     }
   }
   const sameBase = runtimeParsed.numbers.every((value, index) => value === expectedParsed.numbers[index])
+  const atOrAboveFloor = compareVersions(runtime, MIN_COMPATIBLE_DSH_VERSION) >= 0
   const comparison = compareVersions(runtime, expected)
-  if (sameBase && comparison >= 0) {
+  if (sameBase && atOrAboveFloor) {
     const exact = comparison === 0
     return {
       status: 'ok',
@@ -131,7 +133,7 @@ export function checkDshVersion(runtimeVersion, expectedVersion = VERIFIED_DSH_V
     message: `当前 DSH ${runtime} 不在兼容范围 ${compatibleRange} 内；`
       + (newer
         ? `请升级 dsh-auto-cad 以匹配 ${runtime}，或把 DSH 换回 ${compatibleVersion} 的兼容版本。`
-        : `请把 DSH 升级到 ${expected} 或同一 ${compatibleVersion} 核心的后续版本。`),
+        : `请把 DSH 升级到 ${MIN_COMPATIBLE_DSH_VERSION} 或同一 ${compatibleVersion} 核心的后续版本。`),
   }
 }
 
